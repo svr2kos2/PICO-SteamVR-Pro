@@ -1,0 +1,154 @@
+use super::{Pose, bytes, ensure, floats, packet};
+use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use std::io::{self, Read, Write};
+
+pub const AUX_BYTES: usize = 1920 * 888 * 2;
+pub const MAX_AUX: usize = 4 * 1024 * 1024;
+pub const MAX_HEVC: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub struct Frame {
+    pub id: u64,
+    pub pose: Pose,
+    pub pc_us: u32,
+    pub encode_us: u32,
+    pub focus_ns: u64,
+    pub focus: [[u32; 2]; 2],
+    pub opacity: u32,
+    /// Bit 0: live depth, bit 1: uniform projection, bit 2: focus box.
+    pub flags: u32,
+    pub aux: Vec<u8>,
+    pub hevc: Vec<u8>,
+}
+
+impl Frame {
+    fn validate_metadata(&self) -> io::Result<()> {
+        self.pose.validate()?;
+        ensure(
+            (1..=i64::MAX as u64).contains(&self.id)
+                && self.focus_ns <= i64::MAX as u64
+                && self.pc_us <= i32::MAX as u32
+                && self.encode_us <= i32::MAX as u32
+                && self.opacity <= 256
+                && self.flags <= 7
+                && (self.flags & 2 == 0 || self.focus_ns == 0),
+            "invalid FRM9 metadata",
+        )?;
+        for [x, y] in self.focus {
+            ensure(
+                x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0,
+                "invalid packed focus",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_payload(&self) -> io::Result<()> {
+        ensure(self.aux.len() == AUX_BYTES, "invalid RG8 plane length")?;
+        let nal = self
+            .hevc
+            .strip_prefix(&[0, 0, 0, 1])
+            .or_else(|| self.hevc.strip_prefix(&[0, 0, 1]));
+        ensure(
+            self.hevc.len() <= MAX_HEVC
+                && nal.is_some_and(|n| n.len() >= 2 && n[0] & 128 == 0 && n[1] & 7 != 0),
+            "expected Annex B HEVC",
+        )
+    }
+
+    /// Send the metadata, one zlib stream and a matching HEVC access unit.
+    pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.validate_metadata()?;
+        self.validate_payload()?;
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+        z.write_all(&self.aux)?;
+        let compressed = z.finish()?;
+        ensure(compressed.len() <= MAX_AUX, "oversized zlib payload")?;
+        let mut h = [0u8; 124];
+        h[..4].copy_from_slice(b"FRM9");
+        for (start, n) in [
+            (4, self.id),
+            (12, self.pose.id),
+            (20, self.pose.sample_ns),
+            (72, self.focus_ns),
+        ] {
+            h[start..start + 8].copy_from_slice(&n.to_be_bytes());
+        }
+        for (slot, v) in h[32..64]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.pose.values)
+        {
+            slot.copy_from_slice(&v.to_be_bytes());
+        }
+        // 100..116 remains zero: this profile has no desktop geometry.
+        let [[lx, ly], [rx, ry]] = self.focus;
+        for (start, n) in [
+            (28, self.hevc.len() as u32),
+            (64, self.pc_us),
+            (68, self.encode_us),
+            (80, lx),
+            (84, ly),
+            (88, rx),
+            (92, ry),
+            (96, self.opacity),
+            (116, self.flags),
+            (120, compressed.len() as u32),
+        ] {
+            h[start..start + 4].copy_from_slice(&n.to_be_bytes());
+        }
+        out.write_all(&h)?;
+        out.write_all(&compressed)?;
+        out.write_all(&self.hevc)
+    }
+
+    pub fn read(input: &mut impl Read) -> io::Result<Self> {
+        let h = packet::<124>(input, b"FRM9")?;
+        let u32_at = |i| u32::from_be_bytes(bytes(&h, i));
+        let u64_at = |i| u64::from_be_bytes(bytes(&h, i));
+        let video_len = u32_at(28) as usize;
+        let aux_len = u32_at(120) as usize;
+        ensure(
+            (5..=MAX_HEVC).contains(&video_len) && (1..=MAX_AUX).contains(&aux_len),
+            "invalid FRM9 payload lengths",
+        )?;
+        ensure(h[100..116] == [0; 16], "unsupported desktop plane")?;
+        let mut frame = Self {
+            id: u64_at(4),
+            pose: Pose {
+                id: u64_at(12),
+                sample_ns: u64_at(20),
+                values: floats(&h, 32),
+            },
+            pc_us: u32_at(64),
+            encode_us: u32_at(68),
+            focus_ns: u64_at(72),
+            focus: [[u32_at(80), u32_at(84)], [u32_at(88), u32_at(92)]],
+            opacity: u32_at(96),
+            flags: u32_at(116),
+            aux: Vec::new(),
+            hevc: Vec::new(),
+        };
+        frame.validate_metadata()?;
+        let mut compressed = vec![0; aux_len];
+        input.read_exact(&mut compressed)?;
+        // One extra output byte detects expansion past the agreed image size.
+        frame.aux.resize(AUX_BYTES + 1, 0);
+        let mut z = Decompress::new(true);
+        let status = z
+            .decompress(&compressed, &mut frame.aux, FlushDecompress::Finish)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        ensure(
+            status == Status::StreamEnd
+                && z.total_in() == aux_len as u64
+                && z.total_out() == AUX_BYTES as u64,
+            "incomplete or oversized RG8 plane",
+        )?;
+        frame.aux.truncate(AUX_BYTES);
+        frame.hevc.resize(video_len, 0);
+        input.read_exact(&mut frame.hevc)?;
+        frame.validate_payload()?;
+        Ok(frame)
+    }
+}

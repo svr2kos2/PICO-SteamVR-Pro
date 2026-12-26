@@ -1,0 +1,176 @@
+use crate::{
+    Config, Error, Frame,
+    slot::{MAPPING_SIZE, Reader, Shared},
+};
+use std::{
+    ffi::c_void,
+    io,
+    ptr::{self, NonNull},
+};
+
+const PAGE_READWRITE: u32 = 4;
+const FILE_MAP_WRITE: u32 = 2;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileMappingW(
+        file: *mut c_void,
+        attrs: *const c_void,
+        protect: u32,
+        size_high: u32,
+        size_low: u32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn MapViewOfFile(
+        handle: *mut c_void,
+        access: u32,
+        high: u32,
+        low: u32,
+        size: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(ptr: *const c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetTickCount64() -> u64;
+    fn QueryPerformanceCounter(counter: *mut i64) -> i32;
+}
+
+fn tick() -> u64 {
+    // SAFETY: GetTickCount64 has no preconditions.
+    unsafe { GetTickCount64() }
+}
+
+struct Mapping {
+    handle: NonNull<c_void>,
+    view: NonNull<c_void>,
+}
+
+impl Mapping {
+    fn create(name: &str) -> io::Result<Self> {
+        if !matches!(name.strip_prefix(r"Local\"), Some(id) if !id.is_empty() && !id.contains(['\\', '\0']))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a Local\\ mapping name",
+            ));
+        }
+        let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: paging file handle, default access descriptor, NUL-terminated
+        // name, and a length fitting in the low DWORD. Never attach to an
+        // existing mapping, even if only the previous producer still has it.
+        unsafe {
+            let raw = CreateFileMappingW(
+                -1isize as *mut c_void,
+                ptr::null(),
+                PAGE_READWRITE,
+                0,
+                MAPPING_SIZE as u32,
+                name.as_ptr(),
+            );
+            let status = GetLastError();
+            let handle =
+                NonNull::new(raw).ok_or_else(|| io::Error::from_raw_os_error(status as i32))?;
+            if status == ERROR_ALREADY_EXISTS {
+                CloseHandle(raw);
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "PVR1 mapping is in use",
+                ));
+            }
+            let view = MapViewOfFile(raw, FILE_MAP_WRITE, 0, 0, MAPPING_SIZE);
+            let Some(view) = NonNull::new(view) else {
+                let err = io::Error::last_os_error();
+                CloseHandle(raw);
+                return Err(err);
+            };
+            Ok(Self { handle, view })
+        }
+    }
+
+    fn shared(&self) -> Shared<'_> {
+        // SAFETY: page aligned, zero-filled mapping, alive until Drop. Both
+        // endpoints follow the single-producer slot protocol in native/README.md.
+        unsafe { Shared::from_ptr(self.view.as_ptr().cast()) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: exactly one owner for both handles. No outstanding slices.
+        unsafe {
+            UnmapViewOfFile(self.view.as_ptr());
+            CloseHandle(self.handle.as_ptr());
+        }
+    }
+}
+
+/// Exclusive consumer of one named channel. Create on the stream worker thread.
+pub struct Host {
+    mapping: Mapping,
+    reader: Reader,
+}
+
+impl Host {
+    pub fn create(name: &str, config: Config) -> io::Result<Self> {
+        let mapping = Mapping::create(name)?;
+        let reader = Reader::new(mapping.shared(), config, tick())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(Self { mapping, reader })
+    }
+
+    /// Set signed L/R/U/D tangents, translation and xyzw for each eye.
+    /// Call once before launching the native producer. Changing these values
+    /// requires a new mapping because the driver caches the projection.
+    pub fn set_optics(&mut self, eyes: [[f32; 11]; 2]) -> Result<(), Error> {
+        self.mapping.shared().set_optics(eyes)
+    }
+
+    /// Producer receipt. Compare both the PID and eyes against the request.
+    pub fn applied_optics(&self) -> Option<(u32, [[f32; 11]; 2])> {
+        self.mapping.shared().applied_optics()
+    }
+
+    /// Publish xyz, xyzw and IPD. Uses the same PC time base as the driver.
+    pub fn publish_pose(&mut self, id: u64, values: [f32; 8]) -> Result<(), Error> {
+        let mut arrival = 0;
+        // SAFETY: the counter points to a live i64.
+        unsafe {
+            QueryPerformanceCounter(&mut arrival);
+        }
+        self.mapping
+            .shared()
+            .publish_pose(id, values, tick(), arrival as u64)
+    }
+
+    /// Poll once. Busy, stale and pre-IDR frames yield None, without waiting.
+    pub fn try_frame(&mut self) -> Result<Option<Frame>, Error> {
+        self.reader.poll(self.mapping.shared(), tick)
+    }
+
+    /// Invalidate pose and queued frames on session change. Resume at an IDR.
+    pub fn reset(&mut self) {
+        self.reader.reset(self.mapping.shared(), tick());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_and_reusable_after_drop() {
+        let name = format!(r"Local\PSVRP_Pro_Test_{}", std::process::id());
+        let mut host = Host::create(&name, Config::default()).unwrap();
+        assert_eq!(
+            Host::create(&name, Config::default()).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(host.try_frame().unwrap().is_none());
+        drop(host);
+        assert!(Host::create(&name, Config::default()).is_ok());
+        for invalid in ["", "Global\\x", "Local\\", "Local\\x\0dup", "Local\\x\\y"] {
+            assert!(Host::create(invalid, Config::default()).is_err());
+        }
+    }
+}

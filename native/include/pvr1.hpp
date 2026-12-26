@@ -1,0 +1,236 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <type_traits>
+
+// Win64 packed-stereo profile. No OpenVR, encoder SDK, or Windows headers here.
+namespace pvr1 {
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using byte = std::uint8_t;
+using Atomic = std::atomic_ref<u32>;
+using Eyes = std::array<std::array<float, 11>, 2>;
+using Values = std::array<float, 8>;  // xyz in metres, xyzw, IPD in metres
+
+inline constexpr std::size_t max_hevc = 8 * 1024 * 1024;
+inline constexpr std::size_t aux_bytes = 1920 * 888 * 2;
+inline constexpr std::size_t trailer = 256 + max_hevc + 32;
+inline constexpr std::size_t mapping_size = 256 + 7680 * 3552 * 4;
+inline constexpr u32 xrf1 = 0x31465258; // Signed tangents, translation and xyzw, per eye
+inline constexpr u32 magic = 0x31525650;    // PVR1
+inline constexpr u32 profile = 0x36535650;  // PVS6 trailer, retained for PVS9
+
+struct Pose {
+    u64 tick_ms;
+    u64 id;
+    Values values;
+};
+
+struct Crop {
+    u32 x, y;
+
+    bool valid() const noexcept {
+        return x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0;
+    }
+};
+
+struct Header {
+    u32 magic, pose_seq;
+    std::array<u32, 12> pose_words;
+    u32 mbps, fps;
+    u32 frame_seq, width, height, length;
+    u64 pose_id, tick_ms;
+    Values frame_pose;
+    u32 mode, encode_us, ack, foveation;
+    byte gaze[32];
+    u64 focus_ns;
+    Crop left;
+    float tan_half;
+    u32 binding;
+    byte diagnostics[32];
+    u64 published_qpc, copy_qpc, submit_qpc;
+};
+
+struct Projection {
+    u32 tag;
+    Eyes eyes;
+};
+
+struct Layout {
+    Header header;
+    byte hevc[max_hevc];
+    std::array<u32, 2> arrival_words;
+    byte padding[24];
+    u32 command_seq, profile;
+    byte reserved[216];
+    byte live_depth;
+    byte padding_to_request[31];
+    Projection request;
+    byte padding_to_right[4];
+    Crop right;
+    byte padding_to_receipt[8];
+    Projection applied;
+    u32 owner;
+    byte controls[20];
+    u32 focus_flags;
+    byte extensions[4096 - 488];
+    byte aux[aux_bytes];
+};
+
+static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
+static_assert(Atomic::is_always_lock_free && Atomic::required_alignment <= alignof(u32));
+static_assert(std::is_trivial_v<Layout> && std::is_standard_layout_v<Layout>);
+static_assert(sizeof(Pose) == 48 && offsetof(Pose, values) == 16 && sizeof(Crop) == 8);
+static_assert(offsetof(Header, pose_seq) == 4 && offsetof(Header, pose_words) == 8);
+static_assert(offsetof(Header, mbps) == 56 && offsetof(Header, fps) == 60);
+static_assert(offsetof(Header, frame_seq) == 64 && offsetof(Header, length) == 76);
+static_assert(offsetof(Header, pose_id) == 80 && offsetof(Header, tick_ms) == 88);
+static_assert(offsetof(Header, frame_pose) == 96 && offsetof(Header, mode) == 128);
+static_assert(offsetof(Header, encode_us) == 132 && offsetof(Header, ack) == 136);
+static_assert(offsetof(Header, foveation) == 140 && offsetof(Header, focus_ns) == 176);
+static_assert(offsetof(Header, left) == 184 && offsetof(Header, tan_half) == 192);
+static_assert(offsetof(Header, binding) == 196 && offsetof(Header, published_qpc) == 232);
+static_assert(offsetof(Header, copy_qpc) == 240 && offsetof(Header, submit_qpc) == 248);
+static_assert(sizeof(Header) == 256 && offsetof(Layout, hevc) == 256);
+static_assert(offsetof(Layout, arrival_words) == 256 + max_hevc);
+static_assert(offsetof(Layout, profile) == trailer + 4);
+static_assert(offsetof(Layout, live_depth) == trailer + 224);
+static_assert(sizeof(Projection) == 92 && offsetof(Layout, request) == trailer + 256);
+static_assert(offsetof(Layout, applied) == trailer + 368 && offsetof(Layout, owner) == trailer + 460);
+static_assert(offsetof(Layout, right) == trailer + 352);
+static_assert(offsetof(Layout, focus_flags) == trailer + 484);
+static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
+
+inline bool configured(Layout& slot) noexcept {
+    auto& h = slot.header;
+    return Atomic(h.magic).load(std::memory_order_acquire) == magic
+        && h.mode == 1 && h.foveation == 2 && h.binding == 11 && slot.profile == profile
+        && h.mbps > 0 && h.mbps <= 1000 && (h.fps == 45 || h.fps == 90)
+        && h.tan_half >= 1.0f && h.tan_half <= 2.5f;
+}
+
+inline bool valid_eyes(const Eyes& eyes) noexcept {
+    const double separation = static_cast<double>(eyes[1][4]) - eyes[0][4];
+    if (!(separation >= .04 - 1e-8 && separation <= .09 + 1e-8)) return false;
+    for (const auto& e : eyes) {
+        for (float v : {-e[0], e[1], e[2], -e[3]})
+            if (!(v >= .05f && v <= 5.f)) return false;
+        for (float v : {e[4], e[5], e[6]})
+            if (!(std::abs(v) <= .2f)) return false;
+        const float norm = e[7]*e[7] + e[8]*e[8] + e[9]*e[9] + e[10]*e[10];
+        if (!(norm >= .99f && norm <= 1.01f)) return false;
+    }
+    return true;
+}
+
+// Each projection is immutable for the life of the mapping. A real driver
+// must report only after committing the values used for both eyes.
+inline std::optional<Eyes> requested_optics(Layout& slot) noexcept {
+    if (Atomic(slot.request.tag).load(std::memory_order_acquire) != xrf1
+        || !valid_eyes(slot.request.eyes)) return {};
+    return slot.request.eyes;
+}
+
+inline bool report_optics(Layout& slot, const Eyes& eyes, u32 pid) noexcept {
+    auto tag = Atomic(slot.applied.tag);
+    if (tag.load(std::memory_order_acquire) != 0 || pid == 0 || !valid_eyes(eyes)) return false;
+    slot.applied.eyes = eyes;
+    slot.owner = pid;
+    tag.store(xrf1, std::memory_order_release);
+    return true;
+}
+
+struct Sample {
+    Pose pose;
+    u64 arrival_qpc;
+};
+
+inline bool valid_pose(const Values& v) noexcept {
+    const auto norm = v[3]*v[3] + v[4]*v[4] + v[5]*v[5] + v[6]*v[6];
+    return std::abs(v[0]) <= 10000 && std::abs(v[1]) <= 10000 && std::abs(v[2]) <= 10000
+        && norm >= .999f && norm <= 1.001f && v[7] >= .045f && v[7] <= .085f;
+}
+
+// One nonblocking seqlock attempt. Every data word is atomic as well, so
+// crossing a concurrent pose update cannot cause a data race.
+inline std::optional<Sample> read_pose(Layout& slot) noexcept {
+    auto& h = slot.header;
+    const auto before = Atomic(h.pose_seq).load(std::memory_order_acquire);
+    if (before & 1u) return {};
+    std::array<u32, 12> words;
+    for (std::size_t i = 0; i < words.size(); ++i)
+        words[i] = Atomic(h.pose_words[i]).load(std::memory_order_acquire);
+    const auto lo = Atomic(slot.arrival_words[0]).load(std::memory_order_acquire);
+    const auto hi = Atomic(slot.arrival_words[1]).load(std::memory_order_acquire);
+    if (before != Atomic(h.pose_seq).load(std::memory_order_acquire)) return {};
+    const auto pose = std::bit_cast<Pose>(words);
+    if (!pose.tick_ms || pose.id == 0 || pose.id > INT64_MAX || !valid_pose(pose.values)) return {};
+    return Sample{pose, lo | (static_cast<u64>(hi) << 32)};
+}
+
+inline bool fresh(const Sample& sample, u64 now) noexcept {
+    return sample.pose.tick_ms <= now && now - sample.pose.tick_ms <= 250;
+}
+
+struct Picture {
+    Pose pose;
+    std::span<const byte> hevc;
+    std::span<const byte> aux;
+    Crop left{1440, 1332}, right{1440, 1332};
+    u64 focus_ns{};
+    u32 focus_flags{};
+    bool live_depth{};
+    u32 encode_us{};
+    u64 published_qpc{}, copy_qpc{}, submit_qpc{};
+};
+
+enum class Result { published, busy, invalid };
+
+inline bool writable(Layout& slot) noexcept {
+    auto& h = slot.header;
+    const auto seq = Atomic(h.frame_seq).load(std::memory_order_relaxed);
+    return !(seq & 1u) && Atomic(h.ack).load(std::memory_order_acquire) == seq;
+}
+
+// Must be called by exactly one producer. The caller retains its buffers on
+// busy; complete device map/lock operations before entering this function.
+inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexcept {
+    if (!writable(slot)) return Result::busy;
+    if (frame.hevc.empty() || frame.hevc.size() > max_hevc || frame.aux.size() != aux_bytes
+        || !valid_pose(frame.pose.values) || !frame.left.valid() || !frame.right.valid()
+        || frame.pose.id == 0 || frame.pose.id > INT64_MAX || frame.encode_us > INT32_MAX
+        || (frame.focus_flags & 1u && frame.focus_ns) || frame.focus_ns > INT64_MAX
+        || frame.focus_flags > 3 || !tick_ms) return Result::invalid;
+    auto& h = slot.header;
+    const auto seq = Atomic(h.frame_seq).load(std::memory_order_relaxed);
+    Atomic(h.frame_seq).exchange(seq + 1u, std::memory_order_acq_rel);
+    h.width = 3840;
+    h.height = 1776;
+    h.length = static_cast<u32>(frame.hevc.size());
+    h.pose_id = frame.pose.id;
+    h.tick_ms = tick_ms;
+    h.frame_pose = frame.pose.values;
+    h.encode_us = frame.encode_us;
+    h.published_qpc = frame.published_qpc;
+    h.copy_qpc = frame.copy_qpc;
+    h.submit_qpc = frame.submit_qpc;
+    h.left = frame.left;
+    slot.right = frame.right;
+    h.focus_ns = frame.focus_ns;
+    slot.focus_flags = frame.focus_flags;
+    slot.live_depth = frame.live_depth ? 1 : 0;
+    std::memcpy(slot.hevc, frame.hevc.data(), frame.hevc.size());
+    std::memcpy(slot.aux, frame.aux.data(), aux_bytes);
+    Atomic(h.frame_seq).store(seq + 2u, std::memory_order_release);
+    return Result::published;
+}
+}  // namespace pvr1

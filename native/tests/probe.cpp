@@ -1,0 +1,126 @@
+#include "pvr1_windows.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+using namespace pvr1;
+
+void require(bool value, const char* msg) {
+    if (!value) throw std::runtime_error(msg);
+}
+
+template<typename F>
+void wait_for(F ready) {
+    const auto start = GetTickCount64();
+    while (!ready()) {
+        if (GetTickCount64() - start > 30'000) throw std::runtime_error("PVR1 timeout");
+        Sleep(1);
+    }
+}
+
+Sample wait_pose(Layout& slot, u64 id) {
+    std::optional<Sample> pose;
+    wait_for([&] {
+        pose = read_pose(slot);
+        return pose && pose->pose.id == id;
+    });
+    require(pose->arrival_qpc != 0, "missing pose arrival QPC");
+    return *pose;
+}
+
+std::vector<byte> load_access_unit(const std::filesystem::path& file) {
+    const auto size = std::filesystem::file_size(file);
+    require(size > 0 && size <= max_hevc, "invalid HEVC size");
+    std::vector<byte> data(static_cast<std::size_t>(size));
+    std::ifstream stream(file, std::ios::binary);
+    stream.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size));
+    require(stream.good(), "cannot read HEVC");
+    return data;
+}
+
+void probe(Layout& slot, const std::filesystem::path& file) {
+    const auto hevc = load_access_unit(file);
+    std::vector<byte> aux(aux_bytes);
+    aux[0] = 255;
+    const auto sample = wait_pose(slot, 1);
+    const Picture frame{sample.pose, hevc, aux};
+    require(try_publish(slot, frame, GetTickCount64()) == Result::published, "cannot publish probe");
+    wait_for([&] { return writable(slot); });
+}
+
+// Deliberately tiny NAL headers and sentinel bytes. This exercises IPC and
+// access-unit classification only. Use --probe for a real encoded picture.
+void interop(Layout& slot) {
+    constexpr byte key[] = {0,0,0,1,64,1,2, 0,0,1,66,1,2, 0,0,1,68,1,2, 0,0,1,38,1,0x91};
+    constexpr byte delta[] = {0,0,1,2,1,0x92};
+    constexpr u64 first = 0x12345678abcdef01ULL;
+    const auto sample = wait_pose(slot, first);
+    require(sample.pose.values == Values{1, -2, 3, 0, 0, 0, 1, .064f}, "wrong pose");
+    require(fresh(sample, sample.pose.tick_ms + 250)
+            && !fresh(sample, sample.pose.tick_ms + 251)
+            && !fresh(sample, sample.pose.tick_ms - 1), "pose lifetime");
+    require(slot.header.mbps == 120 && slot.header.fps == 45
+            && slot.header.tan_half == 1.25f, "wrong settings");
+
+    std::vector<byte> aux(aux_bytes, 0x8a);
+    Picture frame{sample.pose, key, {}};
+    require(try_publish(slot, frame, GetTickCount64()) == Result::invalid, "accepted missing auxiliary plane");
+    require(writable(slot), "invalid publish changed ownership");
+    frame.aux = aux;
+    frame.left = {36, 72};
+    frame.right = {2880, 2664};
+    frame.live_depth = true;
+    frame.focus_flags = 2;
+    frame.focus_ns = 0x123456789ULL;
+    frame.encode_us = 900;
+    frame.published_qpc = 1001;
+    frame.copy_qpc = 1002;
+    frame.submit_qpc = 1003;
+    require(try_publish(slot, frame, GetTickCount64()) == Result::published, "first publish");
+    // Rust will not poll the first slot before this signal.
+    require(try_publish(slot, frame, GetTickCount64()) == Result::busy, "overwrote unacknowledged frame");
+    std::cout << "ready" << std::endl;
+    wait_for([&] { return writable(slot); });
+
+    const auto next = wait_pose(slot, first + 1);
+    std::fill(aux.begin(), aux.end(), static_cast<byte>(0x8b));
+    const Picture second{next.pose, delta, aux};
+    require(try_publish(slot, second, GetTickCount64()) == Result::published, "second publish");
+    wait_for([&] { return writable(slot); });
+    require(Atomic(slot.header.ack).load() == 4, "wrong final ACK");
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        const bool testing = argc == 3 && std::wstring_view(argv[1]) == L"--interop";
+        require(testing || (argc == 4 && std::wstring_view(argv[1]) == L"--probe"),
+                "usage: pvr1-probe --probe <mapping> <hevc-file> | --interop <mapping>");
+        pvr1::ProducerMapping mapping(argv[2]);
+        // The probe models the receipt path only. No SteamVR runtime is used.
+        auto& slot = mapping.slot();
+        if (testing || Atomic(slot.request.tag).load(std::memory_order_acquire) != 0) {
+            const auto request = requested_optics(slot);
+            require(request.has_value(), "invalid stereo projection");
+            require(report_optics(slot, *request, GetCurrentProcessId()), "projection receipt");
+            require(!report_optics(slot, *request, GetCurrentProcessId()), "projection changed");
+        }
+        if (testing) {
+            bool refused = false;
+            try { pvr1::ProducerMapping duplicate(argv[2]); }
+            catch (const std::system_error& e) { refused = e.code().value() == ERROR_ALREADY_EXISTS; }
+            require(refused, "second producer accepted");
+            interop(mapping.slot());
+        } else {
+            probe(mapping.slot(), argv[3]);
+        }
+        return 0;
+    } catch (const std::exception& err) {
+        std::cerr << "pvr1-probe: " << err.what() << '\n';
+        return 1;
+    }
+}

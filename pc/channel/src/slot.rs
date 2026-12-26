@@ -1,0 +1,313 @@
+//! Byte offsets are measured from "PVR1", including the 256-byte header.
+//! See native/include/pvr1.hpp for the independently checked C++ layout.
+use crate::{AUX_BYTES, Config, Error, Frame, MAX_HEVC};
+use std::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+const POSE_SEQ: usize = 4;
+const FRAME_SEQ: usize = 64;
+const ACK: usize = 136;
+const HEVC: usize = 256;
+const ARRIVAL: usize = HEVC + MAX_HEVC;
+const TRAILER: usize = ARRIVAL + 32;
+const XRF1: u32 = u32::from_le_bytes(*b"XRF1");
+const REQUEST: usize = TRAILER + 256;
+const APPLIED: usize = TRAILER + 368;
+const OWNER: usize = TRAILER + 460;
+const RIGHT: usize = TRAILER + 352;
+const FLAGS: usize = TRAILER + 484;
+const AUX: usize = TRAILER + 4096;
+// Preserve the full native-sized mapping expected by the driver, even though
+// the packed path uses only the prefix through the end of the RG8 plane.
+pub(super) const MAPPING_SIZE: usize = HEVC + 7680 * 3552 * 4;
+const USED: usize = AUX + AUX_BYTES;
+const _: () = assert!(USED <= MAPPING_SIZE && USED.is_multiple_of(4));
+
+/// The pose cells are atomic even while copying a potentially torn pose.
+/// The two frame payloads are copied in bulk *only* under slot ownership.
+#[derive(Clone, Copy)]
+pub(super) struct Shared<'a>(&'a [AtomicU32]);
+
+impl<'a> Shared<'a> {
+    /// # Safety
+    /// The region must be aligned, initialized, writable and valid for at least
+    /// USED bytes for 'a. Requires the single-writer protocol of pvr1.hpp.
+    pub(super) unsafe fn from_ptr(ptr: *mut u32) -> Self {
+        // SAFETY: requirements above. AtomicU32 has u32 layout on Win64.
+        Self(unsafe { std::slice::from_raw_parts(ptr.cast(), USED / 4) })
+    }
+
+    fn word(self, at: usize) -> &'a AtomicU32 {
+        debug_assert_eq!(at % 4, 0);
+        &self.0[at / 4]
+    }
+
+    fn get(self, at: usize) -> u32 {
+        self.word(at).load(Relaxed)
+    }
+
+    fn wide(self, at: usize) -> u64 {
+        u64::from(self.get(at)) | (u64::from(self.get(at + 4)) << 32)
+    }
+
+    fn copy(self, at: usize, len: usize) -> Vec<u8> {
+        assert!(at <= USED && len <= USED - at);
+        let mut out = Vec::<u8>::with_capacity(len);
+        // SAFETY: in bounds by the check above, initialized, disjoint from
+        // out. The producer cannot reuse the slot until the release ACK.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.0.as_ptr().cast::<u8>().add(at),
+                out.as_mut_ptr(),
+                len,
+            );
+            out.set_len(len);
+        }
+        out
+    }
+
+    pub(super) fn set_optics(self, eyes: [[f32; 11]; 2]) -> Result<(), Error> {
+        if self.word(REQUEST).load(Acquire) != 0 {
+            return Err(Error::OpticsAlreadySet);
+        }
+        if !valid_eyes(&eyes) {
+            return Err(Error::InvalidOptics);
+        }
+        for (i, v) in eyes.iter().flatten().enumerate() {
+            self.word(REQUEST + 4 + i * 4).store(v.to_bits(), Relaxed);
+        }
+        self.word(REQUEST).store(XRF1, Release);
+        Ok(())
+    }
+
+    pub(super) fn applied_optics(self) -> Option<(u32, [[f32; 11]; 2])> {
+        // Immutable per mapping. Producer publishes the tag after both eyes and PID.
+        if self.word(APPLIED).load(Acquire) != XRF1 {
+            return None;
+        }
+        let pid = self.get(OWNER);
+        let eyes = std::array::from_fn(|eye| {
+            std::array::from_fn(|i| f32::from_bits(self.get(APPLIED + 4 + (eye * 11 + i) * 4)))
+        });
+        (pid != 0 && valid_eyes(&eyes)).then_some((pid, eyes))
+    }
+
+    pub(super) fn publish_pose(
+        self,
+        id: u64,
+        pose: [f32; 8],
+        now: u64,
+        arrival: u64,
+    ) -> Result<(), Error> {
+        check_pose(id, &pose)?;
+        self.write_pose(id, pose, now, arrival);
+        Ok(())
+    }
+
+    fn write_pose(self, id: u64, pose: [f32; 8], now: u64, arrival: u64) {
+        let seq = self.word(POSE_SEQ);
+        let odd = seq.load(Relaxed) | 1;
+        seq.store(odd, Release);
+        // Each word is released separately. If a reader observes any new word
+        // via acquire, it must also see the odd (or later) generation on recheck.
+        for (at, value) in [(8, now), (16, id), (ARRIVAL, arrival)] {
+            self.word(at).store(value as u32, Release);
+            self.word(at + 4).store((value >> 32) as u32, Release);
+        }
+        for (i, value) in pose.iter().enumerate() {
+            self.word(24 + i * 4).store(value.to_bits(), Release);
+        }
+        seq.store(odd.wrapping_add(1), Release);
+    }
+
+    fn snapshot(self, seq: u32, start_ms: u64, now_ms: u64) -> Result<Option<Frame>, Error> {
+        let tick_ms = self.wide(88);
+        if tick_ms < start_ms || tick_ms > now_ms || now_ms - tick_ms > 250 {
+            return Ok(None);
+        }
+        let len = self.get(76) as usize;
+        let left = [self.get(184), self.get(188)];
+        let right = [self.get(RIGHT), self.get(RIGHT + 4)];
+        let focus_flags = self.get(FLAGS);
+        let focus_ns = self.wide(176);
+        let depth = self.get(TRAILER + 224) & 0xff;
+        if (self.get(68), self.get(72)) != (3840, 1776)
+            || !(1..=MAX_HEVC).contains(&len)
+            || !valid_crop(left)
+            || !valid_crop(right)
+            || focus_flags & !3 != 0
+            || focus_ns > i64::MAX as u64
+            || (focus_flags & 1 != 0 && focus_ns != 0)
+            || self.get(132) > i32::MAX as u32
+            || depth > 1
+        {
+            return Err(Error::InvalidFrame);
+        }
+        let pose = std::array::from_fn(|i| f32::from_bits(self.get(96 + 4 * i)));
+        let pose_id = self.wide(80);
+        check_pose(pose_id, &pose)?;
+        Ok(Some(Frame {
+            seq,
+            pose_id,
+            pose,
+            tick_ms,
+            encode_us: self.get(132),
+            published_qpc: self.wide(232),
+            copy_qpc: self.wide(240),
+            submit_qpc: self.wide(248),
+            focus_ns,
+            left,
+            right,
+            focus_flags,
+            live_depth: depth == 1,
+            keyframe: false,
+            hevc: self.copy(HEVC, len),
+            aux: self.copy(AUX, AUX_BYTES),
+        }))
+    }
+}
+
+fn valid_crop([x, y]: [u32; 2]) -> bool {
+    x <= 2880 && y <= 2664 && x.is_multiple_of(36) && y.is_multiple_of(36)
+}
+
+fn valid_eyes(eyes: &[[f32; 11]; 2]) -> bool {
+    let span = f64::from(eyes[1][4]) - f64::from(eyes[0][4]);
+    (0.04 - 1e-8..=0.09 + 1e-8).contains(&span)
+        && eyes.iter().all(|eye| {
+            let norm: f32 = eye[7..].iter().map(|v| v * v).sum();
+            [-eye[0], eye[1], eye[2], -eye[3]]
+                .iter()
+                .all(|v| (0.05..=5.0).contains(v))
+                && eye[4..7].iter().all(|v| v.abs() <= 0.2)
+                && (0.99..=1.01).contains(&norm)
+        })
+}
+
+fn check_pose(id: u64, pose: &[f32; 8]) -> Result<(), Error> {
+    let norm: f32 = pose[3..7].iter().map(|x| x * x).sum();
+    if (1..=i64::MAX as u64).contains(&id)
+        && pose[..3].iter().all(|v| v.abs() <= 10_000.0)
+        && (0.999..=1.001).contains(&norm)
+        && (0.045..=0.085).contains(&pose[7])
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidPose)
+    }
+}
+
+/// Classify the first VCL NAL. This is a recovery gate, not an HEVC decoder.
+/// Only read the headers up to that slice, never scan the compressed picture.
+fn random_access(mut bytes: &[u8]) -> Result<bool, Error> {
+    let mut sets = 0;
+    loop {
+        let nal = bytes
+            .strip_prefix(&[0, 0, 0, 1])
+            .or_else(|| bytes.strip_prefix(&[0, 0, 1]))
+            .ok_or(Error::InvalidAccessUnit)?;
+        if nal.len() < 3 || nal[0] & 0x80 != 0 || nal[1] & 7 == 0 {
+            return Err(Error::InvalidAccessUnit);
+        }
+        match nal[0] >> 1 {
+            19 | 20 => return Ok(sets == 7),
+            0..=31 => return Ok(false),
+            kind @ 32..=34 => sets |= 1 << (kind - 32),
+            _ => {}
+        }
+        let next = nal
+            .windows(3)
+            .position(|w| w == [0, 0, 1])
+            .ok_or(Error::InvalidAccessUnit)?;
+        if next < 3 {
+            return Err(Error::InvalidAccessUnit);
+        }
+        bytes = &nal[next..];
+    }
+}
+
+pub(super) struct Reader {
+    last: u32,
+    skip: Option<u32>,
+    start_ms: u64,
+    need_key: bool,
+}
+
+impl Reader {
+    pub(super) fn new(mem: Shared<'_>, config: Config, start_ms: u64) -> Result<Self, Error> {
+        if !(1..=1000).contains(&config.mbps)
+            || !matches!(config.fps, 45 | 90)
+            || !(1.0..=2.5).contains(&config.tan_half)
+        {
+            return Err(Error::InvalidConfig);
+        }
+        for (at, value) in [
+            (56, config.mbps),
+            (60, config.fps),
+            (128, 1),
+            (140, 2),
+            (192, config.tan_half.to_bits()),
+            (196, 11),
+            (TRAILER + 4, u32::from_le_bytes(*b"PVS6")),
+        ] {
+            mem.word(at).store(value, Relaxed);
+        }
+        // Publish the configuration only after all fields are initialized.
+        mem.word(0).store(u32::from_le_bytes(*b"PVR1"), Release);
+        Ok(Self {
+            last: 0,
+            skip: None,
+            start_ms,
+            need_key: true,
+        })
+    }
+
+    pub(super) fn reset(&mut self, mem: Shared<'_>, now: u64) {
+        self.start_ms = now;
+        self.need_key = true;
+        mem.write_pose(0, [0.0; 8], 0, 0);
+        let seq = mem.word(FRAME_SEQ).load(Acquire);
+        self.skip = (seq & 1 != 0).then(|| seq.wrapping_add(1));
+        if self.skip.is_none() {
+            self.last = seq;
+            mem.word(ACK).store(seq, Release);
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        mem: Shared<'_>,
+        now: impl FnOnce() -> u64,
+    ) -> Result<Option<Frame>, Error> {
+        let seq = mem.word(FRAME_SEQ).load(Acquire);
+        if seq == self.last || seq & 1 != 0 {
+            return Ok(None);
+        }
+        let snapshot = if self.skip.take() == Some(seq) {
+            Ok(None)
+        } else {
+            mem.snapshot(seq, self.start_ms, now())
+        };
+        let gap = seq != self.last.wrapping_add(2);
+        self.last = seq;
+        // Acknowledge even invalid/stale slots. Any subsequent processing uses
+        // only owned data; neither compression nor socket writes block reuse.
+        mem.word(ACK).store(seq, Release);
+        let require_idr = self.need_key || gap;
+        self.need_key = true;
+        let Some(mut frame) = snapshot? else {
+            return Ok(None);
+        };
+        frame.keyframe = random_access(&frame.hevc)?;
+        if require_idr && !frame.keyframe {
+            return Ok(None);
+        }
+        self.need_key = false;
+        Ok(Some(frame))
+    }
+}
+
+#[cfg(test)]
+mod tests;

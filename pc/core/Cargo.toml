@@ -1,0 +1,23 @@
+[package]
+name = "psvrp-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+psvrp-protocol = { path = "../protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+psvrp-channel = { path = "../channel" }
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_System_Threading", "Win32_Storage_FileSystem"
+] }
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery", "Win32_Media_Audio",
+    "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"
+] }

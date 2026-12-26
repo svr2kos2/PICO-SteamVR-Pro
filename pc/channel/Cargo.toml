@@ -1,0 +1,8 @@
+[package]
+name = "psvrp-channel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "PVR1 packed stereo frame exchange between the host and a native encoder"
+
+[dependencies]
