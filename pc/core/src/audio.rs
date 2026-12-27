@@ -1,7 +1,18 @@
 //! Audio preferences and endpoint selection. A preference is not a recording
-//! permission. Never fall back to the system default or a different cable.
+//! permission. Only use the system default when explicitly configured.
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[repr(u8)]
+pub enum MicSource {
+    #[default]
+    Unprocessed = 0,
+    VoiceCommunication = 1,
+    VoiceRecognition = 2,
+    Mic = 3,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +20,9 @@ pub struct Audio {
     pub downlink: bool,
     pub uplink: bool,
     pub device_id: Option<String>,
+    pub output_id: Option<String>,
+    #[serde(default)]
+    pub mic_source: MicSource,
 }
 
 impl Default for Audio {
@@ -17,6 +31,8 @@ impl Default for Audio {
             downlink: true,
             uplink: false,
             device_id: None,
+            output_id: None,
+            mic_source: MicSource::default(),
         }
     }
 }
@@ -103,8 +119,15 @@ impl Audio {
         &mut self,
         next: Self,
         devices: &[Device],
+        outputs: &[Device],
         path: &Path,
     ) -> Result<(), &'static str> {
+        if let Some(id) = &next.output_id
+            && (next.output_id != self.output_id || (next.downlink && !self.downlink))
+            && !outputs.iter().any(|d| d.id == *id)
+        {
+            return Err("所选播放设备不可用，请重新检测或选择设备。");
+        }
         let available = next
             .device_id
             .as_ref()
@@ -168,10 +191,10 @@ mod tests {
             device_id: Some("mic".into()),
             ..settings.clone()
         };
-        assert!(settings.update(next.clone(), &[], &path).is_err());
+        assert!(settings.update(next.clone(), &[], &[], &path).is_err());
         assert!(!path.exists());
         let devices = choices(&[endpoint("mic", PICO, true)]);
-        settings.update(next, &devices, &path).unwrap();
+        settings.update(next, &devices, &[], &path).unwrap();
         settings
             .update(
                 Audio {
@@ -179,13 +202,54 @@ mod tests {
                     ..settings.clone()
                 },
                 &[],
+                &[],
                 &path,
             )
             .unwrap();
         assert_eq!(Audio::load(&path).unwrap(), settings);
         assert_eq!(settings.device_id.as_deref(), Some("mic"));
-        settings.update(Audio::default(), &[], &path).unwrap();
+        settings.update(Audio::default(), &[], &[], &path).unwrap();
         assert!(!settings.uplink);
         fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn legacy_preferences_and_missing_output_are_independent() {
+        let mut saved: Audio =
+            serde_json::from_str(r#"{"downlink":true,"uplink":false,"device_id":null}"#).unwrap();
+        assert_eq!(saved, Audio::default());
+        let file = std::env::temp_dir().join(format!("psvrp-route-{}.json", std::process::id()));
+        let new = Audio {
+            output_id: Some("speakers".into()),
+            mic_source: MicSource::VoiceRecognition,
+            ..saved.clone()
+        };
+        assert!(saved.update(new.clone(), &[], &[], &file).is_err());
+        let speakers = Device {
+            id: "speakers".into(),
+            name: "USB DAC".into(),
+        };
+        saved.update(new, &[], &[speakers], &file).unwrap();
+        let disabled = Audio {
+            downlink: false,
+            ..saved.clone()
+        };
+        saved.update(disabled, &[], &[], &file).unwrap();
+        let loaded = Audio::load(&file).unwrap();
+        assert_eq!(loaded.output_id.as_deref(), Some("speakers"));
+        assert_eq!(loaded.mic_source, MicSource::VoiceRecognition);
+        assert!(
+            saved
+                .update(
+                    Audio {
+                        downlink: true,
+                        ..saved.clone()
+                    },
+                    &[],
+                    &[],
+                    &file
+                )
+                .is_err()
+        );
+        fs::remove_file(file).unwrap();
     }
 }

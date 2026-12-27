@@ -4,12 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 psvrp-protocol = { path = "../protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+ring = "0.17.14"
 psvrp-channel = { path = "../channel" }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros", "sync"] }
 windows-sys = { version = "0.61", features = [

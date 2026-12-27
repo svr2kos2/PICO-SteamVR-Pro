@@ -1,6 +1,8 @@
 #[cfg(any(windows, test))]
 mod audio;
 #[cfg(windows)]
+mod audio_live;
+#[cfg(windows)]
 mod endpoints;
 #[cfg(windows)]
 mod ipc;

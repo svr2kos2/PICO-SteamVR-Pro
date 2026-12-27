@@ -129,8 +129,10 @@ version = "0.1.0"
 name = "psvrp-core"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "psvrp-channel",
  "psvrp-protocol",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

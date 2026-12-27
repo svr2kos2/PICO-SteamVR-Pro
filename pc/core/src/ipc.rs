@@ -118,14 +118,15 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
     let Ok(req) = serde_json::from_slice::<Request>(data) else {
         return json!({"ok":false,"error":"无法识别控制面板命令。"});
     };
-    let devices = endpoints::scan().unwrap_or_else(|e| {
+    let inventory = endpoints::scan().unwrap_or_else(|e| {
         eprintln!("audio endpoint query: {e}");
-        Vec::new()
+        Default::default()
     });
     let result = match req {
         Request::Status => Ok(()),
         Request::SetAudio(next) => audio
-            .update(next, &devices, path)
+            .update(next, &inventory.devices, &inventory.outputs, path)
+            .map(|()| stream.audio().configure(audio.clone()))
             .map_err(|e| e.to_string()),
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
         Request::SetVideo(next) => stream.save_video(next),
@@ -139,12 +140,15 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         return json!({"ok":false,"error":reason});
     }
     let active = stream.status();
+    let sound = stream.audio().status();
     json!({"ok":true,"status":{
-        "phase":active.phase,"peer":active.peer,"devices":devices,
+        "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
         "stream":active,"video":stream.video(),
         "share_inputs":stream.share_inputs(),"sharing_error":stream.sharing_error(),
         "downlink":audio.downlink,"uplink":audio.uplink,"device_id":audio.device_id,
-        "downlink_active":false,"uplink_active":false
+        "output_id":audio.output_id,"mic_source":audio.mic_source,
+        "active_audio":sound.active_audio,"audio_error":sound.audio_error,
+        "downlink_active":sound.downlink_active,"uplink_active":sound.uplink_active
     }})
 }
 
@@ -177,7 +181,7 @@ async fn listen(name: &str, path: &Path, managed: bool) -> io::Result<()> {
     let acl = local_acl()?;
     let mut pending = instance(name, &acl, true)?;
     let mut audio = Audio::load(path)?;
-    let mut stream = Controller::new(path.with_file_name("video-v1.json"), managed);
+    let mut stream = Controller::new(path.with_file_name("video-v1.json"), managed, audio.clone());
     println!("READY {name}");
     loop {
         pending.connect().await?;
@@ -275,6 +279,10 @@ mod tests {
         let r = exchange(&name, b"{\"op\":\"status\"}\n").await?;
         assert_eq!(r["status"]["uplink_active"], false);
         assert_eq!(r["status"]["downlink"], true);
+        assert!(r["status"]["outputs"].is_array());
+        assert!(r["status"]["output_id"].is_null());
+        assert!(r["status"]["active_audio"].is_null());
+        assert_eq!(r["status"]["mic_source"], "UNPROCESSED");
         assert_eq!(r["status"]["video"]["scale"], 100);
         assert_eq!(r["status"]["phase"], "idle");
         assert!(r["status"]["stream"].get("code").is_none());
@@ -286,7 +294,7 @@ mod tests {
         assert_eq!(enabled["status"]["share_inputs"], true);
         assert_eq!(enabled["status"]["phase"], "idle");
         assert!(enabled["status"]["sharing_error"].is_null());
-        let saved = || Controller::new(dir.join("video-v1.json"), false);
+        let saved = || Controller::new(dir.join("video-v1.json"), false, Audio::default());
         assert!(saved().share_inputs());
         assert!(!dir.join("video-v1.json").exists());
         let change = |scale: u16| {
@@ -327,10 +335,12 @@ mod tests {
         assert_eq!(exchange(&name, b"{\"op\":\"nope\"}\n").await?["ok"], false);
         let r = exchange(
             &name,
-            b"{\"op\":\"set_audio\",\"downlink\":false,\"uplink\":false,\"device_id\":null}\n",
+            b"{\"op\":\"set_audio\",\"downlink\":false,\"uplink\":false,\"device_id\":null,\"output_id\":null,\"mic_source\":\"VOICE_COMMUNICATION\"}\n",
         )
         .await?;
         assert_eq!(r["status"]["downlink"], false);
+        assert_eq!(r["status"]["mic_source"], "VOICE_COMMUNICATION");
+        assert!(r["status"]["audio_error"].is_null());
         assert!(!Audio::load(&path)?.downlink);
         job.abort();
         std::fs::remove_file(path)?;

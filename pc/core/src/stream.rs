@@ -1,6 +1,8 @@
 //! A trusted-LAN listener owned by the desktop core. The panel can stop the
 //! listener without exiting the application. Only validated tracking starts VR.
 use crate::{
+    audio::Audio,
+    audio_live,
     session::{Outcome, Session},
     settings::{self, Preferences, Video},
     steamvr::Runtime,
@@ -60,6 +62,7 @@ pub struct Status {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
+    audio: Arc<audio_live::Control>,
     snapshot: Mutex<Status>,
     video: Mutex<Video>,
     inputs: Mutex<Option<Inputs>>,
@@ -112,13 +115,14 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(path: PathBuf, managed: bool) -> Self {
+    pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
             worker: None,
             shared: Arc::new(Shared::default()),
             preferences: Preferences::load(&path.with_file_name("settings-v1.json")),
             path,
         };
+        this.audio().configure(audio);
         let saved = Video::load(&this.path);
         if let Ok(v) = saved {
             *this.shared.video.lock().unwrap() = v;
@@ -132,6 +136,9 @@ impl Controller {
         this
     }
 
+    pub fn audio(&self) -> &audio_live::Control {
+        &self.shared.audio
+    }
     pub fn video(&self) -> Video {
         self.shared.video()
     }
@@ -207,6 +214,7 @@ impl Controller {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok());
         let shared = Arc::new(Shared {
+            audio: Arc::clone(&self.shared.audio),
             video: Mutex::new(self.video()),
             ..Default::default()
         });
@@ -239,6 +247,7 @@ impl Controller {
     }
     pub fn stop(&self) {
         self.shared.stop.store(true, Relaxed);
+        self.shared.audio.cancel();
         self.shared.set_sharing(false);
     }
 }
@@ -325,6 +334,7 @@ enum Step {
 /// sockets must not monopolize the listener, prevent discovery or delay stop.
 struct Pending {
     socket: TcpStream,
+    audio: Option<audio_live::Offer>,
     ip: IpAddr,
     step: Step,
     deadline: Instant,
@@ -337,6 +347,7 @@ impl Pending {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
+            audio: None,
             ip,
             step: Step::Version,
             deadline: Instant::now() + Duration::from_secs(3),
@@ -358,6 +369,7 @@ impl Pending {
         &mut self,
         video: Video,
         previous: Option<Optics>,
+        audio: &audio_live::Control,
     ) -> io::Result<Option<(Video, Optics, Tracking)>> {
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -381,10 +393,13 @@ impl Pending {
             let mut input = &self.data[..length];
             match self.step {
                 Step::Version => {
-                    if input != b"PSP2" {
+                    if !matches!(input, b"PSP2" | b"PSP3") {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     video.layout()?.write_offer(&mut self.socket, true)?;
+                    if input == b"PSP3" {
+                        self.audio = Some(audio.offer(&mut self.socket)?);
+                    }
                     self.step = Step::Projection(video);
                     self.deadline = Instant::now() + XR_READY;
                 }
@@ -494,7 +509,7 @@ fn serve(
         let mut i = 0;
         while i < pending.len() {
             let video = live.as_ref().map_or_else(|| shared.video(), |l| l.video);
-            match pending[i].advance(video, live.as_ref().map(|l| l.optics)) {
+            match pending[i].advance(video, live.as_ref().map(|l| l.optics), &shared.audio) {
                 Ok(Some(values)) => {
                     ready = Some((pending.swap_remove(i), values));
                     break;
@@ -541,7 +556,9 @@ fn serve(
                 }
             },
         };
+        let sound = shared.audio.start(client.audio, client.ip);
         let result = pump(shared, run, client.socket, first, &tcp);
+        drop(sound);
         if let Some(writer) = shared.inputs().as_mut() {
             writer.clear();
         }
@@ -813,11 +830,17 @@ mod tests {
             let client = thread::spawn(move || -> io::Result<()> {
                 let mut s = TcpStream::connect(addr)?;
                 s.set_read_timeout(Some(Duration::from_secs(3)))?;
-                s.write_all(b"PSP2")?;
+                s.write_all(if valid_gaze { b"PSP3" } else { b"PSP2" })?;
                 assert_eq!(
                     psvrp_protocol::VideoLayout::read_offer(&mut s)?,
                     (expected_layout, true)
                 );
+                if valid_gaze {
+                    let mut header = [0; 40];
+                    s.read_exact(&mut header)?;
+                    assert_eq!(&header[..6], b"AUD1\x01\x00");
+                    assert_ne!(&header[6..8], &[0, 0]);
+                }
                 optics.write(&mut s)?;
                 assert_eq!(Optics::read(&mut s)?, optics);
                 first.write(&mut s)?;
@@ -827,7 +850,9 @@ mod tests {
             let (stream, src) = tcp.accept()?;
             let mut pending = Pending::new(stream, src.ip())?;
             loop {
-                if let Some((chosen, applied, sample)) = pending.advance(video, None)? {
+                if let Some((chosen, applied, sample)) =
+                    pending.advance(video, None, &audio_live::Control::default())?
+                {
                     assert_eq!(chosen, video);
                     assert_eq!(applied, optics);
                     assert_eq!(horizontal_fov(applied), 90.);
@@ -891,7 +916,7 @@ mod tests {
         let (stream, src) = tcp.accept()?;
         let mut p = Pending::new(stream, src.ip())?;
         loop {
-            match p.advance(Video::default(), None) {
+            match p.advance(Video::default(), None, &audio_live::Control::default()) {
                 Ok(None) => thread::sleep(Duration::from_millis(1)),
                 Err(e) => {
                     assert_eq!(e.kind(), io::ErrorKind::InvalidData);
