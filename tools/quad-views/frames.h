@@ -4,14 +4,31 @@
 #include <cstdio>
 
 namespace psvrp_quad {
-// Both peers are Windows x64. No pointers, texture bytes, or OpenXR objects
-// cross this mapping. Never open a resource supplied by a client. The driver
-// only matches handles against its own live swap sets.
+// Both peers are Windows x64. Only the D3D11 path matches raw DXGI handles.
 struct Frame {
     uint64_t serial{}, tick{}, gazeNs{}, handle[4]{};
     pvr1::Crop crop[2]{};
     uint32_t pid{};
 };
+enum class Api : uint32_t { dx11,dx12,vulkan };
+struct Inset {
+    uint64_t ready{};
+    uint32_t slot{};
+};
+// Only valid while forwarding one xrEndFrame. SteamVR owns both wide images.
+// Named detail resources are scoped to this server, application and session.
+struct CopyFrame {
+    uint64_t session{}, serial{}, tick{}, gazeNs{};
+    uint32_t pid{};
+    Api api{};
+    Inset image[2]{};
+    pvr1::Crop crop[2]{};
+    uint32_t packed{}, consumed{};
+};
+constexpr unsigned slotCount=12, producerFence=slotCount, consumerFence=slotCount+1;
+inline void resourceName(wchar_t (&s)[112],DWORD owner,DWORD pid,uint64_t session,unsigned index){
+    swprintf_s(s,L"Local\\PSVRP_Q3_%lu_%lu_%llu_%u",owner,pid,session,index);
+}
 
 // One driver writer, multiple layer readers. Only the HMD-local ray is
 // needed for a dynamic projection. The layer never opens PIN1 or PVR1.
@@ -59,9 +76,10 @@ struct Queue {
     uint32_t aborted;
     Frame frames[8];
     GazeSlot gaze;
+    CopyFrame copy;
 };
-static constexpr uint32_t signature=0x32515650; // PVQ2
-static_assert(offsetof(Queue,gaze)==720 && sizeof(Queue)==752);
+static constexpr uint32_t signature=0x33515650; // PVQ3
+static_assert(offsetof(Queue,copy)==752 && sizeof(Queue)==848);
 static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
 
 class Mapping {
@@ -81,7 +99,7 @@ public:
     bool connect(DWORD pid, bool create){
         close();
         wchar_t name[80];
-        swprintf_s(name,L"Local\\PSVRP_Pro_Quad2_%lu",pid);
+        swprintf_s(name,L"Local\\PSVRP_Pro_Quad3_%lu",pid);
         if (create) {
             file=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Queue),name);
             if(file && GetLastError()==ERROR_ALREADY_EXISTS){ close(); return false; }

@@ -62,7 +62,7 @@ static void quadProjections() {
     q.video={1920,1776,1920,888,1000,333,1,3};
     q.rotation[0][3]=q.rotation[1][3]=1.f;
     Bridge layer;
-    q.signature=0x31515650;
+    q.signature=0x32515650;
     assert(!layer.open(pid)); // incompatible queue
     q.signature=signature;
     assert(layer.open(pid));
@@ -87,6 +87,30 @@ static void quadProjections() {
     assert(locate(6)==center);
     q.gaze.store({14,uint32_t(GetTickCount64()),{-.6f,0.f,-.8f}});
     assert(locate(7)<center);
+    XrCompositionLayerProjectionView submitted[4]{};
+    for(unsigned i=0;i<4;++i){
+        submitted[i].pose=views[i].pose;
+        submitted[i].fov=views[i].fov;
+    }
+    CopyFrame first{};
+    first.api=Api::dx12;
+    first.session=17;
+    first.image[0]={1,0};
+    first.image[1]={2,1};
+    assert(!layer.beginCopy(8,submitted,first)); // No projection for this time.
+    submitted[3].pose.position.x=1;
+    assert(!layer.beginCopy(7,submitted,first));
+    submitted[3].pose.position.x=0;
+    assert(layer.beginCopy(7,submitted,first));
+    assert(q.copy.pid==pid && q.copy.session==17 && q.copy.gazeNs==14);
+    CopyFrame repeat=first;
+    assert(!layer.beginCopy(7,submitted,repeat)); // Do not replace an in-flight call.
+    q.copy.consumed=1;
+    assert(layer.endCopy(first) && first.consumed==1 && !q.copy.serial);
+    assert(layer.beginCopy(7,submitted,repeat));
+    assert(repeat.serial>first.serial && repeat.image[1].ready==first.image[1].ready);
+    assert(!layer.endCopy(first)); // Old completion cannot clear the next call.
+    assert(layer.endCopy(repeat) && !repeat.consumed);
     q.signature=0;
     assert(locate(8)==center);
 }

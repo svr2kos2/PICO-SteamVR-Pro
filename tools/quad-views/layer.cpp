@@ -1,10 +1,14 @@
-// x64 OpenXR layer for PSVRP Direct Mode. SteamVR
-// owns the session and all swapchains. No hooks, global registration or
-// private D3D resources are needed here.
+// SteamVR owns all swapchains. Only the D3D12 and Vulkan paths copy insets.
 #define XR_USE_GRAPHICS_API_D3D11
+#define XR_USE_GRAPHICS_API_D3D12
+#define XR_USE_GRAPHICS_API_VULKAN
+#define VK_USE_PLATFORM_WIN32_KHR
+#define VK_NO_PROTOTYPES
 #define XR_NO_PROTOTYPES
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
+#include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
@@ -18,6 +22,8 @@
 #include <unordered_map>
 #include <vector>
 #include "bridge.h"
+#include "copy_source.h"
+#include "vk_extensions.h"
 
 namespace {
 #ifdef PSVRP_AUTOMATIC_LAYER
@@ -75,7 +81,10 @@ struct ViewTrace {
     X(xrCreateSwapchain) X(xrDestroySwapchain) X(xrEnumerateSwapchainImages) \
     X(xrAcquireSwapchainImage) X(xrWaitSwapchainImage) X(xrReleaseSwapchainImage)
 
+using psvrp_quad::Api;
 struct Next {
+    PFN_xrGetVulkanDeviceExtensionsKHR extensions{};
+    PFN_xrCreateVulkanDeviceKHR createDevice{};
     PFN_xrGetInstanceProcAddr get{};
     PFN_xrDestroyInstance xrDestroyInstance{};
 #define FIELD(name) PFN_##name name{};
@@ -84,6 +93,22 @@ struct Next {
 };
 
 struct Session {
+    Api api{};
+    XrGraphicsBindingD3D12KHR dx{};
+    XrGraphicsBindingVulkanKHR vk{};
+    bool timeline{},attempted{};
+    std::shared_ptr<psvrp_quad::Source> source;
+    void prepare(DWORD owner) noexcept {
+        if(api==Api::dx11 || attempted)return;
+        attempted=true;
+        try {
+            auto gpu=api==Api::dx12?
+                psvrp_quad::makeDx(reinterpret_cast<const XrBaseInStructure*>(&dx)):
+                psvrp_quad::makeVk(reinterpret_cast<const XrBaseInStructure*>(&vk),timeline);
+            auto copy=std::make_shared<psvrp_quad::Source>();
+            if(copy->start(owner,std::move(gpu)))source=std::move(copy);
+        } catch(...) { /* Keep the real session and its wide views. */ }
+    }
     bool active{};
     uint64_t published{},fallback{};
     uint64_t changes[2]{};
@@ -95,13 +120,17 @@ struct Chain {
     uint32_t width,height;
     // Images are borrowed until xrDestroySwapchain. Successful waits and
     // releases advance in acquire order, not in swapchain index order.
-    std::vector<ID3D11Texture2D*> images;
+    DXGI_FORMAT format{};
+    Api api{};
+    bool candidate{};
+    psvrp_quad::Picture picture;
+    std::vector<uint64_t> images;
     std::deque<uint32_t> acquired;
     size_t waited{};
     uint32_t released=UINT32_MAX;
 
-    ID3D11Texture2D* image(uint32_t index) const {
-        return index<images.size()?images[index]:nullptr;
+    uint64_t image(uint32_t index) const {
+        return index<images.size()?images[index]:0;
     }
 };
 
@@ -114,22 +143,47 @@ struct Layer {
     std::unordered_map<XrSession,Session> sessions;
     std::unordered_map<XrSwapchain,Chain> chains;
 
+    VkDevice timelineDevice{};
     bool active(XrSession session) const {
         auto it=sessions.find(session);
         return it!=sessions.end() && it->second.active;
     }
-    bool submit(XrSession session,XrTime time,const XrCompositionLayerProjectionView* views) {
+    bool submit(XrSession session,XrTime time,const XrCompositionLayerProjectionView* views,
+                psvrp_quad::CopyFrame& f,psvrp_quad::Picture (&pins)[2]) {
+        auto& app=sessions.at(session);
+        const auto g=bridge.dimensions();
+        const bool packed=views[0].subImage.swapchain==views[1].subImage.swapchain;
         ID3D11Texture2D* images[4]{};
-        for (unsigned i=0;i<4;++i) {
+        for(unsigned i=0;i<4;++i) {
             const auto& sub=views[i].subImage;
             auto it=chains.find(sub.swapchain);
-            if (it==chains.end() || it->second.session!=session) return false;
-            auto& chain=it->second;
-            if (sub.imageArrayIndex) return false;
-            images[i]=chain.image(chain.released);
-            if (!images[i]) return false;
+            if(it==chains.end() || it->second.session!=session || sub.imageArrayIndex)return false;
+            auto& c=it->second;
+            auto src=c.image(c.released);
+            if(!src)return false;
+            if(app.api==Api::dx11) {
+                images[i]=reinterpret_cast<ID3D11Texture2D*>(src);
+                continue;
+            }
+            auto view=i<2?g.wide:g.detail, actual=packed?g.strip():view;
+            auto r=sub.imageRect;
+            if(c.width!=actual.width || c.height!=actual.height || r.offset.y ||
+               r.offset.x!=int(packed?g.left(i):0) || r.extent.width!=int(view.width) ||
+               r.extent.height!=int(view.height))return false;
+            if(packed && sub.swapchain!=views[0].subImage.swapchain)return false;
+            if(!packed)for(unsigned j=0;j<i;j++)if(sub.swapchain==views[j].subImage.swapchain)return false;
+            if(i>=2){
+                if(!c.picture)return false;
+                pins[i-2]=c.picture;
+                f.image[i-2]=*pins[i-2];
+            }
         }
-        return bridge.publish(time,views,images);
+        if(app.api==Api::dx11)return bridge.publish(time,views,images);
+        if(!app.source)return false;
+        f.api=app.api;
+        f.packed=packed;
+        f.session=app.source->key();
+        return bridge.beginCopy(time,views,f);
     }
 };
 
@@ -148,6 +202,7 @@ const T* findIn(const void* next,XrStructureType type) {
 XrResult XRAPI_CALL xrDestroyInstance(XrInstance instance) {
     state->trace.log("xrDestroyInstance projections=%u last_views=%u",
                      state->trace.frames.load(),state->trace.lastViews.load());
+    for(auto& [_,s]:state->sessions)if(s.source)s.source->drain();
     auto result=state->next.xrDestroyInstance(instance);
     if (XR_SUCCEEDED(result)) state.reset();
     return result;
@@ -226,16 +281,58 @@ XrResult XRAPI_CALL xrEnumerateViewConfigurationViews(XrInstance instance,XrSyst
     return XR_SUCCESS;
 }
 
+XrResult XRAPI_CALL xrGetVulkanDeviceExtensionsKHR(XrInstance instance,XrSystemId system,uint32_t cap,
+                                                  uint32_t* count,char* names){
+    return psvrp_quad::deviceExtensions(state->next.extensions,instance,system,cap,count,names);
+}
+XrResult XRAPI_CALL xrCreateVulkanDeviceKHR(XrInstance instance,const XrVulkanDeviceCreateInfoKHR* info,
+                                          VkDevice* device,VkResult* status){
+    bool timeline=false;
+    auto result=psvrp_quad::createVkDevice(state->next.createDevice,instance,info,device,status,timeline);
+    if(XR_SUCCEEDED(result) && device && status && *status==VK_SUCCESS){
+        std::lock_guard guard(state->mutex);
+        state->timelineDevice=timeline?*device:nullptr;
+    }
+    return result;
+}
 XrResult XRAPI_CALL xrCreateSession(XrInstance instance,const XrSessionCreateInfo* info,XrSession* session) {
     auto result=state->next.xrCreateSession(instance,info,session);
-    if (XR_SUCCEEDED(result) && findIn<XrGraphicsBindingD3D11KHR>(info->next,XR_TYPE_GRAPHICS_BINDING_D3D11_KHR)) {
+    if(XR_FAILED(result))return result;
+    auto* binding=static_cast<const XrBaseInStructure*>(info->next);
+    for(;binding;binding=binding->next) {
+        if(binding->type==XR_TYPE_GRAPHICS_BINDING_D3D11_KHR ||
+           binding->type==XR_TYPE_GRAPHICS_BINDING_D3D12_KHR ||
+           binding->type==XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) break;
+    }
+    if(!binding)return result;
+    try {
         std::lock_guard guard(state->mutex);
-        state->sessions.try_emplace(*session);
+        auto& entry=state->sessions[*session];
+        if(binding->type==XR_TYPE_GRAPHICS_BINDING_D3D12_KHR){
+            entry.api=Api::dx12;
+            entry.dx=*reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(binding);
+            entry.dx.next=nullptr;
+        }else if(binding->type==XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR){
+            entry.api=Api::vulkan;
+            entry.vk=*reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(binding);
+            entry.vk.next=nullptr;
+            entry.timeline=state->timelineDevice==entry.vk.device;
+        }
+    } catch(...) {
+        state->next.xrDestroySession(*session);
+        throw;
     }
     return result;
 }
 
 XrResult XRAPI_CALL xrDestroySession(XrSession session) {
+    std::shared_ptr<psvrp_quad::Source> source;
+    {
+        std::lock_guard guard(state->mutex);
+        auto it=state->sessions.find(session);
+        if(it!=state->sessions.end())source=it->second.source;
+    }
+    if(source)source->drain();
     auto result=state->next.xrDestroySession(session);
     if (XR_SUCCEEDED(result)) {
         std::lock_guard guard(state->mutex);
@@ -261,7 +358,11 @@ XrResult XRAPI_CALL xrBeginSession(XrSession session,const XrSessionBeginInfo* i
     state->trace.log("xrBeginSession config=%d result=%d",int(quad),int(result));
     if (XR_SUCCEEDED(result)) {
         std::lock_guard guard(state->mutex);
-        state->sessions.at(session)=Session{true};
+        auto& s=state->sessions.at(session);
+        s.active=true;
+        s.prepare(state->bridge.owner());
+        state->trace.log("graphics=%s copy=%d",s.api==Api::dx12?"D3D12":s.api==Api::vulkan?"Vulkan":"D3D11",int(bool(s.source)));
+        s.published=s.fallback=0;
 #ifndef PSVRP_AUTOMATIC_LAYER
         const auto size=state->bridge.dimensions();
         std::fprintf(stderr,"PSVRP quad session wide=%ux%u detail=%ux%u\n",
@@ -305,23 +406,87 @@ XrResult XRAPI_CALL xrLocateViews(XrSession session,const XrViewLocateInfo* info
     return result;
 }
 
+DXGI_FORMAT colorFormat(Api api,int64_t value) {
+    if(api==Api::vulkan){
+        switch(value){
+        case VK_FORMAT_R8G8B8A8_UNORM:return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB:return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        case VK_FORMAT_B8G8R8A8_UNORM:return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_B8G8R8A8_SRGB:return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        default:return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+    switch(value) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT(value);
+    default:return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 XrResult XRAPI_CALL xrCreateSwapchain(XrSession session,const XrSwapchainCreateInfo* info,XrSwapchain* chain) {
-    auto result=state->next.xrCreateSwapchain(session,info,chain);
-    if(info && state->trace)state->trace.log("xrCreateSwapchain size=%ux%u samples=%u array=%u format=%lld result=%d",
-        info->width,info->height,info->sampleCount,info->arraySize,static_cast<long long>(info->format),int(result));
-    if (XR_SUCCEEDED(result) && (info->usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
-        info->sampleCount==1 && info->arraySize==1 && info->faceCount==1 && info->mipCount==1) {
+    if(!info || !(info->usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) ||
+       (info->createFlags&XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT) || info->sampleCount!=1 ||
+       info->arraySize!=1 || info->faceCount!=1 || info->mipCount!=1)
+        return state->next.xrCreateSwapchain(session,info,chain);
+    Chain c{session,info->width,info->height};
+    auto request=*info;
+    {
         std::lock_guard guard(state->mutex);
-        if (state->sessions.contains(session)) state->chains.emplace(*chain,Chain{session,info->width,info->height});
+        auto it=state->sessions.find(session);
+        if(it!=state->sessions.end()){
+            c.api=it->second.api;
+            c.format=colorFormat(c.api,info->format);
+            auto g=state->bridge.dimensions();
+            auto matches=[&](psvrp_quad::Size size){return size.width==c.width && size.height==c.height;};
+            c.candidate=c.api!=Api::dx11 && c.format && (matches(g.detail) || matches(g.strip()));
+            if(c.candidate)request.usageFlags|=XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+        }
+    }
+    auto result=state->next.xrCreateSwapchain(session,&request,chain);
+    if(XR_FAILED(result) && request.usageFlags!=info->usageFlags) {
+        c.candidate=false;
+        result=state->next.xrCreateSwapchain(session,info,chain);
+    }
+    state->trace.log("xrCreateSwapchain size=%ux%u samples=%u array=%u format=%lld result=%d candidate=%d",
+        c.width,c.height,info->sampleCount,info->arraySize,info->format,int(result),int(c.candidate));
+    if(XR_SUCCEEDED(result))try {
+        std::lock_guard guard(state->mutex);
+        if(auto it=state->sessions.find(session);it!=state->sessions.end()){
+            if(c.candidate && it->second.active)it->second.prepare(state->bridge.owner());
+            state->chains.emplace(*chain,std::move(c));
+        }
+    } catch(...) {
+        state->next.xrDestroySwapchain(*chain);
+        throw;
     }
     return result;
 }
 
 XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain chain) {
+    std::shared_ptr<psvrp_quad::Source> source;
+    XrSession session{};
+    {
+        std::lock_guard guard(state->mutex);
+        if(auto it=state->chains.find(chain);it!=state->chains.end() && it->second.candidate){
+            session=it->second.session;
+            source=state->sessions.at(session).source;
+        }
+    }
+    if(source)source->drain();
     auto result=state->next.xrDestroySwapchain(chain);
     if (XR_SUCCEEDED(result)) {
         std::lock_guard guard(state->mutex);
         state->chains.erase(chain);
+        // A swapchain rebuild can change both layout and format. A new key
+        // prevents either peer from reusing slots with the old dimensions.
+        if(session && std::none_of(state->chains.begin(),state->chains.end(),[session](const auto& it){
+            return it.second.session==session && it.second.candidate;
+        })){
+            auto& app=state->sessions.at(session);
+            app.source.reset();
+            app.attempted=false;
+        }
     }
     return result;
 }
@@ -329,13 +494,20 @@ XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain chain) {
 XrResult XRAPI_CALL xrEnumerateSwapchainImages(XrSwapchain chain,uint32_t cap,uint32_t* count,
                                               XrSwapchainImageBaseHeader* images) {
     auto result=state->next.xrEnumerateSwapchainImages(chain,cap,count,images);
-    if (XR_SUCCEEDED(result) && cap && *count && images[0].type==XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR) {
+    if (XR_SUCCEEDED(result) && cap && count && *count && *count<=cap && images) {
         std::lock_guard guard(state->mutex);
-        if (auto it=state->chains.find(chain);it!=state->chains.end()) {
-            const auto* typed=reinterpret_cast<const XrSwapchainImageD3D11KHR*>(images);
-            auto& list=it->second.images;
-            list.resize(*count);
-            for (uint32_t i=0;i<*count;++i) list[i]=typed[i].texture;
+        if(auto it=state->chains.find(chain);it!=state->chains.end()) {
+            auto& c=it->second;
+            c.images.resize(*count);
+            for(uint32_t i=0;i<*count;i++){
+                if(c.api==Api::dx11 && images->type==XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR)
+                    c.images[i]=reinterpret_cast<uint64_t>(reinterpret_cast<XrSwapchainImageD3D11KHR*>(images)[i].texture);
+                else if(c.api==Api::dx12 && images->type==XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR)
+                    c.images[i]=reinterpret_cast<uint64_t>(reinterpret_cast<XrSwapchainImageD3D12KHR*>(images)[i].texture);
+                else if(c.api==Api::vulkan && images->type==XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR)
+                    c.images[i]=reinterpret_cast<uint64_t>(reinterpret_cast<XrSwapchainImageVulkanKHR*>(images)[i].image);
+                else c.images[i]=0;
+            }
         }
     }
     return result;
@@ -358,8 +530,9 @@ XrResult XRAPI_CALL xrWaitSwapchainImage(XrSwapchain chain,const XrSwapchainImag
             auto& sc=it->second;
             if (sc.waited<sc.acquired.size()) {
                 auto index=sc.acquired[sc.waited++];
-                if (sc.released==index) sc.released=UINT32_MAX;
-                if (auto* image=sc.image(index);image && state->active(sc.session)) state->bridge.reclaim(image);
+                if (sc.released==index) {sc.released=UINT32_MAX;sc.picture.reset();}
+                if(auto image=sc.image(index);sc.api==Api::dx11 && image && state->active(sc.session))
+                    state->bridge.reclaim(reinterpret_cast<ID3D11Texture2D*>(image));
             }
         }
     }
@@ -367,12 +540,28 @@ XrResult XRAPI_CALL xrWaitSwapchainImage(XrSwapchain chain,const XrSwapchainImag
 }
 
 XrResult XRAPI_CALL xrReleaseSwapchainImage(XrSwapchain chain,const XrSwapchainImageReleaseInfo* info) {
+    psvrp_quad::Picture picture;
+    {
+        std::lock_guard guard(state->mutex);
+        auto it=state->chains.find(chain);
+        if(it!=state->chains.end()){
+            auto& c=it->second;
+            if(c.waited && c.candidate && state->active(c.session) && state->sessions.at(c.session).source) {
+                const auto g=state->bridge.dimensions();
+                const bool packed=c.width==g.strip().width;
+                auto& source=*state->sessions.at(c.session).source;
+                picture=source.capture(c.image(c.acquired.front()),c.format,packed?g.left(2):0,
+                                       g.detail.width*(packed?2:1),g.detail.height);
+            }
+        }
+    }
     auto result=state->next.xrReleaseSwapchainImage(chain,info);
     if (XR_SUCCEEDED(result)) {
         std::lock_guard guard(state->mutex);
         if (auto it=state->chains.find(chain);it!=state->chains.end()) {
             auto& sc=it->second;
             if (sc.waited) {
+                sc.picture=std::move(picture);
                 sc.released=sc.acquired.front();
                 sc.acquired.pop_front();
                 --sc.waited;
@@ -416,9 +605,15 @@ XrResult XRAPI_CALL xrEndFrame(XrSession session,const XrFrameEndInfo* info) {
         list[index]=base;
         end.layers=list.data();
     }
+    psvrp_quad::CopyFrame frame{};
+    // Another thread can release a new image while SteamVR processes this
+    // submission. Pin both slots until their read fence values are recorded.
+    psvrp_quad::Picture pins[2];
+    std::shared_ptr<psvrp_quad::Source> pending;
     {
         std::lock_guard guard(state->mutex);
-        bool ok=state->submit(session,info->displayTime,projection->views);
+        bool ok=state->submit(session,info->displayTime,projection->views,frame,pins);
+        if(ok && frame.session)pending=state->sessions.at(session).source;
         auto& stats=state->sessions.at(session);
         if (++(ok?stats.published:stats.fallback)==1) {
             state->trace.log("atlas metadata=%s",ok?"published":"wide-only");
@@ -442,6 +637,11 @@ XrResult XRAPI_CALL xrEndFrame(XrSession session,const XrFrameEndInfo* info) {
     // Pass the original wide swapchains through, even when metadata could
     // not be published. SteamVR must never see the extra two views.
     auto result=state->next.xrEndFrame(session,&end);
+    if(pending){
+        std::lock_guard guard(state->mutex);
+        bool safe=state->bridge.endCopy(frame);
+        pending->finish(frame,safe);
+    }
     state->trace.projection(info,result);
     return result;
 }
@@ -463,7 +663,11 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr(XrInstance instance,const char* name,P
     *fn=reinterpret_cast<PFN_xrVoidFunction>(&Boundary<&cmd>::invoke); return XR_SUCCESS; }
     INTERCEPT(xrGetInstanceProcAddr)
     INTERCEPT(xrDestroyInstance)
-    if (state->enabled) { QUAD_COMMANDS(INTERCEPT) }
+    if (state->enabled) {
+        QUAD_COMMANDS(INTERCEPT)
+        if(state->next.extensions){INTERCEPT(xrGetVulkanDeviceExtensionsKHR)}
+        if(state->next.createDevice){INTERCEPT(xrCreateVulkanDeviceKHR)}
+    }
     else if(state->trace){
         if(state->next.xrBeginSession){INTERCEPT(xrBeginSession)}
         if(state->next.xrEndFrame){INTERCEPT(xrEndFrame)}
@@ -477,7 +681,7 @@ XrResult XRAPI_CALL createInstance(const XrInstanceCreateInfo* info,const XrApiL
     if (!info || !instance || !chain || !chain->nextInfo || !chain->nextInfo->nextCreateApiLayerInstance ||
         !chain->nextInfo->nextGetInstanceProcAddr) return XR_ERROR_INITIALIZATION_FAILED;
     if (state) return XR_ERROR_LIMIT_REACHED;
-    bool wantsQuad=false,wantsFoveation=false,d3d11=false;
+    bool wantsQuad=false,wantsFoveation=false,d3d11=false,d3d12=false,vk=false,vk2=false;
     std::vector<const char*> pass;
     for (uint32_t i=0;i<info->enabledExtensionCount;++i) {
         auto name=info->enabledExtensionNames[i];
@@ -485,6 +689,9 @@ XrResult XRAPI_CALL createInstance(const XrInstanceCreateInfo* info,const XrApiL
         else if (!std::strcmp(name,XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME)) wantsFoveation=true;
         else {
             if (!std::strcmp(name,XR_KHR_D3D11_ENABLE_EXTENSION_NAME)) d3d11=true;
+            if (!std::strcmp(name,XR_KHR_D3D12_ENABLE_EXTENSION_NAME)) d3d12=true;
+            if (!std::strcmp(name,XR_KHR_VULKAN_ENABLE_EXTENSION_NAME)) vk=true;
+            if (!std::strcmp(name,XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) vk2=true;
             pass.push_back(name);
         }
     }
@@ -507,7 +714,7 @@ XrResult XRAPI_CALL createInstance(const XrInstanceCreateInfo* info,const XrApiL
     if (XR_FAILED(next.get(*instance,"xrDestroyInstance",reinterpret_cast<PFN_xrVoidFunction*>(&next.xrDestroyInstance))))
         return XR_ERROR_INITIALIZATION_FAILED;
     context->foveated=wantsFoveation;
-    if (wantsQuad && d3d11) {
+    if (wantsQuad && (d3d11 || d3d12 || vk || vk2)) {
 #ifdef PSVRP_AUTOMATIC_LAYER
         DWORD server=0;
         PFN_xrGetInstanceProperties properties{};
@@ -533,6 +740,8 @@ XrResult XRAPI_CALL createInstance(const XrInstanceCreateInfo* info,const XrApiL
         || !next.name) complete=false;
         QUAD_COMMANDS(RESOLVE)
 #undef RESOLVE
+        if(vk)next.get(*instance,"xrGetVulkanDeviceExtensionsKHR",reinterpret_cast<PFN_xrVoidFunction*>(&next.extensions));
+        if(vk2)next.get(*instance,"xrCreateVulkanDeviceKHR",reinterpret_cast<PFN_xrVoidFunction*>(&next.createDevice));
         context->enabled=complete && context->bridge.open(server);
         context->followGaze=context->enabled && !wantsFoveation;
 #ifndef PSVRP_AUTOMATIC_LAYER

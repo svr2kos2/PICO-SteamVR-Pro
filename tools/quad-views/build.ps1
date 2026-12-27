@@ -19,6 +19,8 @@ cmake --build $build --config Release --parallel 4
 if($LASTEXITCODE){throw 'Compile failed'}
 & "$build/Release/test_geometry.exe"
 if($LASTEXITCODE){throw 'Geometry checks failed'}
+& "$build/Release/test_vk_extensions.exe"
+if($LASTEXITCODE){throw 'Vulkan extension checks failed'}
 $null=New-Item -ItemType Directory -Path "$out/layer" -Force
 Copy-Item -LiteralPath "$repo/dist/psvrp-core.exe" -Destination "$out/psvrp-core.exe" -Force
 Copy-Item -LiteralPath "$repo/dist/psvrp_pro" -Destination $out -Recurse -Force

@@ -87,7 +87,7 @@
       {:else}
         有眼动数据时跟随视线，否则固定在中心。
       {/if}
-      仅供兼容的 OpenXR D3D11 应用按需启用。普通双眼和 OpenVR 游戏不会转换为四视图。
+      支持使用 D3D11、D3D12 或 Vulkan 的兼容 OpenXR 应用。普通双眼和 OpenVR 游戏不会转换为四视图。
     </p>
     {#if video.quad_views}
       <p id="quad-help" class="tip">

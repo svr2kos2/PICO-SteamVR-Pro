@@ -12,7 +12,7 @@ target_compile_options(native_common INTERFACE /W4 /permissive- /utf-8 /EHsc)
 # required to compile the driver, including for an offline build.
 target_include_directories(native_common INTERFACE . ../include ../../tools/quad-views)
 target_include_directories(native_common SYSTEM INTERFACE "${PSVRP_DRIVER_SDK}")
-target_link_libraries(native_common INTERFACE d3d11 dxgi d3dcompiler)
+target_link_libraries(native_common INTERFACE d3d11 d3d12 dxgi d3dcompiler)
 add_library(driver_psvrp_pro SHARED driver.cpp)
 target_link_libraries(driver_psvrp_pro PRIVATE native_common)
 foreach(test IN ITEMS test_direct_pose direct_composite_test driver_runtime)

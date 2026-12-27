@@ -26,7 +26,8 @@ $null=New-Item -ItemType Directory -Force -Path $build,$dest
 $headers='prefab/modules/headers/include'
 tar.exe -xf $archive -C $build $headers
 cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DXR_HEADERS=$build/$headers"
-cmake --build $build --config Release --parallel 4 --target psvrp_auto_quad test_geometry
+cmake --build $build --config Release --parallel 4 --target psvrp_auto_quad test_geometry test_vk_extensions
 & "$build/Release/test_geometry.exe"
+& "$build/Release/test_vk_extensions.exe"
 Copy-Item -LiteralPath "$build/Release/psvrp_auto_quad.dll" -Destination "$dest/psvrp_quad.dll" -Force
 Copy-Item -LiteralPath "$source/automatic.json" -Destination "$dest/psvrp_quad.json" -Force

@@ -3,6 +3,7 @@
 #include <openvr_driver.h>
 #include <d3d11.h>
 #include <wrl/client.h>
+#include "copy_receiver.h"
 
 namespace psvrp_quad {
 // The lab binary predates the session switch and retains its explicit opt-in
@@ -23,6 +24,8 @@ class Receiver {
     unsigned hits{},misses{};
     bool xrSets{};
     Geometry sizes{};
+    CopyReceiver copies;
+    bool copied{};
 public:
     Queue* queue() const {return xrSets?link.data:nullptr;}
     void start(ID3D11Device* device,const pvr1::VideoConfig& cfg,const pvr::StereoProjection& optics,
@@ -69,6 +72,7 @@ public:
         link.close();
         xrSets=false;
         completed.Reset();
+        copies={};
     }
     // SteamVR's 2.19.7 D3D11 XR path supplied 9 here even for sampleCount=1.
     // Advertising texture sets hands us *all* XR swapchains, including
@@ -103,6 +107,18 @@ public:
     }
     template<class Sets>
     bool attach(const Sets& sets,pvr::DirectLayer& base) {
+        auto& fwd=link.data->copy;
+        copied=copies.attach(sets,base,sizes,fwd);
+        if(copied){
+            if(++hits==1 || hits%120==0){
+                char text[176];
+                sprintf_s(text,"PSVRP quad: attached=%u api=%s serial=%llu packed=%u origin=%u,%u pid=%u",
+                          hits,fwd.api==Api::dx12?"D3D12":"Vulkan",fwd.serial,fwd.packed,
+                          fwd.crop[0].x,fwd.crop[0].y,fwd.pid);
+                vr::VRDriverLog()->Log(text);
+            }
+            return true;
+        }
         const auto h0=base.eye[0].hTexture,h1=base.eye[1].hTexture;
         const Frame* match=nullptr;
         const auto now=GetTickCount64();
@@ -148,6 +164,10 @@ public:
         return true;
     }
     void waitForDraw(ID3D11Device* device) {
+        if(copied){
+            if(!copies.finish())pvr1::Atomic(link.data->aborted).store(1);
+            return;
+        }
         // The runtime only sees the two wide views. Hold the image reuse
         // gate until the GPU has sampled the insets as well.
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;

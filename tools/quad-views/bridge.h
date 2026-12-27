@@ -101,8 +101,9 @@ public:
         Access access(link.data,true);
         if(access)for(auto& f:link.data->frames)if(has(f,h))f={};
     }
-    bool publish(XrTime time,const XrCompositionLayerProjectionView* views,ID3D11Texture2D* const* images) {
-        std::lock_guard lock(guard);
+    DWORD owner() const {return link.data?link.data->owner:0;}
+private:
+    bool projection(XrTime time,const XrCompositionLayerProjectionView* views,Frame& frame) {
         Located* match=nullptr;
         for(unsigned i=0;i<8;i++){
             auto& candidate=recent[(next-1-i)%8];
@@ -114,11 +115,46 @@ public:
             if(same){match=&candidate;break;}
         }
         if(!match)return reject("projection time/FoV mismatch");
-        Frame frame{};
         frame.pid=GetCurrentProcessId();
         frame.tick=GetTickCount64();
         frame.serial=++serial;
         frame.gazeNs=match->ns;
+        for(int e=0;e<2;++e) {
+            if(std::memcmp(&views[e+2].pose,&views[e].pose,sizeof(XrPosef)))return reject("inset pose mismatch");
+            frame.crop[e]=match->crop[e];
+        }
+        return true;
+    }
+public:
+    bool beginCopy(XrTime time,const XrCompositionLayerProjectionView* views,CopyFrame& f) {
+        std::lock_guard lock(guard);
+        Frame base{};
+        if(!f.session || !projection(time,views,base))return false;
+        f.pid=base.pid;
+        f.tick=base.tick;
+        f.serial=base.serial;
+        f.gazeNs=base.gazeNs;
+        for(unsigned i=0;i<2;i++)f.crop[i]=base.crop[i];
+        Access access(link.data,true);
+        if(!access || pvr1::Atomic(link.data->signature).load()!=signature)return false;
+        auto& current=link.data->copy;
+        if(current.serial && GetTickCount64()-current.tick<500)return false;
+        current=f;
+        return true;
+    }
+    bool endCopy(CopyFrame& f) {
+        Access access(link.data,true);
+        if(!access)return false;
+        auto& current=link.data->copy;
+        if(current.serial!=f.serial || current.pid!=f.pid || current.session!=f.session)return false;
+        f.consumed=current.consumed;
+        current={};
+        return true;
+    }
+    bool publish(XrTime time,const XrCompositionLayerProjectionView* views,ID3D11Texture2D* const* images) {
+        std::lock_guard lock(guard);
+        Frame frame{};
+        if(!projection(time,views,frame))return false;
         const auto sizes=dimensions();
         const bool strip=views[0].subImage.swapchain==views[1].subImage.swapchain;
         for(int i=0;i<4;i++){
@@ -134,10 +170,8 @@ public:
             if(d.ArraySize!=1 || d.SampleDesc.Count!=1 || d.Width!=texture.width || d.Height!=texture.height ||
                rect.offset.x!=int(strip?sizes.left(i):0) || rect.extent.width!=int(view.width) ||
                rect.extent.height!=int(view.height))return reject("unsupported image bounds");
-            if(i>=2 && std::memcmp(&views[i].pose,&views[i-2].pose,sizeof(XrPosef)))return reject("inset pose mismatch");
             frame.handle[i]=handle(images[i]);
             if(!frame.handle[i])return reject("no driver-owned DXGI handle");
-            if(i<2)frame.crop[i]=match->crop[i];
         }
         Access access(link.data,true);
         if(!access || pvr1::Atomic(link.data->signature).load()!=signature)return false;
