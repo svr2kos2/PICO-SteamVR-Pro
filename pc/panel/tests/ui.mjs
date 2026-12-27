@@ -44,6 +44,7 @@ try {
           window.testState.share_inputs = args.enabled;
           window.testState.sharing_error = null;
         } else if (command === "set_audio") {
+          if (window.rejectAudio) throw "保存音频设置失败。";
           window.changes.push(args.settings);
           window.testState = { ...window.testState, ...args.settings };
         } else if (command !== "status") {
@@ -59,8 +60,8 @@ try {
   });
 
   const text = (label) => page.getByText(label, { exact: true });
-  const playback = page.getByRole("switch", { name: "声音下行" });
-  const mic = page.getByRole("switch", { name: "麦克风上行" });
+  const playback = page.getByRole("switch", { name: "音频输出" });
+  const mic = page.getByRole("switch", { name: "音频输入" });
   const sharing = page.getByRole("switch", { name: "共享输入数据" });
   await page.goto(server.resolvedUrls.local[0]);
   await text("尚未连接核心").waitFor();
@@ -91,7 +92,9 @@ try {
       stream: { address: "192.168.1.2", error: null, active_video: null, gaze_active: false, hfov_deg: null },
       downlink: true, uplink: false,
       downlink_active: false, uplink_active: false,
-      device_id: null, devices: [],
+      device_id: null, devices: [], mic_source: "UNPROCESSED",
+      output_id: null, outputs: [{ id: "speaker-1", name: "Speakers" }],
+      audio_error: null, active_audio: null,
     };
   });
   await text("重新连接").click();
@@ -99,14 +102,30 @@ try {
   assert(await playback.isChecked());
   assert(await mic.isDisabled());
 
+  // A saved device is retained even when unplugged. New choices must be live.
+  const output = page.getByLabel("Windows 播放设备");
+  const source = page.getByLabel("麦克风处理模式");
+  assert.equal(await output.inputValue(), "");
+  assert.equal(await source.inputValue(), "UNPROCESSED");
+  assert.equal(await source.locator("option").count(), 4);
+  await output.selectOption("speaker-1");
+  await page.evaluate(() => { window.testState.outputs = []; });
+  await text("重新检测").click();
+  assert.equal(await output.inputValue(), "speaker-1");
+  assert(await text("保存设置").isDisabled());
+  await page.evaluate(() => window.testState.outputs.push({ id: "speaker-1", name: "Speakers" }));
+  await text("重新检测").click();
+  assert.equal(await output.inputValue(), "speaker-1");
+  assert(await text("保存设置").isEnabled());
+
   // Refreshes must preserve unapplied edits. No input is needed for playback.
   await playback.click();
   await text("重新检测").click();
   assert(!(await playback.isChecked()));
-  await text("应用设置").click();
-  await text("已应用音频设置").waitFor();
+  await text("保存设置").click();
+  await text("音频设置已保存").waitFor();
   assert.deepEqual(await page.evaluate(() => window.changes), [
-    { downlink: false, uplink: false, device_id: null },
+    { downlink: false, uplink: false, device_id: null, output_id: "speaker-1", mic_source: "UNPROCESSED" },
   ]);
 
   await page.evaluate(() => window.testState.devices.push({ id: "mic", name: "Virtual mic" }));
@@ -115,16 +134,23 @@ try {
   await page.getByLabel("Windows 录音设备").selectOption("mic");
   await mic.click();
   assert(await mic.isChecked());
-  await text("应用设置").click();
-  await text("已应用音频设置").waitFor();
+  await source.selectOption("VOICE_RECOGNITION");
+  await page.evaluate(() => { window.rejectAudio = true; });
+  await text("保存设置").click();
+  await text("保存音频设置失败。").waitFor();
+  assert.equal(await source.inputValue(), "VOICE_RECOGNITION");
+  assert.equal(await page.evaluate(() => window.testState.mic_source), "UNPROCESSED");
+  await page.evaluate(() => { window.rejectAudio = false; });
+  await text("保存设置").click();
+  await text("音频设置已保存").waitFor();
   assert.deepEqual(await page.evaluate(() => window.changes[1]), {
-    downlink: false, uplink: true, device_id: "mic",
+    downlink: false, uplink: true, device_id: "mic", output_id: "speaker-1", mic_source: "VOICE_RECOGNITION",
   });
   await text("概览").click();
   await text("等待头显连接").waitFor();
   await page.getByText(/本机地址.*192\.168\.1\.2/).waitFor();
   assert(!(await page.evaluate(() => window.calls.includes("start_stream"))));
-  await text("已开启 · 未传输").waitFor();
+  await text("等待连接").waitFor();
   await text("关闭服务").click();
   await text("串流服务已关闭").waitFor();
   await text("开启服务").click();
@@ -201,8 +227,39 @@ try {
   await text("刷新状态").click();
   assert(await quad.isChecked());
 
-  // Sharing changes apply immediately while streaming and leave both drafts alone.
+  await page.evaluate(() => {
+    const state = window.testState;
+    state.active_audio = {
+      downlink: false, uplink: true, device_id: "mic", output_id: "speaker-1", mic_source: "UNPROCESSED",
+    };
+    state.uplink_active = true;
+  });
+  await text("刷新状态").click();
   await text("音频").click();
+  await text("当前使用 Virtual mic · 原始采集").waitFor();
+  await text("新设置将在下次连接时使用。").waitFor();
+  assert.equal(await source.inputValue(), "VOICE_RECOGNITION");
+  await page.evaluate(() => {
+    window.testState.active_audio.mic_source = "VOICE_RECOGNITION";
+    window.testState.uplink_active = false;
+    window.testState.audio_error = "头显未授权录音。";
+    window.testState.outputs = [];
+  });
+  await text("重新检测").click();
+  await text("头显未授权录音。").waitFor();
+  await text("未传输").waitFor();
+  assert(await playback.isDisabled());
+  await source.selectOption("MIC");
+  assert(await text("保存设置").isEnabled());
+  await text("还原").click();
+  await page.evaluate(() => {
+    window.testState.audio_error = null;
+    window.testState.outputs.push({ id: "speaker-1", name: "Speakers" });
+  });
+  await text("重新检测").click();
+  assert.equal(await page.getByRole("alert").count(), 0);
+
+  // Sharing changes apply immediately while streaming and leave both drafts alone.
   await playback.click();
   assert(await playback.isChecked());
   const before = await page.evaluate(() => structuredClone(window.testState));
@@ -242,6 +299,9 @@ try {
     .every(command => command === "status" || command === "set_input_sharing"), offset));
   await text("音频").click();
   assert(await playback.isChecked());
+  assert.equal(await output.inputValue(), "speaker-1");
+  assert.equal(await source.inputValue(), "VOICE_RECOGNITION");
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await text("还原").click();
   await text("画面").click();
   assert(await quad.isChecked());

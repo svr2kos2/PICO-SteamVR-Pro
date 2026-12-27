@@ -2,20 +2,23 @@
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
-    ArrowRight, CircleAlert, Check, ChevronDown, Play, Square, Headphones, LayoutDashboard,
+    ArrowRight, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
     Mic, Monitor, PanelBottom, RefreshCw, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
-    canApply, changed, direction, hasDevice, phases, preferences,
+    canApply, changed, direction, phases, preferences,
     validVideo, videoChanged, type Audio, type Snapshot, type Video,
   } from "./model";
+  import AudioSettings from "./AudioSettings.svelte";
   import Headset from "./Headset.svelte";
   import VideoSettings from "./VideoSettings.svelte";
   import mark from "../app-icon.svg";
 
   let page = $state<"overview" | "audio" | "video" | "settings">("overview");
   let core = $state.raw<Snapshot | null>(null);
-  let audio = $state<Audio>({ downlink: false, uplink: false, device_id: null });
+  let audio = $state<Audio>({
+    downlink: false, uplink: false, device_id: null, output_id: null, mic_source: "UNPROCESSED",
+  });
   let lastCheck = $state("");
   let loading = $state(false);
   let saving = $state(false);
@@ -33,8 +36,6 @@
   let saved = $state(false);
   let ticket = 0;
   let dirty = $derived(!!core && changed(core, audio));
-  let chosen = $derived(hasDevice(core, audio.device_id));
-  let canUplink = $derived(!!core && (chosen || audio.uplink));
   let session = $derived(core ? phases[core.phase] ?? ["未知会话状态", "请检查面板与核心的版本。"] : null);
   const version = __APP_VERSION__;
 
@@ -167,10 +168,10 @@
       const value = await invoke<Snapshot>("set_audio", { settings: $state.snapshot(audio) });
       applySnapshot(value, true);
       stamp();
-      message = "已应用音频设置";
+      message = "音频设置已保存";
       saved = true;
     } catch (error) {
-      message = typeof error === "string" ? error : "应用失败，请重试。";
+      message = typeof error === "string" ? error : "保存失败，请重试。";
     } finally {
       saving = false;
     }
@@ -209,7 +210,7 @@
       </button>
       <button aria-current={page === "audio" ? "page" : undefined} onclick={() => page = "audio"}>
         <SlidersHorizontal size={17} />音频
-        {#if dirty}<span class="pending" aria-label="有未应用的设置"></span>{/if}
+        {#if dirty}<span class="pending" aria-label="有未保存的音频设置"></span>{/if}
       </button>
       <button aria-current={page === "settings" ? "page" : undefined} onclick={() => page = "settings"}>
         <Settings size={17} />设置
@@ -270,7 +271,7 @@
               {#if output}<Volume2 size={23}/>{:else}<Mic size={23}/>{/if}
             </span>
             <div>
-              <h3>{output ? "声音下行" : "麦克风上行"}</h3>
+              <h3>{output ? "音频输出" : "音频输入"}</h3>
               <div class="path">
                 {#if output}
                   <Monitor size={15}/>电脑 <ArrowRight size={14}/> <Headphones size={15}/>头显
@@ -349,56 +350,12 @@
       </div>
       {#if !core && failed}
         <div class="notice" role="status"><CircleAlert size={17} />{failed}</div>
+      {:else if core?.audio_error}
+        <div class="notice" role="alert"><CircleAlert size={17} />{core.audio_error}</div>
       {/if}
-      <div class="settings-card">
-        <div class="option">
-          <span class="tile"><Volume2 size={23}/></span>
-          <div>
-            <h3 id="sound-label">声音下行</h3>
-            <p>在头显中播放电脑声音。</p>
-          </div>
-          <button class="switch" role="switch" aria-labelledby="sound-label"
-            aria-checked={!!core && audio.downlink} disabled={!core || saving}
-            onclick={() => { clearMessage(); audio.downlink = !audio.downlink; }}></button>
-        </div>
-        <div class="option">
-          <span class="tile mic"><Mic size={23}/></span>
-          <div>
-            <h3 id="mic-label">麦克风上行</h3>
-            <p>将头显麦克风送至电脑上的虚拟录音设备。需在头显授权录音。</p>
-          </div>
-          <button class="switch" role="switch" aria-labelledby="mic-label"
-            aria-checked={!!core && audio.uplink} disabled={!canUplink || saving}
-            onclick={() => { clearMessage(); audio.uplink = !audio.uplink; }}></button>
-        </div>
-        <div class="devices">
-          <label for="device">Windows 录音设备</label>
-          <div class="select-wrap">
-            <select id="device" disabled={!core || !core.devices.length || saving}
-              value={core ? audio.device_id ?? "" : ""}
-              onchange={(e) => { clearMessage(); audio.device_id = e.currentTarget.value || null; }}>
-              <option value="" disabled={audio.uplink}>
-                {!core ? "等待核心连接" : !core.devices.length ? "未检测到可用设备" : "选择录音设备"}
-              </option>
-              {#if core && audio.device_id && !chosen}
-                <option value={audio.device_id} disabled>原录音设备不可用</option>
-              {/if}
-              {#each core?.devices ?? [] as device}
-                <option value={device.id}>{device.name}</option>
-              {/each}
-            </select>
-            <ChevronDown size={16}/>
-          </div>
-          {#if core && !core.devices.length}
-            <p>请启用 PICO 或 Steam 虚拟麦克风，也可安装虚拟音频线后点「重新检测」。声音下行仍可独立使用。</p>
-            <p>VB-CABLE 官方下载页　<code>https://vb-audio.com/Cable/</code></p>
-          {:else if core && !chosen}
-            <p>先选择录音设备，再开启麦克风上行。面板不会更改系统默认设备。</p>
-          {:else}
-            <p>在 VRChat 或 Discord 中使用同名的录音设备。</p>
-          {/if}
-        </div>
-      </div>
+      <AudioSettings {core} {audio} busy={saving || switching}
+        edit={(patch) => { clearMessage(); audio = { ...audio, ...patch }; }}
+      />
 
       <div class="actions">
         <span role="status" class={{ success: saved }}>
@@ -407,9 +364,9 @@
             {message}
           {/if}
         </span>
-        <button class="secondary" disabled={!dirty || saving} onclick={reset}>还原</button>
+        <button class="secondary" disabled={!dirty || saving || switching} onclick={reset}>还原</button>
         <button class="primary" disabled={!canApply(core, audio) || saving || switching} onclick={save}>
-          {saving ? "应用中…" : "应用设置"}
+          {saving ? "保存中…" : "保存设置"}
         </button>
       </div>
     </section>

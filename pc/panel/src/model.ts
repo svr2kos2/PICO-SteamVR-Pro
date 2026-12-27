@@ -1,8 +1,19 @@
+export const micSources = {
+  UNPROCESSED: "原始采集",
+  VOICE_COMMUNICATION: "语音通话",
+  VOICE_RECOGNITION: "语音识别",
+  MIC: "普通麦克风",
+} as const;
+
 export type Audio = {
   downlink: boolean;
   uplink: boolean;
   device_id: string | null;
+  output_id: string | null;
+  mic_source: keyof typeof micSources;
 };
+
+type Device = { id: string; name: string };
 
 export type Video = {
   // On disk and over IPC, each step is half a percent. Preserve old values.
@@ -34,7 +45,10 @@ export type Snapshot = Audio & {
     encode_us: number;
     server_pid: number | null;
   } | null;
-  devices: { id: string; name: string }[];
+  devices: Device[];
+  outputs: Device[];
+  active_audio: Audio | null;
+  audio_error: string | null;
   downlink_active: boolean;
   uplink_active: boolean;
 };
@@ -103,31 +117,48 @@ export function gazeStatus(stream: Snapshot["stream"]): string {
 }
 
 export function preferences(s: Snapshot): Audio {
-  return { downlink: s.downlink, uplink: s.uplink, device_id: s.device_id };
+  const { downlink, uplink, device_id, output_id, mic_source } = s;
+  return { downlink, uplink, device_id, output_id, mic_source };
 }
 
 export function changed(a: Audio, b: Audio): boolean {
-  return a.downlink !== b.downlink || a.uplink !== b.uplink || a.device_id !== b.device_id;
+  return a.downlink !== b.downlink || a.uplink !== b.uplink || a.device_id !== b.device_id
+    || a.output_id !== b.output_id || a.mic_source !== b.mic_source;
 }
 
-export function hasDevice(s: Snapshot | null, id: string | null): boolean {
-  return !!id && !!s && s.devices.some(d => d.id === id);
+export function hasDevice(devices: Device[] | undefined, id: string | null): boolean {
+  return !!id && !!devices?.some(d => d.id === id);
 }
 
 export function canApply(s: Snapshot | null, audio: Audio): boolean {
-  if (!s || !changed(s, audio)) return false;
-  // Keep a missing, previously configured input when only playback is changed.
-  if (s.device_id === audio.device_id && s.uplink === audio.uplink) return true;
-  if (s.device_id !== audio.device_id && audio.device_id && !hasDevice(s, audio.device_id)) return false;
-  return !audio.uplink || hasDevice(s, audio.device_id);
+  if (!s || !changed(s, audio) || !Object.hasOwn(micSources, audio.mic_source)) return false;
+  // A missing saved endpoint must never prevent editing the other direction
+  // or disabling a route. Only a new selection or activation needs a match.
+  if (audio.device_id !== s.device_id && audio.device_id && !hasDevice(s.devices, audio.device_id)) return false;
+  if (audio.uplink && !s.uplink && !hasDevice(s.devices, audio.device_id)) return false;
+  if (audio.output_id && (audio.output_id !== s.output_id || (audio.downlink && !s.downlink))
+    && !hasDevice(s.outputs, audio.output_id)) return false;
+  return !audio.uplink || !!audio.device_id;
 }
 
-export function direction(s: Snapshot | null, key: "downlink" | "uplink"): string {
+type Direction = "downlink" | "uplink";
+
+export function pendingAudio(s: Snapshot, key: Direction): boolean {
+  const active = s.active_audio;
+  if (!active || !s[key]) return false;
+  return !active[key] || (key === "downlink"
+    ? active.output_id !== s.output_id
+    : active.device_id !== s.device_id || active.mic_source !== s.mic_source);
+}
+
+export function direction(s: Snapshot | null, key: Direction): string {
   if (!s) return "状态未知";
   if (key === "downlink" ? s.downlink_active : s.uplink_active) return "传输中";
   if (!s[key]) return "已关闭";
-  if (key === "uplink" && !hasDevice(s, s.device_id)) return "设备不可用";
-  return "已开启 · 未传输";
+  if (key === "uplink" && !hasDevice(s.devices, s.device_id)) return "设备不可用";
+  if (key === "downlink" && s.output_id && !hasDevice(s.outputs, s.output_id)) return "设备不可用";
+  if (pendingAudio(s, key)) return "下次连接生效";
+  return s.active_audio ? "未传输" : "等待连接";
 }
 
 export const phases: Record<string, [string, string]> = {

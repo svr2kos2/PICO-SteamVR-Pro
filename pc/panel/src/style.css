@@ -111,7 +111,6 @@ footer span { gap: 8px }
   border-radius: 12px; margin-bottom: 14px; gap: 10px;
 }
 .option { padding: 23px 0 }
-.option + .option { border-top: 1px solid #e8ecf4; padding-bottom: 20px }
 .settings-card p { margin-top: 7px; color: var(--secondary); font-size: 13px; line-height: 1.55 }
 .switch {
   background: #a9b6cc; width: 41px; height: 24px; flex-shrink: 0; margin-left: auto;
@@ -125,15 +124,6 @@ footer span { gap: 8px }
 .switch[aria-checked="true"] { background: var(--blue) }
 .switch[aria-checked="true"]::after { transform: translateX(17px) }
 .switch:disabled { opacity: .47 }
-.devices { margin-left: 62px; padding-bottom: 25px }
-.devices label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 550 }
-.select-wrap { position: relative; max-width: 530px }
-select {
-  width: 100%; appearance: none; border: 1px solid #c9d2e2; background: white;
-  border-radius: 9px; padding: 10px 36px 10px 13px; line-height: 1.5; text-overflow: ellipsis;
-}
-.select-wrap svg { position: absolute; top: 50%; transform: translateY(-50%); right: 14px; pointer-events: none }
-select:disabled { background: #f5f7fa; color: var(--secondary) }
 .actions { justify-content: flex-end; gap: 12px; margin: 20px 0 0 }
 .actions span { margin-right: auto; color: #ae3e29; gap: 7px; overflow-wrap: anywhere }
 .actions .success { color: #0b7b5c }
@@ -164,12 +154,10 @@ select:disabled { background: #f5f7fa; color: var(--secondary) }
   .routes { grid-template-columns: 1fr }
   .copy { width: 80% }
   .art { opacity: .26; width: 80%; right: -22% }
-  .devices { margin-left: 0 }
   .option .tile { display: none }
   footer { align-items: start; flex-direction: column }
 }
 .hero p, .notice { overflow-wrap: anywhere }
-.devices code { color: var(--blue); user-select: all }
 @media (max-height: 740px) {
   main:has(.picture) { padding-top: 20px }
   .picture .section-title { margin-bottom: 16px }
@@ -188,7 +176,6 @@ select:disabled { background: #f5f7fa; color: var(--secondary) }
   footer { margin-top: 16px; padding-bottom: 12px }
   .settings .section-title { margin: 0 0 10px }
   .settings .option { padding: 12px 0 }
-  .devices { padding-bottom: 14px }
   .actions { margin-top: 12px }
   main:has(.picture) { padding-top: 9px }
   .picture .section-title { margin-bottom: 8px }

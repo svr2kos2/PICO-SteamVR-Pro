@@ -15,10 +15,12 @@ pub struct Status {
     video: Video,
     share_inputs: bool,
     sharing_error: Option<String>,
-    downlink: bool,
-    uplink: bool,
-    device_id: Option<String>,
+    #[serde(flatten)]
+    audio: Audio,
     devices: Vec<Device>,
+    outputs: Vec<Device>,
+    active_audio: Option<Audio>,
+    audio_error: Option<String>,
     downlink_active: bool,
     uplink_active: bool,
 }
@@ -74,11 +76,22 @@ impl Video {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum MicSource {
+    Unprocessed,
+    VoiceCommunication,
+    VoiceRecognition,
+    Mic,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Audio {
     downlink: bool,
     uplink: bool,
     device_id: Option<String>,
+    output_id: Option<String>,
+    mic_source: MicSource,
 }
 
 #[derive(Serialize)]
@@ -294,8 +307,12 @@ pub async fn set_audio(
     core: tauri::State<'_, crate::lifecycle::Core>,
     settings: Audio,
 ) -> Result<Status, String> {
-    if settings.device_id.as_ref().is_some_and(|s| s.len() > 1024) {
-        return Err("录音设备标识过长。".into());
+    if [&settings.device_id, &settings.output_id]
+        .into_iter()
+        .flatten()
+        .any(|id| id.is_empty() || id.len() > 1024)
+    {
+        return Err("音频设备标识无效，请重新选择设备。".into());
     }
     send(core.pid(false)?, Request::SetAudio(settings)).await
 }
@@ -314,7 +331,7 @@ mod tests {
     use tokio::{net::windows::named_pipe::ServerOptions, runtime::Builder};
 
     const SAMPLE: &str = concat!(
-        r#"{"ok":true,"status":{"phase":"idle","peer":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"downlink_active":false,"uplink_active":false,"video":{"scale":100,"foveated":false,"outer":33,"inner":100,"preset":1,"mbps":100}}}"#,
+        r#"{"ok":true,"status":{"phase":"idle","peer":null,"stream":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"output_id":null,"outputs":[],"mic_source":"UNPROCESSED","audio_error":null,"active_audio":null,"downlink_active":false,"uplink_active":false,"video":{"scale":100,"foveated":false,"quad_views":false,"outer":33,"inner":100,"preset":1,"mbps":100}}}"#,
         "\n"
     );
 
@@ -324,11 +341,42 @@ mod tests {
             downlink: false,
             uplink: true,
             device_id: Some("virtual-1".to_string()),
+            output_id: Some("playback-1".to_string()),
+            mic_source: MicSource::VoiceRecognition,
         });
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            serde_json::json!({"op": "set_audio", "downlink": false, "uplink": true, "device_id": "virtual-1"})
+            serde_json::json!({
+                "op":"set_audio", "downlink":false, "uplink":true, "device_id":"virtual-1",
+                "output_id":"playback-1", "mic_source":"VOICE_RECOGNITION"
+            })
         );
+    }
+
+    #[test]
+    fn active_routes_do_not_overwrite_saved_audio() {
+        let mut value = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut value["status"];
+        status["outputs"] = serde_json::json!([{"id":"speakers","name":"Speakers"}]);
+        status["active_audio"] = serde_json::json!({
+            "downlink":true, "uplink":true, "device_id":"virtual-1",
+            "output_id":"speakers", "mic_source":"VOICE_COMMUNICATION"
+        });
+        status["downlink_active"] = true.into();
+        status["audio_error"] = "头显未授权录音".into();
+        for mode in [
+            "UNPROCESSED",
+            "VOICE_COMMUNICATION",
+            "VOICE_RECOGNITION",
+            "MIC",
+        ] {
+            status["mic_source"] = mode.into();
+            let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+            assert_ne!(parsed.active_audio.as_ref().unwrap(), &parsed.audio);
+            assert_eq!(&serde_json::to_value(parsed).unwrap(), status);
+        }
+        status["mic_source"] = "UNKNOWN".into();
+        assert!(serde_json::from_value::<Status>(status.take()).is_err());
     }
 
     #[test]
@@ -423,7 +471,8 @@ mod tests {
             })
         );
         let mut saved: Status = serde_json::from_value(serde_json::json!({
-            "phase":"streaming", "peer":"127.0.0.1", "devices":[],
+            "phase":"streaming", "peer":"127.0.0.1", "devices":[], "outputs":[],
+            "mic_source":"UNPROCESSED",
             "downlink":true, "uplink":false, "downlink_active":false, "uplink_active":false,
             "share_inputs":false, "sharing_error":null,
             "video":{"scale":125,"foveated":false,"outer":33,"inner":90,"preset":3,"mbps":160},
@@ -520,7 +569,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-                assert!(result.downlink);
+                assert!(result.audio.downlink);
                 assert!(!result.uplink_active);
                 tokio::task::yield_now().await;
             }

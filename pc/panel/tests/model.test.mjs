@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  canApply, direction, gazeStatus, picture, preferences, validVideo, videoChanged,
+  canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -13,6 +13,11 @@ const base = {
   uplink_active: false,
   device_id: null,
   devices: [],
+  outputs: [{ id: "out", name: "Speakers" }],
+  output_id: null,
+  mic_source: "UNPROCESSED",
+  audio_error: null,
+  active_audio: null,
 };
 
 test("an unavailable core cannot receive settings", () => {
@@ -38,9 +43,46 @@ test("microphone activation requires an explicit available device", () => {
 });
 
 test("configured audio is distinct from negotiated audio", () => {
-  assert.equal(direction(base, "downlink"), "已开启 · 未传输");
+  assert.equal(direction(base, "downlink"), "等待连接");
   assert.equal(direction(base, "uplink"), "已关闭");
   assert.equal(direction({ ...base, downlink_active: true }, "downlink"), "传输中");
+});
+
+test("the system default is explicit and a missing saved output never silently falls back", () => {
+  const s = { ...base, output_id: "unplugged" };
+  assert.equal(preferences(s).output_id, "unplugged");
+  assert.equal(direction(s, "downlink"), "设备不可用");
+  assert(canApply(s, { ...s, mic_source: "MIC" }));
+  assert(canApply(s, { ...s, downlink: false }));
+  assert(canApply(s, { ...s, output_id: null }));
+  assert(canApply(s, { ...s, output_id: "out" }));
+  assert(!canApply({ ...s, downlink: false }, s));
+  assert(!canApply(base, s));
+});
+
+test("mic processing is saved independently of permissions and the live device", () => {
+  for (const source of Object.keys(micSources)) {
+    const s = { ...base, mic_source: source };
+    assert.equal(preferences(s).mic_source, source);
+    assert.equal(canApply(base, s), source !== "UNPROCESSED");
+    assert.equal(direction(s, "uplink"), "已关闭");
+  }
+  assert(!canApply(base, { ...base, mic_source: "UNKNOWN" }));
+});
+
+test("live transfer, missing permissions and pending device changes are independent", () => {
+  const s = {
+    ...base, active_audio: preferences(base), output_id: "out", uplink: true,
+    device_id: "mic", devices: [{ id: "mic", name: "Virtual microphone" }], downlink_active: true,
+  };
+  assert.equal(direction(s, "downlink"), "传输中");
+  assert(pendingAudio(s, "downlink"));
+  assert.equal(direction(s, "uplink"), "下次连接生效");
+  s.active_audio = preferences(s);
+  assert(!pendingAudio(s, "uplink"));
+  assert.equal(direction(s, "uplink"), "未传输");
+  assert(pendingAudio({ ...s, mic_source: "VOICE_COMMUNICATION" }, "uplink"));
+  assert(!pendingAudio({ ...s, uplink: false }, "uplink"));
 });
 
 test("cannot retain a new device that disappeared while editing", () => {
