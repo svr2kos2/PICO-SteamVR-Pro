@@ -32,6 +32,7 @@ androidComponents.onVariants { variant ->
 android {
     namespace = "dev.svr2k.psvrp.headset"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "dev.svr2k.psvrp.headset"
@@ -39,7 +40,17 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-dev"
+        ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild.cmake.arguments += listOf(
+            "-DANDROID_STL=c++_static", "-DPSVRP_OFFLINE=${gradle.startParameter.isOffline}",
+        )
     }
+
+    externalNativeBuild.cmake {
+        path = file("CMakeLists.txt")
+        version = "3.22.1"
+    }
+    packaging.jniLibs.useLegacyPackaging = true
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

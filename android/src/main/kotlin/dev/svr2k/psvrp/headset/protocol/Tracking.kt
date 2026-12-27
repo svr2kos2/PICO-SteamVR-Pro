@@ -5,6 +5,9 @@ import java.nio.ByteBuffer
 
 internal const val XRF2 = 0x58524632
 private const val POS1 = 0x504f5331
+private const val MIN_POSE_IPD = .045f
+private const val MAX_POSE_IPD = .085f
+private const val MAX_GAZE_SKEW_NS = 150_000_000L
 
 /** Coordinates in metres, followed by a unit quaternion (x, y, z, w). */
 internal data class Transform(
@@ -54,6 +57,10 @@ internal data class Optics(val left: Eye, val right: Eye) {
         require(separation in (.04 - 1e-8)..(.09 + 1e-8)) { "Invalid eye separation" }
     }
 
+    // XRF2 preserves physical eye offsets (40–90 mm), while POS1 has narrower limits.
+    val poseIpd: Float
+        get() = (right.eyeToHead.x - left.eyeToHead.x).coerceIn(MIN_POSE_IPD, MAX_POSE_IPD)
+
     fun packet(): ByteArray {
         val buffer = ByteBuffer.allocate(92).putInt(XRF2)
         left.put(buffer)
@@ -63,8 +70,38 @@ internal data class Optics(val left: Eye, val right: Eye) {
 
     companion object {
         fun readAck(input: DataInputStream): Optics {
-            require(input.readInt() == XRF2) { "Expected XRF2 acknowledgement" }
+            val type = input.readInt()
+            if (type == END1) throw Stream.HostStopped()
+            require(type == XRF2) { "Expected XRF2 acknowledgement" }
             return Optics(input.readEye(), input.readEye())
+        }
+    }
+}
+
+/** Orientation relative to the exact same world space as POS1. Missing samples are explicit. */
+internal class Gaze private constructor(
+    private val ns: Long, private val x: Float, private val y: Float,
+    private val z: Float, private val w: Float,
+) {
+    companion object {
+        fun sample(ns: Long, x: Float, y: Float, z: Float, w: Float): Gaze? {
+            if (ns <= 0L || x*x + y*y + z*z + w*w !in .999f..1.001f) return null
+            return Gaze(ns, x, y, z, w)
+        }
+
+        /** Both times use CLOCK_MONOTONIC. Zero means the runtime omitted the sensor time. */
+        fun tracked(poseNs: Long, sensorNs: Long, values: FloatArray): Gaze? {
+            if (poseNs <= 0L || sensorNs < 0L || values.size != 11) return null
+            val ns = if (sensorNs == 0L) poseNs else sensorNs
+            // The same inclusive 150 ms window is enforced by the desktop.
+            if (kotlin.math.abs(ns - poseNs) > MAX_GAZE_SKEW_NS) return null
+            return sample(ns, values[7], values[8], values[9], values[10])
+        }
+
+        fun append(buffer: ByteBuffer, gaze: Gaze?) {
+            buffer.putInt(0x45594531).putLong(gaze?.ns ?: 0L)
+                .putFloat(gaze?.x ?: 0f).putFloat(gaze?.y ?: 0f)
+                .putFloat(gaze?.z ?: 0f).putFloat(gaze?.w ?: 1f)
         }
     }
 }
@@ -74,13 +111,15 @@ internal data class Pose(
 ) {
     init {
         // An unbound FRM9 may have no matching sample.
-        require(id >= 0 && sampleNs >= 0 && ipd in 0.04f..0.09f) { "Invalid pose" }
+        require(id >= 0 && sampleNs >= 0 && ipd in MIN_POSE_IPD..MAX_POSE_IPD) { "Invalid pose" }
     }
 
-    fun packet(): ByteArray {
+    fun packet(includeGaze: Boolean = false, gaze: Gaze? = null): ByteArray {
         require(id > 0 && sampleNs > 0) { "Missing POS1 sample" }
-        val buffer = ByteBuffer.allocate(52).putInt(POS1).putLong(id).putLong(sampleNs)
+        val buffer = ByteBuffer.allocate(if (includeGaze) 80 else 52).putInt(POS1).putLong(id).putLong(sampleNs)
         transform.put(buffer)
-        return buffer.putFloat(ipd).array()
+        buffer.putFloat(ipd)
+        if (includeGaze) Gaze.append(buffer, gaze)
+        return buffer.array()
     }
 }

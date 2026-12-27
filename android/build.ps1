@@ -44,7 +44,15 @@ try {
         if ($meta.applicationId -ne 'dev.svr2k.psvrp.headset' -or $meta.elements.Count -ne 1) {
             throw 'Expected one PSVRP headset APK.'
         }
-        Get-FileHash -LiteralPath (Join-Path $output $meta.elements[0].outputFile) -Algorithm SHA256
+        $apk = Join-Path $output $meta.elements[0].outputFile
+        $archive = [IO.Compression.ZipFile]::OpenRead($apk)
+        try {
+            foreach ($name in 'libopenxr_loader.so','libpsvrp_headset.so') {
+                $entry = $archive.GetEntry("lib/arm64-v8a/$name")
+                if (!$entry -or !$entry.Length) { throw "Missing arm64 OpenXR library $name" }
+            }
+        } finally { $archive.Dispose() }
+        Get-FileHash -LiteralPath $apk -Algorithm SHA256
     }
     $probes = @()
     if ($PSBoundParameters.ContainsKey('ProbePort') -or ($ProbeOnly -and !$AudioProbePort)) {

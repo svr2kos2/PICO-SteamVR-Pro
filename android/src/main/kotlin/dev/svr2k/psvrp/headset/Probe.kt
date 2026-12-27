@@ -10,7 +10,6 @@ import dev.svr2k.psvrp.headset.protocol.Transform
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.OutputStream
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -52,20 +51,7 @@ internal object Probe {
         return result
     }
 
-    fun address(host: String, port: Int): InetSocketAddress {
-        require(port in 1..65535)
-        val parts = host.split('.')
-        require(parts.size == 4)
-        val bytes = parts.map {
-            require(it.length in 1..3)
-            val value = it.toInt()
-            require(value in 0..255 && value.toString() == it)
-            value.toByte()
-        }.toByteArray()
-        val ip = InetAddress.getByAddress(bytes)
-        require(ip.isSiteLocalAddress || ip.isLoopbackAddress)
-        return InetSocketAddress(ip, port)
-    }
+    fun address(host: String, port: Int) = lanAddress(host, port)
 
     /** The caller owns the socket so it can cancel an in-flight read by closing it. */
     fun connect(socket: Socket, address: InetSocketAddress): ProbeResult {

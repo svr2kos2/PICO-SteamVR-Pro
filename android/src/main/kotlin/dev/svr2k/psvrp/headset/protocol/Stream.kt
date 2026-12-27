@@ -5,6 +5,7 @@ import java.io.OutputStream
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
 
+internal const val END1 = 0x454e4431
 private const val PVS9 = 0x50565339
 private const val FRM9 = 0x46524d39
 private const val MAX_VIDEO = 8 * 1024 * 1024
@@ -18,7 +19,8 @@ internal data class Config(
     val stereo: Boolean get() = tanHalfFov.toRawBits() == 0
 
     init {
-        require(width == 3840 && height == 1776 && fps in setOf(45, 90) && buffer in 0..2) {
+        require(width in 720..7680 && width % 16 == 0 && height in 336..3552 && height % 8 == 0 &&
+            fps in setOf(45, 90) && buffer in 0..2) {
             "Unsupported PVS9 format"
         }
         require((stereo || tanHalfFov in .1f..4f) && ipd in 0.04f..0.09f) { "Invalid PVS9 optics" }
@@ -69,10 +71,10 @@ internal class Frame(
     val showFocus get() = flags and 4 != 0
 }
 
-private fun readAuxiliary(input: DataInputStream, size: Int): ByteArray {
+private fun readAuxiliary(input: DataInputStream, size: Int, data: ByteArray): ByteArray {
+    require(data.size == AUX_SIZE)
     require(size in 1..MAX_COMPRESSED) { "Invalid zlib length" }
     val compressed = ByteArray(size).also(input::readFully)
-    val data = ByteArray(AUX_SIZE)
     val inflater = Inflater()
     try {
         inflater.setInput(compressed)
@@ -104,33 +106,58 @@ private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
  */
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
-    val config: Config, val optics: Optics?,
+    val config: Config, val optics: Optics?, private val layout: VideoLayout?,
 ) {
     private var lastFrame = 0L
     private var lastPose = 0L
 
-    companion object {
-        fun open(input: DataInputStream, output: OutputStream, local: Optics): Stream {
-            val config = Config.read(input)
+    class Offer(
+        private val input: DataInputStream, private val output: OutputStream,
+        val config: Config, val layout: VideoLayout?,
+    ) {
+        companion object {
+            fun live(input: DataInputStream, output: OutputStream): Offer {
+                val video = Config.read(input)
+                require(video.stereo) { "A live stream requires XRF2" }
+                return Offer(input, output, video, VideoLayout.read(input, video))
+            }
+        }
+
+        /** XR must provide real VIEW transforms. No tracking is sent until after the acknowledgement. */
+        fun accept(local: Optics): Stream {
             val applied = if (config.stereo) {
                 output.write(local.packet())
                 output.flush()
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied)
+            return Stream(input, output, config, applied, layout)
         }
     }
 
-    fun sendPose(pose: Pose) {
+    companion object {
+        /** The offline fixture and JVM probe use PVS9 alone, with no desktop negotiation. */
+        fun open(input: DataInputStream, output: OutputStream, local: Optics): Stream {
+            val config = Config.read(input)
+            require(config.width == 3840 && config.height == 1776)
+            return Offer(input, output, config, null).accept(local)
+        }
+    }
+
+    fun sendPose(pose: Pose, gaze: Gaze? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
-        output.write(pose.packet())
+        output.write(pose.packet(layout?.eyeTracking == true, gaze))
         output.flush()
         lastPose = pose.id
     }
 
-    fun readFrame(): Frame = with(input) {
-        require(readInt() == FRM9) { "Expected FRM9" }
+    class HostStopped : java.io.IOException("PC ended the session")
+
+    /** A live receiver may reuse its plane after extracting per-frame metadata. */
+    fun readFrame(auxiliaryBuffer: ByteArray = ByteArray(AUX_SIZE)): Frame = with(input) {
+        val type = readInt()
+        if (type == END1) throw HostStopped()
+        require(type == FRM9) { "Expected FRM9" }
         val id = readLong()
         require(id > lastFrame) { "Non-increasing FRM9 id" }
         val poseId = readLong()
@@ -150,7 +177,10 @@ internal class Stream private constructor(
         require(flags in 0..(if (config.stereo) 7 else 1)) { "Unnegotiated FRM9 controls" }
         require(eyeNs >= 0 && (flags and 2 == 0 || eyeNs == 0L)) { "Invalid gaze timestamp" }
 
-        val auxiliary = readAuxiliary(input, readInt())
+        if (layout != null) {
+            require((flags and 2 == 0) == layout.foveated) { "FRM9 differs from the negotiated layout" }
+        }
+        val auxiliary = readAuxiliary(input, readInt(), auxiliaryBuffer)
         val video = ByteArray(length).also(input::readFully)
         require(video[0] == 0.toByte() && video[1] == 0.toByte() &&
             (video[2] == 1.toByte() || (video[2] == 0.toByte() && video[3] == 1.toByte()))) {

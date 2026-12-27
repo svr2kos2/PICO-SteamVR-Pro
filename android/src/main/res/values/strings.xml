@@ -1,24 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PICO SteamVR Pro</string>
-    <string name="title">串流连接诊断</string>
-    <string name="explain">先用内置样例检查视频解码。连接测试只发送模拟视锥和位姿，不访问传感器或麦克风。</string>
-    <string name="pc_address">测试主机 IPv4</string>
+    <string name="title">连接电脑</string>
+    <string name="explain">仅在可信局域网使用，请核对电脑 IP。串流会发送头姿和双眼视锥。\n每次连接都会请求眼动。授权后，电脑自动向 SteamVR 提供视线。拒绝授权仍可串流。\n在电脑「设置」中开启「共享输入数据」后，其他本机应用也可通过共享内存读取头姿、瞳距和有效视线。</string>
+    <string name="pc_address">电脑 IPv4 地址</string>
     <string name="port">端口</string>
-    <string name="probe_port" translatable="false">37695</string>
+    <string name="probe_port" translatable="false">9944</string>
+    <string name="discover">发现电脑</string>
+    <string name="searching">正在查找局域网内的电脑…</string>
+    <string name="no_pc">未发现电脑，请手动输入 IP 地址。</string>
+    <string name="choose_pc">选择电脑</string>
     <string name="offline">本地自检</string>
-    <string name="connect">测试连接</string>
+    <string name="connect">开始串流</string>
     <string name="cancel">取消</string>
-    <string name="ready">等待测试</string>
+    <string name="ready">可先用本地自检验证解码</string>
     <string name="expected">双眼测试帧　左眼蓝色 · 右眼橙色</string>
     <string name="offline_active">正在校验内置样例…</string>
-    <string name="connecting">正在请求测试帧…</string>
-    <string name="bad_address">请输入局域网或回环 IPv4 地址，以及 1 至 65535 之间的端口。</string>
-    <string name="timeout">等待测试帧超时，请检查测试服务与端口。</string>
-    <string name="network_error">未能连接。请确认测试服务已启动并允许当前设备访问。</string>
+    <string name="bad_address">请输入 1 至 65535 之间的端口。</string>
+    <string name="bad_connection">请核对局域网 IPv4、端口。</string>
+    <string name="xr_start">正在连接电脑…</string>
+    <string name="xr_failed">连接失败　%1$s</string>
     <string name="invalid">协议或测试帧与本版本不匹配。</string>
-    <string name="no_decoder">协议校验通过，未能显示 HEVC 测试帧。</string>
+    <string name="no_decoder">未能显示 HEVC 测试帧。</string>
     <string name="local_ok">本地自检通过</string>
-    <string name="remote_ok">连接测试通过</string>
     <string name="report">%1$s　%2$d × %3$d · HEVC · %4$d 字节</string>
 </resources>
