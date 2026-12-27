@@ -11,25 +11,29 @@
 ### 图形接口
 
 - D3D11 沿用驱动直接提供的纹理。D3D12 和 Vulkan 在游戏自己的 OpenXR 队列上复制高清区，底图仍交给 SteamVR。三种接口共用同一个 D3D11 合成器和 HEVC Atlas。
-- D3D12 和 Vulkan 路径接受单采样、二维、非数组的 RGBA8 和 BGRA8 颜色交换链，支持 UNORM 和 sRGB。游戏需按推荐大小使用四条交换链或一张横排图集。Vulkan 还需要 Vulkan 1.1 及 Win32 外部内存和外部信号量互操作，应用创建设备时需启用层请求的扩展。仅支持双眼的应用不会被转换为四视图。
+- D3D12 和 Vulkan 路径接受单采样、二维、非数组的 RGBA8、BGRA8（UNORM 或 sRGB）和 RGBA16F 颜色交换链。半浮点高清区按原格式复制，在合成后转换到 SDR 视频。游戏需按推荐大小使用四条交换链或一张横排图集。Vulkan 还需要 Vulkan 1.1 及 Win32 外部内存和外部信号量互操作，应用创建设备时需启用层请求的扩展。仅支持双眼的应用不会被转换为四视图。
 - 无法取得高清区、视锥不一致或没有空闲纹理时，本帧只送全视场底图。四视图开关不控制游戏的着色率或渲染后端。
 
 ### 注册范围
 
 开关默认关闭。开启后，仅在本机默认 OpenXR 运行时为 SteamVR 且已确认本次头显驱动的会话内，将本目录分发的 [64 位隐式层](automatic.json) 临时登记到当前用户的 `HKCU\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit`。不改 SteamVR、游戏目录或 OpenXR 默认运行时。会话结束时移除本安装路径对应的登记，短时断线的 30 秒重连期仍属于原会话。若进程异常终止，下次从原目录启动服务时会清理残留。
 
-该用户下的普通 64 位 OpenXR 程序都可能在此期间看到并加载隐式层。要求不加载第三方层的游戏请关闭总开关并重新连接。避免和其他四视图层同时启用。以管理员运行的游戏可能忽略 HKCU。当前仅验证 Windows x64、SteamVR/OpenXR 2.19.7 和单采样 RGBA8 布局，未验证其他游戏的反作弊兼容性。
+该用户下的普通 64 位 OpenXR 程序都可能在此期间看到并加载隐式层。要求不加载第三方层的游戏请关闭总开关并重新连接。避免和其他四视图层同时启用。以管理员运行的游戏可能忽略 HKCU。当前仅验证 Windows x64、SteamVR/OpenXR 2.19.7 和单采样 RGBA8、RGBA16F 布局，未验证其他游戏的反作弊兼容性。
 
 ### 正式链路验证
 
 在 Windows x64、SteamVR/OpenXR 2.19.7 和 RTX 4080 SUPER 上用正式隐式层、正式驱动验证了以下路径。应用选择图形 API，桌面开关只控制四视图。
 
-| 游戏或探针 | 图形接口 | 结果 |
+| 应用或探针 | 图形接口 | 结果 |
 | --- | --- | --- |
 | 《僚机计划》标题场景 | D3D12 | `-vr -hmd=OpenXR -dx12`。B3110 模拟扫视，驱动至少匹配 1,320 次横排高清区，头显整次连接收到并解码 2,589 帧，含进出游戏的画面。 |
 | 《僚机计划》回归 | D3D11 | `-vr -hmd=OpenXR -dx11`。回环串流至少匹配 540 次横排高清区。 |
 | 《僚机计划》启动对照 | Vulkan | 当前安装包缺少 `GlobalShaderCache-SF_VULKAN_SM5.bin`，关闭自动层同样退出，未进入 Vulkan 游戏渲染。 |
+| Blender 5.3 VR 场景检查 | Vulkan | 保留两个 Varjo 扩展和默认 RGBA16F 交换链。正式驱动至少匹配 600 次高清区。模拟眼动中断 1.7 秒，四视图从跟随切到固定中心，恢复后再次跟随。 |
 | OpenXR 四视图探针 | D3D12、Vulkan | 每种接口各测四条独立交换链和单条横排交换链。首轮四组各提交 200 帧，每组解码的 480 帧中有 126 帧可识别，合计 504 帧左右底图和高清区编号全部相同。 |
+| RGBA16F 四视图探针 | D3D12、Vulkan | Vulkan 独立和横排两种布局、D3D12 独立布局，每组 200 次提交，解码后各识别 126 帧，合计 378 帧均匹配。 |
+
+Blender 使用默认场景、200% 渲染比例、中心采样 100%、外围采样 33%。每眼底图 1280 × 1184，高清区 960 × 888。正式版回环收到 1620 帧 3840 × 1776 的 HEVC 视频，含进出 VR 的画面。另一次使用显式诊断层记录应用提交，确认四条交换链均为 `VK_FORMAT_R16G16B16A16_SFLOAT`。683 次四视图提交均发布高清区，左右视锥各变化 203 次。退出 VR 时驱动拒绝了一次纹理已销毁的图层提交，随后串流继续。两次均未佩戴头显。
 
 D3D12 头显测试使用 100% 渲染设置、100% 中心采样和 33% 外围采样。底图每眼 1280 × 1184，高清区每眼 960 × 888，最终单路视频 3840 × 1776。调试客户端禁用眼动传感器，周期性模拟视线失效、回中和恢复。已观察到游戏在退出时销毁纹理后，SteamVR 还会提交失效的图层，驱动拒绝该次提交后继续串流。未验证飞行任务、D3D12 真人佩戴或 Vulkan 商业游戏。
 
@@ -71,10 +75,12 @@ D3D12 头显测试使用 100% 渲染设置、100% 中心采样和 33% 外围采�
 foreach ($api in 'd3d12','vulkan') {
     ./tools/quad-views/test.ps1 -Integration -TextureApi $api
     ./tools/quad-views/test.ps1 -Integration -TextureApi $api -Packed
+    ./tools/quad-views/test.ps1 -Integration -TextureApi $api -Float16
 }
+./tools/quad-views/test.ps1 -Integration -TextureApi vulkan -Float16 -Packed
 ```
 
-查看每次运行的 `driver.log` 中的 `api`、`packed` 和 `attached`，再看 `verified.log` 中的四图帧号匹配结果。测试客户端没有给 OpenXR 交换链主动添加复制用途，由待测层处理。
+`-Float16` 要求运行时提供 RGBA16F，缺失时测试失败。查看每次运行的 `driver.log` 中的 `api`、`packed` 和 `attached`，再看 `verified.log` 中的四图帧号匹配结果。测试客户端没有给 OpenXR 交换链主动添加复制用途，由待测层处理。
 
 ## 《僚机计划》复测
 
@@ -102,6 +108,8 @@ foreach ($api in 'd3d12','vulkan') {
 33% 和 67% 沿用 333‰ 和 667‰，超采样按原始渲染尺寸计算。编码保持双眼一张 HEVC Atlas，编码上限仍为 7680 × 3552。游戏可以忽略推荐值。驱动接受符合推荐尺寸的四张独立纹理或一张横排纹理。横排顺序为左全视场、右全视场、左高清区、右高清区，顶边对齐且无间隙。普通双眼应用不会因此自动获得四视图渲染。
 
 ## 实现及边界
+
+启用 `XR_VARJO_foveated_rendering` 时，应用可枚举、创建并定位 [合并眼参考空间](eye_space.h)（`XR_REFERENCE_SPACE_TYPE_COMBINED_EYE_VARJO`）。该空间以双眼中点为原点，用头部局部视线旋转 OpenXR 的前向轴。应用可以在 `xrLocateSpace` 中检查方向追踪标记，同一显示时刻的 `xrLocateViews` 使用相同采样。眼动缺失或过期时不报告追踪，高清区回中。只启用四视图扩展的应用仍由层自动控制跟随。
 
 - [显式 API 层](layer.cpp)在兼容应用请求 `XR_VARJO_quad_views` 后提供四视图配置。`xrLocateViews` 的左右高清视锥使用内部 PVQ3 队列中的同一份头部局部视线计算，独立于 [PIN1](../../docs/inputs.md) 公开接口。同一显示时刻、相同全视场的多次动态查询复用高清视锥，头姿仍按最新结果更新。未启用跟随、头显未授权或视线无效时使用固定中心。当前依赖注视点编码布局，未实现均匀编码下的四视图合成。
 - [驱动](quad_driver.h)声明 `Prop_SupportsXrTextureSets_Bool`，由 SteamVR 委托分配交换链。D3D11 直读路径实测使用 SteamVR/OpenXR 2.19.7、OpenXR 1.0、单采样 RGBA8 sRGB、单个四视图 Projection 层。此运行时在单采样测试里给驱动的 typeless RGBA8 描述符中 `nSampleCount` 为 9。实验驱动仅在预期布局处理该值，也允许同宽且高度至少覆盖横排纹理的 D32S8 深度缓冲区。勿向其他应用或版本推广这一假设。
