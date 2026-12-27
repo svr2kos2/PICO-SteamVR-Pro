@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
+mod lifecycle;
 
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
@@ -34,12 +35,33 @@ fn reopen(app: &AppHandle) {
 
 fn main() -> tauri::Result<()> {
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![core::status, core::set_audio])
+        // Register before setup so secondary invocations never spawn a child.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().skip(1).any(|arg| arg == "--quit") {
+                app.exit(0);
+            } else if !args.iter().skip(1).any(|arg| arg == "--tray") {
+                reopen(app);
+            }
+        }))
+        .invoke_handler(tauri::generate_handler![
+            core::status,
+            core::start_stream,
+            core::stop_stream,
+            core::set_video,
+            core::set_audio,
+            core::set_input_sharing,
+            core::restart_core
+        ])
         .setup(|app| {
+            if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
+                app.handle().exit(0);
+                return Ok(());
+            }
+            app.manage(lifecycle::Core::start());
             let menu = MenuBuilder::new(app)
                 .text("show", "打开控制面板")
                 .separator()
-                .text("quit", "退出面板与托盘")
+                .text("quit", "退出 PSVRP")
                 .build()?;
             let icon = app.default_window_icon().expect("panel icon").clone();
             TrayIconBuilder::new()
@@ -70,15 +92,17 @@ fn main() -> tauri::Result<()> {
         })
         .build(tauri::generate_context!())?;
 
-    // Closing the last window frees its WebView. Only an explicit quit
-    // closes the tray process. Neither route controls the streaming core.
-    app.run(|_, event| {
-        if let RunEvent::ExitRequested {
+    app.run(|app, event| match event {
+        // Destroying a WebView must never take down the tray or its core.
+        RunEvent::ExitRequested {
             code: None, api, ..
-        } = event
-        {
-            api.prevent_exit();
+        } => api.prevent_exit(),
+        RunEvent::Exit => {
+            if let Some(core) = app.try_state::<lifecycle::Core>() {
+                core.shutdown();
+            }
         }
+        _ => {}
     });
     Ok(())
 }

@@ -68,6 +68,13 @@ main { padding-top: clamp(26px, 5vh, 44px) }
   padding: 0 17px; gap: 10px; background: white; color: #152e5d; display: inline-flex;
 }
 .refresh:hover { background: #e3edff }
+.session-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap }
+.session-actions button { margin-top: 18px; display: inline-flex; align-items: center }
+.session-actions button:disabled { opacity: .58 }
+.check-status { color: #d7e6ff; gap: 7px; background: transparent; padding: 8px 0 }
+.check-status:hover { color: white }
+.hero .metrics { margin-top: 10px; font-variant-numeric: tabular-nums; color: #dbe9ff; user-select: all }
+.hero .trust { font-size: 12px; margin-top: 10px; color: #a8c0e9 }
 .peer { background: #ffffff17; color: #e9f2ff; max-width: 100% }
 .peer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .section-title { justify-content: space-between; margin: 30px 0 15px }
@@ -144,9 +151,16 @@ select:disabled { background: #f5f7fa; color: var(--secondary) }
   .hero { min-height: 248px }
   .settings .option { padding: 18px 0 }
 }
+@media (min-width: 591px) and (max-width: 740px) {
+  .bar { gap: 14px }
+  .brand { font-size: 16px; gap: 8px }
+  nav { gap: 8px }
+  nav button { padding: 0 4px; gap: 5px }
+  .connection { font-size: 12px }
+}
 @media (max-width: 590px) {
   .bar { flex-wrap: wrap; gap: 0; height: auto; padding-top: 12px }
-  nav { order: 3; height: 50px; width: 100%; justify-content: center; gap: 32px }
+  nav { order: 3; height: 50px; width: 100%; justify-content: space-evenly; gap: 6px }
   .routes { grid-template-columns: 1fr }
   .copy { width: 80% }
   .art { opacity: .26; width: 80%; right: -22% }
@@ -154,11 +168,16 @@ select:disabled { background: #f5f7fa; color: var(--secondary) }
   .option .tile { display: none }
   footer { align-items: start; flex-direction: column }
 }
-.hero .tip { font-size: 12px; margin-top: 5px }
-.tip code { font-size: 1.06em; color: #e4ecff }
+.hero p, .notice { overflow-wrap: anywhere }
 .devices code { color: var(--blue); user-select: all }
+@media (max-height: 740px) {
+  main:has(.picture) { padding-top: 20px }
+  .picture .section-title { margin-bottom: 16px }
+  .picture + footer { margin-top: 16px; padding-bottom: 15px }
+}
 @media (max-height: 600px) {
-  .bar { height: 58px }
+  .bar { height: auto; min-height: 58px }
+  nav { height: 58px }
   main { padding-top: 17px }
   .hero { min-height: 195px }
   .hero h1 { margin: 8px 0 6px; font-size: 26px }
@@ -171,4 +190,9 @@ select:disabled { background: #f5f7fa; color: var(--secondary) }
   .settings .option { padding: 12px 0 }
   .devices { padding-bottom: 14px }
   .actions { margin-top: 12px }
+  main:has(.picture) { padding-top: 9px }
+  .picture .section-title { margin-bottom: 8px }
+  .picture h1 { font-size: 19px }
+  .picture .actions { margin-top: 8px }
+  .picture .actions button { padding: 5px 16px; min-height: 32px }
 }

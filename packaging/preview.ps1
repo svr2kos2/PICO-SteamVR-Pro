@@ -1,39 +1,74 @@
 #Requires -Version 7.3
-$ErrorActionPreference='Stop'
+[CmdletBinding()]
+param([switch]$Preflight, [string]$ApkPath)
+
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root 'dist'
-$work = Join-Path $root ("target\preview-"+[guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $work | Out-Null
-[IO.Directory]::CreateDirectory($dest) | Out-Null
-# Explicit allowlist: never recursively collect a build tree or a user profile.
-$pc = [ordered]@{
-    'psvrp-core.exe' = 'target\release\psvrp-core.exe'
-    'psvrp-panel.exe' = 'pc\panel\src-tauri\target\release\psvrp-panel.exe'
-    'start.ps1' = 'packaging\start.ps1'
-    'README.md' = 'packaging\README.md'
-    'SOURCES.md' = 'SOURCES.md'
-    'FRONTEND-NOTICES.txt' = 'pc\panel\FRONTEND-NOTICES.txt'
+. "$PSScriptRoot\layout.ps1"
+$files = $previewFiles
+
+# Check before compiling and again before publishing. Do not terminate the
+# application, traverse links, or remove files from an existing distribution.
+if (Test-Path -LiteralPath $dest) {
+    Test-PreviewTree $dest -Preflight
 }
-foreach ($item in $pc.GetEnumerator()) {
-    Copy-Item -LiteralPath (Join-Path $root $item.Value) -Destination (Join-Path $work $item.Key)
-}
-$zip = Join-Path $work 'PSVRP-dev-win64.zip'
-$apk = Join-Path $work 'PSVRP-dev-headset-debug.apk'
-$stage = $zip
-Compress-Archive -LiteralPath @($pc.Keys | ForEach-Object { Join-Path $work $_ }) -DestinationPath $stage
-$archive = [IO.Compression.ZipFile]::OpenRead($stage)
+if ($Preflight) { return }
+
+# Verify all executables, driver resources and notices before replacement.
+$stage = Join-Path $root ("target\preview-" + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($stage) | Out-Null
+$keepStage = $false
 try {
-    if (Compare-Object @($pc.Keys) @($archive.Entries.FullName)) { throw 'Unexpected preview files.' }
-} finally { $archive.Dispose() }
-Copy-Item -LiteralPath (Join-Path $root 'android\build\outputs\apk\debug\psvrp-headset-debug.apk') -Destination $apk -Force
-$records = foreach ($file in $zip,$apk) {
-    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $([IO.Path]::GetFileName($file))"
+    foreach ($directory in $previewDirs) { [IO.Directory]::CreateDirectory((Join-Path $stage $directory)) | Out-Null }
+    foreach ($file in $files.GetEnumerator()) {
+        Copy-Item -LiteralPath (Join-Path $root $file.Value) -Destination (Join-Path $stage $file.Key)
+    }
+    & "$PSScriptRoot\check.ps1" -Directory $stage -ApkPath $ApkPath
+    [IO.Directory]::CreateDirectory($dest) | Out-Null
+    foreach ($directory in $previewDirs) { [IO.Directory]::CreateDirectory((Join-Path $dest $directory)) | Out-Null }
+    $installed = @()
+    try {
+        foreach ($name in $files.Keys) {
+            $source = Join-Path $stage $name
+            $target = Join-Path $dest $name
+            if ([IO.File]::Exists($target)) {
+                [IO.File]::Replace($source, $target, "$source.bak")
+            } else {
+                [IO.File]::Move($source, $target)
+            }
+            $installed += $name
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        try {
+            foreach ($name in $installed) {
+                $backup = Join-Path $stage "$name.bak"
+                $target = Join-Path $dest $name
+                if ([IO.File]::Exists($backup)) {
+                    [IO.File]::Move($backup, $target, $true)
+                } else {
+                    [IO.File]::Move($target, (Join-Path $stage $name))
+                }
+            }
+        } catch {
+            $keepStage = $true
+            throw "Update failed ($reason). Rollback failed. Recovery files retained in $stage. $($_.Exception.Message)"
+        }
+        throw "Cannot update dist. Exit PSVRP and retry. $reason"
+    }
+    Write-Host "Ready: $dest\PSVRP.exe"
+} finally {
+    if (!$keepStage) {
+        foreach ($name in $files.Keys) {
+            $source = Join-Path $stage $name
+            [IO.File]::Delete($source)
+            [IO.File]::Delete("$source.bak")
+        }
+        foreach ($directory in ($previewDirs | Sort-Object Length -Descending)) {
+            $path=Join-Path $stage $directory
+            if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
+        }
+        [IO.Directory]::Delete($stage)
+    }
 }
-$records | Set-Content -LiteralPath (Join-Path $work 'SHA256SUMS') -Encoding ascii
-& (Join-Path $PSScriptRoot 'check.ps1') -Directory $work
-foreach ($file in @($zip,$apk,(Join-Path $work 'SHA256SUMS'))) {
-    Copy-Item -LiteralPath $file -Destination $dest -Force
-}
-Write-Host "Local development builds in $dest"
-$records

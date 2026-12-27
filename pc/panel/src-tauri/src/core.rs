@@ -11,12 +11,67 @@ pub struct Device {
 pub struct Status {
     phase: String,
     peer: Option<String>,
+    stream: Option<Stream>,
+    video: Video,
+    share_inputs: bool,
+    sharing_error: Option<String>,
     downlink: bool,
     uplink: bool,
     device_id: Option<String>,
     devices: Vec<Device>,
     downlink_active: bool,
     uplink_active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Stream {
+    address: Option<String>,
+    active_video: Option<Video>,
+    hfov_deg: Option<f32>,
+    gaze_active: bool,
+    #[serde(default)]
+    quad_mode: QuadModeStatus,
+    error: Option<String>,
+    frames: u64,
+    dropped: u64,
+    fps: f32,
+    encode_us: u32,
+    server_pid: Option<u32>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum QuadModeStatus {
+    #[default]
+    Stereo,
+    Fixed,
+    Gaze,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Video {
+    // Units are 0.5% to keep the existing settings and their dimensions.
+    scale: u16,
+    foveated: bool,
+    #[serde(default)]
+    quad_views: bool,
+    outer: u8,
+    inner: u8,
+    preset: u8,
+    mbps: u16,
+}
+
+impl Video {
+    fn valid(&self) -> bool {
+        (50..=400).contains(&self.scale)
+            && (!self.quad_views || self.foveated)
+            && self.scale.is_multiple_of(5)
+            && (25..=67).contains(&self.outer)
+            && (75..=100).contains(&self.inner)
+            && matches!(self.preset, 1 | 3 | 5)
+            && (10..=500).contains(&self.mbps)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,7 +85,11 @@ pub struct Audio {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Status,
+    StartStream,
+    StopStream,
     SetAudio(Audio),
+    SetVideo(Video),
+    SetInputSharing { enabled: bool },
 }
 
 #[derive(Deserialize)]
@@ -117,11 +176,14 @@ mod pipe {
         (ok != 0).then_some(out)
     }
 
-    fn same_user(pipe: &NamedPipeClient) -> Option<bool> {
+    fn verified_server(pipe: &NamedPipeClient, expected: Option<u32>) -> Option<bool> {
         let mut pid = 0;
         // SAFETY: the connected pipe outlives this query.
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
             return None;
+        }
+        if expected.is_some_and(|target| target != pid) {
+            return Some(false);
         }
         // SAFETY: a valid process id was returned by the OS.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -137,60 +199,113 @@ mod pipe {
         Some(unsafe { EqualSid(server.info.User.Sid, client.info.User.Sid) } != 0)
     }
 
-    pub async fn open(name: &str) -> Result<NamedPipeClient, &'static str> {
+    pub async fn open(name: &str, expected: Option<u32>) -> Result<NamedPipeClient, &'static str> {
         // Only retry before a connection succeeds. A write must never
         // be repeated after an ambiguous timeout.
         let pipe = loop {
             match ClientOptions::new().open(name) {
                 Ok(pipe) => break pipe,
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                        || (expected.is_some() && e.kind() == std::io::ErrorKind::NotFound) =>
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 Err(_) => return Err("无法连接本机串流核心，请确认核心已启动。"),
             }
         };
-        if same_user(&pipe) != Some(true) {
-            return Err("无法确认串流核心属于当前用户。");
+        if verified_server(&pipe, expected) != Some(true) {
+            return Err("无法确认当前用户和串流核心的进程身份。");
         }
         Ok(pipe)
     }
 }
 
 #[cfg(windows)]
-async fn exchange(name: &str, request: Request) -> Result<Status, String> {
+async fn exchange(name: &str, expected: Option<u32>, request: Request) -> Result<Status, String> {
     let mut bytes = serde_json::to_vec(&request).map_err(|_| INVALID)?;
     bytes.push(b'\n');
-    let mut pipe = pipe::open(name).await?;
+    let mut pipe = pipe::open(name, expected).await?;
     pipe.write_all(&bytes).await.map_err(|_| "无法发送命令。")?;
     response(pipe).await
 }
 
 #[cfg(windows)]
-async fn send(request: Request) -> Result<Status, String> {
+async fn send(pid: u32, request: Request) -> Result<Status, String> {
+    let name = format!("{}.{pid}", pipe::NAME);
     tokio::time::timeout(
         std::time::Duration::from_millis(1800),
-        exchange(pipe::NAME, request),
+        exchange(&name, Some(pid), request),
     )
     .await
     .map_err(|_| TIMEOUT)?
 }
 
 #[cfg(not(windows))]
-async fn send(_: Request) -> Result<Status, String> {
+async fn send(_: u32, _: Request) -> Result<Status, String> {
     Err("此版本仅支持 Windows。".into())
 }
 
 #[tauri::command]
-pub async fn status() -> Result<Status, String> {
-    send(Request::Status).await
+pub async fn status(core: tauri::State<'_, crate::lifecycle::Core>) -> Result<Status, String> {
+    send(core.pid(false)?, Request::Status).await
 }
 
 #[tauri::command]
-pub async fn set_audio(settings: Audio) -> Result<Status, String> {
+pub async fn start_stream(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::StartStream).await
+}
+
+#[tauri::command]
+pub async fn stop_stream(core: tauri::State<'_, crate::lifecycle::Core>) -> Result<Status, String> {
+    send(core.pid(false)?, Request::StopStream).await
+}
+
+#[tauri::command]
+pub async fn restart_core(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+) -> Result<Status, String> {
+    send(core.pid(true)?, Request::Status).await
+}
+
+#[tauri::command]
+pub async fn set_video(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    settings: Video,
+) -> Result<Status, String> {
+    if !settings.valid() {
+        return Err("画面设置超出支持范围。".into());
+    }
+    send(core.pid(false)?, Request::SetVideo(settings)).await
+}
+
+#[tauri::command]
+pub async fn set_input_sharing(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetInputSharing { enabled }).await
+}
+
+#[tauri::command]
+pub async fn set_audio(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    settings: Audio,
+) -> Result<Status, String> {
     if settings.device_id.as_ref().is_some_and(|s| s.len() > 1024) {
         return Err("录音设备标识过长。".into());
     }
-    send(Request::SetAudio(settings)).await
+    send(core.pid(false)?, Request::SetAudio(settings)).await
+}
+
+#[cfg(all(test, windows, debug_assertions))]
+pub(crate) fn assert_serving(pid: u32) {
+    let value = tauri::async_runtime::block_on(send(pid, Request::Status)).unwrap();
+    // The debug core may find a previously built driver and begin listening.
+    assert!(matches!(value.phase.as_str(), "idle" | "listening"));
+    assert!(value.video.valid());
 }
 
 #[cfg(all(test, windows))]
@@ -199,7 +314,7 @@ mod tests {
     use tokio::{net::windows::named_pipe::ServerOptions, runtime::Builder};
 
     const SAMPLE: &str = concat!(
-        r#"{"ok":true,"status":{"phase":"idle","peer":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"downlink_active":false,"uplink_active":false}}"#,
+        r#"{"ok":true,"status":{"phase":"idle","peer":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"downlink_active":false,"uplink_active":false,"video":{"scale":100,"foveated":false,"outer":33,"inner":100,"preset":1,"mbps":100}}}"#,
         "\n"
     );
 
@@ -214,6 +329,127 @@ mod tests {
             serde_json::to_value(request).unwrap(),
             serde_json::json!({"op": "set_audio", "downlink": false, "uplink": true, "device_id": "virtual-1"})
         );
+    }
+
+    #[test]
+    fn sharing_is_independent_of_video_settings() {
+        for enabled in [true, false] {
+            let request = Request::SetInputSharing { enabled };
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                serde_json::json!({"op":"set_input_sharing","enabled":enabled})
+            );
+        }
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let before: Status = serde_json::from_value(raw["status"].clone()).unwrap();
+        assert!(!before.share_inputs);
+        assert!(before.sharing_error.is_none());
+        raw["status"]["share_inputs"] = true.into();
+        raw["status"]["sharing_error"] = "无法发布共享数据".into();
+        let after: Status = serde_json::from_value(raw["status"].take()).unwrap();
+        assert!(after.share_inputs);
+        assert_eq!(after.sharing_error.as_deref(), Some("无法发布共享数据"));
+        assert_eq!(after.video, before.video);
+    }
+
+    #[test]
+    fn accepts_intermediate_sampling_rates_and_supersampling() {
+        let mut video = Video {
+            scale: 400,
+            foveated: true,
+            quad_views: false,
+            outer: 42,
+            inner: 88,
+            preset: 5,
+            mbps: 500,
+        };
+        assert!(video.valid());
+        for scale in (50..=400).step_by(5) {
+            video.scale = scale;
+            assert!(video.valid());
+        }
+        for (scale, inner, outer) in [
+            (45, 75, 25),
+            (103, 100, 67),
+            (405, 100, 67),
+            (200, 74, 33),
+            (200, 101, 33),
+            (200, 80, 24),
+            (200, 80, 68),
+        ] {
+            video.scale = scale;
+            video.inner = inner;
+            video.outer = outer;
+            assert!(!video.valid());
+        }
+    }
+
+    #[test]
+    fn quad_views_defaults_off_and_only_requires_foveated_encoding() {
+        let mut video = serde_json::from_str::<Response>(SAMPLE)
+            .unwrap()
+            .status
+            .unwrap()
+            .video;
+        assert!(!video.quad_views);
+        assert!(video.valid());
+        video.quad_views = true;
+        assert!(!video.valid());
+        video.foveated = true;
+        assert!(video.valid());
+        let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
+        assert_eq!(request["quad_views"], true);
+    }
+
+    #[test]
+    fn video_commands_are_flat_and_independent_of_the_live_session() {
+        let video = Video {
+            scale: 125,
+            foveated: false,
+            quad_views: false,
+            outer: 33,
+            inner: 90,
+            preset: 3,
+            mbps: 160,
+        };
+        assert!(video.valid());
+        let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "op":"set_video", "scale":125,
+                "foveated":false, "quad_views":false,
+                "outer":33, "inner":90, "preset":3, "mbps":160
+            })
+        );
+        let mut saved: Status = serde_json::from_value(serde_json::json!({
+            "phase":"streaming", "peer":"127.0.0.1", "devices":[],
+            "downlink":true, "uplink":false, "downlink_active":false, "uplink_active":false,
+            "share_inputs":false, "sharing_error":null,
+            "video":{"scale":125,"foveated":false,"outer":33,"inner":90,"preset":3,"mbps":160},
+            "stream":{
+                "frames":17,"dropped":1,"fps":90.0,"encode_us":1300,
+                "active_video":{"scale":100,"foveated":true,"outer":50,"inner":100,"preset":1,"mbps":100},
+                "hfov_deg":99.5, "gaze_active":false
+            }
+        })).unwrap();
+        let stream = saved.stream.unwrap();
+        assert_eq!(stream.hfov_deg, Some(99.5));
+        assert!(!stream.gaze_active);
+        assert_eq!(stream.quad_mode, QuadModeStatus::Stereo);
+        for mode in ["stereo", "fixed", "gaze"] {
+            let mut payload = serde_json::to_value(&stream).unwrap();
+            payload["quad_mode"] = mode.into();
+            let parsed: Stream = serde_json::from_value(payload).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap()["quad_mode"], mode);
+        }
+        assert_ne!(stream.active_video.unwrap(), saved.video);
+        assert!(saved.video.valid());
+        saved.video.scale = 101;
+        assert!(!saved.video.valid());
+        saved.video.scale = 100;
+        saved.video.mbps = 501;
+        assert!(!saved.video.valid());
     }
 
     #[test]
@@ -232,6 +468,22 @@ mod tests {
                     .await
                     .unwrap_err(),
                 "no device"
+            );
+        });
+    }
+
+    #[test]
+    fn refuses_a_different_process_even_under_the_same_account() {
+        let name = format!(r"\\.\pipe\PSVRP.Panel.WrongOwner.{}", std::process::id());
+        tauri::async_runtime::block_on(async {
+            let _server = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&name)
+                .unwrap();
+            assert!(
+                pipe::open(&name, Some(std::process::id() + 1))
+                    .await
+                    .is_err()
             );
         });
     }
@@ -263,7 +515,7 @@ mod tests {
             for _ in 0..2 {
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    exchange(&name, Request::Status),
+                    exchange(&name, Some(std::process::id()), Request::Status),
                 )
                 .await
                 .unwrap()
@@ -281,7 +533,15 @@ mod tests {
 #[test]
 #[ignore = "requires a running psvrp-core in this Windows account"]
 fn live_status() {
-    let snapshot = tauri::async_runtime::block_on(status()).expect("read core status");
+    let snapshot = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            exchange(pipe::NAME, None, Request::Status),
+        )
+        .await
+    })
+    .expect("core timeout")
+    .expect("read core status");
     assert!(matches!(
         snapshot.phase.as_str(),
         "idle" | "listening" | "connected" | "streaming"

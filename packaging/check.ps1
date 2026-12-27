@@ -1,52 +1,82 @@
 #Requires -Version 7.3
-# Read-only package checks. No Windows applications are launched.
+# Read-only output checks. No Windows applications are launched.
 [CmdletBinding()]
-param([string]$Directory=(Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'))
-$ErrorActionPreference='Stop'
+param(
+    [string]$Directory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
+    [string]$ApkPath
+)
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$files = @('PSVRP-dev-win64.zip','PSVRP-dev-headset-debug.apk')
-$expected = foreach ($file in $files) {
-    $hash = (Get-FileHash -LiteralPath (Join-Path $Directory $file) -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $file"
-}
-$actual = @(Get-Content -LiteralPath (Join-Path $Directory 'SHA256SUMS'))
-if (Compare-Object $expected $actual) { throw 'Checksum mismatch.' }
-function Test-NoBuildPath([IO.Compression.ZipArchiveEntry]$Entry) {
-    $stream=$Entry.Open()
-    $memory=[IO.MemoryStream]::new()
-    try {
-        $stream.CopyTo($memory)
-        $data=[Text.Encoding]::Latin1.GetString($memory.ToArray())
-        foreach ($dir in @($HOME,$root)) {
-            if (!$dir) { continue }
-            foreach ($value in @($dir,$dir.Replace('\','/'))) {
-                foreach ($encoding in @([Text.Encoding]::UTF8,[Text.Encoding]::Unicode)) {
-                    if ($data.Contains([Text.Encoding]::Latin1.GetString($encoding.GetBytes($value)),[StringComparison]::OrdinalIgnoreCase)) {
-                        throw "Build path found in $($Entry.FullName). Rebuild with .\build.ps1 -Package"
-                    }
+
+function Test-NoBuildPath([byte[]]$Bytes, [string]$Name) {
+    $data = [Text.Encoding]::Latin1.GetString($Bytes)
+    foreach ($dir in @($HOME,$env:CARGO_HOME,$env:RUSTUP_HOME,$root)) {
+        if (!$dir) { continue }
+        foreach ($value in @($dir,$dir.Replace('\','/'))) {
+            foreach ($encoding in @([Text.Encoding]::UTF8,[Text.Encoding]::Unicode)) {
+                $pattern = [Text.Encoding]::Latin1.GetString($encoding.GetBytes($value))
+                if ($data.Contains($pattern,[StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Build path found in $Name. Rebuild with .\build.ps1."
                 }
             }
         }
-    } finally { $stream.Dispose(); $memory.Dispose() }
+    }
 }
-foreach ($file in $files) {
-    $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $Directory $file))
+
+function Test-Win64Application([byte[]]$Bytes, [string]$Name) {
+    if ($Bytes.Length -lt 64 -or [BitConverter]::ToUInt16($Bytes,0) -ne 0x5a4d) {
+        throw "Missing DOS header in $Name."
+    }
+    $pe = [BitConverter]::ToInt32($Bytes,60)
+    if ($pe -lt 64 -or $pe -gt $Bytes.Length-94 -or
+        [BitConverter]::ToUInt32($Bytes,$pe) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($Bytes,$pe+4) -ne 0x8664 -or
+        [BitConverter]::ToUInt16($Bytes,$pe+24) -ne 0x20b -or
+        ([BitConverter]::ToUInt16($Bytes,$pe+22) -band 0x2002) -ne $(if ($Name.EndsWith('.dll')) { 0x2002 } else { 2 })) {
+        throw "Expected an x64 executable in $Name."
+    }
+    if ($Name -eq 'PSVRP.exe' -and [BitConverter]::ToUInt16($Bytes,$pe+92) -ne 2) {
+        throw 'PSVRP.exe must use the Windows GUI subsystem.'
+    }
+}
+
+. "$PSScriptRoot\layout.ps1"
+Test-PreviewTree $Directory
+$manifest = Get-Content -LiteralPath (Join-Path $Directory 'psvrp_pro\driver.vrdrivermanifest') -Raw | ConvertFrom-Json
+if ($manifest.name -cne 'psvrp_pro' -or !$manifest.redirectsDisplay) { throw 'Invalid HMD manifest.' }
+$layer = (Get-Content -LiteralPath (Join-Path $Directory 'psvrp_pro\openxr\psvrp_quad.json') -Raw | ConvertFrom-Json).api_layer
+if ($layer.name -cne 'XR_APILAYER_PSVRP_auto_quad_views' -or $layer.library_path -cne '.\psvrp_quad.dll' -or
+    $layer.disable_environment -cne 'PSVRP_DISABLE_QUAD_VIEWS') { throw 'Invalid OpenXR manifest.' }
+$entries = $previewFiles.Keys | Where-Object { $_ -match '\.(exe|dll)$' } | ForEach-Object { Get-Item -LiteralPath (Join-Path $Directory $_) }
+foreach ($entry in $entries) {
+    if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular executable at $($entry.FullName)."
+    }
+    $bytes = [IO.File]::ReadAllBytes($entry.FullName)
+    Test-Win64Application $bytes $entry.Name
+    Test-NoBuildPath $bytes $entry.Name
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    Write-Host "OK $($entry.Name)  SHA256 $hash"
+}
+
+if ($ApkPath) {
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ApkPath).Path)
     try {
-        $items=@($archive.Entries.FullName)
-        if ($file.EndsWith('.zip')) {
-            $allow = @('psvrp-core.exe','psvrp-panel.exe','start.ps1','README.md','SOURCES.md','FRONTEND-NOTICES.txt')
-            if (Compare-Object $allow $items) { throw 'Unexpected PC archive content.' }
-            foreach ($entry in $archive.Entries) { Test-NoBuildPath $entry }
-        } else {
-            $assets = @($items | Where-Object { $_ -like 'assets/*' })
-            $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
-            if (Compare-Object $samples $assets) { throw 'Unexpected APK assets.' }
-            if ($items -notcontains 'AndroidManifest.xml' -or $items -notcontains 'classes.dex') { throw 'Incomplete APK.' }
-            if ($items -match '\.(key|keystore|pfx|jks|py|pem|der)$') { throw 'Private or unrelated file in APK.' }
-            foreach ($entry in $archive.Entries) {
-                if ($entry.FullName -like '*.dex') { Test-NoBuildPath $entry }
-            }
+        $items = @($archive.Entries.FullName)
+        $assets = @($items | Where-Object { $_ -like 'assets/*' })
+        $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
+        if (Compare-Object $samples $assets) { throw 'Unexpected APK assets.' }
+        if ($items -notcontains 'AndroidManifest.xml' -or $items -notcontains 'classes.dex') { throw 'Incomplete APK.' }
+        if ($items -match '\.(key|keystore|pfx|jks|py|pem|der)$') { throw 'Private or unrelated file in APK.' }
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName -notlike '*.dex') { continue }
+            $stream = $entry.Open()
+            $memory = [IO.MemoryStream]::new()
+            try {
+                $stream.CopyTo($memory)
+                Test-NoBuildPath $memory.ToArray() $entry.FullName
+            } finally { $stream.Dispose(); $memory.Dispose() }
         }
-        Write-Host "OK $file"
+        Write-Host "OK $ApkPath"
     } finally { $archive.Dispose() }
 }
