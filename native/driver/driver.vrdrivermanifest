@@ -1,0 +1,8 @@
+{
+    "name": "psvrp_pro",
+    "directory": "",
+    "hmd_presence": ["*.*"],
+    "redirectsDisplay": true,
+    "alwaysActivate": false,
+    "resourceOnly": false
+}

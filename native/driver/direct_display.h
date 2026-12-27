@@ -1,0 +1,257 @@
+#pragma once
+
+#include "direct_pose.h"
+#include "direct_composite.h"
+#include "nvenc.h"
+#include "quad_driver.h"
+#include <array>
+#include <functional>
+
+namespace pvr {
+
+// A single horizontally packed application atlas must fit at full render size.
+static_assert(2*pvr1::max_render_width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+static_assert(pvr1::max_render_height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+
+// All texture references, bounds and transforms are snapshotted by SubmitLayer.
+// No pose queries or timing-based pose selection are performed by Present.
+class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
+    using Handle = vr::SharedTextureHandle_t;
+    using Texture = ComPtr<ID3D11Texture2D>;
+    struct Set {
+        uint32_t pid;
+        Handle handle[3]{};
+        Texture image[3];
+    };
+    std::mutex mutex;
+    std::vector<Set> sets;
+    std::vector<DirectLayer> layers;
+    psvrp_quad::Receiver quad;
+    bool rejected=false, matched=false;
+    pvr1::Layout *channel=nullptr;
+    DirectVideo video;
+    std::unique_ptr<DirectComposite> composite;
+    PublishedPose source{};
+    std::function<PublishedPose()> latest;
+    Handle syncHandle=0;
+    ComPtr<IDXGIKeyedMutex> syncKey;
+    uint64_t nextTick=0, reportAt=0;
+    unsigned count=0, matches=0, raw=0, invalid=0, dropped=0, stacked=0;
+    Clock clock;
+
+    void report(const char *reason,HRESULT hr) {
+        if (GetTickCount64()<reportAt) return;
+        reportAt=GetTickCount64()+3000;
+        char line[144];
+        sprintf_s(line,"psvrp_pro: Direct Mode %s (0x%08lx)",reason,static_cast<unsigned long>(hr));
+        vr::VRDriverLog()->Log(line);
+    }
+    Texture find(Handle h) const {
+        if (h) for (auto &s:sets)
+            for (int i=0;i<3;++i) if (s.handle[i]==h) return s.image[i];
+        return {};
+    }
+    HRESULT acquire(Handle sync) {
+        if (!sync) return S_OK;
+        if (!syncKey || syncHandle!=sync) {
+            syncKey.Reset();
+            Texture resource;
+            HRESULT hr=video.graphicsDevice()->OpenSharedResource(reinterpret_cast<HANDLE>(sync),IID_PPV_ARGS(&resource));
+            if (FAILED(hr)) return hr;
+            hr=resource.As(&syncKey);
+            if (FAILED(hr)) return hr;
+            syncHandle=sync;
+        }
+        return syncKey->AcquireSync(0,10);
+    }
+    void resetLayers() {
+        layers.clear();
+        source={};
+        matched=rejected=false;
+    }
+    void send(const std::unique_lock<std::mutex>& context) {
+        if (rejected || layers.empty()) { ++invalid; return; }
+        auto recent=latest();
+        if (!fresh(recent,GetTickCount64()) || source.epoch!=recent.epoch || !fresh(source, GetTickCount64())) {
+            ++dropped;
+            return;
+        }
+        // Rate limiting controls only which complete submissions are encoded.
+        const auto tick=clock.count();
+        if (channel->header.fps==45 && tick<nextTick) return;
+        if (layers.size()>1) ++stacked;
+        if (matched) ++matches; else ++raw;
+        psvrp_quad::Access access(quad.queue());
+        bool attached=access && quad.attach(sets,layers.front());
+        const HRESULT hr=video.enqueueLocked(context,source,*composite,layers);
+        if(attached)quad.waitForDraw(video.graphicsDevice());
+        if (hr==S_OK) nextTick=tick+2;
+        else {
+            ++dropped;
+            if (FAILED(hr)) report("composition/encode failed",hr);
+        }
+    }
+
+public:
+    DirectPoseHistory history;
+    uint64_t refreshTick() const { return clock.count(); }
+    // Headset::publisher serializes samples with start/stop. Never wait
+    // here for Present or a GPU query just to update the current ray.
+    void publishQuadGaze(const HeadGaze& ray) noexcept {
+        if (auto* q=quad.queue())
+            q->gaze.store({ray.ns,ray.tick,{ray.x,ray.y,ray.z}});
+    }
+    HRESULT start(pvr1::Layout &c, const StereoProjection &optics,float tanHalf,
+                  vr::PropertyContainerHandle_t props,std::function<PublishedPose()> read) {
+        std::lock_guard<std::mutex> guard(mutex);
+        HRESULT hr=video.start(c);
+        if (FAILED(hr)) return hr;
+        auto *dev=video.graphicsDevice();
+        ComPtr<IDXGIDevice> dx;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(hr=dev->QueryInterface(IID_PPV_ARGS(&dx))) ||
+            FAILED(hr=dx->GetAdapter(&adapter)) || FAILED(hr=adapter->GetDesc(&desc))) return hr;
+        uint64_t luid;
+        memcpy(&luid,&desc.AdapterLuid,sizeof(luid));
+        auto *v=vr::VRProperties();
+        v->SetUint64Property(props,vr::Prop_GraphicsAdapterLuid_Uint64,luid);
+        v->SetBoolProperty(props,vr::Prop_HasDriverDirectModeComponent_Bool,true);
+        v->SetBoolProperty(props,vr::Prop_DriverDirectModeSendsVsyncEvents_Bool,false);
+        v->SetBoolProperty(props,vr::Prop_ForceSystemLayerUseAppPoses_Bool,true);
+        composite=std::make_unique<DirectComposite>();
+        const auto& config=pvr1::video_config(c);
+        bool enableQuad=psvrp_quad::requested(config);
+        hr=composite->init(dev,optics,tanHalf,config,enableQuad);
+        if (FAILED(hr) && enableQuad) {
+            report("quad shader init failed, retrying stereo",hr);
+            enableQuad=false;
+            hr=composite->init(dev,optics,tanHalf,config);
+        }
+        if (FAILED(hr)) {
+            report("shader init failed",hr);
+            return hr;
+        }
+        if (enableQuad) quad.start(dev,config,optics,props);
+        channel=&c;
+        latest=std::move(read);
+        vr::VRDriverLog()->Log("psvrp_pro: Direct Mode activated");
+        return S_OK;
+    }
+    void stop() {
+        std::lock_guard<std::mutex> guard(mutex);
+        resetLayers();
+        sets.clear();
+        quad.stop();
+        channel=nullptr;
+        syncKey.Reset();
+        syncHandle=nextTick=0;
+        composite.reset();
+        video.stop();
+        history.clear();
+        count=matches=raw=invalid=dropped=stacked=0;
+        latest={};
+    }
+    void CreateSwapTextureSet(uint32_t pid,const SwapTextureSetDesc_t *in,SwapTextureSet_t *out) override {
+        if (!out) return;
+        *out={};
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!channel || !in || !in->nWidth || !in->nHeight) return;
+        if (in->nWidth>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            in->nHeight>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+            report("swap dimensions exceed D3D11 limit",E_INVALIDARG);
+            return;
+        }
+        Set set{pid};
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=in->nWidth; d.Height=in->nHeight;
+        d.Format=DXGI_FORMAT(in->nFormat);
+        d.MipLevels=d.ArraySize=1;
+        d.SampleDesc.Count=std::max(1u,in->nSampleCount);
+        d.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        quad.configure(d);
+        d.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
+        for (int i=0;i<3;++i) {
+            ComPtr<IDXGIResource> dx;
+            HANDLE h{};
+            HRESULT hr=video.graphicsDevice()->CreateTexture2D(&d,nullptr,&set.image[i]);
+            if (FAILED(hr) || FAILED(hr=set.image[i].As(&dx)) || FAILED(hr=dx->GetSharedHandle(&h))) {
+                report("swap allocation failed",hr);
+                return;
+            }
+            set.handle[i]=reinterpret_cast<Handle>(h);
+        }
+        std::copy_n(set.handle,3,out->rSharedTextureHandles);
+        sets.push_back(std::move(set));
+        char line[128];
+        sprintf_s(line,"psvrp_pro: swap %ux%u format=%u samples=%u",d.Width,d.Height,unsigned(d.Format),d.SampleDesc.Count);
+        vr::VRDriverLog()->Log(line);
+    }
+    void DestroySwapTextureSet(Handle h) override {
+        std::lock_guard<std::mutex> guard(mutex);
+        sets.erase(std::remove_if(sets.begin(),sets.end(),[&](const Set &s){
+            return std::find(s.handle,s.handle+3,h)!=s.handle+3;
+        }),sets.end());
+    }
+    void DestroyAllSwapTextureSets(uint32_t pid) override {
+        std::lock_guard<std::mutex> guard(mutex);
+        sets.erase(std::remove_if(sets.begin(),sets.end(),[&](const Set &s){return s.pid==pid;}),sets.end());
+    }
+    void GetNextSwapTextureSetIndex(Handle[2],uint32_t (*idx)[2]) override {
+        if (idx) for (auto &i:*idx) i=(i+1)%3;
+    }
+    void SubmitLayer(const SubmitLayerPerEye_t (&eyes)[2]) override {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!channel || rejected) return;
+        if (layers.size()>=16) { rejected=true; return; }
+        DirectLayer layer{};
+        for (int e=0;e<2;++e) {
+            layer.eye[e]=eyes[e];
+            layer.color[e]=find(eyes[e].hTexture);
+            if (!layer.color[e]) { rejected=true; report("missing layer texture",E_HANDLE); return; }
+        }
+        if (layers.empty()) {
+            const auto &matrix=eyes[0].mHmdPose;
+            matched=history.match(matrix,source);
+            if (!matched) {
+                // Runtime prediction can rotate the camera independently. Keep
+                // the submitted transform and use the most recent published
+                // sample as its time reference, never an invalid pose ID.
+                source=latest();
+                if (!poseFromMatrix(matrix,source)) {
+                    rejected=true;
+                    report("invalid layer pose",E_INVALIDARG);
+                    return;
+                }
+            }
+        }
+        layers.push_back(std::move(layer));
+    }
+    void Present(Handle sync) override {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!channel) return;
+        // Keyed mutex operations also touch the immediate context. Serialize
+        // the entire handoff with NVENC, including ReleaseSync.
+        auto context=video.lockContext();
+        auto hr=acquire(sync);
+        if (hr==S_OK) {
+            send(context);
+            if (sync && FAILED(hr=syncKey->ReleaseSync(0))) report("release failed",hr);
+        } else {
+            ++dropped;
+            report("acquire failed",hr);
+        }
+        context.unlock();
+        resetLayers();
+        if (++count==1 || count%450==0) {
+            char line[220];
+            sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u",
+                      count,matches,raw,invalid,dropped,stacked);
+            vr::VRDriverLog()->Log(line);
+        }
+    }
+    void PostPresent(const Throttling_t*) override {
+        clock.until(clock.count()+1);
+    }
+};
+} // namespace pvr

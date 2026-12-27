@@ -1,0 +1,94 @@
+#pragma once
+#include "channel.h"
+#include <openvr_driver.h>
+#include <DirectXMath.h>
+#include <array>
+#include <mutex>
+
+namespace pvr {
+
+struct PublishedPose : Pose {
+    uint64_t publishedQpc = 0, receivedQpc = 0, epoch = 0;
+};
+
+// SubmitLayer gives a device-to-raw transform. DirectXMath uses row vectors,
+// so transpose only the rotation. Reject scale, shear and reflected matrices
+// by checking the normalized quaternion against the input before writing out.
+inline bool poseFromMatrix(const vr::HmdMatrix34_t &raw, Pose &out) {
+    using namespace DirectX;
+    const auto &m = raw.m;
+    for (const auto &row : m) {
+        if (!(std::abs(row[3]) <= 10000.f)) return false;
+        for (int i=0; i<3; ++i) if (!(std::abs(row[i]) <= 1.00002f)) return false;
+    }
+    const auto r = XMMatrixSet(m[0][0],m[1][0],m[2][0],0,
+                               m[0][1],m[1][1],m[2][1],0,
+                               m[0][2],m[1][2],m[2][2],0, 0,0,0,1);
+    const auto q = XMQuaternionNormalize(XMQuaternionRotationMatrix(r));
+    const auto check = XMMatrixRotationQuaternion(q);
+    for (int i=0; i<3; ++i)
+        if (!XMVector3NearEqual(r.r[i], check.r[i], XMVectorReplicate(2e-5f))) return false;
+    XMFLOAT4 xyzw;
+    XMStoreFloat4(&xyzw, q);
+    for (int i=0; i<3; ++i) out.xyz[i] = m[i][3];
+    std::memcpy(out.xyzw, &xyzw, sizeof(out.xyzw));
+    return true;
+}
+
+class DirectPoseHistory {
+    mutable std::mutex lock;
+    std::array<PublishedPose, 128> history{};
+    size_t next = 0, count = 0;
+public:
+    void clear() {
+        std::lock_guard<std::mutex> guard(lock);
+        next = count = 0;
+    }
+
+    void push(const PublishedPose &p) {
+        float norm = 0;
+        for (float q : p.xyzw) norm += q*q;
+        if (!(std::abs(norm-1.f) <= 1e-5f)) return;
+        for (float x : p.xyz) if (!(std::abs(x) <= 10000.f)) return;
+        std::lock_guard<std::mutex> guard(lock);
+        if (count && p.epoch != history[(next+history.size()-1)%history.size()].epoch)
+            count = 0;
+        // Duplicate samples are valid during refresh intervals with no new pose.
+        history[next] = p;
+        next = (next+1)%history.size();
+        if (count < history.size()) ++count;
+    }
+
+    bool match(const vr::HmdMatrix34_t &raw, PublishedPose &out) const {
+        Pose query{};
+        if (!poseFromMatrix(raw, query)) return false;
+        std::lock_guard<std::mutex> guard(lock);
+        // Bound both errors independently to about 10 um and 10 urad.
+        // Quaternion chord length is half the angle for such small rotations.
+        double best = 2.1e-10;
+        const PublishedPose *found = nullptr;
+        for (size_t i=0; i<count; ++i) {
+            const auto &p = history[(next+history.size()-1-i)%history.size()];
+            double position = 0, rotation = 0, dot = 0;
+            for (int j=0; j<3; ++j) {
+                const double d = query.xyz[j] - p.xyz[j];
+                position += d*d;
+            }
+            if (position > 1e-10) continue;
+            for (int j=0; j<4; ++j) dot += query.xyzw[j]*p.xyzw[j];
+            for (int j=0; j<4; ++j) {
+                const double d = query.xyzw[j] - (dot < 0 ? -p.xyzw[j] : p.xyzw[j]);
+                rotation += 4*d*d;
+            }
+            if (rotation <= 1e-10 && position+rotation < best) {
+                best = position+rotation;
+                found = &p; // Keep the newest publication on exact ties.
+            }
+        }
+        if (!found) return false;
+        out = *found;
+        return true;
+    }
+};
+
+} // namespace pvr

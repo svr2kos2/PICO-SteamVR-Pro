@@ -1,0 +1,554 @@
+// No SteamVR install, global registration, live tracking, or display required.
+// The mock exercises the provider with a dedicated test mapping. The GPU mode
+// additionally opens Direct Mode swap textures on a second D3D11 device.
+#include "provider.h"
+#include <filesystem>
+#include <fstream>
+#include <string_view>
+
+namespace {
+using namespace vr;
+using pvr::ComPtr;
+
+void require(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(what);
+}
+
+template<class Predicate>
+void waitUntil(Predicate ready, const char* what) {
+    const auto start=GetTickCount64();
+    while (!ready()) {
+        require(GetTickCount64()-start<5000,what);
+        Sleep(1);
+    }
+}
+
+struct Host final : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInput,
+                    IVRDriverLog, IVRSettings, IVRDriverManager, IVRResources {
+    ITrackedDeviceServerDriver *hmd{};
+    DriverPose_t pose{};
+    uint64_t adapter{};
+    bool direct=false, transforms=false, xrSets=false;
+    bool inputAvailable=true, gazeAdvertised=false, gazeCreated=false;
+    VREyeTrackingData_t gaze{};
+    unsigned gazeReports{};
+
+    void *GetGenericInterface(const char *name, EVRInitError *err) override {
+        if (err) *err=VRInitError_None;
+        if (!strcmp(name,IVRServerDriverHost_Version)) return static_cast<IVRServerDriverHost*>(this);
+        if (!strcmp(name,IVRProperties_Version)) return static_cast<IVRProperties*>(this);
+        if (inputAvailable && !strcmp(name,IVRDriverInput_Version)) return static_cast<IVRDriverInput*>(this);
+        if (!strcmp(name,IVRDriverLog_Version)) return static_cast<IVRDriverLog*>(this);
+        if (!strcmp(name,IVRSettings_Version)) return static_cast<IVRSettings*>(this);
+        if (!strcmp(name,IVRDriverManager_Version)) return static_cast<IVRDriverManager*>(this);
+        if (!strcmp(name,IVRResources_Version)) return static_cast<IVRResources*>(this);
+        if (err) *err=VRInitError_Init_InterfaceNotFound;
+        return nullptr;
+    }
+    DriverHandle_t GetDriverHandle() override { return 1; }
+    void Log(const char* line) override { std::puts(line); }
+    bool TrackedDeviceAdded(const char *serial,ETrackedDeviceClass type,ITrackedDeviceServerDriver *dev) override {
+        require(!hmd && !strcmp(serial,"PSVRP-PRO-HMD-1") && type==TrackedDeviceClass_HMD,"unexpected device");
+        hmd=dev;
+        return true;
+    }
+    void TrackedDevicePoseUpdated(uint32_t id,const DriverPose_t &p,uint32_t size) override {
+        require(id==0 && size==sizeof(p),"pose ABI");
+        pose=p;
+    }
+    void SetDisplayEyeToHead(uint32_t id,const HmdMatrix34_t& l,const HmdMatrix34_t& r) override {
+        require(id==0 && l.m[0][3]==-.032f && r.m[0][3]==.032f,"eye transform");
+        transforms=true;
+    }
+    ETrackedPropertyError WritePropertyBatch(PropertyContainerHandle_t handle,PropertyWrite_t *v,uint32_t n) override {
+        for (uint32_t i=0;i<n;++i) {
+            if (v[i].prop==Prop_GraphicsAdapterLuid_Uint64) {
+                require(v[i].unBufferSize==sizeof(adapter),"LUID size");
+                memcpy(&adapter,v[i].pvBuffer,sizeof(adapter));
+            }
+            if (v[i].prop==Prop_SupportsXrTextureSets_Bool)
+                xrSets=*static_cast<bool*>(v[i].pvBuffer);
+            if (v[i].prop==Prop_HasDriverDirectModeComponent_Bool)
+                direct=*static_cast<bool*>(v[i].pvBuffer);
+            if (v[i].prop==Prop_SupportsXrEyeGazeInteraction_Bool) {
+                require(handle==20 && v[i].unTag==k_unBoolPropertyTag &&
+                        v[i].unBufferSize==sizeof(bool),"eye support property");
+                gazeAdvertised=*static_cast<bool*>(v[i].pvBuffer);
+            }
+            v[i].eError=TrackedProp_Success;
+        }
+        return TrackedProp_Success;
+    }
+    ETrackedPropertyError ReadPropertyBatch(PropertyContainerHandle_t,PropertyRead_t*,uint32_t) override {
+        return TrackedProp_UnknownProperty;
+    }
+    PropertyContainerHandle_t TrackedDeviceToPropertyContainer(TrackedDeviceIndex_t i) override { return 20+i; }
+    const char *GetPropErrorNameFromEnum(ETrackedPropertyError) override { return "mock"; }
+    EVRInputError CreateEyeTrackingComponent(uint64_t owner,const char* path,uint64_t* handle) override {
+        require(!gazeCreated && owner==20 && path && !strcmp(path,"/eyetracking") && handle,
+                "unexpected eye tracking component");
+        gazeCreated=true;
+        *handle=42;
+        return VRInputError_None;
+    }
+    EVRInputError UpdateEyeTrackingComponent(uint64_t handle,const VREyeTrackingData_t* sample,double offset) override {
+        require(gazeCreated && handle==42 && sample && std::isfinite(offset),"eye update ABI");
+        require(!sample->bEyeOpennessValid,"unknown eye openness reported as valid");
+        gaze=*sample;
+        ++gazeReports;
+        return VRInputError_None;
+    }
+    EVRInputError CreateBooleanComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
+    EVRInputError UpdateBooleanComponent(uint64_t,bool,double) override { return VRInputError_InvalidParam; }
+    EVRInputError CreateScalarComponent(uint64_t,const char*,uint64_t*,EVRScalarType,EVRScalarUnits) override { return VRInputError_InvalidParam; }
+    EVRInputError UpdateScalarComponent(uint64_t,float,double) override { return VRInputError_InvalidParam; }
+    EVRInputError CreateHapticComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
+    EVRInputError CreateSkeletonComponent(uint64_t,const char*,const char*,const char*,EVRSkeletalTrackingLevel,
+            const VRBoneTransform_t*,uint32_t,uint64_t*) override { return VRInputError_InvalidParam; }
+    EVRInputError UpdateSkeletonComponent(uint64_t,EVRSkeletalMotionRange,const VRBoneTransform_t*,uint32_t) override { return VRInputError_InvalidParam; }
+    EVRInputError CreatePoseComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
+    EVRInputError UpdatePoseComponent(uint64_t,const HmdMatrix34_t*,double) override { return VRInputError_InvalidParam; }
+    void VsyncEvent(double) override {}
+    void VendorSpecificEvent(uint32_t,EVREventType,const VREvent_Data_t&,double) override {}
+    bool IsExiting() override { return false; }
+    bool PollNextEvent(VREvent_t*,uint32_t) override { return false; }
+    void GetRawTrackedDevicePoses(float,TrackedDevicePose_t*,uint32_t) override {}
+    void RequestRestart(const char*,const char*,const char*,const char*) override { std::abort(); }
+    uint32_t GetFrameTimings(Compositor_FrameTiming*,uint32_t) override { return 0; }
+    void SetDisplayProjectionRaw(uint32_t,const HmdRect2_t&,const HmdRect2_t&) override {}
+    void SetRecommendedRenderTargetSize(uint32_t,uint32_t,uint32_t) override {}
+    uint32_t LoadSharedResource(const char*,char*,uint32_t) override { return 0; }
+    uint32_t GetResourceFullPath(const char*,const char*,char*,uint32_t) override { return 0; }
+    uint32_t GetDriverCount() const override { return 1; }
+    uint32_t GetDriverName(DriverId_t,char*,uint32_t) override { return 0; }
+    DriverHandle_t GetDriverHandle(const char*) override { return 1; }
+    bool IsEnabled(DriverId_t) const override { return true; }
+    const char *GetSettingsErrorNameFromEnum(EVRSettingsError) override { return "mock"; }
+    bool GetBool(const char*,const char*,EVRSettingsError*) override { return false; }
+    int32_t GetInt32(const char*,const char*,EVRSettingsError*) override { return 0; }
+    float GetFloat(const char*,const char*,EVRSettingsError*) override { return 0; }
+    void GetString(const char*,const char*,char*,uint32_t,EVRSettingsError*) override {}
+    void SetBool(const char*,const char*,bool,EVRSettingsError*) override { std::abort(); }
+    void SetInt32(const char*,const char*,int32_t,EVRSettingsError*) override { std::abort(); }
+    void SetFloat(const char*,const char*,float,EVRSettingsError*) override { std::abort(); }
+    void SetString(const char*,const char*,const char*,EVRSettingsError*) override { std::abort(); }
+    void RemoveSection(const char*,EVRSettingsError*) override { std::abort(); }
+    void RemoveKeyInSection(const char*,const char*,EVRSettingsError*) override { std::abort(); }
+};
+
+struct Mapping {
+    const std::wstring name=L"Local\\PSVRP_Pro_HMD_Test_"+std::to_wstring(GetCurrentProcessId());
+    HANDLE handle{};
+    pvr1::Layout* slot{};
+    explicit Mapping(pvr1::VideoConfig config) {
+        handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,pvr1::mapping_size,name.c_str());
+        require(handle && GetLastError()!=ERROR_ALREADY_EXISTS,"test mapping");
+        auto *p=MapViewOfFile(handle,FILE_MAP_WRITE,0,0,pvr1::mapping_size);
+        require(p!=nullptr,"map view");
+        slot=::new(p) pvr1::Layout;
+        auto &h=slot->header;
+        h.fps=90; h.mbps=100; h.mode=1; h.foveation=2; h.binding=11; h.tan_half=1.15f;
+        slot->profile=pvr1::profile;
+        slot->video=config;
+        pvr1::Atomic(h.magic).store(pvr1::magic);
+    }
+    ~Mapping() {
+        UnmapViewOfFile(slot);
+        CloseHandle(handle);
+    }
+    void gaze(uint32_t id, float yaw, bool stale=false) {
+        auto& gaze=slot->header.gaze;
+        auto seq=pvr1::Atomic(gaze[0]);
+        const auto before=seq.load();
+        seq.store(before+1);
+        const std::array<uint32_t,7> words{
+            GetTickCount()-(stale?200u:0u),id,id?0x12u:0u,0u,
+            std::bit_cast<uint32_t>(yaw),0u,std::bit_cast<uint32_t>(std::sqrt(1.f-yaw*yaw))
+        };
+        for (size_t i=0;i<words.size();++i) pvr1::Atomic(gaze[i+1]).store(words[i]);
+        seq.store(before+2);
+    }
+    void pose(uint32_t id,float x,float yaw=0) {
+        auto &h=slot->header;
+        pvr1::Pose p{GetTickCount64(),id,{x,1.5f,-.125f,0,yaw,0,std::sqrt(1.f-yaw*yaw),.064f}};
+        pvr1::Atomic(h.pose_seq).store(id*2-1);
+        const auto words=std::bit_cast<std::array<uint32_t,12>>(p);
+        for (unsigned i=0; i<12; ++i) pvr1::Atomic(h.pose_words[i]).store(words[i]);
+        pvr1::Atomic(h.pose_seq).store(id*2);
+    }
+};
+
+void checkQuadPublication() {
+    Mapping mapping({960,888,720,336,750,250,1,1});
+    auto& slot=*mapping.slot;
+    auto& h=slot.header;
+    const pvr1::Pose pose{1,1,{0,0,0,0,0,0,1,.064f}};
+    const uint8_t bytes[]{0,0,1,38,1};
+    std::vector<uint8_t> plane(pvr1::aux_bytes);
+    pvr1::Picture picture{pose,bytes,plane};
+    picture.quad_mode=2;
+    require(try_publish(slot,picture,1)==pvr1::Result::invalid,"tracked quad accepted without gaze");
+    picture.focus_ns=100;
+    require(try_publish(slot,picture,1)==pvr1::Result::published,"tracked quad publication");
+    picture.quad_mode=0; // A foveated stereo image can also have a nonzero gaze timestamp.
+    require(try_publish(slot,picture,2)==pvr1::Result::busy &&
+            pvr1::Atomic(h.frame_seq).load()==2 && h.quad_mode==2,"busy changed published mode");
+    pvr1::Atomic(h.ack).store(2);
+    require(try_publish(slot,picture,2)==pvr1::Result::published &&
+            pvr1::Atomic(h.frame_seq).load()==4 && !h.quad_mode,"stereo retained the previous mode");
+}
+
+void checkFactory(const wchar_t* path) {
+    auto dll=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    require(dll!=nullptr,"load driver DLL");
+    using Factory=void*(*)(const char*,int*);
+    const auto factory=std::bit_cast<Factory>(GetProcAddress(dll,"HmdDriverFactory"));
+    require(factory!=nullptr,"factory export");
+    int error=-1;
+    require(!factory("invalid",&error) && error==VRInitError_Init_InterfaceNotFound,"unknown interface");
+    auto provider=static_cast<IServerTrackedDeviceProvider*>(factory(IServerTrackedDeviceProvider_Version,&error));
+    require(provider && !error && provider->GetInterfaceVersions(),"server provider export");
+    FreeLibrary(dll);
+}
+
+using Direct=IVRDriverDirectModeComponent;
+
+// The image has red/blue on the left and green/yellow on the right, top to bottom.
+struct Compositor {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> sync;
+    ComPtr<IDXGIKeyedMutex> key;
+    HANDLE syncHandle{};
+    Direct::SubmitLayerPerEye_t layer[2]{};
+
+    Compositor(Direct& direct,uint64_t luid, const pvr1::VideoConfig& video) {
+        ComPtr<IDXGIFactory1> factory;
+        require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))),"DXGI factory");
+        for (unsigned i=0; !dev; ++i) {
+            ComPtr<IDXGIAdapter1> adapter;
+            require(SUCCEEDED(factory->EnumAdapters1(i,&adapter)),"advertised adapter missing");
+            DXGI_ADAPTER_DESC1 desc{};
+            require(SUCCEEDED(adapter->GetDesc1(&desc)),"adapter description");
+            if (std::bit_cast<uint64_t>(desc.AdapterLuid)!=luid) continue;
+            std::printf("Test adapter: %ls\n",desc.Description);
+            require(SUCCEEDED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,nullptr,0,
+                D3D11_SDK_VERSION,&dev,nullptr,&context)),"compositor D3D11 device");
+        }
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=d.Height=4;
+        d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        d.MiscFlags=D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        require(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&sync)),"sync texture");
+        ComPtr<IDXGIResource> resource;
+        require(SUCCEEDED(sync.As(&key)) && SUCCEEDED(sync.As(&resource)) &&
+                SUCCEEDED(resource->GetSharedHandle(&syncHandle)),"sync handle");
+        require(key->AcquireSync(0,1000)==S_OK,"acquire sync");
+
+        for (int i=0;i<2;++i) {
+            const uint32_t w=video.dynamic()?video.render_width:64;
+            const uint32_t h=video.dynamic()?video.render_height:64;
+            Direct::SwapTextureSetDesc_t spec{w,h,DXGI_FORMAT_R8G8B8A8_UNORM,1};
+            Direct::SwapTextureSet_t set{};
+            direct.CreateSwapTextureSet(GetCurrentProcessId(),&spec,&set);
+            auto &eye=layer[i];
+            eye.hTexture=set.rSharedTextureHandles[0];
+            eye.bounds={0,0,1,1};
+            eye.mHmdPose={{{1,0,0,0},{0,1,0,1.5f},{0,0,1,-.125f}}};
+            ComPtr<ID3D11Texture2D> texture;
+            require(eye.hTexture && SUCCEEDED(dev->OpenSharedResource(
+                reinterpret_cast<HANDLE>(eye.hTexture),IID_PPV_ARGS(&texture))),"open swap texture");
+            std::vector<uint32_t> rgb(w*h,i ? 0xff00ff00u : 0xff0000ffu);
+            std::fill(rgb.begin()+w*(h/2),rgb.end(),i ? 0xff00ffffu : 0xffff0000u);
+            context->UpdateSubresource(texture.Get(),0,nullptr,rgb.data(),w*4,0);
+        }
+        context->Flush();
+        require(SUCCEEDED(key->ReleaseSync(0)),"release sync");
+    }
+};
+
+// SteamVR delegates every XR swapchain after the driver enables texture
+// sets. Test real shared handles at dimensions unrelated to any four-view grid.
+void checkStereoTextures(Direct& direct, ID3D11Device* device) {
+    struct Format { DXGI_FORMAT resource,view; bool depth; };
+    const Format cases[]={
+        {DXGI_FORMAT_R8G8B8A8_TYPELESS,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,false},
+        {DXGI_FORMAT_B8G8R8A8_TYPELESS,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,false},
+        {DXGI_FORMAT_B8G8R8X8_TYPELESS,DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,false},
+        {DXGI_FORMAT_R10G10B10A2_TYPELESS,DXGI_FORMAT_R10G10B10A2_UNORM,false},
+        {DXGI_FORMAT_R16G16B16A16_TYPELESS,DXGI_FORMAT_R16G16B16A16_FLOAT,false},
+        {DXGI_FORMAT_R32G32B32A32_TYPELESS,DXGI_FORMAT_R32G32B32A32_FLOAT,false},
+        {DXGI_FORMAT_R16_TYPELESS,DXGI_FORMAT_D16_UNORM,true},
+        {DXGI_FORMAT_R24G8_TYPELESS,DXGI_FORMAT_D24_UNORM_S8_UINT,true},
+        {DXGI_FORMAT_R32_TYPELESS,DXGI_FORMAT_D32_FLOAT,true},
+        {DXGI_FORMAT_R32G8X24_TYPELESS,DXGI_FORMAT_D32_FLOAT_S8X24_UINT,true}
+    };
+    for (auto [format,view,depth]:cases) for (unsigned count:{1u,9u}) {
+        Direct::SwapTextureSetDesc_t spec{depth?319u:173u,depth?181u:137u,uint32_t(format),count};
+        Direct::SwapTextureSet_t set{};
+        direct.CreateSwapTextureSet(GetCurrentProcessId(),&spec,&set);
+        for (const auto handle:set.rSharedTextureHandles) {
+            ComPtr<ID3D11Texture2D> image;
+            require(handle && SUCCEEDED(device->OpenSharedResource(
+                reinterpret_cast<HANDLE>(handle),IID_PPV_ARGS(&image))),"open ordinary XR texture");
+            D3D11_TEXTURE2D_DESC d{};
+            image->GetDesc(&d);
+            require(d.Width==spec.nWidth && d.Height==spec.nHeight && d.Format==format &&
+                    d.SampleDesc.Count==1 && (d.BindFlags&D3D11_BIND_SHADER_RESOURCE),"XR dimensions / format");
+            if (depth) {
+                ComPtr<ID3D11DepthStencilView> depthView;
+                D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+                dv.Format=view; dv.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2D;
+                require(SUCCEEDED(device->CreateDepthStencilView(image.Get(),&dv,&depthView)),"XR depth view");
+            } else {
+                ComPtr<ID3D11RenderTargetView> colorView;
+                D3D11_RENDER_TARGET_VIEW_DESC cv{};
+                cv.Format=view; cv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+                require(SUCCEEDED(device->CreateRenderTargetView(image.Get(),&cv,&colorView)),"XR color view");
+            }
+        }
+        direct.DestroySwapTextureSet(set.rSharedTextureHandles[0]);
+    }
+    std::puts("PASS ordinary XR texture sets (10 typeless formats, 1/9, two D3D11 devices)");
+}
+
+void submitQuad(Direct& direct,Compositor& scene,psvrp_quad::Queue& queue,unsigned serial) {
+    const auto g=psvrp_quad::geometry(queue.video);
+    const bool strip=serial==1;
+    constexpr uint32_t colors[]={0xff0000ff,0xff00ff00,0xffff0000,0xffffffff};
+    psvrp_quad::Frame frame{};
+    frame.pid=GetCurrentProcessId();
+    frame.serial=serial;
+    frame.crop[0]={1440,1332};
+    frame.crop[1]={serial==1?1440u:1368u,1332};
+    frame.gazeNs=serial==1?0:1234567+serial;
+    require(scene.key->AcquireSync(0,1000)==S_OK,"quad write sync");
+    for (unsigned i=0;i<(strip?1u:4u);++i) {
+        const auto [w,h]=strip?g.strip():(i<2?g.wide:g.detail);
+        Direct::SwapTextureSetDesc_t spec{w,h,DXGI_FORMAT_R8G8B8A8_TYPELESS,9};
+        Direct::SwapTextureSet_t set{};
+        direct.CreateSwapTextureSet(frame.pid,&spec,&set);
+        const auto handle=set.rSharedTextureHandles[0];
+        ComPtr<ID3D11Texture2D> image;
+        require(handle && SUCCEEDED(scene.dev->OpenSharedResource(
+            reinterpret_cast<HANDLE>(handle),IID_PPV_ARGS(&image))),"open quad image");
+        std::vector<uint32_t> pixels(w*h,colors[i]);
+        if (strip) {
+            for(unsigned j=0;j<4;j++) for(unsigned y=0;y<h;y++)
+                std::fill_n(pixels.begin()+w*y+g.left(j),j<2?g.wide.width:g.detail.width,colors[j]);
+            for(auto& id:frame.handle) id=handle;
+        } else frame.handle[i]=handle;
+        scene.context->UpdateSubresource(image.Get(),0,nullptr,pixels.data(),w*4,0);
+    }
+    scene.context->Flush();
+    require(SUCCEEDED(scene.key->ReleaseSync(0)),"quad write release");
+    Direct::SubmitLayerPerEye_t views[2]{scene.layer[0],scene.layer[1]};
+    for(unsigned i=0;i<2;i++) {
+        views[i].hTexture=frame.handle[i];
+        if(strip) views[i].bounds={float(g.left(i))/g.strip().width,0,
+                                  float(g.left(i+1))/g.strip().width,float(g.wide.height)/g.strip().height};
+    }
+    {
+        psvrp_quad::Access access(&queue);
+        require(bool(access),"quad metadata access");
+        frame.tick=GetTickCount64();
+        queue.frames[serial%8]=frame;
+    }
+    direct.SubmitLayer(views);
+}
+
+void checkKey(const pvr1::Layout& slot) {
+    unsigned sets=0;
+    bool idr=false;
+    const auto *b=slot.hevc;
+    for (size_t i=0;i+4<slot.header.length;++i) {
+        if (b[i] || b[i+1] || b[i+2]!=1) continue;
+        const auto type=(b[i+3]>>1)&63;
+        if (type>=32 && type<=34) sets|=1u<<(type-32);
+        if (type==19 || type==20) idr=true;
+    }
+    require(sets==7 && idr,"missing VPS, SPS, PPS or IDR");
+}
+
+void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::filesystem::path& output,bool quad) {
+    auto &slot=*mapping.slot;
+    auto &h=slot.header;
+    require(host.hmd->Activate(0)==VRInitError_None,"driver activation");
+    require(host.direct && host.adapter && host.transforms,"properties");
+    require(pvr1::Atomic(slot.applied.tag).load()==pvr1::xrf1 &&
+            slot.applied.eyes==slot.request.eyes && slot.owner==GetCurrentProcessId(),"XRF1 receipt");
+    auto *display=static_cast<IVRDisplayComponent*>(host.hmd->GetComponent(IVRDisplayComponent_Version));
+    auto *direct=static_cast<Direct*>(host.hmd->GetComponent(IVRDriverDirectModeComponent_Version));
+    require(display && direct,"display interfaces");
+    uint32_t w=0,y=0;
+    display->GetRecommendedRenderTargetSize(&w,&y);
+    const auto& video=pvr1::video_config(slot);
+    const bool expectGaze=video.openVrGaze() && host.inputAvailable;
+    require(host.gazeCreated==expectGaze && host.gazeAdvertised==expectGaze,"HMD eye tracking availability");
+    require(w==video.render_width && y==video.render_height,"per-eye render target");
+    uint32_t x0=0,y0=0;
+    display->GetEyeOutputViewport(Eye_Right,&x0,&y0,&w,&y);
+    require(x0==video.render_width && !y0 && w==x0 && y==video.render_height,"right viewport");
+    int32_t left=0,top=0;
+    display->GetWindowBounds(&left,&top,&w,&y);
+    require(!left && !top && w==video.render_width*2 && y==video.render_height,"window size");
+    float l=0,r=0,t=0,b=0;
+    display->GetProjectionRaw(Eye_Left,&l,&r,&t,&b);
+    require(l==-1.2f && r==1.f && t==-.9f && b==1.1f,"projection signs");
+    require(host.xrSets==quad,"unexpected XR texture-set advertisement");
+    psvrp_quad::Mapping link;
+    require(link.connect(GetCurrentProcessId(),false)==quad,"unexpected quad queue availability");
+    Compositor scene(*direct,host.adapter,video);
+    if (quad) {
+        require(pvr1::Atomic(link.data->signature).load()==psvrp_quad::signature &&
+                link.data->owner==GetCurrentProcessId(),"quad signature/owner");
+        checkStereoTextures(*direct,scene.dev.Get());
+    }
+    std::ofstream file(output,std::ios::binary);
+    require(file.good(),"cannot create test stream");
+    const auto frames=video.dynamic()?10u:h.fps+1;
+    for (unsigned id=1;id<=frames;++id) {
+        const float x=float(id)/1024;
+        mapping.pose(id,x);
+        waitUntil([&] {
+            provider.RunFrame();
+            return host.pose.poseIsValid && host.pose.vecPosition[0]==x;
+        },"no matching tracked pose");
+        for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
+        if (id==20) pvr1::Atomic(slot.request_idr).store(1);
+        const bool inset=quad && id<=2;
+        if(inset) submitQuad(*direct,scene,*link.data,id);
+        else direct->SubmitLayer(scene.layer);
+        // A later gaze arrives after Present, possibly before encode completion.
+        // The outgoing access unit must retain the earlier snapshot.
+        const auto phase=id%5;
+        mapping.gaze(phase==0?0:id,phase==2?.6f:phase==3?-.6f:0.f,phase==4);
+        direct->Present(reinterpret_cast<SharedTextureHandle_t>(scene.syncHandle));
+        mapping.gaze(id+100,.6f);
+        direct->PostPresent(nullptr);
+        waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no encoded frame");
+        require(h.width==video.video_width && h.height==video.video_height && h.length && h.length<=pvr1::max_hevc,"HEVC metadata");
+        require(h.pose_id==id && h.frame_pose[0]==x && h.frame_pose[7]==.064f,"pose/frame pairing");
+        require(!slot.live_depth && slot.focus_flags==unsigned(!video.dynamic()),"packing flags");
+        const bool tracked=video.dynamic() && video.eyeTracking() && phase>0 && phase<4;
+        // The first two frames use fixed and tracked insets respectively.
+        // All later stereo frames, even with fresh gaze, must clear the mode.
+        require(h.quad_mode==(inset?id:0u),"published quad mode does not match the encoded source");
+        if(inset) {
+            require(h.focus_ns==(id==1?0:1234567+id) && h.left.x==1440 && slot.right.x==(id==1?1440u:1368u) &&
+                    h.left.y==1332 && slot.right.y==1332,"quad metadata lost to a later gaze");
+            require(!link.data->aborted && !link.data->locked,"quad draw gate not released");
+        } else {
+            require(h.focus_ns==(tracked?0x1200000000ULL+id:0),"same-frame gaze time or expired gaze");
+            const auto expected=phase==2?0u:2880u;
+            require(h.left.x==(tracked?(phase==1?1620:expected):1440) &&
+                    slot.right.x==(tracked?(phase==1?1260:expected):1440) &&
+                    h.left.y==(tracked?1512u:1332u) && slot.right.y==h.left.y,"same-frame eye regions");
+        }
+        if (id==1 || id==20 || id==h.fps+1) {
+            checkKey(slot);
+            require(!pvr1::Atomic(slot.request_idr).load(),"unconsumed IDR request");
+            for (size_t i=0;i<pvr1::aux_bytes;i+=2)
+                require(slot.aux[i]==255 && slot.aux[i+1]==0,"opaque RG8");
+        }
+        file.write(reinterpret_cast<const char*>(slot.hevc),h.length);
+        require(file.good(),"cannot write test stream");
+        pvr1::Atomic(h.ack).store(2*id);
+    }
+    if (expectGaze) {
+        // World-space gaze points straight ahead. A rotated head must see a
+        // different target in its own frame, independent of world position.
+        mapping.pose(frames+1,.25f,-.25f);
+        mapping.gaze(frames+201,0);
+        auto before=host.gazeReports;
+        waitUntil([&] {
+            provider.RunFrame();
+            return host.pose.vecPosition[0]==.25 && host.gazeReports>before;
+        },"missing eye tracking update");
+        const auto& g=host.gaze;
+        require(g.bActive && g.bValid && g.bTracked,"fresh gaze not tracked");
+        const float dx=g.vGazeTarget.v[0]-g.vGazeOrigin.v[0];
+        const float dy=g.vGazeTarget.v[1]-g.vGazeOrigin.v[1];
+        const float dz=g.vGazeTarget.v[2]-g.vGazeOrigin.v[2];
+        const float length=std::sqrt(dx*dx+dy*dy+dz*dz);
+        require(length>0 && std::abs(dx/length+.5f*std::sqrt(.9375f))<1e-4f &&
+                std::abs(dy/length)<1e-4f && std::abs(dz/length+.875f)<1e-4f,"HMD-local gaze ray");
+        before=host.gazeReports;
+        mapping.gaze(frames+202,0,true);
+        waitUntil([&] {
+            provider.RunFrame();
+            return host.gazeReports>before;
+        },"missing gaze expiry update");
+        require(host.pose.poseIsValid && !g.bActive && !g.bValid && !g.bTracked,"expired gaze reported as tracked");
+    } else require(!host.gazeReports,"gaze published without an eye component");
+    Sleep(270);
+    provider.RunFrame();
+    require(!host.pose.poseIsValid,"stale sample retained");
+    direct->DestroyAllSwapTextureSets(GetCurrentProcessId());
+    host.hmd->Deactivate();
+    if (quad) {
+        require(!pvr1::Atomic(link.data->signature).load(),"quad queue survived deactivation");
+        std::puts("PASS encoded quad modes 1 (fixed), 2 (tracked), 0 (stereo fallback)");
+    }
+    std::printf("PASS P%u %ux%u, %u tracked frames, separate D3D11 device, HEVC, %s, RG8, tracking loss\n",
+                video.preset,video.video_width,video.video_height,frames,
+                video.dynamic()?"gaze + fallback":"uniform IDR 1/20/91");
+}
+} // namespace
+
+static void testProfile(pvr1::VideoConfig profile, const std::filesystem::path& output,bool inputAvailable=true,bool quad=false) {
+    Host host;
+    host.inputAvailable=inputAvailable;
+    Mapping mapping(profile);
+    pvr::Provider provider(mapping.name.c_str());
+    require(provider.Init(&host)==VRInitError_Driver_Failed && !host.hmd,"accepted missing XRF1");
+    auto& o=mapping.slot->request;
+    o.eyes[0]={-1.2f,1,1.1f,-.9f,-.032f,0,0,0,0,0,1};
+    o.eyes[1]={-1,1.2f,1.1f,-.9f,.032f,0,0,0,0,0,1};
+    pvr1::Atomic(o.tag).store(pvr1::xrf1);
+    require(provider.Init(&host)==VRInitError_None && host.hmd,"HMD registration");
+    require(!mapping.slot->applied.tag,"early receipt");
+    std::puts("PASS DLL factory + isolated mock OpenVR host (no SteamVR)");
+    if (!output.empty()) testGpu(provider,host,mapping,output,quad);
+    provider.Cleanup();
+}
+
+int wmain(int argc,wchar_t** argv) {
+    try {
+        require(argc==2 || argc==3,"expected driver DLL and optional GPU test output path");
+        checkFactory(argv[1]);
+        checkQuadPublication();
+        constexpr pvr1::VideoConfig quadProfile{960,888,720,336,750,250,1,1};
+        // Only this standalone test process changes its own environment.
+        const auto optIn=[](const wchar_t* text) {
+            require(SetEnvironmentVariableW(L"PSVRP_QUAD_VIEWS",text)!=0,"set test switch");
+        };
+        for(const wchar_t* value:{L"0",L"true",L"01",L"1 ",L" 1",L""}) {
+            optIn(value);
+            require(!psvrp_quad::requested(quadProfile),"nonliteral session switch");
+        }
+        optIn(L"1");
+        require(psvrp_quad::requested(quadProfile) && !psvrp_quad::requested(pvr1::default_video),
+                "quad requires opt-in and dynamic sampling");
+        optIn(nullptr);
+        require(!psvrp_quad::requested(quadProfile),"quad default must be off");
+        std::filesystem::path output=argc==3?argv[2]:L"";
+        testProfile({},output); // legacy zero-filled extension
+        if (argc==3) {
+            testProfile({2560,2368,2240,1040,1000,250,3,3},output.parent_path()/"gaze-p3.h265");
+            testProfile({960,888,720,336,750,250,5,1},output.parent_path()/"gaze-p5.h265");
+            testProfile({960,888,720,336,750,250,5,0},output.parent_path()/"fixed-center.h265");
+            testProfile({960,888,720,336,750,250,5,3},output.parent_path()/"gaze-without-input.h265",false);
+            testProfile({960,888,1920,888,1000,1000,1,3},output.parent_path()/"uniform-eyes.h265");
+            testProfile({4800,4440,5040,2328,870,410,1,3},output.parent_path()/"gaze-125.h265");
+            optIn(L"1");
+            testProfile(quadProfile,output.parent_path()/"quad.h265",true,true);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,"Driver test failed: %s\n",e.what());
+        return 1;
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.0.0",
+  "api_layer": {
+    "name": "XR_APILAYER_PSVRP_quad_views",
+    "library_path": ".\\psvrp_quad.dll",
+    "api_version": "1.0",
+    "implementation_version": "1",
+    "description": "PSVRP Quad Views D3D11 test layer",
+    "instance_extensions": [
+      { "name": "XR_VARJO_quad_views", "extension_version": "2" },
+      { "name": "XR_VARJO_foveated_rendering", "extension_version": "3" }
+    ]
+  }
+}

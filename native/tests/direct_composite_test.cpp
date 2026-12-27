@@ -1,0 +1,237 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+// Standalone D3D11 WARP test. No SteamVR, shared memory, or video encoder.
+#include "direct_composite.h"
+#include <cassert>
+#include <cstdio>
+
+using namespace pvr;
+
+static void check(HRESULT hr) {
+    if (FAILED(hr)) {
+        std::fprintf(stderr,"D3D11 failure: %08lx\n",hr);
+        std::abort();
+    }
+}
+
+int main() {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,
+                            D3D11_SDK_VERSION,&dev,nullptr,&ctx));
+    auto texture=[&](UINT w,UINT h,DXGI_FORMAT fmt,UINT bind,const void *pixels=nullptr,UINT samples=1) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=w; d.Height=h; d.Format=fmt; d.BindFlags=bind;
+        d.ArraySize=d.MipLevels=1;
+        d.SampleDesc.Count=samples;
+        if (!bind) {
+            d.Usage=D3D11_USAGE_STAGING;
+            d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        }
+        D3D11_SUBRESOURCE_DATA data{pixels,w*4,0};
+        ComPtr<ID3D11Texture2D> t;
+        check(dev->CreateTexture2D(&d,pixels?&data:nullptr,&t));
+        return t;
+    };
+    constexpr UINT N=65;
+    constexpr auto unorm=DXGI_FORMAT_R8G8B8A8_UNORM, srgb=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    constexpr UINT read=D3D11_BIND_SHADER_RESOURCE,draw=D3D11_BIND_RENDER_TARGET;
+    auto target=texture(2*N,N,unorm,draw),staging=texture(2*N,N,unorm,0);
+    DirectComposite composite;
+    check(composite.init(dev.Get(),{},1));
+    auto layer=[]() {
+        DirectLayer l{};
+        for (auto &eye:l.eye) {
+            eye.bounds={0,0,1,1};
+            eye.mHmdPose={{{1,0,0,0},{0,1,0,0},{0,0,1,0}}};
+        }
+        return l;
+    };
+    auto render=[&](const std::vector<DirectLayer> &layers) {
+        check(composite.draw(ctx.Get(),layers,target.Get()));
+        ctx->CopyResource(staging.Get(),target.Get());
+    };
+    auto expect=[&](int x,int y,int r,int g,int b,int a) {
+        D3D11_MAPPED_SUBRESOURCE data{};
+        check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&data));
+        auto *p=static_cast<unsigned char*>(data.pData)+data.RowPitch*y+4*x;
+        if (abs(p[0]-r)>1 || abs(p[1]-g)>1 || abs(p[2]-b)>1 || abs(p[3]-a)>1) {
+            std::fprintf(stderr,"(%d,%d) got %d,%d,%d,%d expected %d,%d,%d,%d\n",
+                         x,y,p[0],p[1],p[2],p[3],r,g,b,a);
+            std::abort();
+        }
+        ctx->Unmap(staging.Get(),0);
+    };
+
+    // Stereo BGRA atlas, X split, flipped V. The game supplies background
+    // RGB, never UI coverage, even if it writes opaque or undefined alpha.
+    auto base=layer();
+    const uint32_t atlas[]={0x00800000,0xff0000ff,0xff00ff00,0x80ffffff};
+    base.color[0]=base.color[1]=texture(2,2,DXGI_FORMAT_B8G8R8A8_TYPELESS,read,atlas);
+    base.eye[0].bounds={0,1,.5f,0};
+    base.eye[1].bounds={.5f,1,1,0};
+    render({base});
+    expect(N-1,0,0,255,0,255);
+    expect(N,0,255,255,255,255);
+    expect(N-1,N-1,128,0,0,255);
+    expect(N,N-1,0,0,255,255);
+
+    // Same byte interpreted in linear UNORM on the left, sRGB on the right.
+    // The non-SRV right texture exercises the GPU copy path.
+    base=layer();
+    const uint32_t grey=0x00808080;
+    base.color[0]=texture(1,1,unorm,read,&grey);
+    base.color[1]=texture(1,1,srgb,draw,&grey);
+    render({base});
+    expect(0,0,188,188,188,255);
+    expect(N,0,128,128,128,255);
+
+    // One or two half-transparent overlays cover 50% or 75% of the
+    // background. Their RGB still blends over the entire game color.
+    const uint32_t red=0xff0000ff,blue=0x80ff0000;
+    base.color[0]=base.color[1]=texture(1,1,srgb,read,&red);
+    auto overlay=layer();
+    overlay.color[0]=overlay.color[1]=texture(1,1,srgb,read,&blue);
+    render({base,overlay});
+    expect(0,0,187,0,188,255);
+    render({base,overlay,overlay});
+    expect(N,0,136,0,225,255);
+    auto stacked=std::vector<DirectLayer>(16,overlay);
+    stacked.front()=base;
+    render(stacked);
+    expect(N,0,0,0,255,255);
+    stacked.push_back(base);
+    assert(composite.draw(ctx.Get(),stacked,target.Get())==E_INVALIDARG);
+    // The overlay camera is yawed toward -X. At the reference center its
+    // ray points right in layer space, and the reference right edge clips.
+    uint32_t strip[16];
+    for (int i=0;i<16;++i) strip[i]=i<8 ? 0xff00ff00 : 0xffffffff;
+    overlay.color[0]=overlay.color[1]=texture(16,1,srgb,read,strip);
+    overlay.eye[0].mHmdPose={{{.8f,0,.6f,0},{0,1,0,0},{-.6f,0,.8f,0}}};
+    overlay.eye[1].mHmdPose={}; // both eyes use the one populated head pose
+    render({base,overlay});
+    expect(0,N/2,0,255,0,255);
+    expect(N/2,N/2,255,255,255,255);
+    expect(N+N/2,N/2,255,255,255,255);
+    expect(2*N-1,N/2,255,0,0,255);
+
+    // Canted optics and asymmetric tangents. A roll around the head's Z
+    // axis maps a central eye ray (-sin(cant),0,-cos(cant)) differently in
+    // each eye. Check the inverse mapping against its analytic projection.
+    StereoProjection optics{};
+    optics.magic=0x31465258u;
+    for (int e=0;e<2;++e) {
+        const float angle=e?-.08726646f:.08726646f;
+        optics.eyes[e]={-.8f,1.2f,.9f,-1.1f,e?.032f:-.032f,0,0,0,sinf(angle/2),0,cosf(angle/2)};
+        overlay.eye[e].mHmdPose={{{0,-1,0,0},{1,0,0,0},{0,0,1,0}}};
+    }
+    check(composite.init(dev.Get(),optics,1));
+    for (int e=0;e<2;++e) {
+        auto map=composite.mapping(base,overlay,e,4,1);
+        auto dot=[](const float *v) { return .4f*v[0]+.45f*v[1]+v[2]; };
+        const float a=e?-.08726646f:.08726646f;
+        assert(fabsf(dot(map.u)/dot(map.w)-(.8f+tanf(a))*.5f)<1e-5f);
+        assert(fabsf(dot(map.v)/dot(map.w)-(.9f-sinf(a)/(cosf(a)*cosf(a)))*.5f)<1e-5f);
+    }
+    auto ms=texture(4,4,unorm,draw,nullptr,4);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    check(dev->CreateRenderTargetView(ms.Get(),nullptr,&rtv));
+    const float clear[]={0,.5f,1,0};
+    ctx->ClearRenderTargetView(rtv.Get(),clear);
+    base.color[0]=base.color[1]=ms;
+    render({base});
+    expect(2*N-1,N/2,0,188,255,255);
+    assert(composite.draw(ctx.Get(),{},target.Get())==E_INVALIDARG);
+    // A linear coordinate ramp in sRGB encodes each source UV in the pixel
+    // itself. Apply the independent forward mapping to every readback pixel.
+    // This catches seams, crossed eye origins and an unwarped second layer.
+    std::vector<uint32_t> ramp(256*256);
+    for (unsigned y=0;y<256;++y) for (unsigned x=0;x<256;++x)
+        ramp[y*256+x]=0xff000000u | x | (y<<8);
+    auto gradient=layer();
+    gradient.color[0]=gradient.color[1]=texture(256,256,srgb,read,ramp.data());
+    pvr1::VideoConfig config{2560,2368,2240,1040,1000,250,3,0};
+    auto verify=[&](Focus focus, bool secondLayer) {
+        std::vector<DirectLayer> input{gradient};
+        if (secondLayer) input.insert(input.begin(),base);
+        check(composite.draw(ctx.Get(),input,target.Get(),focus));
+        ctx->CopyResource(staging.Get(),target.Get());
+        D3D11_MAPPED_SUBRESOURCE data{};
+        check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&data));
+        auto forward=[&](float x,float a) {
+            auto smooth=[](float t,float w) {
+                return t<=-w ? 0.f : t>=w ? t : (t+w)*(t+w)/(4*w);
+            };
+            float centre=smooth(x-a,std::min(.035f,a))
+                        -smooth(x-a-.25f,std::min(.035f,.75f-a));
+            return (config.outer_permille*x+(config.inner_permille-config.outer_permille)*centre)
+                /(.75f*config.outer_permille+.25f*config.inner_permille);
+        };
+        for (UINT y=0;y<N;++y) for (UINT x=0;x<2*N;++x) {
+            auto* p=static_cast<unsigned char*>(data.pData)+data.RowPitch*y+4*x;
+            auto crop=focus.eye[x/N];
+            const float u=forward((p[0]+.5f)/256,crop.x/3840.f);
+            const float v=forward((p[1]+.5f)/256,crop.y/3552.f);
+            if (std::abs(u-(x%N+.5f)/N)>.008f || std::abs(v-(y+.5f)/N)>.008f) {
+                std::fprintf(stderr,"warp mismatch %u,%u -> %u,%u -> %f,%f\n",x,y,p[0],p[1],u,v);
+                std::abort();
+            }
+        }
+        ctx->Unmap(staging.Get(),0);
+    };
+    check(composite.init(dev.Get(),optics,1,config));
+    verify({},false);
+    verify({{{0,2664},{2880,0}},1},false);
+    verify({{{36,2628},{2844,36}},2},true);
+    verify({{{720,360},{2160,1620}},3},false);
+    config={2560,2368,3520,1632,750,667,5,0};
+    check(composite.init(dev.Get(),optics,1,config));
+    verify({{{576,36},{0,2052}},4},false);
+    config={4800,4440,5040,2328,870,410,1,0};
+    check(composite.init(dev.Get(),optics,1,config));
+    verify({{{36,1728},{1656,2664}},5},true);
+    config={7680,7104,7680,3552,937,599,1,0};
+    check(composite.init(dev.Get(),optics,1,config));
+    verify({{{0,2664},{2880,0}},6},false);
+
+    // Maximum stereo atlas width. The first and last texel must not pull in
+    // the other eye, even with the uniform supersampling filter enabled.
+    config={7680,7104,7680,3552,1000,1000,1,0};
+    check(composite.init(dev.Get(),optics,1,config));
+    std::vector<uint32_t> wide(15360,0xff0000ff);
+    std::fill(wide.begin()+7680,wide.end(),0xff00ff00);
+    base=layer();
+    base.eye[0].bounds={0,0,.5f,1};
+    base.eye[1].bounds={.5f,0,1,1};
+    base.color[0]=base.color[1]=texture(15360,1,srgb,read,wide.data());
+    render({base});
+    expect(N-1,N/2,255,0,0,255);
+    expect(N,N/2,0,255,0,255);
+    // The same stereo sources can switch to an inset and back. A transparent
+    // system overlay must blend *above* the inserted detail in both layouts.
+    config={960,888,720,336,750,250,1,0};
+    check(composite.init(dev.Get(),optics,1,config,true));
+    std::vector<uint32_t> insets(64*32,0xffff0000u);
+    for (int i=0;i<32;++i) std::fill_n(insets.begin()+64*i+32,32,0xffffffffu);
+    base.detail[0]=base.detail[1]=texture(64,32,srgb,read,insets.data());
+    base.detailWidth=base.detailHeight=32;
+    base.detailX[1]=32;
+    base.quad=true;
+    render({base});
+    expect(N/2,N/2,0,0,255,255);
+    expect(N+N/2,N/2,255,255,255,255);
+    expect(0,0,255,0,0,255);
+    expect(2*N-1,0,0,255,0,255);
+    overlay=layer();
+    const uint32_t halfRed=0x800000ff;
+    overlay.color[0]=overlay.color[1]=texture(1,1,srgb,read,&halfRed);
+    render({base,overlay});
+    expect(N/2,N/2,188,0,187,255);
+    expect(N+N/2,N/2,255,187,187,255);
+    base.quad=false;
+    render({base});
+    expect(N/2,N/2,255,0,0,255);
+    expect(N+N/2,N/2,0,255,0,255);
+    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, quad insets, overlay, stereo fallback)");
+}
