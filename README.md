@@ -2,7 +2,7 @@
 
 为 PICO 头显开发的 Windows 串流主机与 Android 客户端。目标是在原版 SteamVR 上提供视频、头手追踪和双向音频。PC 使用 Rust 与 C++，桌面面板使用 Tauri 2、Svelte 和 TypeScript，头显客户端使用 Kotlin。
 
-**当前为串流开发预览。** 原版 SteamVR 通过独立 OpenVR 驱动、D3D11 和 NVIDIA NVENC 将双眼画面编码为单路 HEVC Atlas。头显使用 MediaCodec 解码、Vulkan 渲染，通过 OpenXR 回传头部位姿和经授权的眼动数据。启用注视点编码后，头显将同一帧直接提交为全视场和高清区两个双眼 Projection 图层。手部与控制器输入、实际录放音和 AMD 编码仍待接入。
+**当前为串流开发预览。** 原版 SteamVR 通过独立 OpenVR 驱动、D3D11 和 NVIDIA NVENC 将双眼画面编码为单路 HEVC Atlas。头显使用 MediaCodec 解码、Vulkan 渲染，通过 OpenXR 回传头部位姿和经授权的眼动数据。启用注视点编码后，头显将同一帧直接提交为全视场和高清区两个双眼 Projection 图层。已支持双向音频。手部与控制器输入和 AMD 编码仍待接入。
 
 ![桌面控制面板](docs/overview.png)
 
@@ -18,6 +18,8 @@
 4. 面板显示「正在串流」后可启动 VR 场景。短时断线后可从同一头显 IP 在 30 秒内重新连接。点击「停止串流」结束该 SteamVR 会话，保留主程序与核心。
 
 **仅在可信局域网开启服务。** 局域网设备可直接发起串流、启动 SteamVR 并接收画面。服务不验证对方身份。发现使用 UDP，视频、头部位姿和已授权的眼动数据经 TCP 明文传输。请勿开放到公网。无需注册系统驱动、改写 SteamVR 文件、安装 OpenHouse 或使用 ADB 转发。详见[联调与实测](docs/streaming.md)。
+
+在[音频设置](docs/audio.png)选择设备和麦克风处理模式。**音频输出**默认使用 Windows 的默认播放设备，也可指定设备。连接的头显能听到该设备上所有应用的声音。**音频输入**默认关闭。选择虚拟麦克风后，需在头显连接页允许本次录音，并在 VRChat 等应用里选择同一虚拟麦克风。保存后，关闭的方向立即停止，其他改动在头显下次连接时生效。见[音频说明](docs/streaming.md#音频)。
 
 在[画面设置](docs/video.png)调整单眼渲染比例，查看双眼视频尺寸与平均预估 PPD。[PICO Space Pro](https://www.picoxr.com/cn/products/pico-space-pro/specs) 单眼 3840 × 3552 对应 100%。范围为 25%–200%。串流时自动向 SteamVR 提供眼动输入，均匀编码也能使用。开启注视点编码时，高清区跟随有效视线，未授权或视线无效时固定在中心。编码预设和目标码率可单独调节。保存后需停止串流、重新开启服务并从头显连接，应用自动重启本次 SteamVR。短时重连沿用当前设置。
 
@@ -56,7 +58,7 @@
 
 | 目录 | 职责 |
 | --- | --- |
-| [pc/core](pc/core) | Rust 核心、局域网发现与会话、SteamVR 隔离启动、帧队列和音频偏好 |
+| [pc/core](pc/core) | Rust 核心、局域网发现与会话、SteamVR 隔离启动、帧队列和 Windows 音频端点 |
 | [pc/panel](pc/panel) | Windows 入口、系统托盘与控制面板，见[音频设置](docs/audio.png) |
 | [pc/channel](pc/channel) 与 [native](native) | PVR1 共享内存、OpenVR 头显驱动、D3D11 合成和 NVENC |
 | [pc/protocol](pc/protocol) 与 [protocol](protocol) | 视频、位姿、双向音频协议以及跨语言合成样本 |
@@ -70,7 +72,7 @@
 
 ## 验证范围
 
-完整构建在回环地址分配临时端口，先用模拟位姿请求原生参考帧，再检查 Kotlin 接收到的 HEVC 和解压后的 RG8 平面。音频检查用三次独立连接覆盖下行、上行和双向，仅传输合成静音数据。测试不更改录音设备。详见[协议与复测](protocol/README.md)。
+完整构建在回环地址分配临时端口，先用模拟位姿请求原生参考帧，再检查 Kotlin 接收到的 HEVC 和解压后的 RG8 平面。音频检查用三次独立连接覆盖音频输出、音频输入和双向模式，仅传输合成静音数据。测试不更改录音设备。详见[协议与复测](protocol/README.md)。
 
 实机已使用 RTX 4080 SUPER 和 B3110 验证 SteamVR 测试场景到头显双眼纹理及 OpenXR 提交。佩戴观感、运动稳定性和游戏交互仍待验收。VRDesk 单独维护，F2R 不在本项目范围内。
 
