@@ -5,6 +5,10 @@
 | 组件 | 行为来源 | 新仓实现 |
 | --- | --- | --- |
 | PVR1 / XRF1 | `streaming/driver/channel.h`、`streaming/host/sources.py`、`streaming/host/optics.py` | C++20 生产端、Rust 读取端、私有映射与模拟设备测试 |
+| OpenVR 头显、Direct Mode、NVENC | Lab `streaming/driver/` 中的显示、位姿匹配、合成与编码器源文件和测试，见[原生来源](native/README.md) | 独立驱动 `psvrp_pro`，仅加载到本次 SteamVR 会话 |
+| 启动与房间 | Lab `streaming/driver/session.ps1`、`streaming/client/cpp/room.hpp` | Rust 启动独立配置与进程组，头显从 PICO 读取地面原点 |
+| OpenXR、Vulkan 与 MediaCodec | Lab `streaming/client/` 中的原生渲染、解码和投影逻辑，见[头显说明](android/README.md) | 引入全虚拟双眼路径和独立调试探针 |
+| PSP2 / VID1、VID2 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原 |
 | PVS9 / XRF2 / POS1 / FRM9 | `streaming/host/server.py`、`streaming/host/desk_wire.py`、头显 `StreamProtocol.kt` | Rust 编解码、Kotlin 客户端、人工构造位姿与双眼参考帧 |
 | 音频 | `streaming/audio.py`、`streaming/host/virtual_mic.py`、头显 `AudioWire.kt` | Rust 主机协议、Kotlin 端协议、只读 MMDevice 枚举与独立设置 |
 | 桌面与头显界面 | 新建应用 | 桌面插图、应用图标、原生诊断页和代码由本项目生成。界面截图来自开发预览 |
@@ -12,7 +16,10 @@
 
 ## 依赖核对
 
-- Rust 依赖锁定在根目录及 `pc/panel/src-tauri` 中的 `Cargo.lock`。`cargo metadata --locked --format-version 1` 可查看解析后的版本及许可证元数据。Windows 系统接口通过 windows-rs / windows-sys 调用，PSA1 使用 ring，辅助平面使用 flate2。
-- 前端版本由 `pc/panel/package-lock.json` 固定。运行时声明见 `pc/panel/FRONTEND-NOTICES.txt`，开发包将其放在 ZIP 根目录。
+- Rust 依赖锁定在根目录及 `pc/panel/src-tauri` 中的 `Cargo.lock`。`cargo metadata --locked --format-version 1` 可查看解析后的版本及许可证元数据。桌面单实例由 tauri-plugin-single-instance 提供。Windows 系统接口通过 windows-rs / windows-sys 调用，主程序使用 Windows Job Object 管理子进程。PSA1 使用 ring，辅助平面使用 flate2。
+- 前端版本由 `pc/panel/package-lock.json` 固定。运行时声明见[前端第三方声明](pc/panel/FRONTEND-NOTICES.txt)。本地 `dist` 输出主程序、核心和独立驱动，公开分发前还需随产品提供所需声明。
+- `native/build-driver.ps1` 锁定 OpenVR v2.18.4 和 nv-codec-headers n13.0.19.0，并复制相关许可。仅手动测试场景使用 OpenVR 客户端 DLL。Android 使用 Khronos OpenXR 1.1.53 头文件及 PICO OpenXR SDK 3.0.0 中的 arm64 加载器，来源与校验值见 `android/CMakeLists.txt`。正式分发前应单独核对加载器再分发授权。
 - Android 插件与测试依赖见 `android/build.gradle.kts`。Android SDK、JDK、Gradle、SteamVR 和 OpenHouse 均不随源码或预览包复制。
+- 仅 `native/build-scene.ps1 -Vrs` 使用 [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi/tree/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e) 的头文件和 x64 静态库。脚本按文件验证 SHA-256，复制许可至测试目录。该场景不随预览包分发。
+- HMD 眼动输入使用 Valve [OpenVR 驱动接口](https://github.com/ValveSoftware/openvr/blob/v2.18.4/headers/openvr_driver.h#L3992-L3995)。组件路径与头部局部坐标约定参考 [Pimax Eye Tracker 的接口说明](https://github.com/mbucchia/Pimax-EyeTracker-SteamVR/blob/b87178af9c1f78447d51483945077bed52df6505/README.md#L23-L99)。由 PSVRP 自有 HMD 直接上报，不加载额外驱动。
 - 当前未为整个项目指定开源许可证。发布前需确认原始源码授权、审核原生和 Android 传递依赖、补全第三方声明、确认发布签名和可再分发范围。
