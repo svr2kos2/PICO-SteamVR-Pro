@@ -6,7 +6,7 @@
 
 ![桌面控制面板](docs/overview.png)
 
-桌面程序内置 [OpenXR 四视图](tools/quad-views/README.md)，默认关闭。在「画面」开启「注视点编码」和「OpenXR 四视图」，在头显授权眼动后，高清区可跟随视线。使用 SteamVR 作为 OpenXR 运行时，等头显开始串流后从原入口启动游戏的 OpenXR 模式。兼容的 D3D11 游戏可以直接渲染全视场和高清区，仍编码为一张 Atlas。画面页的当前会话显示实际采用的模式。
+桌面程序内置 [OpenXR 四视图](tools/quad-views/README.md)，默认关闭。在「画面」开启「注视点编码」和「OpenXR 四视图」，在头显授权眼动后，高清区可跟随视线。使用 SteamVR 作为 OpenXR 运行时，等头显开始串流后从原入口启动游戏的 OpenXR 模式。兼容的 D3D11、D3D12 和 Vulkan 游戏可以直接渲染全视场和高清区，仍编码为一张 Atlas。画面页的当前会话显示实际采用的模式。
 
 ## 启动桌面程序
 
@@ -35,7 +35,7 @@
 
 ## 从源码构建
 
-在 Windows x64 上准备 PowerShell 7.4 或更新版、Rust stable MSVC、Visual Studio 2022 的 C++ x64 工作负载、Windows SDK、Node.js 24 和 npm。在仓库根目录执行以下命令。
+在 Windows x64 上准备 PowerShell 7.4 或更新版、Rust stable MSVC、Visual Studio 2022 的 C++ x64 工作负载、Windows SDK、Vulkan 头文件（Vulkan SDK 或 Android NDK）、Node.js 24 和 npm。在仓库根目录执行以下命令。
 
 ```powershell
 .\build.ps1
