@@ -47,7 +47,8 @@ class CopyReceiver {
         return d.ArraySize==1 && d.SampleDesc.Count==1 && d.MipLevels==1 &&
             d.Width==width && d.Height==height && (d.BindFlags&D3D11_BIND_SHADER_RESOURCE) &&
             (d.Format==DXGI_FORMAT_R8G8B8A8_UNORM || d.Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-             d.Format==DXGI_FORMAT_B8G8R8A8_UNORM || d.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+             d.Format==DXGI_FORMAT_B8G8R8A8_UNORM || d.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+             d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 public:
     template<class Sets>
