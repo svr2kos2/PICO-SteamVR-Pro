@@ -216,7 +216,10 @@ int wmain(int argc,wchar_t** argv) try {
     XR_FN(xrEnumerateViewConfigurationViews);
     XR_FN(xrGetD3D11GraphicsRequirementsKHR);
     XR_FN(xrCreateSession);
+    XR_FN(xrEnumerateReferenceSpaces);
+    XR_FN(xrGetReferenceSpaceBoundsRect);
     XR_FN(xrCreateReferenceSpace);
+    XR_FN(xrLocateSpace);
     XR_FN(xrEnumerateSwapchainFormats);
     XR_FN(xrCreateSwapchain);
     XR_FN(xrEnumerateSwapchainImages);
@@ -269,6 +272,20 @@ int wmain(int argc,wchar_t** argv) try {
     ref.poseInReferenceSpace.orientation.w=1;
     XrSpace space{};
     check(xrCreateReferenceSpace(session,&ref,&space),"local space");
+    check(xrEnumerateReferenceSpaces(session,0,&count,nullptr),"space count");
+    require(count>1,"missing reference spaces");
+    std::vector<XrReferenceSpaceType> spaces(count);
+    uint32_t needed=0;
+    require(xrEnumerateReferenceSpaces(session,count-1,&needed,spaces.data())==XR_ERROR_SIZE_INSUFFICIENT &&
+            needed==count,"reference space capacity handling");
+    check(xrEnumerateReferenceSpaces(session,count,&count,spaces.data()),"space types");
+    ref.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_COMBINED_EYE_VARJO;
+    require(std::count(spaces.begin(),spaces.end(),ref.referenceSpaceType)==1,"combined eye enumeration");
+    XrExtent2Df bounds{1,1};
+    require(xrGetReferenceSpaceBoundsRect(session,ref.referenceSpaceType,&bounds)==XR_SPACE_BOUNDS_UNAVAILABLE &&
+            !bounds.width && !bounds.height,"unexpected combined eye bounds");
+    XrSpace eye{};
+    check(xrCreateReferenceSpace(session,&ref,&eye),"combined eye space");
     check(xrEnumerateSwapchainFormats(session,0,&count,nullptr),"format count");
     std::vector<int64_t> formats(count);
     check(xrEnumerateSwapchainFormats(session,count,&count,formats.data()),"formats");
@@ -313,7 +330,7 @@ int wmain(int argc,wchar_t** argv) try {
         }
     }
     std::fflush(stdout);
-    unsigned submitted=0,frames=0,changes=0;
+    unsigned submitted=0,frames=0,changes=0,tracked=0;
     XrFovf previous{};
     bool running=false,done=false;
     const auto start=GetTickCount64();
@@ -341,7 +358,17 @@ int wmain(int argc,wchar_t** argv) try {
         XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         const auto* header=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
         if (state.shouldRender) {
-            XrViewLocateFoveatedRenderingVARJO dynamic{XR_TYPE_VIEW_LOCATE_FOVEATED_RENDERING_VARJO,nullptr,XR_TRUE};
+            XrSpaceVelocity velocity{XR_TYPE_SPACE_VELOCITY};
+            XrSpaceLocation gaze{XR_TYPE_SPACE_LOCATION,&velocity};
+            check(xrLocateSpace(eye,space,state.predictedDisplayTime,&gaze),"locate combined eye");
+            require(!velocity.velocityFlags,"unexpected eye velocity");
+            const bool available=(gaze.locationFlags&XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT)!=0;
+            if(available){
+                require(gaze.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT,"invalid tracked eye");
+                ++tracked;
+            }
+            XrViewLocateFoveatedRenderingVARJO dynamic{XR_TYPE_VIEW_LOCATE_FOVEATED_RENDERING_VARJO,nullptr,
+                                                       XrBool32(available)};
             XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO,&dynamic,quad,state.predictedDisplayTime,space};
             XrViewState valid{XR_TYPE_VIEW_STATE};
             XrView poses[4]{};
@@ -401,10 +428,12 @@ int wmain(int argc,wchar_t** argv) try {
         submitted+=end.layerCount;
     }
     std::printf("frames=%u quad_submitted=%u inset_changes=%u\n",frames,submitted,changes);
+    std::printf("combined_eye_tracked=%u\n",tracked);
     for (auto& img:images) {
         img.targets.clear();
         check(xrDestroySwapchain(img.chain),"destroy swapchain");
     }
+    check(xrDestroySpace(eye),"destroy combined eye");
     check(xrDestroySpace(space),"destroy space");
     check(xrDestroySession(session),"destroy session");
     check(xrDestroyInstance(instance),"destroy instance");

@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "bridge.h"
+#include "eye_space.h"
 #include <cassert>
 #include <cstdio>
 
@@ -52,6 +53,42 @@ static void gazeSnapshots() {
     assert(!slot.load(49).ns);
 }
 
+static void combinedEye() {
+    using namespace psvrp_quad;
+    EyeSpaces spaces;
+    auto a=reinterpret_cast<XrSession>(1ull),b=reinterpret_cast<XrSession>(2ull);
+    auto first=reinterpret_cast<XrSpace>(3ull),second=reinterpret_cast<XrSpace>(4ull);
+    const XrPosef identity{{0,0,0,1},{}};
+    XrPosef offset=identity;
+    offset.position.z=-1;
+    spaces.add(a,first,identity);
+    spaces.add(b,second,offset);
+    constexpr XrSpaceLocationFlags tracked=XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+        XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT |
+        XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+    auto flags=tracked;
+    const Gaze right{1,1,{.6f,0,-.8f}};
+    auto pose=offset;
+    EyeSpaces::locate(spaces.find(second),{},right,flags,pose);
+    assert(flags==tracked && std::abs(pose.position.x-.6f)<1e-5f &&
+           std::abs(pose.position.z+.8f)<1e-5f && pose.orientation.y<0);
+    EyeSpaces::locate({},spaces.find(first),right,flags,pose);
+    assert(std::abs(pose.position.x)<1e-5f && std::abs(pose.position.z+1)<1e-5f &&
+           std::abs(pose.orientation.w-1)<1e-5f);
+    pose={{0,0,.70710678f,.70710678f},{1,2,3}};
+    EyeSpaces::locate(spaces.find(first),{},Gaze{2,2,{0,.6f,-.8f}},flags,pose);
+    assert(pose.orientation.x>0 && pose.orientation.y>0 && pose.position.x==1);
+    EyeSpaces::locate(spaces.find(first),{},{},flags,pose);
+    assert(!flags && pose.orientation.w==1);
+    flags=XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    EyeSpaces::locate(spaces.find(first),{},right,flags,pose);
+    assert(!flags);
+    spaces.clearSession(a);
+    assert(!spaces.find(first) && spaces.find(second));
+    spaces.remove(second);
+    assert(!spaces.find(second));
+}
+
 static void quadProjections() {
     using namespace psvrp_quad;
     Mapping writer;
@@ -75,13 +112,17 @@ static void quadProjections() {
     };
     const auto center=locate(1);
     q.gaze.store({11,uint32_t(GetTickCount64()),{.6f,0.f,-.8f}});
+    assert(!layer.renderingGaze(1).ns);
+    assert(layer.renderingGaze(2).ns==11);
+    q.gaze.store({12,uint32_t(GetTickCount64()),{-.6f,0.f,-.8f}});
     const auto right=locate(2);
     assert(right>center);
-    q.gaze.store({12,uint32_t(GetTickCount64()),{-.6f,0.f,-.8f}});
+    assert(layer.renderingGaze(2).ns==11);
     assert(locate(2)==right); // late pose query retains the original projection
     assert(locate(3)<center);
     assert(locate(4,false)==center);
     q.gaze.store({13,uint32_t(GetTickCount64())-91u,{-.6f,0.f,-.8f}});
+    assert(!layer.renderingGaze(5).ns);
     assert(locate(5)==center);
     q.gaze.store({});
     assert(locate(6)==center);
@@ -113,10 +154,12 @@ static void quadProjections() {
     assert(layer.endCopy(repeat) && !repeat.consumed);
     q.signature=0;
     assert(locate(8)==center);
+    assert(!layer.renderingGaze(7).ns);
 }
 
 int main() {
     gazeSnapshots();
+    combinedEye();
     quadProjections();
     std::puts("Quad view resolution, gaze and projection tests passed");
 }

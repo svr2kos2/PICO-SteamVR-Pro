@@ -85,9 +85,11 @@ struct Measurement {
 }
 
 int main(int argc,char** argv) try {
+    const bool float16=argc>4 && !std::strcmp(argv[argc-1],"--float16");
+    if(float16)--argc;
     const bool fullRect=argc==5 && !std::strcmp(argv[4],"--full-rect");
     const bool packed=fullRect || (argc==5 && !std::strcmp(argv[4],"--packed"));
-    if (argc!=4 && !packed) throw std::runtime_error("usage: texture_probe loader.dll server_pid d3d11|d3d12|vulkan [--packed|--full-rect]");
+    if (argc!=4 && !packed) throw std::runtime_error("usage: texture_probe loader.dll server_pid d3d11|d3d12|vulkan [--packed|--full-rect] [--float16]");
     std::setvbuf(stdout,nullptr,_IONBF,0);
     const char* api=argv[3];
     const bool measuring=timing::enabled();
@@ -100,6 +102,8 @@ int main(int argc,char** argv) try {
     if (!v && !d12 && std::strcmp(api,"d3d11")) throw std::runtime_error("unknown backend");
     if (integration && (measuring || fullRect || (!v && !d12)))
         throw std::runtime_error("quad integration requires d3d12 or vulkan, no timing or --full-rect");
+    if (float16 && !integration)
+        throw std::runtime_error("--float16 requires quad integration");
     const auto server=std::strtoul(argv[2],nullptr,10);
     auto reader=integration?nullptr:std::make_unique<Reader>(server);
     std::printf("api=%s pid=%lu\n",api,GetCurrentProcessId());
@@ -176,7 +180,7 @@ int main(int argc,char** argv) try {
     check(xrEnumerateSwapchainFormats(session,0,&n,nullptr),"format count");
     std::vector<int64_t> formats(n);
     check(xrEnumerateSwapchainFormats(session,n,&n,formats.data()),"formats");
-    int64_t format=gpu->format(formats);
+    int64_t format=gpu->format(formats,float16);
     XrSwapchain chains[4]{};
     const unsigned chainCount=packed?1:4;
     for (unsigned i=0;i<chainCount;++i) {

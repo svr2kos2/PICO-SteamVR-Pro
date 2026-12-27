@@ -10,7 +10,7 @@ namespace texture_probe {
 struct Backend {
     virtual ~Backend() = default;
     virtual const void* binding() const = 0;
-    virtual int64_t format(const std::vector<int64_t>& available) const = 0;
+    virtual int64_t format(const std::vector<int64_t>& available,bool float16) const = 0;
     virtual void enumerate(XrSwapchain, PFN_xrEnumerateSwapchainImages, uint32_t width,
                            uint32_t height, int64_t format) = 0;
     // Complete the clear on the GPU before an independent reader examines it.

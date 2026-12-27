@@ -216,7 +216,15 @@ struct Vulkan final : Backend {
         check(vkAllocateCommandBuffers(graphics.device,&alloc,&commands),"vkAllocateCommandBuffers");
     }
     const void* binding() const override { return &graphics; }
-    int64_t format(const std::vector<int64_t>& available) const override {
+    int64_t format(const std::vector<int64_t>& available,bool float16) const override {
+        // Require the application's native format. Falling back to RGBA8
+        // would hide failures in the FP16 texture copy and sampling path.
+        if(float16) {
+            constexpr int64_t fp16=VK_FORMAT_R16G16B16A16_SFLOAT;
+            if(std::find(available.begin(),available.end(),fp16)==available.end())
+                throw std::runtime_error("Vulkan RGBA16F swapchain format not available");
+            return fp16;
+        }
         for(auto f:{VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R8G8B8A8_SRGB,VK_FORMAT_B8G8R8A8_UNORM,VK_FORMAT_B8G8R8A8_SRGB})
             if(std::find(available.begin(),available.end(),int64_t(f))!=available.end())return f;
         throw std::runtime_error("No Vulkan RGBA8 or BGRA8 swapchain format");

@@ -233,5 +233,31 @@ int main() {
     render({base});
     expect(N/2,N/2,255,0,0,255);
     expect(N+N/2,N/2,0,255,0,255);
-    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, quad insets, overlay, stereo fallback)");
+
+    // Four separate linear FP16 swapchains. Read back the encoder's SDR
+    // surface to catch a missing or double sRGB conversion in either path.
+    auto fp16=[&](float r,float g,float b) {
+        auto t=texture(4,4,DXGI_FORMAT_R16G16B16A16_FLOAT,read|draw);
+        ComPtr<ID3D11RenderTargetView> view;
+        check(dev->CreateRenderTargetView(t.Get(),nullptr,&view));
+        const float color[]{r,g,b,0};
+        ctx->ClearRenderTargetView(view.Get(),color);
+        return t;
+    };
+    base=layer();
+    base.color[0]=fp16(.5f,.25f,0);
+    base.color[1]=fp16(0,.125f,.5f);
+    base.detail[0]=fp16(.25f,0,.5f);
+    base.detail[1]=fp16(-.25f,1.5f,.125f);
+    base.detailWidth=base.detailHeight=4;
+    base.quad=true;
+    render({base});
+    expect(0,0,188,137,0,255);
+    expect(2*N-1,0,0,99,188,255);
+    expect(N/2,N/2,137,0,188,255);
+    expect(N+N/2,N/2,0,255,99,255);
+    // Blend the half-red overlay in linear space before clamping to SDR.
+    render({base,overlay});
+    expect(N+N/2,N/2,165,224,71,255);
+    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, quad insets, FP16, overlay, stereo fallback)");
 }

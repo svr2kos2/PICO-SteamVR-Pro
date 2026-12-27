@@ -3,11 +3,14 @@
 [CmdletBinding()]
 param([switch]$Headset,[switch]$Verify,[switch]$Packed,[string]$ProjectWingman,[switch]$FollowGaze,
       [ValidateSet('d3d11','d3d12','vulkan')][string]$TextureApi,[switch]$FullRect,[switch]$Timing,[switch]$GpuQueue,
-      [switch]$Integration)
+      [switch]$Integration,[switch]$Float16)
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path "$PSScriptRoot/../..").Path
 $root="$repo/target/quad-lab"
 if($GpuQueue){$Timing=$true}
+if($Float16 -and !$Integration){
+    throw 'Use -Float16 with -Integration -TextureApi d3d12 or vulkan and optionally -Packed.'
+}
 if($Integration -and ($TextureApi -notin 'd3d12','vulkan' -or $Timing -or $FullRect)){
     throw 'Use -Integration with -TextureApi d3d12 or vulkan and optionally -Packed.'
 }
@@ -158,7 +161,7 @@ try{
         $app.Environment['VR_LOG_PATH']="$run/logs"
         $app.Environment['VR_OVERRIDE']=$runtime
         if($TextureApi){
-            # Stock SteamVR OpenXR, no quad views layer and no headset.
+            # Only integration uses the automatic layer. All texture tests use loopback.
             $app.FileName="$root/texture_probe.exe"
             if($Integration){$app.Environment['PSVRP_QUAD_INTEGRATION']='1'}
             if($Timing){$app.Environment['PSVRP_TIMING_PROBE']='1'}
@@ -168,6 +171,7 @@ try{
             $app.ArgumentList.Add($TextureApi)
             if($FullRect){$app.ArgumentList.Add('--full-rect')}
             elseif($Packed){$app.ArgumentList.Add('--packed')}
+            if($Float16){$app.ArgumentList.Add('--float16')}
             $probe=Start-QuadTestProcess $app
             try {
                 Complete-QuadProgram $probe $TextureApi $(if($Timing -or $Integration){25000}else{13000})

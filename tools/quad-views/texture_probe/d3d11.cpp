@@ -49,7 +49,7 @@ public:
         check(device->CreateQuery(&event,&complete),"D3D11 completion query");
     }
     const void* binding() const override { return &graphics; }
-    int64_t format(const std::vector<int64_t>& available) const override {
+    int64_t format(const std::vector<int64_t>& available,bool) const override {
         for (auto f:{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB})
             if (std::find(available.begin(),available.end(),f)!=available.end()) return f;
         throw std::runtime_error("D3D11 missing RGBA8");

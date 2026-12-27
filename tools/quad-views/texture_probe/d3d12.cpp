@@ -79,7 +79,13 @@ public:
         CloseHandle(done);
     }
     const void* binding() const override { return &graphics; }
-    int64_t format(const std::vector<int64_t>& available) const override {
+    int64_t format(const std::vector<int64_t>& available,bool float16) const override {
+        if(float16){
+            constexpr int64_t fp16=DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if(std::find(available.begin(),available.end(),fp16)==available.end())
+                throw std::runtime_error("D3D12 RGBA16F swapchain format not available");
+            return fp16;
+        }
         for (auto f:{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                      DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB})
             if (std::find(available.begin(),available.end(),f)!=available.end()) return f;
