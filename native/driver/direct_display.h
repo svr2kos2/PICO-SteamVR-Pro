@@ -4,6 +4,10 @@
 #include "direct_composite.h"
 #include "nvenc.h"
 #include "quad_driver.h"
+#ifdef PSVRP_TEXTURE_PROBE
+#include "texture_probe/allocations.h"
+#include "texture_probe/timing_driver.h"
+#endif
 #include <array>
 #include <functional>
 
@@ -27,6 +31,10 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     std::vector<Set> sets;
     std::vector<DirectLayer> layers;
     psvrp_quad::Receiver quad;
+#ifdef PSVRP_TEXTURE_PROBE
+    texture_probe::timing::Observer observer;
+    const bool timing=texture_probe::timing::enabled();
+#endif
     bool rejected=false, matched=false;
     pvr1::Layout *channel=nullptr;
     DirectVideo video;
@@ -199,6 +207,9 @@ public:
             set.handle[i]=reinterpret_cast<Handle>(h);
         }
         std::copy_n(set.handle,3,out->rSharedTextureHandles);
+#ifdef PSVRP_TEXTURE_PROBE
+        texture_probe::publish(pid,video.graphicsDevice(),d,set.handle);
+#endif
         sets.push_back(std::move(set));
         char line[128];
         sprintf_s(line,"psvrp_pro: swap %ux%u format=%u samples=%u",d.Width,d.Height,unsigned(d.Format),d.SampleDesc.Count);
@@ -252,6 +263,16 @@ public:
         auto context=video.lockContext();
         auto hr=acquire(sync);
         if (hr==S_OK) {
+#ifdef PSVRP_TEXTURE_PROBE
+            if (timing && !layers.empty() && !rejected) {
+                auto& base=layers.front();
+                for (const auto& set:sets)
+                    if (std::find(set.handle,set.handle+3,base.eye[0].hTexture)!=set.handle+3) {
+                        observer.observe(video.graphicsDevice(),set.pid,base.color[0].Get(),base.color[1].Get());
+                        break;
+                    }
+            }
+#endif
             send(context);
             if (sync && FAILED(hr=syncKey->ReleaseSync(0))) report("release failed",hr);
         } else {

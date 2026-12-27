@@ -112,13 +112,24 @@ fn verify(frame: &Frame, expected: u64, samples: &[u64], last_ns: u64) -> io::Re
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
-    let output = args.next().map(File::create_new).transpose()?;
+    let first = args.next();
+    let timing = first.as_deref() == Some(std::ffi::OsStr::new("--timing"));
+    let output = first
+        .filter(|_| !timing)
+        .map(File::create_new)
+        .transpose()?;
     let mut metadata = args
         .next()
         .map(File::create_new)
         .transpose()?
         .map(BufWriter::new);
-    let frames = if metadata.is_some() { 480 } else { FRAMES };
+    let frames = if timing {
+        1620 // 18 seconds at 90 Hz for the timing probe, no HEVC dump.
+    } else if metadata.is_some() {
+        480
+    } else {
+        FRAMES
+    };
     let mut dump = output.map(BufWriter::new);
     let start = Instant::now();
     let deadline = start + Duration::from_secs(60);
