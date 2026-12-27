@@ -143,6 +143,13 @@ impl Host {
             .publish_pose(id, values, tick(), arrival as u64)
     }
 
+    /// Zero sample time explicitly requests a centered high-resolution region.
+    pub fn publish_gaze(&mut self, ns: u64, rotation: [f32; 4]) {
+        self.mapping
+            .shared()
+            .write_gaze(ns, rotation, tick() as u32);
+    }
+
     /// Poll once. Busy, stale and pre-IDR frames yield None, without waiting.
     pub fn try_frame(&mut self) -> Result<Option<Frame>, Error> {
         self.reader.poll(self.mapping.shared(), tick)
@@ -151,6 +158,11 @@ impl Host {
     /// Invalidate pose and queued frames on session change. Resume at an IDR.
     pub fn reset(&mut self) {
         self.reader.reset(self.mapping.shared(), tick());
+    }
+
+    /// This only asks the producer to recover. Continue checking the actual NALs.
+    pub fn request_idr(&self) {
+        self.mapping.shared().request_idr();
     }
 }
 

@@ -54,6 +54,18 @@ fn complete_frame_survives_fragmentation_and_recompression() -> io::Result<()> {
     Ok(())
 }
 #[test]
+fn cached_opaque_plane_does_not_hide_mask_changes() -> io::Result<()> {
+    let mut f = Frame::read(&mut fixture(FRAME).as_slice())?;
+    f.aux = [255, 0].repeat(AUX_BYTES / 2);
+    for value in [0, 0, 23, 0] {
+        f.aux[AUX_BYTES - 1] = value;
+        let mut data = Vec::new();
+        f.write(&mut data)?;
+        assert_eq!(Frame::read(&mut data.as_slice())?, f);
+    }
+    Ok(())
+}
+#[test]
 fn invalid_optics_or_pose_are_rejected() {
     for (offset, value) in [(4, 0.5f32), (20, -0.11), (48, f32::INFINITY), (44, 0.75)] {
         let mut o = fixture(EYES);

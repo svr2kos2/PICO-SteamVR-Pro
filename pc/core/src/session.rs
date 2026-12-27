@@ -111,6 +111,7 @@ mod tests {
             pose: position(id).values,
             tick_ms: 0,
             encode_us: 1200,
+            quad_mode: 0,
             published_qpc: 0,
             copy_qpc: 0,
             submit_qpc: 0,

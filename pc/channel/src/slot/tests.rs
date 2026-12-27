@@ -81,9 +81,73 @@ fn pose_is_validated_before_publication() {
 }
 
 #[test]
+fn negotiated_geometry_gaze_and_reset() {
+    fixture(|mem, _| {
+        let cfg = Config {
+            render: [1920, 1776],
+            coded: [1920, 888],
+            density: [1000, 333],
+            preset: 3,
+            eye_tracking: true,
+            ..Config::default()
+        };
+        let mut reader = Reader::new(mem, cfg, 100).unwrap();
+        assert_eq!(mem.get(VIDEO + 8), 1920);
+        assert_eq!(mem.get(VIDEO + 20), 333);
+        assert_eq!(mem.get(VIDEO + 24), 3);
+        assert_eq!(mem.get(VIDEO + 28), 1);
+        let ns = 0x0102_0304_0506_0708;
+        mem.write_gaze(ns, [0., 0.6, 0., 0.8], 999);
+        assert_eq!(mem.get(144), 2);
+        assert_eq!(mem.get(148), 999);
+        assert_eq!(mem.wide(152), ns);
+        assert_eq!(f32::from_bits(mem.get(164)), 0.6);
+        frame(mem, 2, 101, IDR);
+        assert!(matches!(reader.poll(mem, || 102), Err(Error::InvalidFrame)));
+        frame(mem, 4, 103, IDR);
+        mem.word(68).store(1920, Relaxed);
+        mem.word(72).store(888, Relaxed);
+        assert!(reader.poll(mem, || 104).unwrap().is_some());
+        reader.reset(mem, 105);
+        assert_eq!(mem.wide(152), 0);
+    })
+}
+#[test]
+fn supersampled_render_and_capped_atlas_are_independent() {
+    fixture(|mem, _| {
+        for (render, density, coded) in [
+            ([4800, 4440], [870, 410], [5040, 2328]),
+            ([7680, 7104], [1000, 1000], [7680, 3552]),
+            ([7680, 7104], [750, 250], [5760, 2664]),
+        ] {
+            let cfg = Config {
+                render,
+                density,
+                coded,
+                ..Config::default()
+            };
+            Reader::new(mem, cfg, 101).unwrap();
+            assert_eq!(mem.get(VIDEO), render[0]);
+            assert_eq!(mem.get(VIDEO + 12), coded[1]);
+            let invalid = Config {
+                coded: [coded[0] + 16, coded[1]],
+                ..cfg
+            };
+            assert!(matches!(
+                Reader::new(mem, invalid, 101),
+                Err(Error::InvalidConfig)
+            ));
+        }
+    })
+}
+#[test]
 fn refuses_invalid_profile() {
     fixture(|mem, _| {
         for config in [
+            Config {
+                openvr_gaze: true,
+                ..Config::default()
+            },
             Config {
                 mbps: 0,
                 ..Config::default()
@@ -120,6 +184,18 @@ fn annex_b_requires_complete_parameter_sets_before_idr() {
     ] {
         assert_eq!(random_access(invalid), Err(Error::InvalidAccessUnit));
     }
+}
+
+#[test]
+fn quad_mode_tracks_the_current_picture_and_stereo_fallback() {
+    fixture(|mem, mut reader| {
+        for (seq, mode) in [(2, 0), (4, 2), (6, 1), (8, 0)] {
+            mem.word(200).store(mode, Relaxed);
+            frame(mem, seq, 100, IDR);
+            let picture = reader.poll(mem, || 100).unwrap().unwrap();
+            assert_eq!(picture.quad_mode, mode);
+        }
+    });
 }
 
 #[test]
@@ -188,6 +264,7 @@ fn reset_discards_ready_and_in_flight_frames_without_acknowledging_odd_sequences
         mem.publish_pose(1, POSE, 101, 20).unwrap();
         frame(mem, 2, 102, IDR);
         reader.reset(mem, 102);
+        assert_eq!(mem.get(REQUEST_IDR), 1);
         assert_eq!(mem.get(ACK), 2);
         assert_eq!(mem.wide(8), 0);
         assert!(reader.poll(mem, || 103).unwrap().is_none());

@@ -1,10 +1,35 @@
 use super::{Pose, bytes, ensure, floats, packet};
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
-use std::io::{self, Read, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Read, Write},
+    sync::OnceLock,
+};
 
 pub const AUX_BYTES: usize = 1920 * 888 * 2;
 pub const MAX_AUX: usize = 4 * 1024 * 1024;
 pub const MAX_HEVC: usize = 8 * 1024 * 1024;
+
+fn compress(plane: &[u8]) -> io::Result<Vec<u8>> {
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(plane)?;
+    z.finish()
+}
+
+/// Full VR sends the same opaque RG8 plane every frame. Compare all bytes
+/// before reusing its zlib payload. Depth and mask updates still round-trip.
+fn auxiliary(plane: &[u8]) -> io::Result<Cow<'static, [u8]>> {
+    static OPAQUE: OnceLock<Vec<u8>> = OnceLock::new();
+    static WIRE: OnceLock<Vec<u8>> = OnceLock::new();
+    if OPAQUE.get_or_init(|| [255, 0].repeat(AUX_BYTES / 2)) == plane {
+        if let Some(bytes) = WIRE.get() {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        let encoded = compress(plane)?;
+        return Ok(Cow::Borrowed(WIRE.get_or_init(|| encoded)));
+    }
+    Ok(Cow::Owned(compress(plane)?))
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Frame {
@@ -60,9 +85,7 @@ impl Frame {
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
         self.validate_metadata()?;
         self.validate_payload()?;
-        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
-        z.write_all(&self.aux)?;
-        let compressed = z.finish()?;
+        let compressed = auxiliary(&self.aux)?;
         ensure(compressed.len() <= MAX_AUX, "oversized zlib payload")?;
         let mut h = [0u8; 124];
         h[..4].copy_from_slice(b"FRM9");

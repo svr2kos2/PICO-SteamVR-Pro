@@ -51,12 +51,13 @@ struct Header {
     u64 pose_id, tick_ms;
     Values frame_pose;
     u32 mode, encode_us, ack, foveation;
-    byte gaze[32];
+    std::array<u32, 8> gaze; // seq, tick, ns low/high, world xyzw
     u64 focus_ns;
     Crop left;
     float tan_half;
     u32 binding;
-    byte diagnostics[32];
+    u32 quad_mode; // Per published frame: 0 stereo, 1 fixed quad, 2 gaze-driven quad.
+    byte diagnostics[28];
     u64 published_qpc, copy_qpc, submit_qpc;
 };
 
@@ -64,6 +65,40 @@ struct Projection {
     u32 tag;
     Eyes eyes;
 };
+
+inline constexpr u32 max_render_width = 7680, max_render_height = 7104;
+inline constexpr u32 max_coded_eye_width = 3840, max_coded_eye_height = 3552;
+
+// Written before the PVR1 magic, immutable for this session. A legacy
+// producer sees a zero-filled extension. Keep it on the original profile.
+struct VideoConfig {
+    u32 render_width, render_height; // single eye
+    u32 video_width, video_height;   // stereo
+    u32 inner_permille, outer_permille, preset, input_flags;
+
+    constexpr bool dynamic() const noexcept { return inner_permille != outer_permille; }
+    constexpr bool eyeTracking() const noexcept { return (input_flags & 1u) != 0; }
+    constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
+
+    constexpr bool valid() const noexcept {
+        const bool density = (inner_permille == 1000 && outer_permille == 1000)
+            || (inner_permille >= 750 && inner_permille <= 1000
+                && outer_permille >= 250 && outer_permille <= 670);
+        // Match VID1 exactly: quantize and cap each eye axis before forming SBS.
+        const auto coded = [&](u32 axis, u32 limit) {
+            const u32 weight = inner_permille + 3 * outer_permille;
+            return std::min(limit, (axis * weight + 16000) / 32000 * 8);
+        };
+        return density && !(input_flags & ~3u) && (!openVrGaze() || eyeTracking())
+            && (preset == 1 || preset == 3 || preset == 5)
+            && render_width >= 960 && render_width <= max_render_width && render_width % 8 == 0
+            && render_height >= 888 && render_height <= max_render_height && render_height % 8 == 0
+            && video_width == 2 * coded(render_width, max_coded_eye_width)
+            && video_height == coded(render_height, max_coded_eye_height);
+    }
+};
+
+inline constexpr VideoConfig default_video{1920,1776,3840,1776,1000,1000,1,0};
 
 struct Layout {
     Header header;
@@ -82,7 +117,9 @@ struct Layout {
     u32 owner;
     byte controls[20];
     u32 focus_flags;
-    byte extensions[4096 - 488];
+    u32 request_idr; // Host coalesces requests, NVENC consumes before submitting a picture.
+    VideoConfig video;
+    byte extensions[4096 - 524];
     byte aux[aux_bytes];
 };
 
@@ -96,9 +133,11 @@ static_assert(offsetof(Header, frame_seq) == 64 && offsetof(Header, length) == 7
 static_assert(offsetof(Header, pose_id) == 80 && offsetof(Header, tick_ms) == 88);
 static_assert(offsetof(Header, frame_pose) == 96 && offsetof(Header, mode) == 128);
 static_assert(offsetof(Header, encode_us) == 132 && offsetof(Header, ack) == 136);
+static_assert(offsetof(Header, gaze) == 144 && sizeof(Header::gaze) == 32);
 static_assert(offsetof(Header, foveation) == 140 && offsetof(Header, focus_ns) == 176);
 static_assert(offsetof(Header, left) == 184 && offsetof(Header, tan_half) == 192);
-static_assert(offsetof(Header, binding) == 196 && offsetof(Header, published_qpc) == 232);
+static_assert(offsetof(Header, binding) == 196 && offsetof(Header, quad_mode) == 200);
+static_assert(offsetof(Header, diagnostics) == 204 && offsetof(Header, published_qpc) == 232);
 static_assert(offsetof(Header, copy_qpc) == 240 && offsetof(Header, submit_qpc) == 248);
 static_assert(sizeof(Header) == 256 && offsetof(Layout, hevc) == 256);
 static_assert(offsetof(Layout, arrival_words) == 256 + max_hevc);
@@ -108,14 +147,20 @@ static_assert(sizeof(Projection) == 92 && offsetof(Layout, request) == trailer +
 static_assert(offsetof(Layout, applied) == trailer + 368 && offsetof(Layout, owner) == trailer + 460);
 static_assert(offsetof(Layout, right) == trailer + 352);
 static_assert(offsetof(Layout, focus_flags) == trailer + 484);
+static_assert(offsetof(Layout, request_idr) == trailer + 488);
+static_assert(offsetof(Layout, video) == trailer + 492 && sizeof(VideoConfig) == 32);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
+
+inline const VideoConfig& video_config(const Layout& slot) noexcept {
+    return slot.video.render_width ? slot.video : default_video;
+}
 
 inline bool configured(Layout& slot) noexcept {
     auto& h = slot.header;
     return Atomic(h.magic).load(std::memory_order_acquire) == magic
         && h.mode == 1 && h.foveation == 2 && h.binding == 11 && slot.profile == profile
         && h.mbps > 0 && h.mbps <= 1000 && (h.fps == 45 || h.fps == 90)
-        && h.tan_half >= 1.0f && h.tan_half <= 2.5f;
+        && h.tan_half >= 1.0f && h.tan_half <= 2.5f && video_config(slot).valid();
 }
 
 inline bool valid_eyes(const Eyes& eyes) noexcept {
@@ -191,6 +236,7 @@ struct Picture {
     bool live_depth{};
     u32 encode_us{};
     u64 published_qpc{}, copy_qpc{}, submit_qpc{};
+    u32 quad_mode{};
 };
 
 enum class Result { published, busy, invalid };
@@ -209,12 +255,14 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexc
         || !valid_pose(frame.pose.values) || !frame.left.valid() || !frame.right.valid()
         || frame.pose.id == 0 || frame.pose.id > INT64_MAX || frame.encode_us > INT32_MAX
         || (frame.focus_flags & 1u && frame.focus_ns) || frame.focus_ns > INT64_MAX
+        || (frame.quad_mode && ((frame.focus_flags & 1u) || frame.quad_mode != (frame.focus_ns ? 2u : 1u)))
         || frame.focus_flags > 3 || !tick_ms) return Result::invalid;
     auto& h = slot.header;
     const auto seq = Atomic(h.frame_seq).load(std::memory_order_relaxed);
     Atomic(h.frame_seq).exchange(seq + 1u, std::memory_order_acq_rel);
-    h.width = 3840;
-    h.height = 1776;
+    const auto& video = video_config(slot);
+    h.width = video.video_width;
+    h.height = video.video_height;
     h.length = static_cast<u32>(frame.hevc.size());
     h.pose_id = frame.pose.id;
     h.tick_ms = tick_ms;
@@ -226,6 +274,7 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexc
     h.left = frame.left;
     slot.right = frame.right;
     h.focus_ns = frame.focus_ns;
+    h.quad_mode = frame.quad_mode;
     slot.focus_flags = frame.focus_flags;
     slot.live_depth = frame.live_depth ? 1 : 0;
     std::memcpy(slot.hevc, frame.hevc.data(), frame.hevc.size());

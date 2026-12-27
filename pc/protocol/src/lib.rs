@@ -2,7 +2,9 @@
 //! on the wire are big endian. Never use a native PVR1 struct as a packet.
 pub mod audio;
 mod frame;
+mod video;
 pub use frame::{AUX_BYTES, Frame, MAX_AUX, MAX_HEVC};
+pub use video::{Gaze, VideoLayout};
 
 use std::io::{self, Read, Write};
 
@@ -34,6 +36,8 @@ fn norm2(q: &[f32]) -> f64 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hello {
+    pub width: u16,
+    pub height: u16,
     pub fps: u16,
     pub buffer: u16,
     pub ipd: f32,
@@ -42,6 +46,8 @@ pub struct Hello {
 impl Default for Hello {
     fn default() -> Self {
         Self {
+            width: 3840,
+            height: 1776,
             fps: 90,
             buffer: 2,
             ipd: 0.064,
@@ -52,7 +58,13 @@ impl Default for Hello {
 impl Hello {
     fn validate(&self) -> io::Result<()> {
         ensure(
-            matches!(self.fps, 45 | 90) && self.buffer <= 2 && (0.04..=0.09).contains(&self.ipd),
+            (720..=7680).contains(&self.width)
+                && self.width.is_multiple_of(16)
+                && (336..=3552).contains(&self.height)
+                && self.height.is_multiple_of(8)
+                && matches!(self.fps, 45 | 90)
+                && self.buffer <= 2
+                && (0.04..=0.09).contains(&self.ipd),
             "invalid PVS9 settings",
         )
     }
@@ -61,13 +73,12 @@ impl Hello {
         self.validate()?;
         let mut b = [0; 24];
         b[..4].copy_from_slice(b"PVS9");
-        for (slot, v) in
-            b[4..12]
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip([3840, 1776, self.fps, self.buffer])
-        {
+        for (slot, v) in b[4..12].as_chunks_mut::<2>().0.iter_mut().zip([
+            self.width,
+            self.height,
+            self.fps,
+            self.buffer,
+        ]) {
             slot.copy_from_slice(&v.to_be_bytes());
         }
         // +0.0 requests VIEW optics. Zero depth grid, packed auxiliary plane.
@@ -78,13 +89,12 @@ impl Hello {
     pub fn read(input: &mut impl Read) -> io::Result<Self> {
         let b = packet::<24>(input, b"PVS9")?;
         ensure(
-            u16::from_be_bytes(bytes(&b, 4)) == 3840
-                && u16::from_be_bytes(bytes(&b, 6)) == 1776
-                && b[12..16] == [0; 4]
-                && b[20..] == [0; 4],
+            b[12..16] == [0; 4] && b[20..] == [0; 4],
             "expected packed stereo with negotiated optics",
         )?;
         let hello = Self {
+            width: u16::from_be_bytes(bytes(&b, 4)),
+            height: u16::from_be_bytes(bytes(&b, 6)),
             fps: u16::from_be_bytes(bytes(&b, 8)),
             buffer: u16::from_be_bytes(bytes(&b, 10)),
             ipd: f32::from_be_bytes(bytes(&b, 16)),

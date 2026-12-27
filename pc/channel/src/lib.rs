@@ -4,6 +4,8 @@
 //! owns each frame slot until publication, and cannot reuse it until ACK.
 //! The returned frame owns its payloads; networking never holds the slot.
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod input;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod slot;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -21,6 +23,12 @@ pub struct Config {
     pub mbps: u32,
     pub fps: u32,
     pub tan_half: f32,
+    pub render: [u32; 2],
+    pub coded: [u32; 2],
+    pub density: [u32; 2],
+    pub preset: u32,
+    pub eye_tracking: bool,
+    pub openvr_gaze: bool,
 }
 
 impl Default for Config {
@@ -29,6 +37,12 @@ impl Default for Config {
             mbps: 100,
             fps: 90,
             tan_half: 1.15,
+            render: [1920, 1776],
+            coded: [3840, 1776],
+            density: [1000, 1000],
+            preset: 1,
+            eye_tracking: false,
+            openvr_gaze: false,
         }
     }
 }
@@ -66,6 +80,9 @@ pub struct Frame {
     pub pose: [f32; 8],
     pub tick_ms: u64,
     pub encode_us: u32,
+    /// Driver-selected color source, local to this PC. 0 stereo, 1 fixed
+    /// quad views, 2 gaze-driven quad views. Not part of the wire packet.
+    pub quad_mode: u32,
     /// PC-only performance counter ticks, not headset times.
     pub published_qpc: u64,
     pub copy_qpc: u64,

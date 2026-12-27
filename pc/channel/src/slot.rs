@@ -7,6 +7,7 @@ use std::sync::atomic::{
 };
 
 const POSE_SEQ: usize = 4;
+const EYE_SEQ: usize = 144;
 const FRAME_SEQ: usize = 64;
 const ACK: usize = 136;
 const HEVC: usize = 256;
@@ -18,6 +19,8 @@ const APPLIED: usize = TRAILER + 368;
 const OWNER: usize = TRAILER + 460;
 const RIGHT: usize = TRAILER + 352;
 const FLAGS: usize = TRAILER + 484;
+const REQUEST_IDR: usize = TRAILER + 488;
+const VIDEO: usize = TRAILER + 492;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -122,7 +125,31 @@ impl<'a> Shared<'a> {
         seq.store(odd.wrapping_add(1), Release);
     }
 
-    fn snapshot(self, seq: u32, start_ms: u64, now_ms: u64) -> Result<Option<Frame>, Error> {
+    pub(super) fn request_idr(self) {
+        self.word(REQUEST_IDR).store(1, Release);
+    }
+
+    pub(super) fn write_gaze(self, ns: u64, rotation: [f32; 4], tick_ms: u32) {
+        let seq = self.word(EYE_SEQ);
+        let odd = seq.load(Relaxed) | 1;
+        seq.store(odd, Release);
+        for (i, v) in [tick_ms, ns as u32, (ns >> 32) as u32]
+            .into_iter()
+            .chain(rotation.map(f32::to_bits))
+            .enumerate()
+        {
+            self.word(EYE_SEQ + 4 + i * 4).store(v, Release);
+        }
+        seq.store(odd.wrapping_add(1), Release);
+    }
+
+    fn snapshot(
+        self,
+        seq: u32,
+        start_ms: u64,
+        now_ms: u64,
+        coded: [u32; 2],
+    ) -> Result<Option<Frame>, Error> {
         let tick_ms = self.wide(88);
         if tick_ms < start_ms || tick_ms > now_ms || now_ms - tick_ms > 250 {
             return Ok(None);
@@ -133,7 +160,7 @@ impl<'a> Shared<'a> {
         let focus_flags = self.get(FLAGS);
         let focus_ns = self.wide(176);
         let depth = self.get(TRAILER + 224) & 0xff;
-        if (self.get(68), self.get(72)) != (3840, 1776)
+        if [self.get(68), self.get(72)] != coded
             || !(1..=MAX_HEVC).contains(&len)
             || !valid_crop(left)
             || !valid_crop(right)
@@ -154,6 +181,7 @@ impl<'a> Shared<'a> {
             pose,
             tick_ms,
             encode_us: self.get(132),
+            quad_mode: self.get(200),
             published_qpc: self.wide(232),
             copy_qpc: self.wide(240),
             submit_qpc: self.wide(248),
@@ -229,6 +257,7 @@ fn random_access(mut bytes: &[u8]) -> Result<bool, Error> {
 }
 
 pub(super) struct Reader {
+    coded: [u32; 2],
     last: u32,
     skip: Option<u32>,
     start_ms: u64,
@@ -237,11 +266,41 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn new(mem: Shared<'_>, config: Config, start_ms: u64) -> Result<Self, Error> {
+        let [w, h] = config.render;
+        let [inner, outer] = config.density;
         if !(1..=1000).contains(&config.mbps)
             || !matches!(config.fps, 45 | 90)
             || !(1.0..=2.5).contains(&config.tan_half)
+            || !matches!(config.preset, 1 | 3 | 5)
+            || (config.openvr_gaze && !config.eye_tracking)
+            || !(960..=7680).contains(&w)
+            || !(888..=7104).contains(&h)
+            || !w.is_multiple_of(8)
+            || !h.is_multiple_of(8)
+            || !(config.density == [1000, 1000]
+                || ((750..=1000).contains(&inner) && (250..=670).contains(&outer)))
         {
             return Err(Error::InvalidConfig);
+        }
+        let encode = |n: u32| (n * (inner + 3 * outer) + 16_000) / 32_000 * 8;
+        // Supersampling changes the SteamVR target, never the mapping size.
+        if config.coded != [2 * encode(w).min(3840), encode(h).min(3552)] {
+            return Err(Error::InvalidConfig);
+        }
+        for (i, v) in [
+            w,
+            h,
+            config.coded[0],
+            config.coded[1],
+            inner,
+            outer,
+            config.preset,
+            u32::from(config.eye_tracking) | (u32::from(config.openvr_gaze) << 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            mem.word(VIDEO + 4 * i).store(v, Relaxed);
         }
         for (at, value) in [
             (56, config.mbps),
@@ -257,6 +316,7 @@ impl Reader {
         // Publish the configuration only after all fields are initialized.
         mem.word(0).store(u32::from_le_bytes(*b"PVR1"), Release);
         Ok(Self {
+            coded: config.coded,
             last: 0,
             skip: None,
             start_ms,
@@ -265,6 +325,8 @@ impl Reader {
     }
 
     pub(super) fn reset(&mut self, mem: Shared<'_>, now: u64) {
+        mem.write_gaze(0, [0., 0., 0., 1.], 0);
+        mem.request_idr();
         self.start_ms = now;
         self.need_key = true;
         mem.write_pose(0, [0.0; 8], 0, 0);
@@ -288,7 +350,7 @@ impl Reader {
         let snapshot = if self.skip.take() == Some(seq) {
             Ok(None)
         } else {
-            mem.snapshot(seq, self.start_ms, now())
+            mem.snapshot(seq, self.start_ms, now(), self.coded)
         };
         let gap = seq != self.last.wrapping_add(2);
         self.last = seq;
@@ -298,10 +360,12 @@ impl Reader {
         let require_idr = self.need_key || gap;
         self.need_key = true;
         let Some(mut frame) = snapshot? else {
+            mem.request_idr();
             return Ok(None);
         };
         frame.keyframe = random_access(&frame.hevc)?;
         if require_idr && !frame.keyframe {
+            mem.request_idr();
             return Ok(None);
         }
         self.need_key = false;

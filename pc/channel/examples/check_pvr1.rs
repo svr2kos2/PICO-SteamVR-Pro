@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mbps: 120,
             fps: 45,
             tan_half: 1.25,
+            ..Config::default()
         },
     )?;
     let eyes = [-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]);
