@@ -18,6 +18,11 @@ class Bridge {
         XrFovf fov[4]{};
     } recent[8]{};
     unsigned next=0;
+    // xrLocateSpace(COMBINED_EYE) and xrLocateViews can straddle a new EYE1
+    // sample. Make the availability decision and projection agree for a frame.
+    std::mutex sampleGuard;
+    struct Sample { XrTime time; Gaze ray; } samples[8]{};
+    unsigned nextSample=0;
     bool warned=false;
     bool reject(const char* why){
         if(!warned)std::fprintf(stderr,"PSVRP quad: %s, using wide views only\n",why);
@@ -64,6 +69,18 @@ public:
     Geometry dimensions() const {
         return link.data ? geometry(link.data->video) : Geometry{};
     }
+    Gaze renderingGaze(XrTime time) {
+        // The mapping is fixed after instance creation. Space queries need
+        // not block on the frame queue or the GPU. Check freshness once per
+        // display time, even if the second query crosses the age threshold.
+        std::lock_guard lock(sampleGuard);
+        if(!time || !link.data || !link.data->video.eyeTracking() ||
+           pvr1::Atomic(link.data->signature).load()!=signature)return {};
+        for(const auto& entry:samples)if(entry.time==time)return entry.ray;
+        auto ray=link.data->gaze.load(uint32_t(GetTickCount64()));
+        samples[nextSample++%8]={time,ray};
+        return ray;
+    }
     void locate(XrTime time,bool dynamic,XrView* views) {
         std::lock_guard lock(guard);
         // Unreal can locate the same display time again for a late pose
@@ -82,10 +99,7 @@ public:
         info=Located{};
         info.time=time;
         info.dynamic=dynamic;
-        Gaze ray{};
-        if(dynamic && link.data && link.data->video.eyeTracking() &&
-           pvr1::Atomic(link.data->signature).load()==signature)
-            ray=link.data->gaze.load(uint32_t(GetTickCount64()));
+        const auto ray=dynamic ? renderingGaze(time) : Gaze{};
         info.ns=ray.ns;
         for(unsigned i=0;i<2;i++) {
             info.fov[i]=views[i].fov;

@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 #include "bridge.h"
+#include "eye_space.h"
 #include "copy_source.h"
 #include "vk_extensions.h"
 
@@ -81,14 +82,21 @@ struct ViewTrace {
     X(xrCreateSwapchain) X(xrDestroySwapchain) X(xrEnumerateSwapchainImages) \
     X(xrAcquireSwapchainImage) X(xrWaitSwapchainImage) X(xrReleaseSwapchainImage)
 
+#define EYE_COMMANDS(X) \
+    X(xrEnumerateReferenceSpaces) X(xrGetReferenceSpaceBoundsRect) \
+    X(xrCreateReferenceSpace) X(xrDestroySpace) X(xrLocateSpace)
+
 using psvrp_quad::Api;
 struct Next {
+    PFN_xrLocateSpaces xrLocateSpaces{};
+    PFN_xrLocateSpacesKHR xrLocateSpacesKHR{};
     PFN_xrGetVulkanDeviceExtensionsKHR extensions{};
     PFN_xrCreateVulkanDeviceKHR createDevice{};
     PFN_xrGetInstanceProcAddr get{};
     PFN_xrDestroyInstance xrDestroyInstance{};
 #define FIELD(name) PFN_##name name{};
     QUAD_COMMANDS(FIELD)
+    EYE_COMMANDS(FIELD)
 #undef FIELD
 };
 
@@ -140,6 +148,8 @@ struct Layer {
     bool enabled{},foveated{},followGaze{};
     std::mutex mutex;
     psvrp_quad::Bridge bridge;
+    std::mutex eyeMutex;
+    psvrp_quad::EyeSpaces eyes;
     std::unordered_map<XrSession,Session> sessions;
     std::unordered_map<XrSwapchain,Chain> chains;
 
@@ -330,16 +340,127 @@ XrResult XRAPI_CALL xrDestroySession(XrSession session) {
     {
         std::lock_guard guard(state->mutex);
         auto it=state->sessions.find(session);
-        if(it!=state->sessions.end())source=it->second.source;
+        if(it!=state->sessions.end()){
+            const auto& s=it->second;
+            source=s.source;
+            if(state->trace && (s.published || s.fallback))
+                state->trace.log("session published=%llu changes_left=%llu changes_right=%llu fallback=%llu",
+                                 s.published,s.changes[0],s.changes[1],s.fallback);
+        }
     }
     if(source)source->drain();
     auto result=state->next.xrDestroySession(session);
     if (XR_SUCCEEDED(result)) {
+        {
+            std::lock_guard guard(state->eyeMutex);
+            state->eyes.clearSession(session);
+        }
         std::lock_guard guard(state->mutex);
         state->sessions.erase(session);
         std::erase_if(state->chains,[session](const auto& it){return it.second.session==session;});
     }
     return result;
+}
+
+constexpr auto combinedEye=XR_REFERENCE_SPACE_TYPE_COMBINED_EYE_VARJO;
+
+XrResult XRAPI_CALL xrGetReferenceSpaceBoundsRect(XrSession session,XrReferenceSpaceType type,
+                                                 XrExtent2Df* bounds) {
+    auto fn=state->next.xrGetReferenceSpaceBoundsRect;
+    if(type!=combinedEye)return fn(session,type,bounds);
+    if(!bounds)return XR_ERROR_VALIDATION_FAILURE;
+    auto result=fn(session,XR_REFERENCE_SPACE_TYPE_VIEW,bounds);
+    if(XR_FAILED(result))return result;
+    *bounds={};
+    return XR_SPACE_BOUNDS_UNAVAILABLE;
+}
+
+XrResult XRAPI_CALL xrEnumerateReferenceSpaces(XrSession session,uint32_t cap,
+                                               uint32_t* count,XrReferenceSpaceType* types) {
+    if(!count || (cap && !types))return XR_ERROR_VALIDATION_FAILURE;
+    auto fn=state->next.xrEnumerateReferenceSpaces;
+    uint32_t n=0;
+    auto result=fn(session,0,&n,nullptr);
+    if(XR_FAILED(result))return result;
+    std::vector<XrReferenceSpaceType> supported(n);
+    result=fn(session,n,&n,supported.data());
+    if(XR_FAILED(result))return result;
+    if(std::find(supported.begin(),supported.end(),combinedEye)==supported.end())
+        supported.push_back(combinedEye);
+    *count=uint32_t(supported.size());
+    if(!cap)return result;
+    if(cap<*count)return XR_ERROR_SIZE_INSUFFICIENT;
+    std::copy(supported.begin(),supported.end(),types);
+    return result;
+}
+
+XrResult XRAPI_CALL xrCreateReferenceSpace(XrSession session,const XrReferenceSpaceCreateInfo* info,
+                                          XrSpace* space) {
+    auto create=state->next.xrCreateReferenceSpace;
+    if(!info || info->referenceSpaceType!=combinedEye)return create(session,info,space);
+    auto view=*info;
+    view.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
+    auto result=create(session,&view,space);
+    if(XR_SUCCEEDED(result))try {
+        std::lock_guard guard(state->eyeMutex);
+        state->eyes.add(session,*space,view.poseInReferenceSpace);
+    } catch(...) {
+        state->next.xrDestroySpace(*space);
+        throw;
+    }
+    return result;
+}
+
+XrResult XRAPI_CALL xrDestroySpace(XrSpace space) {
+    auto result=state->next.xrDestroySpace(space);
+    if(XR_SUCCEEDED(result)){
+        std::lock_guard guard(state->eyeMutex);
+        state->eyes.remove(space);
+    }
+    return result;
+}
+
+XrResult XRAPI_CALL xrLocateSpace(XrSpace space,XrSpace base,XrTime time,XrSpaceLocation* location) {
+    auto result=state->next.xrLocateSpace(space,base,time,location);
+    if(XR_FAILED(result))return result;
+    std::lock_guard guard(state->eyeMutex);
+    auto eye=state->eyes.find(space),relative=state->eyes.find(base);
+    if(!eye && !relative)return result;
+    state->eyes.locate(eye,relative,state->bridge.renderingGaze(time),location->locationFlags,location->pose);
+    // Head velocity is not eye velocity. Leave unrelated output chains alone.
+    for(auto p=static_cast<XrBaseOutStructure*>(location->next);p;p=p->next)
+        if(p->type==XR_TYPE_SPACE_VELOCITY)reinterpret_cast<XrSpaceVelocity*>(p)->velocityFlags=0;
+    return result;
+}
+
+// OpenXR 1.1 and XR_KHR_locate_spaces share the same structures. Only
+// expose the entry points actually available from the downstream runtime.
+template<bool khr>
+XrResult XRAPI_CALL locateMany(XrSession session,const XrSpacesLocateInfo* info,XrSpaceLocations* out) {
+    auto fn=khr?state->next.xrLocateSpacesKHR:state->next.xrLocateSpaces;
+    auto result=fn(session,info,out);
+    if(XR_FAILED(result))return result;
+    std::lock_guard guard(state->eyeMutex);
+    const auto base=state->eyes.find(info->baseSpace);
+    XrSpaceVelocities* velocities=nullptr;
+    for(auto p=static_cast<XrBaseOutStructure*>(out->next);p;p=p->next)
+        if(p->type==XR_TYPE_SPACE_VELOCITIES)velocities=reinterpret_cast<XrSpaceVelocities*>(p);
+    std::optional<psvrp_quad::Gaze> sample;
+    for(uint32_t i=0;i<info->spaceCount;++i){
+        auto eye=state->eyes.find(info->spaces[i]);
+        if(!eye && !base)continue;
+        auto& location=out->locations[i];
+        if(!sample)sample=state->bridge.renderingGaze(info->time);
+        state->eyes.locate(eye,base,*sample,location.locationFlags,location.pose);
+        if(velocities && i<velocities->velocityCount)velocities->velocities[i].velocityFlags=0;
+    }
+    return result;
+}
+XrResult XRAPI_CALL xrLocateSpaces(XrSession session,const XrSpacesLocateInfo* info,XrSpaceLocations* out) {
+    return locateMany<false>(session,info,out);
+}
+XrResult XRAPI_CALL xrLocateSpacesKHR(XrSession session,const XrSpacesLocateInfo* info,XrSpaceLocations* out) {
+    return locateMany<true>(session,info,out);
 }
 
 XrResult XRAPI_CALL xrBeginSession(XrSession session,const XrSessionBeginInfo* info) {
@@ -667,6 +788,11 @@ XrResult XRAPI_CALL xrGetInstanceProcAddr(XrInstance instance,const char* name,P
     INTERCEPT(xrDestroyInstance)
     if (state->enabled) {
         QUAD_COMMANDS(INTERCEPT)
+        if(state->foveated){
+            EYE_COMMANDS(INTERCEPT)
+            if(state->next.xrLocateSpaces){INTERCEPT(xrLocateSpaces)}
+            if(state->next.xrLocateSpacesKHR){INTERCEPT(xrLocateSpacesKHR)}
+        }
         if(state->next.extensions){INTERCEPT(xrGetVulkanDeviceExtensionsKHR)}
         if(state->next.createDevice){INTERCEPT(xrCreateVulkanDeviceKHR)}
     }
@@ -741,6 +867,14 @@ XrResult XRAPI_CALL createInstance(const XrInstanceCreateInfo* info,const XrApiL
 #define RESOLVE(name) if (XR_FAILED(next.get(*instance,#name,reinterpret_cast<PFN_xrVoidFunction*>(&next.name))) \
         || !next.name) complete=false;
         QUAD_COMMANDS(RESOLVE)
+        if(wantsFoveation){
+            EYE_COMMANDS(RESOLVE)
+            if(info->applicationInfo.apiVersion>=XR_MAKE_VERSION(1,1,0))
+                next.get(*instance,"xrLocateSpaces",reinterpret_cast<PFN_xrVoidFunction*>(&next.xrLocateSpaces));
+            if(std::any_of(pass.begin(),pass.end(),[](const char* name){
+                return !std::strcmp(name,XR_KHR_LOCATE_SPACES_EXTENSION_NAME);
+            }))next.get(*instance,"xrLocateSpacesKHR",reinterpret_cast<PFN_xrVoidFunction*>(&next.xrLocateSpacesKHR));
+        }
 #undef RESOLVE
         if(vk)next.get(*instance,"xrGetVulkanDeviceExtensionsKHR",reinterpret_cast<PFN_xrVoidFunction*>(&next.extensions));
         if(vk2)next.get(*instance,"xrCreateVulkanDeviceKHR",reinterpret_cast<PFN_xrVoidFunction*>(&next.createDevice));
