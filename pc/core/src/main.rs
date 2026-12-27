@@ -7,6 +7,12 @@ mod ipc;
 mod probe;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod session;
+#[cfg(any(windows, test))]
+mod settings;
+#[cfg(windows)]
+mod steamvr;
+#[cfg(windows)]
+mod stream;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -14,17 +20,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.next().as_deref() {
         #[cfg(windows)]
         Some("serve") => {
-            let state_dir = match args.next().as_deref() {
+            let option = args.next();
+            let managed = option.as_deref() == Some("--managed");
+            let state_dir = match option.as_deref() {
+                Some("--managed") => None,
                 None => None,
                 Some("--state-dir") => {
                     Some(PathBuf::from(args.next().ok_or("missing state directory")?))
                 }
-                _ => return Err("expected --state-dir <directory>".into()),
+                _ => return Err("expected --managed or --state-dir <directory>".into()),
             };
             if args.next().is_some() {
                 return Err("unexpected argument".into());
             }
-            Ok(ipc::serve(state_dir)?)
+            Ok(ipc::serve(state_dir, managed)?)
         }
         Some("probe") => {
             let mut port = 37695;
@@ -45,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--help") | None => {
             println!(
-                "psvrp-core serve [--state-dir <dir>] (Windows)\npsvrp-core probe [--port 37695] [--native <pvr1-probe.exe>]"
+                "psvrp-core serve [--state-dir <dir> | --managed] (Windows)\npsvrp-core probe [--port 37695] [--native <pvr1-probe.exe>]"
             );
             Ok(())
         }

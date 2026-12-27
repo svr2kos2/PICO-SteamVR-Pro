@@ -1,11 +1,7 @@
 //! Audio preferences and endpoint selection. A preference is not a recording
 //! permission. Never fall back to the system default or a different cable.
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -124,26 +120,9 @@ impl Audio {
         if *self == next {
             return Ok(());
         }
-        next.persist(path)
-            .map_err(|_| "无法保存音频设置，请检查配置目录。")?;
+        crate::settings::persist(&next, path).map_err(|_| "无法保存音频设置，请检查配置目录。")?;
         *self = next;
         Ok(())
-    }
-    fn persist(&self, path: &Path) -> io::Result<()> {
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        fs::create_dir_all(parent)?;
-        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-        let mut out = fs::File::create_new(&temp)?;
-        let result = (|| {
-            out.write_all(&serde_json::to_vec_pretty(self)?)?;
-            out.sync_all()?;
-            drop(out);
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
     }
 }
 
