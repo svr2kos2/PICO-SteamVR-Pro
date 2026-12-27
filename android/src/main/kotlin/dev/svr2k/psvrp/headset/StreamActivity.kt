@@ -1,6 +1,7 @@
 package dev.svr2k.psvrp.headset
 
 import android.app.Activity
+import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -19,6 +20,7 @@ import kotlin.concurrent.thread
 
 private const val EYE_PERMISSION = "com.picovr.permission.EYE_TRACKING"
 private const val REQUEST_EYE = 1
+private const val REQUEST_MIC = 2
 
 /** Owns one OpenXR session. The launcher never acquires an XR instance. */
 @Suppress("unused") // Private methods below are also called from the native OpenXR worker.
@@ -26,6 +28,7 @@ class StreamActivity : Activity() {
     private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, width: Int, height: Int,
                                 renderWidth: Int, renderHeight: Int, inner: Int, outer: Int)
     private val eyeDecision = CompletableFuture<Boolean>()
+    private val micDecision = CompletableFuture<Boolean>()
     private lateinit var connection: Connection
     @Volatile private var client: VideoClient? = null
     @Volatile private var closed = false
@@ -60,14 +63,24 @@ class StreamActivity : Activity() {
         val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         val probe = debug && intent.getBooleanExtra("probe", false)
         val forceCenter = debug && intent.getBooleanExtra("noEyePrompt", false)
+        val allowMic = MicConsent.consume(connection.address.address.hostAddress.orEmpty(),
+            connection.address.port, intent.getStringExtra("micConsent")) && !probe && state == null
+        val synthetic = if (probe) createMicProbe() else null
+        // Install the listener before onResume. All socket I/O stays on the worker.
+        val video = VideoClient(connection, synthetic) { failure = it }
+        client = video
         thread(name = "PVS OpenXR") {
             try {
-                val video = VideoClient(connection) { failure = it }
-                client = video
                 if (closed) return@thread
                 val offer = video.negotiate()
                 val layout = requireNotNull(offer.layout)
-                val gaze = layout.eyeTracking && !forceCenter && allowEyeTracking(video)
+                val gaze = layout.eyeTracking && !forceCenter &&
+                    allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
+                val audio = requireNotNull(offer.audio)
+                if (audio.microphone && allowMic &&
+                    allow(video, Manifest.permission.RECORD_AUDIO, REQUEST_MIC, micDecision)) {
+                    video.audio.permittedSource = audio.source
+                }
                 if (closed) return@thread
                 if (layout.eyeTracking && probe && forceCenter) sweep = createFocusSweep()
                 Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
@@ -83,6 +96,7 @@ class StreamActivity : Activity() {
                 failure = error
             } finally {
                 eyeDecision.complete(false)
+                micDecision.complete(false)
                 closeDecoder()
                 val problem = failure
                 if (problem != null) Log.e(TAG, "XR session failed", problem)
@@ -106,20 +120,20 @@ class StreamActivity : Activity() {
 
     private fun eyePermission() = checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
 
-    private fun allowEyeTracking(video: VideoClient): Boolean {
-        if (eyePermission()) return true
+    private fun allow(video: VideoClient, permission: String, code: Int, decision: CompletableFuture<Boolean>): Boolean {
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return true
         runOnUiThread {
-            if (closed || isFinishing || eyeDecision.isDone) {
-                eyeDecision.complete(false)
+            if (closed || isFinishing || decision.isDone) {
+                decision.complete(false)
             } else {
                 try {
-                    requestPermissions(arrayOf(EYE_PERMISSION), REQUEST_EYE)
+                    requestPermissions(arrayOf(permission), code)
                 } catch (_: RuntimeException) {
-                    eyeDecision.complete(false)
+                    decision.complete(false)
                 }
             }
         }
-        return video.awaitPermission(eyeDecision) && eyePermission()
+        return video.awaitPermission(decision) && checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
@@ -127,7 +141,24 @@ class StreamActivity : Activity() {
         if (requestCode == REQUEST_EYE) {
             eyeDecision.complete(!closed && permissions.firstOrNull() == EYE_PERMISSION &&
                 results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        } else if (requestCode == REQUEST_MIC) {
+            micDecision.complete(!closed && permissions.firstOrNull() == Manifest.permission.RECORD_AUDIO &&
+                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        client?.audio?.setResumed(true)
+    }
+
+    override fun onPause() {
+        client?.audio?.setResumed(false)
+        super.onPause()
+    }
+
+    private fun xrFocus(focused: Boolean) {
+        client?.audio?.setFocused(focused)
     }
 
     private fun openDecoder(surface: Surface) {
@@ -169,6 +200,7 @@ class StreamActivity : Activity() {
     override fun onDestroy() {
         closed = true
         eyeDecision.complete(false)
+        micDecision.complete(false)
         client?.stop()
         super.onDestroy()
     }

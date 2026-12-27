@@ -9,9 +9,11 @@ import android.view.TextureView
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.TextView
 import java.net.DatagramSocket
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import kotlin.math.roundToInt
@@ -21,6 +23,7 @@ class MainActivity : Activity() {
     private lateinit var offline: Button
     private lateinit var find: Button
     private lateinit var connect: Button
+    private lateinit var microphone: CheckBox
     private lateinit var host: EditText
     private lateinit var port: EditText
     private lateinit var status: TextView
@@ -33,6 +36,7 @@ class MainActivity : Activity() {
         setContentView(R.layout.main)
         offline = requireViewById(R.id.offline)
         connect = requireViewById(R.id.connect)
+        microphone = requireViewById(R.id.microphone)
         find = requireViewById(R.id.discover)
         host = requireViewById(R.id.host)
         port = requireViewById(R.id.port)
@@ -69,12 +73,17 @@ class MainActivity : Activity() {
             status.setText(R.string.bad_connection)
             return
         }
-        startActivity(Intent(this, StreamActivity::class.java)
-            .putExtra("host", ip).putExtra("port", number))
+        val launch = Intent(this, StreamActivity::class.java)
+            .putExtra("host", ip).putExtra("port", number)
+        if (microphone.isChecked) {
+            launch.putExtra("micConsent", MicConsent.grant(ip, number))
+            microphone.isChecked = false
+        }
+        startActivity(launch)
     }
 
     private fun busy(active: Boolean) {
-        for (view in listOf(host, port, find, offline)) view.isEnabled = !active
+        for (view in listOf(host, port, find, offline, microphone)) view.isEnabled = !active
         connect.setText(if (active) R.string.cancel else R.string.connect)
     }
 
@@ -148,6 +157,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        microphone.isChecked = false
         cancel()
         super.onStop()
     }
@@ -155,5 +165,20 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         worker.shutdownNow()
         super.onDestroy()
+    }
+}
+
+/** A direct launch or a restored intent cannot reuse the previous session's permission. */
+internal object MicConsent {
+    private var pending: Triple<String, Int, String>? = null
+
+    @Synchronized fun grant(ip: String, port: Int): String = UUID.randomUUID().toString().also {
+        pending = Triple(ip, port, it)
+    }
+
+    @Synchronized fun consume(ip: String, port: Int, id: String?): Boolean {
+        val previous = pending
+        pending = null
+        return id != null && previous == Triple(ip, port, id)
     }
 }

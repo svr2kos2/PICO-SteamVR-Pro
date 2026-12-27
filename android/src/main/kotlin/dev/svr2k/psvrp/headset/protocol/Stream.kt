@@ -107,6 +107,7 @@ private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
     val config: Config, val optics: Optics?, private val layout: VideoLayout?,
+    val audio: AudioOffer?,
 ) {
     private var lastFrame = 0L
     private var lastPose = 0L
@@ -114,12 +115,13 @@ internal class Stream private constructor(
     class Offer(
         private val input: DataInputStream, private val output: OutputStream,
         val config: Config, val layout: VideoLayout?,
+        val audio: AudioOffer? = null,
     ) {
         companion object {
             fun live(input: DataInputStream, output: OutputStream): Offer {
                 val video = Config.read(input)
                 require(video.stereo) { "A live stream requires XRF2" }
-                return Offer(input, output, video, VideoLayout.read(input, video))
+                return Offer(input, output, video, VideoLayout.read(input, video), AudioOffer.read(input))
             }
         }
 
@@ -131,7 +133,7 @@ internal class Stream private constructor(
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied, layout)
+            return Stream(input, output, config, applied, layout, audio)
         }
     }
 

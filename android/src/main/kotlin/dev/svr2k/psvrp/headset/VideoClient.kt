@@ -21,10 +21,12 @@ internal const val TAG = "PVS"
 
 /** Network and codec work must not block OpenXR submission or head sampling. */
 internal class VideoClient(
-    connection: Connection,
+    private val connection: Connection,
+    synthetic: (() -> ByteArray)?,
     private val onFailure: (Exception) -> Unit,
 ) : AutoCloseable {
     val frames = SurfaceFrames()
+    val audio = HeadsetAudio(synthetic)
     private val startup = Startup(connection)
     private val stopped = AtomicBoolean()
     private val optics = CompletableFuture<Optics>()
@@ -83,7 +85,10 @@ internal class VideoClient(
             wake.take()
             val sample = latestPose.getAndSet(null) ?: continue
             stream.sendPose(sample.pose, sample.gaze)
-            if (++sent == 1L) Log.i(TAG, "POS1 started id=" + sample.pose.id)
+            if (++sent == 1L) {
+                Log.i(TAG, "POS1 started id=" + sample.pose.id)
+                stream.audio?.let { audio.start(connection.address.address, it) }
+            }
         }
     }
 
@@ -95,7 +100,7 @@ internal class VideoClient(
             // The PC is waiting for the real VIEW poses after negotiation.
             val request = optics.get(45, TimeUnit.SECONDS)
             val stream = startup.accept(request) {
-                Log.w(TAG, "XRF2 interrupted (${it.javaClass.simpleName}), retrying PSP2 once")
+                Log.w(TAG, "XRF2 interrupted (${it.javaClass.simpleName}), retrying PSP3 once")
             }
             val socket = startup.socket
             val applied = requireNotNull(stream.optics)
@@ -183,6 +188,7 @@ internal class VideoClient(
 
     fun stop(): Boolean {
         if (!stopped.compareAndSet(false, true)) return false
+        audio.close()
         optics.cancel(false)
         startup.close()
         return true

@@ -8,7 +8,7 @@ namespace {
 struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
-    jmethodID open,stop,fetch,input,optics,closed,decoding,first,eyePermission;
+    jmethodID open,stop,fetch,input,optics,closed,decoding,first,eyePermission,xrFocus;
     jfloatArray meta,sample;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
@@ -28,6 +28,7 @@ struct Bridge final : Receiver {
         decoding=method("decoding90Hz","()Z");
         first=method("firstFrame","()V");
         eyePermission=method("eyePermission","()Z");
+        xrFocus=method("xrFocus","(Z)V");
         meta=env->NewFloatArray(metaCount);
         sample=env->NewFloatArray(11);
         check();
@@ -232,6 +233,8 @@ struct Client {
             auto state=reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state;
             INFO("XR state=%d",state);
             focused=state==XR_SESSION_STATE_FOCUSED;
+            bridge.env->CallVoidMethod(bridge.activity,bridge.xrFocus,jboolean(focused));
+            bridge.check();
             if (state==XR_SESSION_STATE_READY && !running) {
                 XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO,nullptr,stereo};
                 CHECK(xrBeginSession(session,&begin));

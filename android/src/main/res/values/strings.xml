@@ -8,6 +8,8 @@
     <string name="probe_port" translatable="false">9944</string>
     <string name="discover">发现电脑</string>
     <string name="searching">正在查找局域网内的电脑…</string>
+    <string name="audio_consent">允许本次串流向这台电脑发送麦克风声音</string>
+    <string name="audio_note">音频输入、音频输出和麦克风处理请在电脑端设置。拒绝录音仍可听到电脑声音。</string>
     <string name="no_pc">未发现电脑，请手动输入 IP 地址。</string>
     <string name="choose_pc">选择电脑</string>
     <string name="offline">本地自检</string>

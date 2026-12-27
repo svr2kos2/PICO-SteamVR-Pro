@@ -1,11 +1,14 @@
 package dev.svr2k.psvrp.headset
 
 import dev.svr2k.psvrp.headset.protocol.AudioMode
+import dev.svr2k.psvrp.headset.protocol.AudioOffer
 import dev.svr2k.psvrp.headset.protocol.AudioWire
+import dev.svr2k.psvrp.headset.protocol.MicSource
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.net.Socket
+import java.nio.ByteBuffer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,6 +16,58 @@ private val audioTestKey = ByteArray(32) { it.toByte() }
 
 class AudioTest {
     private val out = ByteArrayOutputStream()
+    private fun audio(mask: Int, source: Int = 0, port: Int = 50912): ByteArray =
+        ByteBuffer.allocate(40).put("AUD1".toByteArray()).put(mask.toByte()).put(source.toByte())
+            .putShort(port.toShort()).put(audioTestKey).array()
+
+    private fun parse(bytes: ByteArray) = AudioOffer.read(DataInputStream(bytes.inputStream()))
+
+    @Test fun microphoneConsentIsOneTimeAndBoundToTheTarget() {
+        val host = "192.168.1.2"
+        assertFalse(MicConsent.consume(host, 9944, null))
+        val id = MicConsent.grant(host, 9944)
+        assertTrue(MicConsent.consume(host, 9944, id))
+        assertFalse(MicConsent.consume(host, 9944, id))
+        assertFalse(MicConsent.consume("192.168.1.3", 9944, MicConsent.grant(host, 9944)))
+        assertFalse(MicConsent.consume(host, 9945, MicConsent.grant(host, 9944)))
+    }
+
+    @Test fun readsAllDesktopPresetsAndRejectsMalformedOffers() {
+        val modes = listOf(MicSource.UNPROCESSED, MicSource.VOICE_COMMUNICATION,
+            MicSource.VOICE_RECOGNITION, MicSource.MIC)
+        for ((code, source) in modes.withIndex()) {
+            val offer = parse(audio(3, code))
+            assertEquals(50912, offer.port)
+            assertEquals(source, offer.source)
+            assertTrue(offer.microphone)
+        }
+        assertFalse(parse(audio(1)).microphone)
+        assertEquals(0, parse(audio(0, port = 0)).mask)
+        for (bad in listOf(audio(1, port = 0), audio(0), audio(4), audio(1, 4),
+            audio(3).also { it[0] = 0 })) {
+            assertThrows(IllegalArgumentException::class.java) { parse(bad) }
+        }
+        assertThrows(EOFException::class.java) { parse(audio(1).copyOf(39)) }
+    }
+
+    @Test fun handshakeOnlyAcceptsDirectionsApprovedByBothPeersAndTheUser() {
+        for (video in 1..3) for (user in 0..3) for (server in 1..3) {
+            out.reset()
+            val hello = "PSA1".toByteArray() + ByteArray(16) + server.toByte()
+            val expected = video and user and server
+            val start = { parse(audio(video)).connect(DataInputStream(hello.inputStream()), out, user) }
+            if (expected == 0) {
+                assertNull(start())
+                assertEquals(0, out.size())
+            } else {
+                // Fake server closes before returning its proof.
+                assertThrows(EOFException::class.java) { start() }
+                assertEquals(49, out.size())
+                assertEquals(expected, out.toByteArray()[16].toInt())
+            }
+        }
+    }
+
     private fun open(offer: Int, mode: AudioMode, proof: ByteArray = ByteArray(32)) {
         val packet = "PSA1".toByteArray() + ByteArray(16) + offer.toByte() + proof
         AudioWire.open(DataInputStream(packet.inputStream()), out, audioTestKey, mode)

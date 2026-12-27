@@ -29,7 +29,7 @@ internal class Connection(host: String, port: Int) {
     val address = lanAddress(host, port)
 
     fun negotiate(input: DataInputStream, output: OutputStream): Stream.Offer {
-        output.write("PSP2".toByteArray(Charsets.US_ASCII))
+        output.write("PSP3".toByteArray(Charsets.US_ASCII))
         output.flush()
         return Stream.Offer.live(input, output)
     }

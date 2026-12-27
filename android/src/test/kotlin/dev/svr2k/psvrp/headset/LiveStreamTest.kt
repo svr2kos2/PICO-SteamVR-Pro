@@ -28,19 +28,34 @@ class LiveStreamTest {
     private val frame = fixture("frm9")
     private val request = Connection("192.168.2.2", STREAM_PORT)
     private val output = ByteArrayOutputStream()
-    private val prefix = "PSP2".toByteArray(Charsets.US_ASCII)
+    private val prefix = "PSP3".toByteArray(Charsets.US_ASCII)
+    private val quiet = "AUD1".toByteArray() + ByteArray(36)
 
     private fun video(w: Int, h: Int) =
         hello.copyOf().also { ByteBuffer.wrap(it).putShort(4, w.toShort()).putShort(6, h.toShort()) }
 
     private fun layout(w: Int, h: Int, inner: Int, outer: Int) = ByteBuffer.allocate(12)
         .put("VID1".toByteArray()).putShort(w.toShort()).putShort(h.toShort())
-        .putShort(inner.toShort()).putShort(outer.toShort()).array()
+        .putShort(inner.toShort()).putShort(outer.toShort()).array() + quiet
 
     private val uniform = hello + layout(1920, 1776, 1000, 1000)
     private val packed = hello + layout(3840, 3552, 1000, 333)
     private fun vid2(legacy: ByteArray, flags: Int) = ByteBuffer.allocate(legacy.size + 4)
-        .put(legacy).putInt(24, 0x56494432).putInt(flags).array()
+        .put(legacy, 0, 36).putInt(24, 0x56494432).putInt(flags).put(quiet).array()
+
+    @Test fun retryUsesTheReplacementAudioSession() {
+        fun audio(port: Int) = packed.copyOf().also {
+            ByteBuffer.wrap(it).put(40, 3).put(41, 1).putShort(42, port.toShort())
+        }
+        val peers = ArrayDeque(listOf(Peer(audio(50001)), Peer(audio(50002) + eyes)))
+        Startup(request) { peers.removeFirst() }.use {
+            assertEquals(50001, it.negotiate().audio?.port)
+            val replacement = requireNotNull(it.accept(Probe.optics).audio)
+            assertEquals(50002, replacement.port)
+            assertTrue(replacement.microphone)
+            assertEquals(1, replacement.source.code)
+        }
+    }
     private fun negotiate(bytes: ByteArray) = request.negotiate(DataInputStream(bytes.inputStream()), output)
     private fun open(bytes: ByteArray) = negotiate(bytes).accept(Probe.optics)
 
