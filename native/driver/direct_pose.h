@@ -11,6 +11,23 @@ struct PublishedPose : Pose {
     uint64_t publishedQpc = 0, receivedQpc = 0, epoch = 0;
 };
 
+// SteamVR can submit the first game frame with an older pose than its
+// preceding empty scene. PVR1 carries the source POS1 ID, not sample_ns.
+// The core uses that ID to restore the headset timestamp. Never substitute
+// a newer pose for an older image. Only successful enqueues advance the ID.
+class DirectPoseOrder {
+    uint64_t epoch = 0, last = 0;
+public:
+    bool regresses(const PublishedPose &source) const noexcept {
+        return source.epoch == epoch && source.id < last;
+    }
+    void enqueued(const PublishedPose &source) noexcept {
+        epoch = source.epoch;
+        last = source.id;
+    }
+    uint64_t lastId() const noexcept { return last; }
+};
+
 // SubmitLayer gives a device-to-raw transform. DirectXMath uses row vectors,
 // so transpose only the rotation. Reject scale, shear and reflected matrices
 // by checking the normalized quaternion against the input before writing out.

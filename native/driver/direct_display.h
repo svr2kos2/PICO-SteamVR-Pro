@@ -32,6 +32,8 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     DirectVideo video;
     std::unique_ptr<DirectComposite> composite;
     PublishedPose source{};
+    DirectPoseOrder poseOrder;
+    unsigned regressed=0;
     std::function<PublishedPose()> latest;
     Handle syncHandle=0;
     ComPtr<IDXGIKeyedMutex> syncKey;
@@ -76,6 +78,16 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
             ++dropped;
             return;
         }
+        if (poseOrder.regresses(source)) {
+            ++dropped;
+            if (++regressed==1) {
+                char line[180];
+                sprintf_s(line,"psvrp_pro: Direct Mode dropped older source pose id=%llu previous=%llu epoch=%llu",
+                          source.id,poseOrder.lastId(),source.epoch);
+                vr::VRDriverLog()->Log(line);
+            }
+            return;
+        }
         // Rate limiting controls only which complete submissions are encoded.
         const auto tick=clock.count();
         if (channel->header.fps==45 && tick<nextTick) return;
@@ -85,8 +97,10 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
         bool attached=access && quad.attach(sets,layers.front());
         const HRESULT hr=video.enqueueLocked(context,source,*composite,layers);
         if(attached)quad.waitForDraw(video.graphicsDevice());
-        if (hr==S_OK) nextTick=tick+2;
-        else {
+        if (hr==S_OK) {
+            poseOrder.enqueued(source);
+            nextTick=tick+2;
+        } else {
             ++dropped;
             if (FAILED(hr)) report("composition/encode failed",hr);
         }
@@ -133,6 +147,8 @@ public:
             return hr;
         }
         if (enableQuad) quad.start(dev,config,optics,props);
+        poseOrder={};
+        regressed=0;
         channel=&c;
         latest=std::move(read);
         vr::VRDriverLog()->Log("psvrp_pro: Direct Mode activated");
@@ -149,7 +165,8 @@ public:
         composite.reset();
         video.stop();
         history.clear();
-        count=matches=raw=invalid=dropped=stacked=0;
+        poseOrder={};
+        count=matches=raw=invalid=dropped=stacked=regressed=0;
         latest={};
     }
     void CreateSwapTextureSet(uint32_t pid,const SwapTextureSetDesc_t *in,SwapTextureSet_t *out) override {
@@ -245,8 +262,8 @@ public:
         resetLayers();
         if (++count==1 || count%450==0) {
             char line[220];
-            sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u",
-                      count,matches,raw,invalid,dropped,stacked);
+            sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u regressed=%u",
+                      count,matches,raw,invalid,dropped,stacked,regressed);
             vr::VRDriverLog()->Log(line);
         }
     }

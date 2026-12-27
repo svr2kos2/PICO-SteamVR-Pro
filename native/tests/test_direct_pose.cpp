@@ -94,6 +94,40 @@ static void matching() {
     assert(!history.match(raw,out));
 }
 
+static void frameOrder() {
+    DirectPoseOrder order;
+    DirectPoseHistory history;
+    auto game=sample(41);
+    auto empty=sample(42);
+    empty.xyz[0]+=.01f;
+    history.push(game);
+    history.push(empty);
+    assert(!order.regresses(empty));
+    order.enqueued(empty);
+
+    // The first game submission matches a real but older publication.
+    PublishedPose source{};
+    assert(history.match(matrix(game),source) && source.id==41);
+    assert(order.regresses(source) && source.id==41 && order.lastId()==42);
+    assert(order.regresses(source)); // a drop cannot move the baseline back
+    assert(!order.regresses(empty)); // repeated sample
+    auto failed=sample(45);
+    assert(!order.regresses(failed)); // simulated enqueue failure, no commit
+    assert(!order.regresses(sample(43)) && order.lastId()==42);
+    order.enqueued(sample(43));
+    assert(order.regresses(empty));
+
+    auto restart=sample(2);
+    ++restart.epoch;
+    assert(!order.regresses(restart));
+    order.enqueued(restart);
+    assert(!order.regresses(restart));
+    --restart.id;
+    assert(order.regresses(restart));
+    order={}; // stop/start, including a reused epoch number
+    assert(!order.regresses(restart));
+}
+
 static void gaze() {
     pvr1::Header h{};
     auto head=sample(3); // translated head, yaw already applied in world space
@@ -176,6 +210,7 @@ int main() {
     gaze();
     conversion();
     matching();
+    frameOrder();
     DirectPoseHistory history;
     auto raw = matrix(sample(1));
     std::thread writer([&] {
@@ -189,5 +224,5 @@ int main() {
         assert(out.id && out.publishedQpc==700+out.id && out.receivedQpc==500+out.id);
     writer.join();
     assert(history.match(raw,out) && out.id==4096);
-    puts("PASS projection, gaze expiry, video profile, direct pose conversion, history and concurrent publication");
+    puts("PASS projection, gaze expiry, video profile, direct pose conversion, history, frame order and concurrent publication");
 }
