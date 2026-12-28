@@ -51,6 +51,7 @@ class DirectComposite {
     ComPtr<ID3D11Buffer> grid,indices;
     StereoProjection projection{};
     pvr1::VideoConfig video=pvr1::default_video;
+    aadt_profile::Profile tier{};
 
     // Resolve MSAA, make non-SRV inputs sampleable or build a mip chain
     // for AADT. Never retain a producer's texture.
@@ -119,9 +120,17 @@ class DirectComposite {
     }
 
 public:
+    // All VID4 variants share the shaders, grid topology and source scratch
+    // textures. Called under DirectVideo's context lock, before taking gaze.
+    void selectTier(const pvr1::VideoConfig& next) noexcept {
+        if (next.render_width==video.render_width) return;
+        video=next;
+        tier=next.tier();
+    }
+
     Focus snapshot(pvr1::Header& header,const Pose& pose) const {
         return video.dynamic() && video.eyeTracking()
-            ? captureFocus(header,pose,projection,GetTickCount(),video.narrow(),video.aadt()) : Focus{};
+            ? captureFocus(header,pose,projection,GetTickCount(),video.narrow(),tier) : Focus{};
     }
 
     DirectUV mapping(const DirectLayer &first,const DirectLayer &layer,int eye,
@@ -168,6 +177,7 @@ public:
         *this=DirectComposite{};
         device=dev;
         video=config;
+        tier=video.tier();
         for (int i=0;i<2;++i) {
             if (optics.measured() && !optics.eyes[i].valid()) return E_INVALIDARG;
             projection.eyes[i]=optics.measured() ? optics.eyes[i] :
@@ -269,10 +279,10 @@ public:
                 #if AADT
                 // Interpolate the same 31x31 mesh the receiver uses. Select
                 // mip levels with a smooth centre-to-periphery transition.
-                float2 scale=lerp(1.6,.64,smoothstep(.0625,.1875,abs(p.t-origin)));
+                float2 scale=lerp(inner,outer,smoothstep(.0625,.1875,abs(p.t-origin)));
                 float2 du=float2(ddx(uv.x),ddy(uv.y));
                 float2 dt=float2(ddx(p.t.x),ddy(p.t.y));
-                float2 stepUV=du/max(dt,1e-8)/(2160*scale);
+                float2 stepUV=du/max(dt,1e-8)/scale;
                 float2 delta=stepUV*map[0].bounds.zw;
                 color=image[0].SampleGrad(linearClamp,texcoord(map[0],uv),float2(delta.x,0),float2(0,delta.y));
                 #else
@@ -395,7 +405,7 @@ public:
         HRESULT hr=device->CreateRenderTargetView(target,nullptr,&rtv[0]);
         if (FAILED(hr)) return hr;
         if (video.aadt()) {
-            if (!right || right==target || !focus.eye[0].validAadt() || !focus.eye[1].validAadt())
+            if (!right || right==target || !focus.eye[0].validAadt(tier) || !focus.eye[1].validAadt(tier))
                 return E_INVALIDARG;
             D3D11_TEXTURE2D_DESC other{};
             right->GetDesc(&other);
@@ -413,10 +423,19 @@ public:
         for (int e=0;e<2;++e) {
             auto& p=params[e];
             p.count=count;
-            p.inner=video.inner_permille*.001f;
-            p.outer=video.outer_permille*.001f;
-            p.origin[0]=video.aadt()?aadt::gaze(focus.eye[e].x):focus.eye[e].x/3840.f;
-            p.origin[1]=video.aadt()?aadt::gaze(focus.eye[e].y):focus.eye[e].y/3552.f;
+            if (video.aadt()) {
+                // Colour pixels per unit of the fixed curve. Its central
+                // slope is 3/2, so both tier families reconstruct 1:1 here.
+                p.inner=2.f*tier.render/3.f;
+                p.outer=p.inner*tier.outer/1000.f;
+                p.origin[0]=aadt::gaze(tier,focus.eye[e].x);
+                p.origin[1]=aadt::gaze(tier,focus.eye[e].y);
+            } else {
+                p.inner=video.inner_permille*.001f;
+                p.outer=video.outer_permille*.001f;
+                p.origin[0]=focus.eye[e].x/3840.f;
+                p.origin[1]=focus.eye[e].y/3552.f;
+            }
             p.encodedTexel[0]=2.f/out.Width;
             p.encodedTexel[1]=1.f/out.Height;
             for (unsigned i=0;i<count;++i) {
@@ -479,10 +498,10 @@ public:
             if(quad) ctx->PSSetShaderResources(16,1,detail[e].GetAddressOf());
             ctx->UpdateSubresource(cb.Get(),0,nullptr,&params[e],0,0);
             if (video.aadt()) {
-                const aadt::Grid mesh(focus.eye[e]);
+                const aadt::Grid mesh(tier,focus.eye[e]);
                 ctx->UpdateSubresource(grid.Get(),0,nullptr,&mesh,0,0);
                 ctx->OMSetRenderTargets(1,rtv[e].GetAddressOf(),nullptr);
-                const D3D11_VIEWPORT viewport{0,0,2160,2160,0,1};
+                const D3D11_VIEWPORT viewport{0,0,float(tier.color),float(tier.color),0,1};
                 ctx->RSSetViewports(1,&viewport);
                 ctx->DrawIndexed(30*30*6,0,0);
             } else {

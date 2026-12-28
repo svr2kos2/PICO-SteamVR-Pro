@@ -49,8 +49,9 @@ inline HeadGaze headGaze(pvr1::Header& header, const Pose& pose, uint32_t now) n
     return {dx,dy,dz,tick,ns};
 }
 
-inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,bool legend=false) noexcept {
-    // PVS9 retains its fixed virtual coordinate system at every resolution.
+inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,
+                          const aadt_profile::Profile& tier={}) noexcept {
+    // Legacy layouts retain their fixed virtual coordinates at every resolution.
     auto origin=[](float uv, float dimension) {
         return uint32_t(std::round((std::clamp(uv,.125f,.875f)-.125f)*dimension/36))*36;
     };
@@ -62,24 +63,29 @@ inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,bo
         // Directions have no translation component, including the IPD.
         auto local=[&](int j) { return m.m[0][j]*ray.x+m.m[1][j]*ray.y+m.m[2][j]*ray.z; };
         const auto d=-local(2);
-        if (!(d>.1f)) return legend ? Focus{{{2602,2602},{2602,2602}},0} : Focus{};
+        if (!(d>.1f)) {
+            if (!tier.valid()) return {};
+            const auto c=tier.snap(.5f);
+            return {{{c,c},{c,c}},0};
+        }
         const float u=(local(0)/d-eye.left)/(eye.right-eye.left);
         const float v=(eye.up-local(1)/d)/(eye.up-eye.down);
-        result.eye[side]=legend ? pvr1::Crop{aadt::snap(u),aadt::snap(v)}
-                                : pvr1::Crop{origin(u,3840),origin(v,3552)};
+        result.eye[side]=tier.valid() ? pvr1::Crop{tier.snap(u),tier.snap(v)}
+                                      : pvr1::Crop{origin(u,3840),origin(v,3552)};
     }
     return result;
 }
 
 inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
-                          const StereoProjection& optics, uint32_t now, bool narrow=false,bool legend=false) noexcept {
+                          const StereoProjection& optics, uint32_t now, bool narrow=false,
+                          const aadt_profile::Profile& tier={}) noexcept {
     const auto ray=headGaze(header,pose,now);
     if (ray.ns) {
-        const auto tracked=projectFocus(ray,optics,legend);
+        const auto tracked=projectFocus(ray,optics,tier);
         if (tracked.ns) return tracked;
     }
     // With canted eyes the middle of either texture can miss a head-forward
     // target. The narrow fallback projects head-local -Z without reporting gaze.
-    return (narrow || legend) ? projectFocus(HeadGaze{},optics,legend) : Focus{};
+    return (narrow || tier.valid()) ? projectFocus(HeadGaze{},optics,tier) : Focus{};
 }
 } // namespace pvr

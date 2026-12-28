@@ -1,4 +1,4 @@
-use psvrp_protocol::{AUX_BYTES, Frame, Hello, MAX_AUX, MAX_HEVC, Optics, Pose};
+use psvrp_protocol::{AUX_BYTES, AadtProfile, Frame, Hello, MAX_AUX, MAX_HEVC, Optics, Pose};
 use std::io::{self, Read};
 fn fixture(contents: &str) -> Vec<u8> {
     let text: String = contents.split_ascii_whitespace().collect();
@@ -32,18 +32,21 @@ fn fixed_packets_match_reference() -> io::Result<()> {
 struct Fragmented<'a>(&'a [u8]);
 
 #[test]
-fn xrv1_is_an_opt_in_restricted_to_vid4_requests() -> io::Result<()> {
+fn vrs_and_dynamic_layout_are_independent_vid4_request_options() -> io::Result<()> {
     let mut request = fixture(EYES);
     let eyes = Optics::read(&mut request.as_slice())?;
-    assert_eq!(
-        Optics::read_legend_request(&mut Fragmented(&request))?,
-        (eyes, false)
-    );
-    request[..4].copy_from_slice(b"XRV1");
-    assert_eq!(
-        Optics::read_legend_request(&mut Fragmented(&request))?,
-        (eyes, true)
-    );
+    for (magic, vrs, dynamic) in [
+        (b"XRF2", false, false),
+        (b"XRV1", true, false),
+        (b"XRD0", false, true),
+        (b"XRD1", true, true),
+    ] {
+        request[..4].copy_from_slice(magic);
+        assert_eq!(
+            Optics::read_legend_request(&mut Fragmented(&request))?,
+            (eyes, vrs, dynamic)
+        );
+    }
     assert!(Optics::read(&mut request.as_slice()).is_err());
     assert!(Optics::read_legend_request(&mut &request[..91]).is_err());
     request[..4].copy_from_slice(b"XRV2");
@@ -66,13 +69,14 @@ fn dual_avc_keeps_pose_focus_and_eyes_together() -> io::Result<()> {
     f.write_legend(&mut buf)?;
     assert!(Frame::read(&mut buf.as_slice()).is_err());
     assert_eq!(Frame::read_legend(&mut Fragmented(&buf))?, f);
-    let (disabled, vrs) = Frame::read_legend_with_vrs(&mut Fragmented(&buf))?;
+    let profile = AadtProfile::LEGEND_PLUS;
+    let (disabled, vrs) = Frame::read_aadt(&mut Fragmented(&buf), profile, true)?;
     assert!(!vrs);
     assert_eq!(disabled, f);
     let mut enabled = Vec::new();
-    f.write_legend_with_vrs(&mut enabled, true)?;
+    f.write_aadt(&mut enabled, profile, true)?;
     assert!(Frame::read_legend(&mut enabled.as_slice()).is_err());
-    let (decoded, vrs) = Frame::read_legend_with_vrs(&mut Fragmented(&enabled))?;
+    let (decoded, vrs) = Frame::read_aadt(&mut Fragmented(&enabled), profile, true)?;
     assert!(vrs);
     assert_eq!(decoded, f);
     assert_eq!(enabled[119], 24);
@@ -80,12 +84,29 @@ fn dual_avc_keeps_pose_focus_and_eyes_together() -> io::Result<()> {
     assert_eq!(enabled, buf);
     for flags in [0, 9, 16, 25, 40] {
         enabled[119] = flags;
-        assert!(Frame::read_legend_with_vrs(&mut enabled.as_slice()).is_err());
+        assert!(Frame::read_aadt(&mut enabled.as_slice(), profile, true).is_err());
     }
     *buf.last_mut().unwrap() = 0xff;
     assert!(Frame::read_legend(&mut buf.as_slice()).is_err());
     f.focus[0][0] += 1;
     assert!(f.write_legend(&mut vec![]).is_err());
+    for (size, center) in AadtProfile::SIZES
+        .into_iter()
+        .zip([869, 960, 1109, 1296, 1550, 1750, 2150, 2602])
+    {
+        let p = AadtProfile::new(size)?;
+        f.focus = [[center; 2]; 2];
+        buf.clear();
+        f.write_aadt(&mut buf, p, true)?;
+        let (decoded, vrs) = Frame::read_aadt(&mut buf.as_slice(), p, true)?;
+        assert!(vrs);
+        assert_eq!(decoded, f);
+        if p != profile {
+            assert!(Frame::read_aadt(&mut buf.as_slice(), profile, true).is_err());
+        }
+        buf[95] ^= 1;
+        assert!(Frame::read_aadt(&mut buf.as_slice(), p, true).is_err());
+    }
     Ok(())
 }
 impl Read for Fragmented<'_> {

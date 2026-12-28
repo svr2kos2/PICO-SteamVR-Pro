@@ -181,15 +181,17 @@ void stereo() {
     expect(right,.325f,.825f,.15f,-.35f);
 }
 
-void legendProjection() {
-    constexpr VideoLayout legend{2176,3136,5184,5184,1.f,0.f,false,true};
+void legendProjection(const aadt_profile::Profile& profile) {
+    const auto side=profile.render;
+    const VideoLayout legend{int(profile.width),int(profile.height),int(side),int(side),
+                             1.f,profile.outer*.001f,false,true};
     Meta m{};
     m.opacity=.625f;
     m.orientation=identityQ;
     m.eyes[0]={{-1.2f,.8f,1,-1},{-.032f,0,0},identityQ};
     m.eyes[1]={{-.8f,1.2f,1,-1},{.032f,0,0},identityQ};
-    m.focus[0]={1527,3652};
-    m.focus[1]={3652,1527};
+    m.focus[0]={float(profile.first),float(profile.last)};
+    m.focus[1]={float(profile.last),float(profile.first)};
     XrView view{};
     view.pose.orientation={0,sinf(.1f),0,cosf(.1f)};
     view.fov={-.85f,.9f,.7f,-.9f};
@@ -199,12 +201,12 @@ void legendProjection() {
         const auto& p=v.sampling;
         assert(p.settings.x==2 && p.settings.y==eye);
         assert(p.packing.x==m.focus[eye].x && p.packing.y==m.focus[eye].y);
-        assert(p.packing.z==2176 && p.packing.w==3136);
+        assert(p.packing.z==profile.width && p.packing.w==profile.height);
         assert(p.settings.z==m.opacity);
         auto square=legend;
-        square.height=2176;
+        square.height=square.width;
         const auto trial=project(m,view,eye,square,codedCrop).sampling;
-        assert(trial.packing.z==2176 && trial.packing.w==2176);
+        assert(trial.packing.z==profile.width && trial.packing.w==profile.width);
         assert(trial.settings.z==m.opacity);
         assert(trial.packing.x==p.packing.x && trial.packing.y==p.packing.y);
         assert(p.crop.x==codedCrop.x && p.crop.w==codedCrop.w);
@@ -214,15 +216,15 @@ void legendProjection() {
         XrFovf detail{};
         assert(!detailFov(p,detail));
     }
-    static_assert(projection::legendPlan.wide==projection::Size{5184,5184});
-    static_assert(projection::legendPlan.detail==projection::Size{});
     XrSystemGraphicsProperties xr{};
     xr.maxLayerCount=1;
-    xr.maxSwapchainImageWidth=xr.maxSwapchainImageHeight=5184;
-    assert(projection::supportsLegend(xr,{5184,5184}));
-    assert(!projection::supportsLegend(xr,{5183,5184}));
+    xr.maxSwapchainImageWidth=xr.maxSwapchainImageHeight=side;
+    const auto plan=projection::legendPlan(xr,{side,side},profile);
+    assert(plan.wide.width==side && plan.wide.height==side && plan.detail==projection::Size{});
+    assert(!projection::legendPlan(xr,{side-1,side},profile).wide.width);
+    assert(!projection::legendPlan(xr,{side,side},aadt_profile::profile(side-1)).wide.width);
     --xr.maxSwapchainImageHeight;
-    assert(!projection::supportsLegend(xr,{8192,8192}));
+    assert(!projection::legendPlan(xr,{8192,8192},profile).wide.width);
 }
 
 void stereoPairing() {
@@ -510,7 +512,7 @@ int main() {
     narrowFocusGrid();
     latePose();
     stereo();
-    legendProjection();
+    for (auto side:aadt_profile::sizes) legendProjection(aadt_profile::profile(side));
     stereoPairing();
     stereoRetention();
     rotationHandoff();

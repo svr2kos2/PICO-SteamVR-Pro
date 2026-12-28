@@ -4,11 +4,14 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
+import dev.svr2k.psvrp.headset.protocol.Config
+import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
 import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Optics
 import dev.svr2k.psvrp.headset.protocol.Pose
 import dev.svr2k.psvrp.headset.protocol.Stream
+import dev.svr2k.psvrp.headset.protocol.VideoLayout
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
@@ -35,13 +38,19 @@ internal class VideoClient(
     private data class Motion(val pose: Pose, val gaze: Gaze?)
     private val latestPose = AtomicReference<Motion?>()
     private lateinit var offer: Stream.Offer
-    private lateinit var surface: Surface
-    private var rightSurface: Surface? = null
+    private data class Targets(val left: Surface, val right: Surface?)
+    private class Resize(config: Config, layout: VideoLayout) {
+        val video = intArrayOf(config.width, config.height, layout.renderWidth)
+        val ready = CompletableFuture<Targets>()
+    }
+    private val resizing = AtomicReference<Resize?>()
+    private lateinit var targets: Targets
     private val wake = ArrayBlockingQueue<Unit>(1)
     private val submitted = ConcurrentHashMap<Long, FrameMetadata>()
     private val worker = thread(start = false, name = "PVS input") { receive() }
     private var timingDirectory: File? = null
     private var poseId = 0L
+    private var lastPts = 0L
     private var ipd = 0f
     @Volatile private var fps = 0
     @Volatile private var sent = 0L
@@ -66,10 +75,28 @@ internal class VideoClient(
     }
 
     fun start(target: Surface, right: Surface? = null) {
+        if (stopped.get()) return
         check((right != null) == (offer.layout?.legend == true)) { "Unexpected decoder surface count" }
-        surface = target
-        rightSurface = right
-        worker.start()
+        val request = resizing.get()
+        targets = Targets(target, right)
+        if (request == null) {
+            worker.start()
+        } else {
+            frames.discardPending()
+            request.ready.complete(targets)
+        }
+    }
+
+    // The XR thread polls between frames, never while a swapchain image is acquired.
+    fun nextVideo(): IntArray? = resizing.get()?.takeUnless { it.ready.isDone }?.video
+
+    private fun replaceTargets(config: Config, layout: VideoLayout): Targets {
+        val request = Resize(config, layout)
+        check(resizing.compareAndSet(null, request))
+        if (stopped.get()) throw Stream.HostStopped()
+        val replacement = request.ready.get(8, TimeUnit.SECONDS)
+        resizing.compareAndSet(request, null)
+        return replacement
     }
     fun decoding90Hz() = fps == 90 && !stopped.get() && received > decoded
     fun hasFutureFrame(currentFrame: Long) = fps == 90 && !stopped.get() && latestFrame > currentFrame
@@ -105,9 +132,8 @@ internal class VideoClient(
         }
     }
 
-    private fun openCodec(target: Surface, stereo: Boolean, label: String): MediaCodec {
+    private fun openCodec(config: Config, target: Surface, stereo: Boolean, label: String): MediaCodec {
         val mime = if (stereo) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
-        val config = offer.config
         val format = MediaFormat.createVideoFormat(mime, config.width, config.height).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
@@ -141,19 +167,69 @@ internal class VideoClient(
         return slot
     }
 
+    /** Own both drains and their PTS map as one decoder generation. */
+    private inner class Decoders(config: Config, targets: Targets, private val timing: DecodeTiming?) : AutoCloseable {
+        val stereo = if (targets.right != null) StereoOutputs(frames, timing) else null
+        val retired = AtomicBoolean()
+        val base = decoded
+        private val label = if (stereo != null) "AVC left" else "HEVC"
+        private val left = openCodec(config, targets.left, stereo != null, label)
+        private var right: MediaCodec? = null
+        private var drain: Thread? = null
+        private var rightDrain: Thread? = null
+
+        init {
+            try {
+                right = targets.right?.let { openCodec(config, it, true, "AVC right") }
+                drain = thread(name = "PVS output") {
+                    try { output(left, timing, this@Decoders, 0, label) } catch (error: Exception) { fail(error) }
+                }
+                right?.let { codec ->
+                    rightDrain = thread(name = "PVS output R") {
+                        try { output(codec, timing, this@Decoders, 1, "AVC right") } catch (error: Exception) { fail(error) }
+                    }
+                }
+            } catch (error: Throwable) {
+                close()
+                throw error
+            }
+        }
+
+        fun queue(frame: Frame, applied: Optics, receivedNs: Long) {
+            val slot = prepare(left, frame.video, 0, frame.leftBytes, label)
+            val rightSlot = right?.let {
+                prepare(it, frame.video, frame.leftBytes, frame.rightBytes, "AVC right")
+            }
+            val pts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
+            lastPts = pts
+            val row = timing?.input(frame, receivedNs, pts) ?: -1
+            val metadata = FrameMetadata(frame, applied, row)
+            if (stereo != null) stereo.queue(pts, metadata) else {
+                check(submitted.size < 64) { "HEVC output stalled" }
+                submitted[pts] = metadata
+            }
+            left.queueInputBuffer(slot, 0, frame.leftBytes, pts, 0)
+            right?.queueInputBuffer(checkNotNull(rightSlot), 0, frame.rightBytes, pts, 0)
+        }
+
+        override fun close() {
+            if (!retired.compareAndSet(false, true)) return
+            drain?.join()
+            rightDrain?.join()
+            releaseCodec(left)
+            releaseCodec(right)
+        }
+    }
+
     private fun receive() {
         var writer: Thread? = null
-        var drain: Thread? = null
-        var rightDrain: Thread? = null
-        var codec: MediaCodec? = null
-        var rightCodec: MediaCodec? = null
+        var codecs: Decoders? = null
         val timing = timingDirectory?.let { DecodeTiming(File(it, "decode.csv")) }
-        val stereo = if (offer.layout?.legend == true) StereoOutputs(frames, timing) else null
         try {
             // The PC is waiting for the real VIEW poses after negotiation.
             val request = optics.get(45, TimeUnit.SECONDS)
-            val stream = startup.accept(request.optics, request.peripheralVrs) {
-                Log.w(TAG, "XRF2 interrupted (${it.javaClass.simpleName}), retrying ${offer.version} once")
+            val stream = startup.accept(request.optics, request.peripheralVrs, dynamic = true) {
+                Log.w(TAG, "Projection interrupted (${it.javaClass.simpleName}), retrying ${offer.version}")
             }
             val socket = startup.socket
             val applied = requireNotNull(stream.optics)
@@ -163,22 +239,20 @@ internal class VideoClient(
             writer = thread(name = "PVS pose") {
                 try { sendPoses(stream) } catch (error: Exception) { fail(error) }
             }
-            val label = if (stereo != null) "AVC left" else "HEVC"
-            val active = openCodec(surface, stereo != null, label)
-            codec = active
-            val right = rightSurface?.let { openCodec(it, true, "AVC right") }
-            rightCodec = right
-            drain = thread(name = "PVS output") {
-                try { output(active, timing, stereo, 0, label) } catch (error: Exception) { fail(error) }
-            }
-            if (right != null) rightDrain = thread(name = "PVS output R") {
-                try { output(right, timing, stereo, 1, "AVC right") } catch (error: Exception) { fail(error) }
+            codecs = Decoders(config, targets, timing)
+            val resize: (Config, VideoLayout) -> Unit = { video, layout ->
+                Log.i(TAG, "CFG1 $video $layout")
+                codecs?.close()
+                latestFrame = 0
+                val replacement = replaceTargets(video, layout)
+                if (stopped.get()) throw Stream.HostStopped()
+                codecs = Decoders(video, replacement, timing)
+                Log.i(TAG, "VID4 decoders ready ${layout.renderWidth}")
             }
 
             socket.soTimeout = 65_000 // First frame may require a SteamVR cold start.
-            var lastPts = 0L
             while (!stopped.get()) {
-                val frame = stream.readLiveFrame()
+                val frame = stream.readLiveFrame(resize)
                 val receivedNs = if (timing != null) System.nanoTime() else 0L
                 latestFrame = frame.id
                 if (++received == 1L) {
@@ -186,20 +260,7 @@ internal class VideoClient(
                     Log.i(TAG, "FRM9 id=" + frame.id + " pose=" + frame.pose.id +
                         " uniform=" + frame.uniform + " videoBytes=" + frame.video.size)
                 }
-                val slot = prepare(active, frame.video, 0, frame.leftBytes, label)
-                val rightSlot = right?.let {
-                    prepare(it, frame.video, frame.leftBytes, frame.rightBytes, "AVC right")
-                }
-                val pts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
-                lastPts = pts
-                val row = timing?.input(frame, receivedNs, pts) ?: -1
-                val metadata = FrameMetadata(frame, applied, row)
-                if (stereo != null) stereo.queue(pts, metadata) else {
-                    check(submitted.size < 64) { "HEVC output stalled" }
-                    submitted[pts] = metadata
-                }
-                active.queueInputBuffer(slot, 0, frame.leftBytes, pts, 0)
-                if (right != null) right.queueInputBuffer(checkNotNull(rightSlot), 0, frame.rightBytes, pts, 0)
+                checkNotNull(codecs).queue(frame, applied, receivedNs)
             }
         } catch (_: Stream.HostStopped) {
             hostStopped = true
@@ -209,20 +270,18 @@ internal class VideoClient(
         } finally {
             stop()
             writer?.interrupt()
-            drain?.join()
-            rightDrain?.join()
-            releaseCodec(codec)
-            releaseCodec(rightCodec)
+            codecs?.close()
             timing?.close()
             writer?.join(500)
             submitted.clear()
-            Log.i(TAG, "End poses=$sent received=$received decoded=$decoded" + (stereo?.let { " " + it.stats() } ?: ""))
+            Log.i(TAG, "End poses=$sent received=$received decoded=$decoded" + (codecs?.stereo?.let { " " + it.stats() } ?: ""))
         }
     }
 
-    private fun output(codec: MediaCodec, timing: DecodeTiming?, stereo: StereoOutputs?, eye: Int, label: String) {
+    private fun output(codec: MediaCodec, timing: DecodeTiming?, generation: Decoders, eye: Int, label: String) {
+        val stereo = generation.stereo
         val info = MediaCodec.BufferInfo()
-        while (!stopped.get()) {
+        while (!stopped.get() && !generation.retired.get()) {
             val slot = codec.dequeueOutputBuffer(info, 10_000)
             val outputNs = if ((timing != null || stereo != null) && slot >= 0) System.nanoTime() else 0L
             if (slot == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) Log.i(TAG, "$label output " + codec.outputFormat)
@@ -238,7 +297,7 @@ internal class VideoClient(
                 codec.releaseOutputBuffer(slot, true)
                 val completed = stereo.released(eye, pts, beforeNs, System.nanoTime())
                 if (completed != 0L) {
-                    decoded = completed
+                    decoded = generation.base + completed
                     if (completed == 1L || completed % 180L == 0L)
                         Log.i(TAG, "poses=$sent received=$received decoded=$completed " + stereo.stats())
                 }
@@ -259,6 +318,7 @@ internal class VideoClient(
 
     fun stop(): Boolean {
         if (!stopped.compareAndSet(false, true)) return false
+        resizing.get()?.ready?.cancel(false)
         audio.close()
         optics.cancel(false)
         startup.close()

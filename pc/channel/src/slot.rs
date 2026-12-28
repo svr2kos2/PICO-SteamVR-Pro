@@ -1,6 +1,7 @@
 //! Byte offsets are measured from "PVR1", including the 256-byte header.
 //! See native/include/pvr1.hpp for the independently checked C++ layout.
 use crate::{AUX_BYTES, Config, Error, Frame, MAX_HEVC};
+use psvrp_protocol::AadtProfile;
 use std::sync::atomic::{
     AtomicU32,
     Ordering::{Acquire, Relaxed, Release},
@@ -23,6 +24,14 @@ const REQUEST_IDR: usize = TRAILER + 488;
 const VIDEO: usize = TRAILER + 492;
 // Optional VID4 extension, owned by the POS1 writer under the same seqlock.
 const PREVIOUS_POSE: usize = TRAILER + 524;
+// The initial VIDEO record stays immutable. One in-flight request per mapping.
+const VIDEO_CAP: usize = TRAILER + 580;
+const VIDEO_REQUEST: usize = TRAILER + 584;
+const VIDEO_RENDER: usize = TRAILER + 588;
+const VIDEO_MBPS: usize = TRAILER + 592;
+const VIDEO_REPLY: usize = TRAILER + 596;
+const VIDEO_ERROR: usize = TRAILER + 600;
+const FRAME_CONFIG: usize = TRAILER + 604;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -165,17 +174,16 @@ impl<'a> Shared<'a> {
         start_ms: u64,
         now_ms: u64,
         coded: [u32; 2],
-        legend: bool,
+        aadt: Option<AadtProfile>,
     ) -> Result<Option<Frame>, Error> {
         let tick_ms = self.wide(88);
         if tick_ms < start_ms || tick_ms > now_ms || now_ms - tick_ms > 250 {
             return Ok(None);
         }
         let len = self.get(76) as usize;
-        let check_focus = if legend {
-            psvrp_protocol::legend::valid_focus
-        } else {
-            valid_crop
+        let check_focus = |eye| match aadt {
+            Some(profile) => profile.valid_focus(eye),
+            None => valid_crop(eye),
         };
         let left = [self.get(184), self.get(188)];
         let right = [self.get(RIGHT), self.get(RIGHT + 4)];
@@ -186,7 +194,7 @@ impl<'a> Shared<'a> {
             || !(1..=MAX_HEVC).contains(&len)
             || !check_focus(left)
             || !check_focus(right)
-            || (legend && (focus_flags != 0 || depth != 0 || self.get(200) != 0))
+            || (aadt.is_some() && (focus_flags != 0 || depth != 0 || self.get(200) != 0))
             || focus_flags & !3 != 0
             || focus_ns > i64::MAX as u64
             || (focus_flags & 1 != 0 && focus_ns != 0)
@@ -280,8 +288,10 @@ fn random_access(mut bytes: &[u8]) -> Result<bool, Error> {
 }
 
 pub(super) struct Reader {
-    legend: bool,
+    aadt: Option<AadtProfile>,
     coded: [u32; 2],
+    config_id: u32,
+    pending: Option<(u32, AadtProfile)>,
     last: u32,
     skip: Option<u32>,
     start_ms: u64,
@@ -307,10 +317,16 @@ impl Reader {
             return Err(Error::InvalidConfig);
         }
         let encode = |n: u32| (n * (inner + 3 * outer) + 16_000) / 32_000 * 8;
-        // Supersampling changes the SteamVR target, never the mapping size.
-        let expected = if config.legend_plus {
-            if config.render != [5184, 5184]
-                || config.density != [1000, 400]
+        let aadt = config
+            .legend_plus
+            .then(|| AadtProfile::new(w as u16))
+            .transpose()
+            .map_err(|_| Error::InvalidConfig)?;
+        let expected = if let Some(profile) = aadt {
+            let square = config.coded[0] == config.coded[1];
+            let layout = profile.layout(square);
+            if w != h
+                || config.density != [layout.inner.into(), layout.outer.into()]
                 || config.narrow_focus
                 || !config.eye_tracking
                 || !config.openvr_gaze
@@ -320,10 +336,7 @@ impl Reader {
             {
                 return Err(Error::InvalidConfig);
             }
-            match config.coded {
-                [2176, 3136 | 2176] => config.coded,
-                _ => return Err(Error::InvalidConfig),
-            }
+            profile.coded(square).map(u32::from)
         } else if config.narrow_focus {
             if config.render != [7680, 7104]
                 || config.density != [1000, 250]
@@ -372,7 +385,9 @@ impl Reader {
         mem.word(0).store(u32::from_le_bytes(*b"PVR1"), Release);
         Ok(Self {
             coded: config.coded,
-            legend: config.legend_plus,
+            aadt,
+            config_id: 0,
+            pending: None,
             last: 0,
             skip: None,
             start_ms,
@@ -380,12 +395,58 @@ impl Reader {
         })
     }
 
+    pub(super) fn request_video(
+        &mut self,
+        mem: Shared<'_>,
+        render: u16,
+        mbps: u16,
+    ) -> Result<(), Error> {
+        let profile = AadtProfile::new(render).map_err(|_| Error::InvalidConfig)?;
+        if self.aadt.is_none()
+            || !(20..=1000).contains(&mbps)
+            || self.pending.is_some()
+            || mem.word(VIDEO_CAP).load(Acquire) != 1
+        {
+            return Err(Error::InvalidConfig);
+        }
+        let id = mem.get(VIDEO_REQUEST).wrapping_add(1).max(1);
+        self.pending = Some((id, profile));
+        mem.word(VIDEO_RENDER).store(render.into(), Relaxed);
+        mem.word(VIDEO_MBPS).store(mbps.into(), Relaxed);
+        mem.word(VIDEO_REQUEST).store(id, Release);
+        Ok(())
+    }
+
+    pub(super) fn video_reply(&mut self, mem: Shared<'_>) -> Option<Result<(), u32>> {
+        let (id, profile) = self.pending?;
+        if mem.word(VIDEO_REPLY).load(Acquire) != id {
+            return None;
+        }
+        self.pending = None;
+        let error = mem.get(VIDEO_ERROR);
+        if error != 0 {
+            return Some(Err(error));
+        }
+        self.config_id = id;
+        if self.aadt != Some(profile) {
+            let square = self.coded[0] == self.coded[1];
+            self.coded = profile.coded(square).map(u32::from);
+            self.aadt = Some(profile);
+            self.need_key = true;
+        }
+        Some(Ok(()))
+    }
+
     pub(super) fn reset(&mut self, mem: Shared<'_>, now: u64) {
         mem.write_gaze(0, [0., 0., 0., 1.], 0);
+        mem.write_pose(0, [0.0; 8], 0, 0);
+        self.resume_video(mem, now);
+    }
+
+    pub(super) fn resume_video(&mut self, mem: Shared<'_>, now: u64) {
         mem.request_idr();
         self.start_ms = now;
         self.need_key = true;
-        mem.write_pose(0, [0.0; 8], 0, 0);
         let seq = mem.word(FRAME_SEQ).load(Acquire);
         self.skip = (seq & 1 != 0).then(|| seq.wrapping_add(1));
         if self.skip.is_none() {
@@ -403,10 +464,16 @@ impl Reader {
         if seq == self.last || seq & 1 != 0 {
             return Ok(None);
         }
-        let snapshot = if self.skip.take() == Some(seq) {
+        // Publication of the first new picture can race our reply check.
+        // Leave it owned by us until video_reply has installed its geometry.
+        let config = mem.get(FRAME_CONFIG);
+        if self.pending.is_some_and(|(id, _)| id == config) {
+            return Ok(None);
+        }
+        let snapshot = if self.skip.take() == Some(seq) || config != self.config_id {
             Ok(None)
         } else {
-            mem.snapshot(seq, self.start_ms, now(), self.coded, self.legend)
+            mem.snapshot(seq, self.start_ms, now(), self.coded, self.aadt)
         };
         let gap = seq != self.last.wrapping_add(2);
         self.last = seq;
@@ -419,7 +486,7 @@ impl Reader {
             mem.request_idr();
             return Ok(None);
         };
-        frame.keyframe = if self.legend {
+        frame.keyframe = if self.aadt.is_some() {
             psvrp_protocol::legend::pair_is_idr(&frame.hevc)
                 .map_err(|_| Error::InvalidAccessUnit)?
         } else {

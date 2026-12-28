@@ -1,5 +1,5 @@
-//! Persistent panel settings. The streaming worker takes a copy at negotiation.
-use psvrp_protocol::VideoLayout;
+//! Persistent panel settings. The worker also applies video changes during streaming.
+use psvrp_protocol::{AadtProfile, VideoLayout};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -30,13 +30,19 @@ pub struct Preferences {
     pub share_inputs: bool,
     #[serde(default)]
     pub openxr_rotation: bool,
-    #[serde(default)]
-    pub peripheral_vrs: bool,
 }
 
 impl Preferences {
     pub fn load(path: &Path) -> Self {
-        match fs::read(path).and_then(|bytes| Ok(serde_json::from_slice(&bytes)?)) {
+        match fs::read(path).and_then(|bytes| {
+            // VRS now follows the headset capability. Ignore either legacy
+            // value without discarding sharing preferences or rewriting on load.
+            let mut stored: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(fields) = stored.as_object_mut() {
+                fields.remove("peripheral_vrs");
+            }
+            Ok(serde_json::from_value(stored)?)
+        }) {
             Ok(saved) => saved,
             Err(err) => {
                 if err.kind() != io::ErrorKind::NotFound {
@@ -51,18 +57,24 @@ impl Preferences {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
-    /// Retained for IPC and video-v1.json compatibility. VID4 controls
-    /// render size and density as one fixed AADT profile.
+    /// Retained for IPC and video-v1.json compatibility.
     pub scale: u16,
     pub foveated: bool,
     #[serde(default)]
     pub quad_views: bool,
     #[serde(default)]
     pub legend_plus: bool,
+    /// Per-eye VID4 reference side. Older AADT saves only had the top tier.
+    #[serde(default = "default_render_size")]
+    pub render_size: u16,
     pub outer: u16,
     pub inner: u16,
     pub preset: u16,
     pub mbps: u16,
+}
+
+fn default_render_size() -> u16 {
+    VideoLayout::LEGEND_PLUS.render_width
 }
 
 impl Default for Video {
@@ -72,6 +84,7 @@ impl Default for Video {
             foveated: true,
             quad_views: false,
             legend_plus: true,
+            render_size: default_render_size(),
             outer: 40,
             inner: 100,
             preset: 1,
@@ -119,26 +132,25 @@ impl Video {
     }
 
     pub fn layout(&self) -> io::Result<VideoLayout> {
-        let profile = Self {
-            mbps: self.mbps,
-            ..Self::default()
-        };
-        if !(20..=1000).contains(&self.mbps) || *self != profile {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "VID4 需要普通双眼、固定 AADT、P1 和 20–1000 Mbps。",
-            ));
-        }
         // Keep the benchmark canvas fixed for the entire process, including
         // reconnects. It is not a panel mode or a persisted setting.
         static SQUARE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("PSVRP_TEST_AADT_SQUARE").as_deref() == Some(std::ffi::OsStr::new("1"))
         });
-        Ok(if *SQUARE {
-            VideoLayout::AADT_SQUARE
-        } else {
-            VideoLayout::LEGEND_PLUS
-        })
+        let layout = AadtProfile::new(self.render_size)?.layout(*SQUARE);
+        let expected = Self {
+            render_size: self.render_size,
+            outer: layout.outer / 10,
+            mbps: self.mbps,
+            ..Self::default()
+        };
+        if !(20..=1000).contains(&self.mbps) || *self != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VID4 需要匹配画质档位的 AADT 参数、普通双眼、P1 和 20–1000 Mbps。",
+            ));
+        }
+        Ok(layout)
     }
 
     #[cfg(windows)]
@@ -235,7 +247,57 @@ mod tests {
     }
 
     #[test]
-    fn panel_only_allows_bitrate_changes() {
+    fn older_aadt_saves_keep_legend_plus_and_their_link_budget() -> io::Result<()> {
+        let expected = Video {
+            mbps: 802,
+            ..Video::default()
+        };
+        let mut old = serde_json::to_value(expected)?;
+        old.as_object_mut().unwrap().remove("render_size");
+        assert_eq!(Video::decode(&serde_json::to_vec(&old)?)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn every_quality_setting_roundtrips_and_matches_the_driver() -> io::Result<()> {
+        for render_size in AadtProfile::SIZES {
+            let outer = if render_size < 3000 { 60 } else { 40 };
+            let video = Video {
+                render_size,
+                outer,
+                mbps: 451,
+                ..Video::default()
+            };
+            assert_eq!(Video::decode(&serde_json::to_vec(&video)?)?, video);
+            let layout = video.layout()?;
+            assert_eq!(
+                (layout.render_width, layout.render_height),
+                (render_size, render_size)
+            );
+            assert_eq!(layout.outer, outer * 10);
+            assert!(
+                Video {
+                    outer: 100 - outer,
+                    ..video
+                }
+                .layout()
+                .is_err()
+            );
+            #[cfg(windows)]
+            {
+                let config = video.config()?;
+                let hello = layout.hello()?;
+                assert_eq!(config.coded, [hello.width, hello.height].map(u32::from));
+                assert_eq!(config.render, [u32::from(render_size); 2]);
+                assert_eq!(config.density, [1000, u32::from(outer) * 10]);
+                assert_eq!(config.mbps, 451);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panel_only_allows_presets_and_bitrate_changes() {
         let v = Video::default();
         for mbps in [20, 500, 600, 1000] {
             assert!(Video { mbps, ..v }.layout().is_ok());
@@ -250,6 +312,10 @@ mod tests {
                 ..v
             },
             Video { scale: 100, ..v },
+            Video {
+                render_size: 5183,
+                ..v
+            },
             Video {
                 legend_plus: false,
                 ..v

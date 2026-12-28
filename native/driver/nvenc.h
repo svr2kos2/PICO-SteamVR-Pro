@@ -34,6 +34,14 @@ class Encoder {
     bool submitted = false;
     bool locked = false;
     uint32_t codedW=0, codedH=0;
+    NV_ENC_INITIALIZE_PARAMS initial{};
+    NV_ENC_CONFIG settings{};
+    static void setRate(NV_ENC_RC_PARAMS& rc,uint32_t fps,uint32_t mbps,bool avc) {
+        rc.averageBitRate = rc.maxBitRate = mbps * (avc ? 500000u : 1000000u);
+        // Capacity in bits. Two AVC budgets sustained the paired decoder on
+        // B3110, while three saturated it with dense full-field motion.
+        rc.vbvBufferSize = rc.vbvInitialDelay = (avc ? 2u : 1u) * (rc.averageBitRate / fps);
+    }
     static void check(NVENCSTATUS status) {
         if (status != NV_ENC_SUCCESS) throw HRESULT(MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x200 + status));
     }
@@ -87,10 +95,7 @@ public:
         cfg.frameIntervalP = 1;
         auto &rc = cfg.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        rc.averageBitRate = rc.maxBitRate = mbps * (avc ? 500000u : 1000000u);
-        // Capacity in bits. Two AVC budgets sustained the paired decoder on
-        // B3110, while three saturated it with dense full-field motion.
-        rc.vbvBufferSize = rc.vbvInitialDelay = (avc ? 2u : 1u) * (rc.averageBitRate / fps);
+        setRate(rc,fps,mbps,avc);
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = 0;
         rc.zeroReorderDelay = 1;
@@ -142,6 +147,9 @@ public:
         const int async=capability(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT);
         init.enableEncodeAsync=async!=0;
         check(nv.nvEncInitializeEncoder(session, &init));
+        initial=init;
+        initial.encodeConfig=nullptr;
+        settings=cfg;
         if (async) {
             done.version=NV_ENC_EVENT_PARAMS_VER;
             done.completionEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
@@ -167,6 +175,17 @@ public:
             registered[i] = reg.registeredResource;
         }
     }
+    void changeAvcRate(uint32_t mbps) {
+        NV_ENC_RECONFIGURE_PARAMS params{};
+        params.version=NV_ENC_RECONFIGURE_PARAMS_VER;
+        params.reInitEncodeParams=initial;
+        auto next=settings;
+        setRate(next.rcParams,initial.frameRateNum,mbps,true);
+        params.reInitEncodeParams.encodeConfig=&next;
+        check(nv.nvEncReconfigureEncoder(session,&params));
+        settings=next;
+    }
+
     void submit(int slot,uint32_t frame,bool idr) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -224,7 +243,9 @@ class DirectVideo {
     struct Slot {
         ComPtr<ID3D11Texture2D> target[2];
         Submission timing{};
-    } slots[2];
+    };
+    using Slots=std::array<Slot,2>;
+    Slots slots;
     std::mutex device;
     std::condition_variable ready;
     std::thread worker;
@@ -239,6 +260,9 @@ class DirectVideo {
     std::vector<uint8_t> joined;
     unsigned streams=1;
     uint32_t frame=0;
+    pvr1::VideoConfig config{};
+    uint32_t mbps=0,configId=0;
+    std::atomic<uint32_t> renderSide{0};
 
     HRESULT createDevice() {
         ComPtr<IDXGIFactory1> factory;
@@ -257,13 +281,100 @@ class DirectVideo {
         }
     }
 
-    void initializeEncoder() {
+    Slots makeTargets(const pvr1::VideoConfig& layout) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=layout.video_width; d.Height=layout.video_height;
+        d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        // The colour viewport is identical on both canvases. Only the
+        // tall canvas has storage for a separate alpha band.
+        std::vector<uint32_t> canvas;
+        if (layout.aadt()) {
+            canvas.resize(d.Width*d.Height,0xff000000);
+            const auto tier=layout.tier();
+            if (d.Height==tier.height) {
+                const auto end=tier.color+(tier.color+2)/3;
+                for (unsigned y=tier.color;y<end;++y)
+                    std::fill_n(canvas.data()+d.Width*y,tier.color,0xffffffffu);
+            }
+        }
+        D3D11_SUBRESOURCE_DATA initial{canvas.data(),d.Width*4,0};
+        Slots next;
+        for (auto& s:next) for (unsigned i=0;i<streams;++i) {
+            const auto hr=dev->CreateTexture2D(&d,layout.aadt()?&initial:nullptr,&s.target[i]);
+            if (FAILED(hr)) throw hr;
+        }
+        return next;
+    }
+
+    std::unique_ptr<Encoder[]> makeEncoders(const Slots& targets,uint32_t rate) {
         auto next=std::make_unique<Encoder[]>(streams);
         for (unsigned i=0;i<streams;++i)
-            next[i].start(dev.Get(),slots[0].target[i].Get(),slots[1].target[i].Get(),
-                          channel->header.fps,channel->header.mbps,pvr1::video_config(*channel).preset,streams==2);
+            next[i].start(dev.Get(),targets[0].target[i].Get(),targets[1].target[i].Get(),
+                          channel->header.fps,rate,config.preset,streams==2);
+        return next;
+    }
+
+    void initializeEncoder() {
+        encoder=makeEncoders(slots,mbps);
         frame=0;
-        encoder=std::move(next);
+    }
+
+    // Called only by the worker, between complete pairs and after the host
+    // consumed the last frame. Never block a keyed-mutex handoff to build
+    // the replacement. The old pair remains usable if either new eye fails.
+    void reconfigure(std::unique_lock<std::mutex>& guard,uint32_t render,uint32_t rate) {
+        const auto tier=aadt_profile::profile(render);
+        if (!tier.valid() || rate<20 || rate>1000) throw E_INVALIDARG;
+        if (render!=config.render_width) {
+            const bool square=config.video_height==config.video_width;
+            const pvr1::VideoConfig next{render,render,tier.width,square?tier.width:tier.height,
+                                         1000,tier.outer,1,11};
+            guard.unlock();
+            try {
+                auto targets=makeTargets(next);
+                auto pair=makeEncoders(targets,rate);
+                guard.lock();
+                // Present may have drawn another old-size target meanwhile.
+                pending=-1;
+                encoder.swap(pair);
+                slots.swap(targets);
+                frame=0;
+                config=next;
+                renderSide.store(render);
+            } catch (...) {
+                guard.lock();
+                throw;
+            }
+        } else if (rate!=mbps && encoder) {
+            encoder[0].changeAvcRate(rate);
+            try {
+                encoder[1].changeAvcRate(rate);
+            } catch (...) {
+                // Never publish a pair at mismatched rates. If the rollback
+                // itself fails, the normal recovery path recreates both eyes.
+                try { encoder[0].changeAvcRate(mbps); }
+                catch (...) { encoder.reset(); }
+                throw;
+            }
+        }
+        mbps=rate;
+    }
+
+    void handleRequest(std::unique_lock<std::mutex>& guard) {
+        auto& ctl=channel->video_control;
+        if (!pvr1::Atomic(ctl.capability).load(std::memory_order_acquire)) return;
+        const auto id=pvr1::Atomic(ctl.request_id).load(std::memory_order_acquire);
+        if (!id || id==pvr1::Atomic(ctl.reply_id).load(std::memory_order_relaxed)) return;
+        HRESULT hr=S_OK;
+        try {
+            reconfigure(guard,ctl.render_size,ctl.mbps);
+            configId=id;
+        } catch (HRESULT error) { hr=error; }
+        catch (...) { hr=E_FAIL; }
+        ctl.error=uint32_t(hr);
+        pvr1::Atomic(ctl.reply_id).store(id,std::memory_order_release);
     }
 
     void encode(std::unique_lock<std::mutex>& guard,const Submission& sample) {
@@ -295,7 +406,7 @@ class DirectVideo {
         packet.copy_qpc=sample.copyQpc;
         packet.submit_qpc=submitQpc;
         packet.encode_us=static_cast<uint32_t>(us);
-        if (pvr1::try_publish(*channel,packet,GetTickCount64())!=pvr1::Result::published)
+        if (pvr1::try_publish(*channel,packet,GetTickCount64(),config,configId)!=pvr1::Result::published)
             throw E_UNEXPECTED;
         ++frame;
         for (unsigned i=0;i<streams;++i) encoder[i].release();
@@ -304,7 +415,9 @@ class DirectVideo {
     void run() {
         std::unique_lock guard(device);
         while (!quitting.load()) {
-            ready.wait(guard,[this] { return pending>=0 || quitting.load(); });
+            const auto wake=[this] { return pending>=0 || quitting.load(); };
+            if (streams==2) ready.wait_for(guard,std::chrono::milliseconds(5),wake);
+            else ready.wait(guard,wake);
             if (quitting.load()) break;
             // Poll ACK on the worker only. No new access unit is made until
             // the prior one has been consumed, so the prediction chain holds.
@@ -312,6 +425,8 @@ class DirectVideo {
                 ready.wait_for(guard,std::chrono::milliseconds(1));
                 continue;
             }
+            if (streams==2) handleRequest(guard);
+            if (pending<0 || quitting.load()) continue;
             active=std::exchange(pending,-1);
             const auto &s=slots[active].timing;
             try {
@@ -346,27 +461,17 @@ public:
         if (FAILED(hr=dev.As(&protection))) return hr;
         protection->SetMultithreadProtected(TRUE);
 
-        D3D11_TEXTURE2D_DESC d{};
-        const auto& config=pvr1::video_config(slot);
-        d.Width=config.video_width; d.Height=config.video_height;
-        d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
-        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-        d.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        // Reactivation in the same mapping retains the last accepted
+        // configuration. A newly created mapping always has a zero reply.
+        if (!configId || !pvr1::Atomic(slot.video_control.reply_id).load()) {
+            config=pvr1::video_config(slot);
+            mbps=slot.header.mbps;
+            configId=0;
+        }
         try {
             streams=config.aadt()?2:1;
-            // The colour viewport is identical on both canvases. Only the
-            // tall canvas has storage for a separate 2160 x 720 alpha band.
-            std::vector<uint32_t> canvas;
-            if (config.aadt()) {
-                canvas.resize(d.Width*d.Height,0xff000000);
-                if (d.Height == 3136) {
-                    for (unsigned y=aadt::color;y<aadt::color+aadt::color/3;++y)
-                        std::fill_n(canvas.data()+d.Width*y,aadt::color,0xffffffffu);
-                }
-            }
-            D3D11_SUBRESOURCE_DATA initial{canvas.data(),d.Width*4,0};
-            for (auto &s:slots) for (unsigned i=0;i<streams;++i)
-                if (FAILED(hr=dev->CreateTexture2D(&d,config.aadt()?&initial:nullptr,&s.target[i]))) return hr;
+            slots=makeTargets(config);
+            renderSide.store(config.aadt()?config.render_width:0);
             // A constant valid RG8 plane avoids GPU readback in opaque mode.
             aux.resize(pvr1::aux_bytes);
             for (size_t i=0; i<aux.size(); i+=2) aux[i]=255;
@@ -393,6 +498,7 @@ public:
         }
         encoder.reset();
         for (auto &s:slots) s={};
+        renderSide.store(0);
         active=pending=-1;
         failure=S_OK;
         context.Reset();
@@ -401,12 +507,14 @@ public:
     }
 
     ID3D11Device *graphicsDevice() const { return dev.Get(); }
+    uint32_t currentRenderSide() const noexcept { return renderSide.load(); }
     std::unique_lock<std::mutex> lockContext() { return std::unique_lock(device); }
 
     HRESULT enqueueLocked(const std::unique_lock<std::mutex>& guard, const PublishedPose& source,
                           DirectComposite& composite, const std::vector<DirectLayer>& layers) {
         if (!guard.owns_lock() || guard.mutex()!=&device || !channel) return E_UNEXPECTED;
         if (FAILED(failure)) return std::exchange(failure,S_OK);
+        if (streams==2) composite.selectTier(config);
         const int index=active==0 ? 1 : 0;
         pending=-1;
         Slot &slot=slots[index];
@@ -415,7 +523,7 @@ public:
         // Four-view frames already own the crop used by the application.
         const bool quad=!layers.empty() && layers.front().quad;
         const Focus focus=quad ? layers.front().frameFocus : composite.snapshot(channel->header,source);
-        slot.timing={source,qpcNow(),Steady::now(),focus,pvr1::video_config(*channel).dynamic()?0u:1u,quad};
+        slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad};
         auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get());
         if (FAILED(hr)) return hr;
         context->Flush();

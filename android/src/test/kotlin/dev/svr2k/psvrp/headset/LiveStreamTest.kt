@@ -49,9 +49,13 @@ class LiveStreamTest {
         .put(legacy, 0, 36).putInt(24, 0x56494432).putInt(flags).put(quiet).array()
     private fun vid3() = video(4448, 2056) + ByteBuffer.allocate(16).put("VID3".toByteArray())
         .putShort(7680).putShort(7104).putShort(1000).putShort(250).putInt(3).array() + quiet
-    private fun vid4(height: Int = 3136) = video(2176, height) + ByteBuffer.allocate(16).put("VID4".toByteArray())
-        .putShort(5184).putShort(5184).putShort(1000).putShort(400).putInt(1).array() + quiet
-    private val avcLeft = byteArrayOf(0, 0, 0, 1, 0x67, 3, 0, 0, 1, 0x65, 5)
+    private fun vid4(height: Int = 3136, width: Int = 2176, render: Int = 5184, outer: Int = 400) =
+        video(width, height) + ByteBuffer.allocate(16).put("VID4".toByteArray())
+            .putShort(render.toShort()).putShort(render.toShort()).putShort(1000).putShort(outer.toShort())
+            .putInt(1).array() + quiet
+    private fun resize(next: ByteArray) = "CFG1".toByteArray() + next.copyOf(40)
+    private fun ready(render: Int) = ByteBuffer.allocate(8).put("RDY1".toByteArray()).putInt(render).array()
+    private val avcLeft = byteArrayOf(0, 0, 0, 1, 0x67, 3, 0, 0, 1, 0x68, 7, 0, 0, 1, 0x65, 5)
     private val avcRight = byteArrayOf(0, 0, 1, 0x41, 9)
     private fun stereoPayload(left: ByteArray = avcLeft, right: ByteArray = avcRight) =
         left + right + ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(left.size).array()
@@ -343,6 +347,190 @@ class LiveStreamTest {
             assertFalse(layout.narrowAtlas)
         }
         assertFalse(requireNotNull(negotiate(vid3()).layout).legend)
+    }
+
+    @Test fun vid4UsesEachNegotiatedGridForBothCanvasesAndEyes() {
+        data class Tier(val render: Int, val width: Int, val height: Int, val outer: Int,
+                        val step: Int, val first: Int, val last: Int)
+        for ((render, width, height, outer, step, first, last) in listOf(
+            Tier(1728, 896, 1408, 600, 5, 504, 1224),
+            Tier(1920, 960, 1536, 600, 5, 560, 1360),
+            Tier(2208, 1152, 1728, 600, 5, 644, 1564),
+            Tier(2592, 1344, 1984, 600, 5, 756, 1836),
+            Tier(3120, 1344, 2048, 400, 25, 925, 2200),
+            Tier(3480, 1472, 2240, 400, 25, 1025, 2450),
+            Tier(4320, 1856, 2688, 400, 25, 1275, 3050),
+            Tier(5184, 2176, 3136, 400, 25, 1527, 3652),
+        )) {
+            val frame = stereoFrame().also {
+                ByteBuffer.wrap(it).putInt(80, first).putInt(84, last).putInt(88, last).putInt(92, first)
+                    .putInt(96, 128).putInt(116, 24)
+            }
+            for (h in listOf(width, height)) {
+                val offer = negotiate(vid4(h, width, render, outer) + eyes + frame)
+                val layout = requireNotNull(offer.layout)
+                assertEquals(render, layout.renderWidth)
+                assertEquals(render, layout.renderHeight)
+                val profile = requireNotNull(layout.aadt)
+                for (x in 0..render) {
+                    assertEquals(x in first..last && (x - first) % step == 0, profile.validFocus(x))
+                }
+                val stream = offer.accept(Probe.optics, peripheralVrs = true)
+                val metadata = FloatArray(37)
+                FrameMetadata(stream.readLiveFrame(), requireNotNull(stream.optics)).publish(metadata)
+                assertArrayEquals(floatArrayOf(first.toFloat(), last.toFloat(), last.toFloat(), first.toFloat(),
+                    0f, 1f, .5f, 1f), metadata.copyOfRange(29, 37), 0f)
+            }
+            for (bad in listOf(vid4(height, width + 64, render, outer), vid4(height + 64, width, render, outer),
+                vid4(height, width, render, 1000 - outer))) {
+                assertThrows(IllegalArgumentException::class.java) { negotiate(bad) }
+            }
+            val badFocus = frame.copyOf().also { ByteBuffer.wrap(it).putInt(92, first + 1).putInt(116, 8) }
+            assertThrows(IllegalArgumentException::class.java) {
+                open(vid4(height, width, render, outer) + eyes + badFocus).readLiveFrame()
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun twoLiveResizesKeepOneSocketAndPoseSequenceAndWaitForTheNewDecoders() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 3_000
+            val second = Probe.pose.copy(id = 2, sampleNs = Probe.pose.sampleNs + 1)
+            val third = second.copy(id = 3, sampleNs = second.sampleNs + 1)
+            val idr = stereoPayload(avcLeft, avcLeft)
+            val small = stereoFrame(2, idr).also {
+                ByteBuffer.wrap(it).putInt(80, 504).putInt(84, 1224).putInt(88, 869).putInt(92, 869).putInt(116, 24)
+            }
+            val peer = CompletableFuture.runAsync {
+                server.accept().use { socket ->
+                    socket.soTimeout = 3_000
+                    val input = socket.getInputStream()
+                    val output = socket.getOutputStream()
+                    assertArrayEquals(prefix, input.readNBytes(4))
+                    output.write(vid4())
+                    assertArrayEquals("XRD1".toByteArray() + eyes.copyOfRange(4, 92), input.readNBytes(92))
+                    output.write(eyes)
+                    assertArrayEquals(Probe.pose.packet(true), input.readNBytes(80))
+                    output.write(stereoFrame(1, idr) + resize(vid4(1408, 896, 1728, 600)))
+                    assertArrayEquals(second.packet(true), input.readNBytes(80))
+                    assertArrayEquals(ready(1728), input.readNBytes(8))
+                    output.write(small + resize(vid4()))
+                    assertArrayEquals(ready(5184), input.readNBytes(8))
+                    output.write(stereoFrame(3, idr))
+                    assertArrayEquals(third.packet(true), input.readNBytes(80))
+                    output.write("END1".toByteArray())
+                }
+            }
+            Startup(Connection("127.0.0.1", server.localPort)).use { startup ->
+                startup.negotiate()
+                val original = startup.socket
+                val stream = startup.accept(Probe.optics, peripheralVrs = true, dynamic = true)
+                val audio = stream.audio
+                stream.sendPose(Probe.pose)
+                val old = stream.readLiveFrame()
+                val queue = SurfaceFrames()
+                queue.submit(1, FrameMetadata(old, requireNotNull(stream.optics)))
+                val changed = stream.readLiveFrame { config, layout ->
+                    assertEquals(896, config.width)
+                    assertEquals(1728, layout.renderWidth)
+                    CompletableFuture.runAsync { stream.sendPose(second) }.get(1, TimeUnit.SECONDS)
+                    queue.discardPending()
+                }
+                assertEquals(0, queue.pendingCount())
+                assertThrows(IllegalStateException::class.java) { queue.latch(1) }
+                assertEquals(504, changed.left.x)
+                assertTrue(changed.peripheralVrs)
+                assertEquals(1408, stream.config.height)
+                val restored = stream.readLiveFrame { config, layout ->
+                    assertEquals(2176, config.width)
+                    assertEquals(5184, layout.renderWidth)
+                }
+                assertEquals(3L, restored.id)
+                assertEquals(1527, restored.left.x)
+                assertSame(audio, stream.audio)
+                assertSame(original, startup.socket)
+                assertThrows(IllegalArgumentException::class.java) { stream.sendPose(second) }
+                stream.sendPose(third)
+                assertThrows(Stream.HostStopped::class.java) { stream.readLiveFrame() }
+            }
+            peer.get(4, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun liveResizeRequiresNegotiationAndAValidConfigAndReadyDecoders() {
+        val next = vid4(1408, 896, 1728, 600)
+        val update = resize(next)
+        val start = vid4() + eyes
+        for (bad in listOf(vid4(), vid3(), vid4(896, 896, 1728, 600),
+            next.copyOf().also { ByteBuffer.wrap(it).putShort(8, 45) },
+            next.copyOf().also { ByteBuffer.wrap(it).putShort(10, 1) },
+            next.copyOf().also { ByteBuffer.wrap(it).putFloat(16, .066f) },
+            next.copyOf().also { ByteBuffer.wrap(it).putShort(34, 400) })) {
+            output.reset()
+            val stream = negotiate(start + resize(bad)).accept(Probe.optics, dynamic = true)
+            assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame { _, _ -> fail() } }
+            assertArrayEquals(prefix + "XRD0".toByteArray() + eyes.copyOfRange(4, 92), output.toByteArray())
+        }
+        val old = open(start + update)
+        assertThrows(IllegalArgumentException::class.java) { old.readLiveFrame { _, _ -> fail() } }
+        output.reset()
+        val failed = negotiate(start + update).accept(Probe.optics, dynamic = true)
+        assertThrows(IllegalStateException::class.java) { failed.readLiveFrame { _, _ -> error("decoder failed") } }
+        assertEquals(4 + 92, output.size())
+        assertEquals(2176, failed.config.width)
+    }
+
+    @Test fun liveResizeRejectsStaleIdsOldFocusAndNonIdrInEitherEye() {
+        val intro = vid4() + eyes + stereoFrame() + resize(vid4(1408, 896, 1728, 600))
+        fun changed(id: Long, left: ByteArray, right: ByteArray) = stereoFrame(id, stereoPayload(left, right)).also {
+            for (offset in 80..92 step 4) ByteBuffer.wrap(it).putInt(offset, 869)
+        }
+        val noSps = avcLeft.copyOfRange(6, avcLeft.size)
+        val noPps = avcLeft.copyOf(6) + avcLeft.copyOfRange(11, avcLeft.size)
+        for (bad in listOf(stereoFrame(2, stereoPayload(avcLeft, avcLeft)), changed(1, avcLeft, avcLeft),
+            changed(2, noSps, avcLeft), changed(2, avcLeft, noPps),
+            changed(2, avcRight, avcLeft), changed(2, avcLeft, avcRight))) {
+            val stream = negotiate(intro + bad).accept(Probe.optics, dynamic = true)
+            stream.readLiveFrame()
+            assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame { _, _ -> } }
+        }
+    }
+
+    @Test fun interruptBeforeSendingProjectionRetainsLiveResize() {
+        for (vrs in listOf(false, true)) {
+            // A truncated pre-projection packet forces checkStop to see EOF.
+            val first = Peer(vid4() + byteArrayOf(1))
+            val next = Peer(vid4() + eyes)
+            val peers = ArrayDeque(listOf(first, next))
+            Startup(request) { peers.removeFirst() }.use {
+                it.negotiate()
+                it.accept(Probe.optics, peripheralVrs = vrs, dynamic = true)
+                assertArrayEquals(prefix, first.sent.toByteArray())
+                assertArrayEquals(prefix + Probe.optics.packet(vrs, true), next.sent.toByteArray())
+            }
+        }
+    }
+
+    @Test fun xrdFallsBackOnlyBeforeTrackingAndOnlyToOlderProjectionRequests() {
+        for (vrs in listOf(false, true)) {
+            val first = Peer(vid4())
+            val fallback = Peer(vid4() + eyes + resize(vid4(1408, 896, 1728, 600)))
+            val peers = ArrayDeque(listOf(first, fallback))
+            Startup(request) { peers.removeFirst() }.use {
+                it.negotiate()
+                val stream = it.accept(Probe.optics, peripheralVrs = vrs, dynamic = true)
+                assertArrayEquals(prefix + Probe.optics.packet(vrs, true), first.sent.toByteArray())
+                assertArrayEquals(prefix + Probe.optics.packet(vrs), fallback.sent.toByteArray())
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame { _, _ -> fail() } }
+            }
+        }
+        val classic = Peer(vid4() + eyes)
+        val peers = ArrayDeque(listOf(Peer(vid4()), Peer(vid4()), classic))
+        Startup(request) { peers.removeFirst() }.use {
+            it.negotiate()
+            it.accept(Probe.optics, peripheralVrs = true, dynamic = true)
+            assertArrayEquals(prefix + eyes, classic.sent.toByteArray())
+        }
     }
 
     @Test fun vid4OpacityFollowsDecodedTimestampForBothCanvases() {

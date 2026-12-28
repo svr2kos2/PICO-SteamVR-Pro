@@ -252,15 +252,16 @@ static void gaze() {
         assert(v.ns==ns && v.eye[0].x==1584 && v.eye[1].x==1296);
         for (const auto& crop:v.eye) assert(crop.y==1332 && crop.valid());
     };
-    auto forwardAadt=[](const Focus& v,uint64_t ns) {
+    constexpr auto tier=aadt_profile::profile(5184);
+    auto forwardAadt=[&](const Focus& v,uint64_t ns) {
         assert(v.ns==ns && v.eye[0].x==2802 && v.eye[1].x==2377);
-        for (const auto& crop:v.eye) assert(crop.y==2602 && crop.validAadt());
+        for (const auto& crop:v.eye) assert(crop.y==2602 && crop.validAadt(tier));
     };
     forwardCrop(captureFocus(h,head,optics,49,true),1);
-    forwardAadt(captureFocus(h,head,optics,49,false,true),1);
+    forwardAadt(captureFocus(h,head,optics,49,false,tier),1);
     head=sample(3);
     forwardCrop(captureFocus(h,head,optics,50,true),0);
-    forwardAadt(captureFocus(h,head,optics,50,false,true),0);
+    forwardAadt(captureFocus(h,head,optics,50,false,tier),0);
     centre(captureFocus(h,head,optics,50));
     g[0]=5;
     forwardCrop(captureFocus(h,head,optics,49,true),0);
@@ -333,25 +334,56 @@ static void aadtModel() {
         assert(c.valid()==(flags==11));
     }
     static_assert(aadt::nodes==31 && std::tuple_size_v<decltype(aadt::triangles())> == 5400);
-    assert(aadt::snap(0)==1527 && aadt::snap(.5f)==2602 && aadt::snap(1)==3652);
-    // Compare all 86 grid stops to the unit-density invariant from aadt_model.py.
+    static_assert(!pvr1::VideoConfig{2048,2048,1024,1664,1000,600,1,11}.valid());
+    // Reference results for both canvas types and all quantized centres.
+    struct Expected { unsigned render,color,width,height,first,center,last; float span; };
+    constexpr Expected cases[]{
+        {1728, 864, 896,1408, 504, 869,1224,378},
+        {1920, 960, 960,1536, 560, 960,1360,480},
+        {2208,1104,1152,1728, 644,1109,1564,483},
+        {2592,1296,1344,1984, 756,1296,1836,648},
+        {3120,1300,1344,2048, 925,1550,2200,682.5f},
+        {3480,1450,1472,2240,1025,1750,2450,761.25f},
+        {4320,1800,1856,2688,1275,2150,3050,945},
+        {5184,2160,2176,3136,1527,2602,3652,1134},
+    };
     int counts[8]{};
-    for (int k=61;k<=146;++k) {
-        const unsigned center=25*k+2;
-        assert(aadt::snap(center/5184.f)==center);
-        assert(aadt::pixel(0,center)==0 && aadt::pixel(30,center)==2160);
-        int full=0;
-        for (int i=0;i<30;++i) {
-            const auto x=aadt::pixel(i,center),dx=aadt::pixel(i+1,center)-x;
-            const int width=162*(aadt::index(i+1)-aadt::index(i));
-            assert(dx>0 && dx<=width);
-            if (dx==width) {
-                assert(x==162*aadt::index(i)+42-15*k);
-                full+=width;
+    for (auto [r,color,w,h,first,mid,last,span]:cases) {
+        const bool small=r<3000;
+        pvr1::VideoConfig c{r,r,w,h,1000,small?600u:400u,1,11};
+        const auto t=c.tier();
+        assert(c.valid() && t.color==color && t.step==(small?5u:25u));
+        assert(t.snap(0)==first && t.snap(.5f)==mid && t.snap(1)==last);
+        assert(!t.validFocus(first-1) && !t.validFocus(last+1) && !t.validFocus(mid+1));
+        c.video_height=w;
+        assert(c.valid());
+        c.video_height=h+64;
+        assert(!c.valid());
+        c.video_height=h;
+        c.outer_permille=small?400:600;
+        assert(!c.valid());
+        for (unsigned center=first;center<=last;center+=t.step) {
+            assert(t.validFocus(center) && t.snap((center-t.bias)/float(r))==center);
+            assert(aadt::pixel(t,0,center)==0 && aadt::pixel(t,30,center)==color);
+            // The dense interval shifts by a whole number of colour pixels.
+            const float shift=small ? -int(r+8*center)/20.f : (int(r)-72*int(center))/120.f;
+            assert(shift==std::round(shift));
+            float full=0;
+            for (int i=0;i<30;++i) {
+                const auto x=aadt::pixel(t,i,center),dx=aadt::pixel(t,i+1,center)-x;
+                const float width=r/32.f*(aadt::index(i+1)-aadt::index(i));
+                assert(dx>0 && dx<=width);
+                if (dx==width) {
+                    assert(x==r/32.f*aadt::index(i)+shift);
+                    full+=width;
+                }
+            }
+            assert(full>0 && (center!=mid || full==span));
+            if (r==5184) {
+                assert(full>=810 && full<=1134);
+                ++counts[int(full/162)];
             }
         }
-        assert(full>=810 && full<=1134 && (center!=2602 || full==1134));
-        ++counts[full/162];
     }
     assert(counts[5]==8 && counts[6]==13 && counts[7]==65);
 }

@@ -3,12 +3,12 @@
 use crate::{
     audio::Audio,
     audio_live,
-    session::{Outcome, Session},
+    session::{Outcome, Output, Session},
     settings::{self, Preferences, Video},
     steamvr::Runtime,
 };
 use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
-use psvrp_protocol::{Gaze, Optics, Pose};
+use psvrp_protocol::{AadtProfile, Gaze, Optics, Pose};
 use serde::Serialize;
 use std::{
     io::{self, Read, Write},
@@ -16,7 +16,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -30,6 +33,7 @@ const PORT: u16 = 9944;
 const RESUME_WAIT: Duration = Duration::from_secs(30);
 const STARTUP: Duration = Duration::from_secs(60);
 const XR_READY: Duration = Duration::from_secs(90);
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +56,8 @@ pub struct Status {
     encode_us: u32,
     server_pid: Option<u32>,
     active_video: Option<Video>,
+    dynamic_supported: bool,
+    video_error: Option<String>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
     rotation_supported: bool,
@@ -67,7 +73,7 @@ struct Shared {
     audio: Arc<audio_live::Control>,
     snapshot: Mutex<Status>,
     video: Mutex<Video>,
-    peripheral_vrs: AtomicBool,
+    video_changed: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
 }
 impl Shared {
@@ -97,16 +103,6 @@ impl Shared {
     }
     fn video(&self) -> Video {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn write_video(
-        &self,
-        out: &mut impl Write,
-        frame: &psvrp_protocol::Frame,
-        vrs_supported: bool,
-    ) -> io::Result<()> {
-        // Use the preference at transmission time, including queued frames.
-        frame.write_legend_with_vrs(out, vrs_supported && self.peripheral_vrs.load(Relaxed))
     }
 
     fn listening(&self, error: Option<String>) {
@@ -163,9 +159,6 @@ impl Controller {
         // VID4 always sends FRM9 bit 3. Ignore previously saved rotation choices.
         true
     }
-    pub fn peripheral_vrs(&self) -> bool {
-        self.preferences.peripheral_vrs
-    }
     fn running(&self) -> bool {
         !self.shared.stopped() && self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
@@ -187,20 +180,12 @@ impl Controller {
         self.shared.set_sharing(enabled && self.running());
         Ok(())
     }
-    pub fn save_peripheral_vrs(&mut self, enabled: bool) -> Result<(), String> {
-        self.save_preferences(Preferences {
-            peripheral_vrs: enabled,
-            ..self.preferences
-        })?;
-        self.shared.peripheral_vrs.store(enabled, Relaxed);
-        Ok(())
-    }
-
     pub fn save_video(&self, video: Video) -> Result<(), String> {
         video.layout().map_err(|e| e.to_string())?;
         settings::persist(&video, &self.path)
             .map_err(|_| "无法保存画面设置，请检查配置目录。".to_string())?;
         *self.shared.video.lock().unwrap_or_else(|e| e.into_inner()) = video;
+        self.shared.video_changed.store(true, Release);
         Ok(())
     }
 
@@ -225,12 +210,15 @@ impl Controller {
             };
             current.peer = None;
             current.active_video = None;
+            current.video_error = None;
+            current.dynamic_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
             current.quad_mode = QuadMode::Stereo;
         } else if self.shared.stopped() {
             current.phase = "stopping";
+            current.dynamic_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -253,7 +241,6 @@ impl Controller {
         let shared = Arc::new(Shared {
             audio: Arc::clone(&self.shared.audio),
             video: Mutex::new(self.video()),
-            peripheral_vrs: AtomicBool::new(self.peripheral_vrs()),
             ..Default::default()
         });
         shared.update(|s| {
@@ -361,6 +348,41 @@ impl Tracking {
     }
 }
 
+enum HeadsetPacket {
+    Sample(Tracking),
+    Ready(u32),
+}
+
+impl HeadsetPacket {
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut packet = [0; 80];
+        input.read_exact(&mut packet[..4])?;
+        match &packet[..4] {
+            b"RDY1" => {
+                let mut render = [0; 4];
+                input.read_exact(&mut render)?;
+                Ok(Self::Ready(u32::from_be_bytes(render)))
+            }
+            b"POS1" => {
+                input.read_exact(&mut packet[4..])?;
+                Ok(Self::Sample(Tracking::read(&mut packet.as_slice())?))
+            }
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Incoming {
+    samples: [Option<Tracking>; 2],
+    ready: Option<u32>,
+}
+
+enum LayoutSwitch {
+    Queueing,
+    Awaiting(Instant),
+}
+
 #[derive(Debug)]
 enum Step {
     Version,
@@ -374,6 +396,7 @@ struct Pending {
     socket: TcpStream,
     audio: Option<audio_live::Offer>,
     vrs_supported: bool,
+    dynamic_supported: bool,
     ip: IpAddr,
     step: Step,
     deadline: Instant,
@@ -388,6 +411,7 @@ impl Pending {
             socket,
             audio: None,
             vrs_supported: false,
+            dynamic_supported: false,
             ip,
             step: Step::Version,
             deadline: Instant::now() + Duration::from_secs(3),
@@ -447,8 +471,10 @@ impl Pending {
                 Step::Projection(v) => {
                     // Reuse the applied projection across short reconnects,
                     // but always negotiate VRS again for the new renderer.
-                    let (requested, vrs_supported) = Optics::read_legend_request(&mut input)?;
+                    let (requested, vrs_supported, dynamic) =
+                        Optics::read_legend_request(&mut input)?;
                     self.vrs_supported = vrs_supported;
+                    self.dynamic_supported = dynamic;
                     let applied = previous.unwrap_or(requested);
                     applied.write(&mut self.socket)?;
                     self.step = Step::Tracking(v, applied);
@@ -457,7 +483,13 @@ impl Pending {
                 Step::Tracking(v, optics) => {
                     let sample = Tracking::read(&mut input)?;
                     self.socket.set_nonblocking(false)?;
-                    self.socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    // A decoder/swapchain rebuild may briefly pause POS1.
+                    self.socket
+                        .set_read_timeout(Some(if self.dynamic_supported {
+                            CHANGE_TIMEOUT
+                        } else {
+                            Duration::from_secs(2)
+                        }))?;
                     self.socket
                         .set_write_timeout(Some(Duration::from_secs(2)))?;
                     return Ok(Some((v, optics, sample)));
@@ -472,6 +504,7 @@ struct Live {
     host: Host,
     optics: Optics,
     video: Video,
+    changing: Option<Video>,
     peer: IpAddr,
     pose_base: u64,
 }
@@ -493,9 +526,61 @@ impl Live {
             host,
             optics,
             video,
+            changing: None,
             peer,
             pose_base: 0,
         })
+    }
+
+    // A request belongs to the driver mapping. It can outlive the socket
+    // that initiated it, in which case the next offer must use its result.
+    fn poll_change(&mut self, shared: &Shared) -> bool {
+        let Some(result) = self.host.video_reply() else {
+            return false;
+        };
+        let next = self.changing.take().expect("one PVR1 request in flight");
+        if let Err(code) = result {
+            shared.update(|s| {
+                s.video_error = Some(format!(
+                    "驱动未能应用画面设置（0x{code:08X}），已保留当前画面。"
+                ));
+            });
+            return false;
+        }
+        let resize = self.video.render_size != next.render_size;
+        self.video = next;
+        if !resize {
+            shared.update(|s| s.active_video = Some(next));
+        }
+        resize
+    }
+
+    fn request_change(&mut self, shared: &Shared, dynamic: bool) {
+        if self.changing.is_some() || !shared.video_changed.swap(false, Acquire) {
+            return;
+        }
+        let next = video_target(self.video, shared.video(), dynamic);
+        shared.update(|s| s.video_error = None);
+        if next == self.video {
+            return;
+        }
+        if self.host.request_video(next.render_size, next.mbps).is_ok() {
+            self.changing = Some(next);
+        } else {
+            shared
+                .update(|s| s.video_error = Some("当前驱动不支持实时调整，请更新桌面版。".into()));
+        }
+    }
+}
+
+fn video_target(active: Video, desired: Video, dynamic: bool) -> Video {
+    if dynamic {
+        desired
+    } else {
+        Video {
+            mbps: desired.mbps,
+            ..active
+        }
     }
 }
 
@@ -519,13 +604,15 @@ fn serve(
     let mut deadline = Instant::now();
     while !shared.stopped() {
         if let Some(run) = &mut live {
-            // Short reconnects reuse the exact original settings, never half
-            // of a newly saved configuration. Expiry releases the VR job.
+            // Short reconnects use the last confirmed driver profile.
             if Instant::now() >= deadline || run.runtime.check().is_err() {
                 live = None;
                 pending.drain(..).for_each(Pending::cancel);
                 shared.listening(None);
             } else {
+                if run.poll_change(shared) {
+                    shared.update(|s| s.active_video = Some(run.video));
+                }
                 let _ = run.host.try_frame();
             }
         }
@@ -551,7 +638,7 @@ fn serve(
         }
         let mut ready = None;
         let mut i = 0;
-        while i < pending.len() {
+        while i < pending.len() && live.as_ref().is_none_or(|l| l.changing.is_none()) {
             let video = live.as_ref().map_or_else(|| shared.video(), |l| l.video);
             match pending[i].advance(video, live.as_ref().map(|l| l.optics), &shared.audio) {
                 Ok(Some(values)) => {
@@ -584,6 +671,7 @@ fn serve(
                 peer: Some(client.ip),
                 rotation_supported: true,
                 vrs_supported: client.vrs_supported,
+                dynamic_supported: client.dynamic_supported,
                 hfov_deg: Some(horizontal_fov(optics)),
                 active_video: Some(video),
                 ..Status::default()
@@ -603,6 +691,8 @@ fn serve(
             },
         };
         let sound = shared.audio.start(client.audio, client.ip);
+        // Include changes saved during negotiation or a previous legacy connection.
+        shared.video_changed.store(true, Release);
         let result = pump(
             shared,
             run,
@@ -610,11 +700,13 @@ fn serve(
             first,
             &tcp,
             client.vrs_supported,
+            client.dynamic_supported,
         );
         shared.update(|s| {
             s.gaze_at = None;
             s.rotation_supported = false;
             s.vrs_supported = false;
+            s.dynamic_supported = false;
         });
         drop(sound);
         if let Some(writer) = shared.inputs().as_mut() {
@@ -631,6 +723,7 @@ fn serve(
         run.host.reset();
         shared.update(|s| {
             s.phase = "reconnecting";
+            s.active_video = Some(run.video);
             s.quad_mode = QuadMode::Stereo;
             s.fps = 0.;
         });
@@ -660,6 +753,7 @@ fn pump(
     first: Tracking,
     tcp: &TcpListener,
     vrs_supported: bool,
+    dynamic_supported: bool,
 ) -> io::Result<()> {
     // SAFETY: process-local timing request for the PVR1 polling loop.
     let _resolution = Resolution(unsafe { timeBeginPeriod(1) } == 0);
@@ -669,14 +763,29 @@ fn pump(
         QueryPerformanceFrequency(&mut frequency);
     }
     let (mut session, frames) = Session::new();
-    let last = Mutex::new([None, Some(first)]);
+    let last = Mutex::new(Incoming {
+        samples: [None, Some(first)],
+        ready: None,
+    });
     let mut reader = stream.try_clone()?;
     let mut writer = stream.try_clone()?;
     let base = run.pose_base;
+    let mut profile = AadtProfile::new(run.video.render_size)?;
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
             let mut id = first.pose.id;
-            while let Ok(sample) = Tracking::read(&mut reader) {
+            while let Ok(packet) = HeadsetPacket::read(&mut reader) {
+                let sample = match packet {
+                    HeadsetPacket::Ready(render) => {
+                        if !dynamic_supported
+                            || last.lock().unwrap().ready.replace(render).is_some()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    HeadsetPacket::Sample(sample) => sample,
+                };
                 let pose = sample.pose;
                 if pose.id <= id || shared.stopped() {
                     break;
@@ -685,18 +794,32 @@ fn pump(
                 let mut pending = last.lock().unwrap();
                 // An early/late pair must survive a single pump iteration.
                 // Keep this bounded even when the socket resumes after a stall.
-                pending[0] = pending[1].take();
-                pending[1] = Some(sample);
+                pending.samples[0] = pending.samples[1].take();
+                pending.samples[1] = Some(sample);
             }
         });
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
-            for frame in frames {
+            for packet in frames {
                 if shared.stopped() {
                     break;
                 }
-                if let Err(e) = shared.write_video(&mut writer, &frame, vrs_supported) {
+                let frame = match packet {
+                    Output::Frame(frame) => frame,
+                    Output::Change(layout) => {
+                        let Ok(next) = AadtProfile::new(layout.render_width) else {
+                            return;
+                        };
+                        if let Err(e) = layout.write_change(&mut writer) {
+                            eprintln!("Video layout send failed: {e}");
+                            return;
+                        }
+                        profile = next;
+                        continue;
+                    }
+                };
+                if let Err(e) = frame.write_aadt(&mut writer, profile, vrs_supported) {
                     eprintln!("Video send failed: {e}");
                     return;
                 }
@@ -725,10 +848,30 @@ fn pump(
             let mut previous_mode = QuadMode::Stereo;
             let mut last_picture = Instant::now();
             let mut first_frame = true;
+            let mut last_sample = Instant::now();
+            let mut switch = None;
+            let mut can_change = false;
             let mut check = None;
             while !shared.stopped() && !rx.is_finished() && !tx.is_finished() {
-                let samples = std::mem::take(&mut *last.lock().unwrap());
+                let Incoming {
+                    samples,
+                    ready: ack,
+                } = std::mem::take(&mut *last.lock().unwrap());
+                if let Some(render) = ack {
+                    if !matches!(switch, Some(LayoutSwitch::Awaiting(_)))
+                        || render != u32::from(run.video.render_size)
+                    {
+                        break;
+                    }
+                    // Do not send pictures captured while MediaCodec was rebuilding.
+                    run.host.resume_video();
+                    switch = None;
+                    last_picture = Instant::now();
+                    last_sample = Instant::now();
+                    shared.update(|s| s.active_video = Some(run.video));
+                }
                 for sample in samples.into_iter().flatten() {
+                    last_sample = Instant::now();
                     let pose = sample.pose;
                     let id = pose
                         .id
@@ -768,6 +911,31 @@ fn pump(
                         ready = true;
                         shared.update(|s| s.server_pid = Some(pid));
                     }
+                    if can_change {
+                        run.request_change(shared, dynamic_supported);
+                    }
+                }
+                if run.poll_change(shared) {
+                    switch = Some(LayoutSwitch::Queueing);
+                    can_change = false;
+                }
+                if let Some(step) = &switch {
+                    match step {
+                        LayoutSwitch::Queueing => {
+                            match session.change_layout(run.video.layout()?) {
+                                Ok(true) => switch = Some(LayoutSwitch::Awaiting(Instant::now())),
+                                Ok(false) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        LayoutSwitch::Awaiting(start) if start.elapsed() > CHANGE_TIMEOUT => break,
+                        LayoutSwitch::Awaiting(_) => {}
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if last_sample.elapsed() > Duration::from_secs(2) {
+                    break;
                 }
                 let timeout = if first_frame {
                     STARTUP
@@ -815,6 +983,7 @@ fn pump(
                             }
                             last_picture = Instant::now();
                             first_frame = false;
+                            can_change = true;
                         }
                         Ok(outcome) => {
                             if outcome != Outcome::WaitingForIdr {
@@ -863,11 +1032,28 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn legacy_headsets_apply_only_the_bitrate_until_a_new_session() {
+        let old = Video::default();
+        let next = Video {
+            render_size: 1920,
+            outer: 60,
+            mbps: 80,
+            ..old
+        };
+        assert_eq!(video_target(old, next, false), Video { mbps: 80, ..old });
+        assert_eq!(video_target(old, next, true), next);
+    }
+
+    #[test]
     fn direct_negotiation_and_tracking() -> io::Result<()> {
-        for (valid_gaze, vrs_supported) in
-            [(false, false), (true, true), (false, true), (true, false)]
-        {
-            let video = Video::default();
+        for (i, render_size) in AadtProfile::SIZES.into_iter().enumerate() {
+            let (valid_gaze, vrs_supported) = (i & 1 != 0, i & 2 != 0);
+            let dynamic_supported = i & 4 != 0;
+            let video = Video {
+                render_size,
+                outer: if render_size < 3000 { 60 } else { 40 },
+                ..Video::default()
+            };
             let tcp = TcpListener::bind("127.0.0.1:0")?;
             let addr = tcp.local_addr()?;
             let optics = Optics([
@@ -904,13 +1090,30 @@ mod tests {
                 assert_ne!(&header[6..8], &[0, 0]);
                 let mut request = Vec::new();
                 optics.write(&mut request)?;
-                if vrs_supported {
-                    request[..4].copy_from_slice(b"XRV1");
-                }
+                request[..4].copy_from_slice(match (dynamic_supported, vrs_supported) {
+                    (false, false) => b"XRF2",
+                    (false, true) => b"XRV1",
+                    (true, false) => b"XRD0",
+                    (true, true) => b"XRD1",
+                });
                 s.write_all(&request)?;
                 assert_eq!(Optics::read(&mut s)?, optics);
                 first.write(&mut s)?;
                 gaze.write(&mut s)?;
+                if dynamic_supported {
+                    let mut magic = [0; 4];
+                    s.read_exact(&mut magic)?;
+                    assert_eq!(&magic, b"CFG1");
+                    let next = psvrp_protocol::VideoLayout::read(&mut s)?;
+                    assert_eq!(
+                        next,
+                        AadtProfile::new(1728)?.layout(expected_layout.square_aadt)
+                    );
+                    s.write_all(b"RDY1")?;
+                    s.write_all(&u32::from(next.render_width).to_be_bytes())?;
+                    Pose { id: 2, ..first }.write(&mut s)?;
+                    gaze.write(&mut s)?;
+                }
                 Ok(())
             });
             let (stream, src) = tcp.accept()?;
@@ -924,9 +1127,22 @@ mod tests {
                     assert_eq!(chosen, video);
                     assert!(pending.audio.is_some());
                     assert_eq!(pending.vrs_supported, vrs_supported);
+                    assert_eq!(pending.dynamic_supported, dynamic_supported);
                     assert_eq!(applied, optics);
                     assert_eq!(horizontal_fov(applied), 90.);
                     assert_eq!(sample, Tracking { pose: first, gaze });
+                    if dynamic_supported {
+                        AadtProfile::new(1728)?
+                            .layout(expected_layout.square_aadt)
+                            .write_change(&mut pending.socket)?;
+                        assert!(matches!(
+                            HeadsetPacket::read(&mut pending.socket)?,
+                            HeadsetPacket::Ready(1728)
+                        ));
+                        assert!(
+                            matches!(HeadsetPacket::read(&mut pending.socket)?, HeadsetPacket::Sample(s) if s.pose.id == 2 && s.gaze == gaze)
+                        );
+                    }
                     break;
                 }
                 thread::sleep(Duration::from_millis(1));
@@ -936,7 +1152,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn vid4_uses_openxr_rotation_and_keeps_the_auxiliary_plane() -> io::Result<()> {
+    fn vid4_always_uses_negotiated_vrs_and_preserves_both_planes() -> io::Result<()> {
         let left = [0, 0, 1, 0x41, 1];
         let mut aux = [255, 0].repeat(psvrp_protocol::AUX_BYTES / 2);
         // Exercise non-opaque samples in both halves of the RG8 plane.
@@ -959,17 +1175,21 @@ mod tests {
             hevc: [left.as_slice(), &left, &5u32.to_le_bytes()].concat(),
         };
         let mut wire = Vec::new();
-        let shared = Shared::default();
-        shared.write_video(&mut wire, &frame, true)?;
+        let profile = AadtProfile::LEGEND_PLUS;
+        frame.write_aadt(&mut wire, profile, false)?;
         assert_eq!(wire[119], 8);
         let decoded = psvrp_protocol::Frame::read_legend(&mut wire.as_slice())?;
         assert_eq!(decoded.opacity, frame.opacity);
         assert_eq!(decoded.aux, frame.aux);
         assert_eq!(decoded.hevc, frame.hevc);
-        for (enabled, capable, flags) in [(true, true, 24), (true, false, 8), (false, true, 8)] {
-            shared.peripheral_vrs.store(enabled, Relaxed);
+        for (tag, flags) in [(b"XRV1", 24), (b"XRD0", 8), (b"XRD1", 24), (b"XRF2", 8)] {
+            let mut request = Vec::new();
+            Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]))
+                .write(&mut request)?;
+            request[..4].copy_from_slice(tag);
+            let (_, capable, _) = Optics::read_legend_request(&mut request.as_slice())?;
             let mut next = Vec::new();
-            shared.write_video(&mut next, &frame, capable)?;
+            frame.write_aadt(&mut next, profile, capable)?;
             assert_eq!(next[119], flags);
             next[119] = 8;
             assert_eq!(next, wire);

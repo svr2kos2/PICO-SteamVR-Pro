@@ -92,30 +92,48 @@ internal class Startup(
         return decision.getNow(false)
     }
 
-    fun accept(optics: Optics, peripheralVrs: Boolean = false, onRetry: (IOException) -> Unit = {}): Stream {
+    fun accept(optics: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false,
+               onRetry: (IOException) -> Unit = {}): Stream {
         check(!attempted)
         attempted = true
-        var sentProjection = false
-        try {
-            interrupted?.let { throw it }
-            socket.soTimeout = 15_000
-            if (input.available() > 0) checkStop()
-            sentProjection = true
-            return original.accept(optics, peripheralVrs)
-        } catch (error: IOException) {
+        val resize = dynamic && original.layout?.legend == true
+        fun reconnect(error: IOException): Stream.Offer {
             if (!recoverable(error)) throw error
             replaceSocket()
             onRetry(error)
+            val next = connect(checkNotNull(original.version), retry = true)
+            require(next.config == original.config && next.layout == original.layout) {
+                "电脑端画面或眼动设置已更改，请重新连接"
+            }
+            if (input.available() > 0) checkStop()
+            return next
         }
-
-        val next = connect(checkNotNull(original.version), retry = true)
-        require(next.config == original.config && next.layout == original.layout) {
-            "电脑端画面或眼动设置已更改，请重新连接"
+        // A disconnection during a permission prompt says nothing about the
+        // host's capabilities. Send the original request on its replacement.
+        val initial = try {
+            interrupted?.let { throw it }
+            socket.soTimeout = 15_000
+            if (input.available() > 0) checkStop()
+            original
+        } catch (error: IOException) {
+            reconnect(error)
         }
-        if (input.available() > 0) checkStop()
-        // Older VID4 hosts close on XRV1. If the first projection exchange
-        // failed, retry once with the original XRF2 contract and no VRS.
-        return next.accept(optics, peripheralVrs && !sentProjection)
+        try {
+            return initial.accept(optics, peripheralVrs, resize)
+        } catch (error: IOException) {
+            if (initial !== original && !resize) throw error
+            val next = reconnect(error)
+            // Older VID4 hosts may only accept XRV1 or even just XRF2.
+            // Downgrade strictly before the first POS1, never on a live session.
+            if (resize && peripheralVrs) {
+                try {
+                    return next.accept(optics, peripheralVrs = true)
+                } catch (legacy: IOException) {
+                    return reconnect(legacy).accept(optics)
+                }
+            }
+            return next.accept(optics)
+        }
     }
 
     override fun close() {

@@ -73,6 +73,10 @@ internal class SurfaceFrames {
 
     @Synchronized fun pendingCount(): Int = frames.size
 
+    // Called on the XR thread only after the old drains and readers are gone.
+    // PTS remains monotonic across decoder generations.
+    @Synchronized fun discardPending() = frames.clear()
+
     @Synchronized fun submit(pts: Long, frame: FrameMetadata) {
         check(pts > last && !frames.containsKey(pts)) { "Duplicate decoder timestamp" }
         check(frames.size < 32) { "Decoder surface stalled" }

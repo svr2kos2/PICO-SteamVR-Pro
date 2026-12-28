@@ -155,6 +155,22 @@ impl Host {
         self.reader.poll(self.mapping.shared(), tick)
     }
 
+    /// Submit one VID4 change. Continue draining the old stream while pending.
+    pub fn request_video(&mut self, render: u16, mbps: u16) -> Result<(), Error> {
+        self.reader
+            .request_video(self.mapping.shared(), render, mbps)
+    }
+
+    /// On success the next picture is checked against the new profile.
+    pub fn video_reply(&mut self) -> Option<Result<(), u32>> {
+        self.reader.video_reply(self.mapping.shared())
+    }
+
+    /// Drop pictures from decoder setup, retaining live pose and eye history.
+    pub fn resume_video(&mut self) {
+        self.reader.resume_video(self.mapping.shared(), tick());
+    }
+
     /// Invalidate pose and queued frames on session change. Resume at an IDR.
     pub fn reset(&mut self) {
         self.reader.reset(self.mapping.shared(), tick());

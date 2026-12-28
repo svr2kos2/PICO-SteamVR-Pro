@@ -39,6 +39,7 @@ class Headset final : public Device, public IVRDisplayComponent {
     pvr1::Layout *channel=nullptr;
     StereoProjection optics;
     pvr1::VideoConfig video=pvr1::default_video;
+    uint32_t notifiedRender=0;
     DirectDisplay direct{[this](uint64_t pulse) { update(pulse); }};
     uint64_t lastPresent{};
     bool lastWasRepeat{};
@@ -156,6 +157,8 @@ public:
             return VRInitError_Driver_Failed;
         }
         index=id;
+        notifiedRender=video.render_width;
+        if (video.aadt()) pvr1::Atomic(channel->video_control.capability).store(1,std::memory_order_release);
         LARGE_INTEGER hz{};
         QueryPerformanceFrequency(&hz);
         frequency=hz.QuadPart;
@@ -171,6 +174,8 @@ public:
 
     void Deactivate() override {
         std::lock_guard guard(publisher);
+        if (index!=k_unTrackedDeviceIndexInvalid && video.aadt())
+            pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
         index=k_unTrackedDeviceIndexInvalid;
         eyeHandle=k_ulInvalidInputComponentHandle;
         direct.stop();
@@ -186,6 +191,14 @@ public:
         std::lock_guard guard(publisher);
         if (index==k_unTrackedDeviceIndexInvalid) return;
         if (present && !video.aadt()) return;
+        // Notify from RunFrame, outside the NVENC and Direct Mode locks.
+        if (!present && video.aadt()) {
+            const auto render=direct.currentRenderSide();
+            if (render && render!=notifiedRender) {
+                notifiedRender=render;
+                VRServerDriverHost()->SetRecommendedRenderTargetSize(index,render,render);
+            }
+        }
         ++reads;
         const auto pulse=(std::max)(direct.refreshTick()+1,scheduled);
         pvr1::Sample previous{};
@@ -255,17 +268,20 @@ public:
         return !strcmp(name,IVRDisplayComponent_Version) ? static_cast<IVRDisplayComponent*>(this) : nullptr;
     }
     void GetWindowBounds(int32_t *x, int32_t *y, uint32_t *w, uint32_t *h) override {
-        *x = *y = 0; *w = 2*video.render_width; *h = video.render_height;
+        GetRecommendedRenderTargetSize(w,h);
+        *x = *y = 0; *w *= 2;
     }
     bool IsDisplayOnDesktop() override { return false; }
     bool IsDisplayRealDisplay() override { return false; }
     void GetRecommendedRenderTargetSize(uint32_t *w, uint32_t *h) override {
-        *w = video.render_width; *h = video.render_height;
+        const auto render=direct.currentRenderSide();
+        *w = render ? render : video.render_width;
+        *h = render ? render : video.render_height;
     }
     void GetEyeOutputViewport(EVREye eye, uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) override {
-        *x = eye == Eye_Left ? 0 : video.render_width;
-        *y = 0;
         GetRecommendedRenderTargetSize(w, h);
+        *x = eye == Eye_Left ? 0 : *w;
+        *y = 0;
     }
     void GetProjectionRaw(EVREye eye, float *l, float *r, float *t, float *b) override {
         optics.eyes[eye==Eye_Right].raw(l,r,t,b);

@@ -315,35 +315,41 @@ int main() {
     // Blend the half-red overlay in linear space before clamping to SDR.
     render({base,overlay});
     expect(N+N/2,N/2,165,224,71,255);
-    config={5184,5184,2176,3136,1000,400,1,11};
-    assert(composite.init(dev.Get(),optics,1,config,true)==E_INVALIDARG);
-    check(composite.init(dev.Get(),optics,1,config));
-    auto left=texture(2176,3136,unorm,draw),right=texture(2176,3136,unorm,draw);
-    auto cpu=texture(2176,3136,unorm,0);
-    base=layer();
-    std::vector<uint32_t> bars(5184);
-    for (int i=0;i<5184;++i) bars[i]=(i&1)?0xff0000ffu:0xff000000u;
-    base.color[0]=texture(5184,1,srgb,read,bars.data());
-    for (int i=0;i<5184;++i) bars[i]=(i&1)?0xff00ff00u:0xff000000u;
-    base.color[1]=texture(1,5184,srgb,read,bars.data());
-    const Focus focus{{{2602,2602},{2602,2727}},1};
-    assert(composite.draw(ctx.Get(),{base},left.Get(),focus)==E_INVALIDARG);
-    assert(composite.draw(ctx.Get(),{base},left.Get(),{},right.Get())==E_INVALIDARG);
-    check(composite.draw(ctx.Get(),{base},left.Get(),focus,right.Get()));
-    // Distinct axes, channels and offsets. The two independent eyes must
-    // each preserve alternating one-pixel bars in the flat centre.
-    for (int e=0;e<2;++e) {
-        ctx->CopyResource(cpu.Get(),e?right.Get():left.Get());
-        D3D11_MAPPED_SUBRESOURCE data{};
-        check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
-        const int center=e?2727:2602;
-        for (int i=center-96;i<center+96;++i) {
-            const int q=i+42-15*(center/25);
-            auto* p=static_cast<uint8_t*>(data.pData)+data.RowPitch*(e?q:1080)+4*(e?1080:q);
-            assert(p[!e]==0 && p[2]==0 && p[3]==255);
-            assert((i&1)?p[e]>245:p[e]<24);
+    for (const auto r:aadt_profile::sizes) {
+        const auto tier=aadt_profile::profile(r);
+        config={r,r,tier.width,tier.height,1000,tier.outer,1,11};
+        assert(composite.init(dev.Get(),optics,1,config,true)==E_INVALIDARG);
+        check(composite.init(dev.Get(),optics,1,config));
+        auto left=texture(tier.width,tier.height,unorm,draw),right=texture(tier.width,tier.height,unorm,draw);
+        auto cpu=texture(tier.width,tier.height,unorm,0);
+        base=layer();
+        std::vector<uint32_t> bars(r);
+        for (unsigned i=0;i<r;++i) bars[i]=(i&1)?0xff0000ffu:0xff000000u;
+        base.color[0]=texture(r,1,srgb,read,bars.data());
+        for (unsigned i=0;i<r;++i) bars[i]=(i&1)?0xff00ff00u:0xff000000u;
+        base.color[1]=texture(1,r,srgb,read,bars.data());
+        const auto mid=tier.snap(.5f);
+        const Focus focus{{{mid,mid},{mid,mid+5*tier.step}},1};
+        assert(composite.draw(ctx.Get(),{base},left.Get(),focus)==E_INVALIDARG);
+        assert(composite.draw(ctx.Get(),{base},left.Get(),{},right.Get())==E_INVALIDARG);
+        check(composite.draw(ctx.Get(),{base},left.Get(),focus,right.Get()));
+        // Distinct axes, channels and offsets. The two independent eyes must
+        // each preserve alternating one-pixel bars in the flat centre.
+        for (int e=0;e<2;++e) {
+            ctx->CopyResource(cpu.Get(),e?right.Get():left.Get());
+            D3D11_MAPPED_SUBRESOURCE data{};
+            check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
+            const int center=e?focus.eye[1].y:focus.eye[0].x;
+            const int shift=r<3000 ? -(int(r)+8*center)/20 : (int(r)-72*center)/120;
+            const int radius=std::min(96,int(r)/32), half=tier.color/2;
+            for (int i=center-radius;i<center+radius;++i) {
+                const int q=i+shift;
+                auto* p=static_cast<uint8_t*>(data.pData)+data.RowPitch*(e?q:half)+4*(e?half:q);
+                assert(p[!e]==0 && p[2]==0 && p[3]==255);
+                assert((i&1)?p[e]>245:p[e]<24);
+            }
+            ctx->Unmap(cpu.Get(),0);
         }
-        ctx->Unmap(cpu.Get(),0);
     }
-    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, narrow and AADT phase, quad insets, FP16, overlay, stereo fallback)");
+    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, narrow and all AADT tiers, quad insets, FP16, overlay, stereo fallback)");
 }

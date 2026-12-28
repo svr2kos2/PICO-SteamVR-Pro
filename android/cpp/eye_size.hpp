@@ -1,4 +1,5 @@
 #pragma once
+#include "aadt_profile.hpp"
 #include <openxr/openxr.h>
 #include <algorithm>
 #include <cmath>
@@ -19,14 +20,12 @@ struct Layers {
 // VID3 keeps the same two swapchain sizes as the 132.5% reference.
 inline constexpr Layers narrowPlan{{2592,2400},{1592,1472}};
 
-// VID4 reconstructs a fixed per-eye pixel grid. On the tested B3110,
-// maxImageRect is smaller than the working full-frame projection. This
-// opt-in experiment still obeys swapchain and Vulkan resource limits.
-inline constexpr Layers legendPlan{{5184,5184},{}};
-constexpr bool supportsLegend(const XrSystemGraphicsProperties& xr,Size vk) {
-    return xr.maxLayerCount>=1 && xr.maxSwapchainImageWidth>=legendPlan.wide.width &&
-        xr.maxSwapchainImageHeight>=legendPlan.wide.height && vk.width>=legendPlan.wide.width &&
-        vk.height>=legendPlan.wide.height;
+// VID4 reconstructs the negotiated grid. On B3110, maxImageRect is smaller
+// than the working full-frame projection. Respect swapchain and Vulkan limits.
+constexpr Layers legendPlan(const XrSystemGraphicsProperties& xr,Size vk,const aadt_profile::Profile& p) {
+    if (!p.valid() || xr.maxLayerCount<1 || xr.maxSwapchainImageWidth<p.render ||
+        xr.maxSwapchainImageHeight<p.render || vk.width<p.render || vk.height<p.render) return {};
+    return {{p.render,p.render},{}};
 }
 
 // Supersampling is performed on the PC. Bound both the requested size and

@@ -5,6 +5,8 @@ import java.nio.ByteBuffer
 
 internal const val XRF2 = 0x58524632
 private const val XRV1 = 0x58525631
+private const val XRD0 = 0x58524430
+private const val XRD1 = 0x58524431
 private const val POS1 = 0x504f5331
 private const val MIN_POSE_IPD = .045f
 private const val MAX_POSE_IPD = .085f
@@ -51,7 +53,7 @@ internal data class Eye(
 
 private fun DataInputStream.readEye() = Eye(readFloat(), readFloat(), readFloat(), readFloat(), readTransform())
 
-/** XRV1 advertises optional peripheral VRS. Both requests use the same XRF2 reply. */
+/** XRD0/1 advertise live resizing without/with VRS. All requests use the same XRF2 reply. */
 internal data class Optics(val left: Eye, val right: Eye) {
     init {
         val separation = right.eyeToHead.x.toDouble() - left.eyeToHead.x
@@ -62,8 +64,13 @@ internal data class Optics(val left: Eye, val right: Eye) {
     val poseIpd: Float
         get() = (right.eyeToHead.x - left.eyeToHead.x).coerceIn(MIN_POSE_IPD, MAX_POSE_IPD)
 
-    fun packet(peripheralVrs: Boolean = false): ByteArray {
-        val buffer = ByteBuffer.allocate(92).putInt(if (peripheralVrs) XRV1 else XRF2)
+    fun packet(peripheralVrs: Boolean = false, dynamic: Boolean = false): ByteArray {
+        val type = when {
+            dynamic -> if (peripheralVrs) XRD1 else XRD0
+            peripheralVrs -> XRV1
+            else -> XRF2
+        }
+        val buffer = ByteBuffer.allocate(92).putInt(type)
         left.put(buffer)
         right.put(buffer)
         return buffer.array()

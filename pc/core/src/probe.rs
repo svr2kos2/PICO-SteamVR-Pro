@@ -63,7 +63,9 @@ fn native_frame(producer: &Path, optics: Optics, pose: Pose, reference: Frame) -
                     if session.submit(picture, 0)? != crate::session::Outcome::Enqueued {
                         return Err("reference frame was dropped".into());
                     }
-                    let frame = rx.try_recv()?;
+                    let crate::session::Output::Frame(frame) = rx.try_recv()? else {
+                        return Err("unexpected layout change during probe".into());
+                    };
                     if frame != (Frame { pose, ..reference }) {
                         return Err("PVR1 changed reference metadata or payload".into());
                     }

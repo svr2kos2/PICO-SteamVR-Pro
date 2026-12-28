@@ -7,11 +7,30 @@ private const val VID2 = 0x56494432
 private const val VID3 = 0x56494433
 private const val VID4 = 0x56494434
 
+/** VID4 reference grid, one-eye decoder surface and FRM9 focus lattice. */
+internal enum class AadtProfile(val render: Int) {
+    SMOOTH(1728), SD(1920), HD(2208), ULTRA(2592),
+    UHD(3120), UHD_PLUS(3480), LEGEND(4320), LEGEND_PLUS(5184);
+
+    private val small = render < 3000
+    val outer = if (small) 600 else 400
+    private val color = if (small) render / 2 else render * 5 / 12
+    private fun align64(n: Int) = (n + 63) / 64 * 64
+    private val width = align64(color)
+    private val height = align64(color + (color + 2) / 3 + 256)
+    private val step = if (small) 5 else 25
+    private val bias = if (small) color % 5 else if (render == 5184) 2 else 0
+
+    fun validCanvas(video: Config) = video.width == width && (video.height == height || video.height == width)
+    fun validFocus(x: Int) = x in 7 * render / 24..17 * render / 24 && x % step == bias
+}
+
 /** VID2 adds input flags independent of the geometry and sampling of the compressed picture. */
 internal data class VideoLayout(
     val renderWidth: Int, val renderHeight: Int, val inner: Int, val outer: Int,
-    val eyeTracking: Boolean, val narrowAtlas: Boolean = false, val legend: Boolean = false,
+    val eyeTracking: Boolean, val narrowAtlas: Boolean = false, val aadt: AadtProfile? = null,
 ) {
+    val legend get() = aadt != null
     val foveated get() = outer != 1000
 
     companion object {
@@ -25,12 +44,13 @@ internal data class VideoLayout(
             if (version == VID4) {
                 // The PVS9 dimensions here describe one of two AVC decoder surfaces.
                 val flags = readInt()
+                val profile = AadtProfile.entries.firstOrNull { it.render == w }
                 require(peer == Stream.Version.PSP4 && flags == 1 &&
-                    w == 5184 && h == 5184 && inner == 1000 && outer == 400 &&
-                    video.stereo && video.width == 2176 && (video.height == 3136 || video.height == 2176)) {
+                    profile != null && w == h && inner == 1000 && outer == profile.outer &&
+                    video.stereo && profile.validCanvas(video)) {
                     "Unsupported VID4 stereo AVC layout"
                 }
-                return VideoLayout(w, h, inner, outer, eyeTracking = true, legend = true)
+                return VideoLayout(w, h, inner, outer, eyeTracking = true, aadt = profile)
             }
             if (version == VID3) {
                 // C retains B's panel parameters. The flags select the fixed mapping,

@@ -112,7 +112,6 @@ enum Request {
     SetVideo(crate::settings::Video),
     SetInputSharing { enabled: bool },
     SetOpenxrRotation { enabled: bool },
-    SetPeripheralVrs { enabled: bool },
     SetAudio(Audio),
 }
 
@@ -133,7 +132,6 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
-        Request::SetPeripheralVrs { enabled } => stream.save_peripheral_vrs(enabled),
         Request::SetOpenxrRotation { enabled: true } => Ok(()),
         Request::SetOpenxrRotation { enabled: false } => {
             Err("AADT 串流需要 OpenXR 旋转重投影。".to_string())
@@ -152,7 +150,6 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
         "stream":active,"video":stream.video(),
         "openxr_rotation":stream.openxr_rotation(),
-        "peripheral_vrs":stream.peripheral_vrs(),
         "share_inputs":stream.share_inputs(),"sharing_error":stream.sharing_error(),
         "downlink":audio.downlink,"uplink":audio.uplink,"device_id":audio.device_id,
         "output_id":audio.output_id,"mic_source":audio.mic_source,
@@ -294,6 +291,7 @@ mod tests {
         assert_eq!(r["status"]["mic_source"], "UNPROCESSED");
         assert_eq!(r["status"]["video"]["scale"], 200);
         assert_eq!(r["status"]["video"]["legend_plus"], true);
+        assert_eq!(r["status"]["video"]["render_size"], 5184);
         assert_eq!(r["status"]["video"]["mbps"], 600);
         assert_eq!(r["status"]["video"]["foveated"], true);
         assert_eq!(r["status"]["video"]["quad_views"], false);
@@ -303,26 +301,24 @@ mod tests {
         assert_eq!(r["status"]["share_inputs"], false);
         assert_eq!(r["status"]["openxr_rotation"], true);
         assert_eq!(r["status"]["stream"]["rotation_supported"], false);
-        assert_eq!(r["status"]["peripheral_vrs"], false);
+        assert!(r["status"].get("peripheral_vrs").is_none());
         assert_eq!(r["status"]["stream"]["vrs_supported"], false);
         assert!(r["status"]["sharing_error"].is_null());
         let rotation =
             |enabled: bool| format!("{{\"op\":\"set_openxr_rotation\",\"enabled\":{enabled}}}\n");
         let sharing =
             |enabled: bool| format!("{{\"op\":\"set_input_sharing\",\"enabled\":{enabled}}}\n");
-        let vrs =
-            |enabled: bool| format!("{{\"op\":\"set_peripheral_vrs\",\"enabled\":{enabled}}}\n");
-        let changed = exchange(&name, vrs(true).as_bytes()).await?;
-        assert_eq!(changed["status"]["peripheral_vrs"], true);
-        assert_eq!(changed["status"]["stream"]["vrs_supported"], false);
-        assert!(changed["status"]["video"].get("peripheral_vrs").is_none());
+        for enabled in [false, true] {
+            let retired = format!("{{\"op\":\"set_peripheral_vrs\",\"enabled\":{enabled}}}\n");
+            assert_eq!(exchange(&name, retired.as_bytes()).await?["ok"], false);
+        }
+        assert!(!dir.join("settings-v1.json").exists());
         let enabled = exchange(&name, sharing(true).as_bytes()).await?;
         assert_eq!(enabled["status"]["share_inputs"], true);
         assert_eq!(enabled["status"]["phase"], "idle");
         assert!(enabled["status"]["sharing_error"].is_null());
         let saved = || Controller::new(dir.join("video-v1.json"), false, Audio::default());
         assert!(saved().share_inputs());
-        assert!(saved().peripheral_vrs());
         let denied = exchange(&name, rotation(false).as_bytes()).await?;
         assert_eq!(denied["ok"], false);
         let changed = exchange(&name, rotation(true).as_bytes()).await?;
@@ -346,10 +342,32 @@ mod tests {
         assert!(video["status"]["video"].get("openvr_gaze").is_none());
         assert_eq!(video["status"]["share_inputs"], true);
         assert_eq!(video["status"]["openxr_rotation"], true);
-        assert_eq!(video["status"]["peripheral_vrs"], true);
+        assert!(video["status"].get("peripheral_vrs").is_none());
         assert_eq!(video["status"]["video"]["scale"], 200);
         assert_eq!(video["status"]["video"]["inner"], 100);
         assert_eq!(video["status"]["video"]["outer"], 40);
+        assert_eq!(video["status"]["video"]["render_size"], 5184);
+        let mut tier = video["status"]["video"].clone();
+        tier["op"] = "set_video".into();
+        tier["render_size"] = 2592.into();
+        // A mismatched density must not overwrite the previous save.
+        let command = |value: &Value| format!("{value}\n");
+        assert_eq!(
+            exchange(&name, command(&tier).as_bytes()).await?["ok"],
+            false
+        );
+        assert_eq!(saved().video().render_size, 5184);
+        tier["outer"] = 60.into();
+        let applied = exchange(&name, command(&tier).as_bytes()).await?;
+        assert_eq!(applied["status"]["video"]["render_size"], 2592);
+        assert_eq!(applied["status"]["video"]["mbps"], 250);
+        assert_eq!(saved().video().render_size, 2592);
+        tier["render_size"] = 2600.into();
+        assert_eq!(
+            exchange(&name, command(&tier).as_bytes()).await?["ok"],
+            false
+        );
+        assert_eq!(saved().video().render_size, 2592);
         assert_eq!(
             crate::settings::Video::load(&dir.join("video-v1.json"))?.mbps,
             250
@@ -361,15 +379,23 @@ mod tests {
         assert!(!saved().share_inputs());
         assert!(saved().openxr_rotation());
         assert_eq!(saved().video().mbps, 250);
-        assert!(saved().peripheral_vrs());
-        let off = exchange(&name, vrs(false).as_bytes()).await?;
-        assert_eq!(off["status"]["peripheral_vrs"], false);
-        assert!(!saved().peripheral_vrs());
         let prefs = dir.join("settings-v1.json");
+        for legacy in [false, true] {
+            let old = format!(
+                r#"{{"share_inputs":true,"openxr_rotation":false,"peripheral_vrs":{legacy}}}"#
+            );
+            std::fs::write(&prefs, &old)?;
+            let mut controller = saved();
+            assert!(controller.share_inputs());
+            assert_eq!(std::fs::read_to_string(&prefs)?, old);
+            controller.save_sharing(false).unwrap();
+            let stored: Value = serde_json::from_slice(&std::fs::read(&prefs)?)?;
+            assert_eq!(stored["share_inputs"], false);
+            assert!(stored.get("peripheral_vrs").is_none());
+        }
         std::fs::write(&prefs, br#"{"share_inputs":true}"#)?;
         assert!(saved().share_inputs());
         assert!(saved().openxr_rotation());
-        assert!(!saved().peripheral_vrs());
         std::fs::write(&prefs, br#"{"share_inputs":true,"openxr_rotation":false}"#)?;
         assert!(saved().openxr_rotation());
         assert!(saved().share_inputs());
@@ -377,12 +403,6 @@ mod tests {
         assert!(!saved().share_inputs());
         std::fs::remove_file(&prefs)?;
         std::fs::create_dir(&prefs)?;
-        let failed = exchange(&name, vrs(true).as_bytes()).await?;
-        assert_eq!(failed["ok"], false);
-        assert_eq!(
-            exchange(&name, b"{\"op\":\"status\"}\n").await?["status"]["peripheral_vrs"],
-            false
-        );
         let failed = exchange(&name, sharing(true).as_bytes()).await?;
         assert_eq!(failed["ok"], false);
         assert_eq!(

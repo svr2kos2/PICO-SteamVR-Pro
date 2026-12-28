@@ -9,7 +9,7 @@ namespace {
 struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
-    jmethodID open,openStereo,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,xrFocus;
+    jmethodID open,openStereo,resize,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,xrFocus;
     jfloatArray meta,sample;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
@@ -22,6 +22,7 @@ struct Bridge final : Receiver {
         };
         open=method("openDecoder","(Landroid/view/Surface;)V");
         openStereo=method("onStereoSurfaces","(Landroid/view/Surface;Landroid/view/Surface;)V");
+        resize=method("nextVideo","()[I");
         stop=method("closeDecoder","()V");
         fetch=method("latch","(J[F)[B");
         input=method("tracking","(JJ[F)Z");
@@ -58,6 +59,20 @@ struct Bridge final : Receiver {
         bool value=env->CallBooleanMethod(activity,closed);
         check();
         return value;
+    }
+    bool nextVideo(VideoLayout& video) {
+        auto dims=static_cast<jintArray>(env->CallObjectMethod(activity,resize));
+        check();
+        if (!dims) return false;
+        require(env->GetArrayLength(dims)==3,"Invalid VID4 resize request");
+        jint n[3];
+        env->GetIntArrayRegion(dims,0,3,n);
+        env->DeleteLocalRef(dims);
+        check();
+        const auto profile=aadt_profile::profile(n[2]);
+        require(profile.validCanvas(n[0],n[1]),"Unknown VID4 resize profile");
+        video={n[0],n[1],n[2],n[2],1.f,profile.outer*.001f,false,true};
+        return true;
     }
     void start(ANativeWindow* window,ANativeWindow* right) override {
         jobject surface=ANativeWindow_toSurface(env,window);
@@ -136,6 +151,7 @@ struct Bridge final : Receiver {
 struct Client {
     Bridge bridge;
     XrInstance xr{};
+    XrSystemId system{};
     XrSession session{};
     XrSpace world{},head{};
     Renderer renderer;
@@ -200,7 +216,6 @@ struct Client {
         xrTime=XR_PROC(xr,xrConvertTimespecTimeToTimeKHR);
         monotonic=XR_PROC(xr,xrConvertTimeToTimespecTimeKHR);
         XrSystemGetInfo sys{XR_TYPE_SYSTEM_GET_INFO,nullptr,XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
-        XrSystemId system{};
         CHECK(xrGetSystem(xr,&sys,&system));
         CHECK(xrEnumerateEnvironmentBlendModes(xr,system,stereo,0,&n,nullptr));
         require(n>0,"No XR blend mode");
@@ -321,7 +336,7 @@ struct Client {
         CHECK(monotonic(xr,t,&ts));
         return ts.tv_sec*1000000000LL+ts.tv_nsec;
     }
-    void loop(int predictionMs,FILE* trace,pacing::Trial trial,pacing::Mode normal,bool legend) {
+    void loop(int predictionMs,FILE* trace,pacing::Trial trial,pacing::Mode normal,bool legend,bool probe) {
         int64_t last=0;
         int64_t firstVideo=0;
         int previousBlock=-1;
@@ -340,9 +355,17 @@ struct Client {
                  trial==pacing::Trial::Pairs?"warmup 10s, eight 7s blocks":"warmup 12s, six 16s blocks");
         }
         int freshCount=0,videoCount=0,dualCount=0;
-        bool pending=false,opticsSent=false;
+        bool pending=false,opticsSent=false,displayed=false;
         while (!bridge.stopping() && events(videoCount>0)) {
             if (!running) { usleep(5000); continue; }
+            VideoLayout replacement{};
+            if (legend && bridge.nextVideo(replacement)) {
+                renderer.setup(xr,system,session,bridge,replacement,3000,probe);
+                pending=displayed=false;
+#ifdef PSVRP_DEBUG_READBACK
+                if (layersTest && trace) renderer.enableLayerTrial(session);
+#endif
+            }
             XrFrameState fs{XR_TYPE_FRAME_STATE};
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
             const int64_t waitStart=layersTest && trace?nowNs():0;
@@ -389,7 +412,7 @@ struct Client {
                 }
                 layers[0].space=layers[1].space=world;
                 if (opticsSent) pose(predictionMs,fs.predictedDisplayTime);
-                const bool hasSource=videoCount>0 || pending;
+                const bool hasSource=displayed || pending;
                 const bool drawEnabled=fs.shouldRender && profile!=0;
                 if (drawEnabled && hasSource) renderer.acquire(profile);
                 const bool eligible=fs.shouldRender && focused && !pending;
@@ -418,7 +441,7 @@ struct Client {
             }
             const int64_t drawn=trace?nowNs():0;
             auto result=xrEndFrame(session,&end);
-            if (legend && !videoCount && end.layerCount) {
+            if (legend && !displayed && end.layerCount) {
                 const auto& l=projections[0][0].subImage;
                 const auto& r=projections[0][1].subImage;
                 INFO("XR VID4 end=%d layers=%u left=%dx%d[%u] right=%dx%d[%u] same=%d",
@@ -454,6 +477,7 @@ struct Client {
                 }
             }
             if (end.layerCount) {
+                displayed=true;
                 if (end.layerCount==2) ++dualCount;
                 if (++videoCount==1) {
                     firstVideo=submitted;
@@ -504,7 +528,7 @@ Java_dev_svr2k_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,
         (void)compareThreshold;
         (void)compareLayers;
 #endif
-        client.loop(predictionMs,trace.get(),trial,normal,video.legend);
+        client.loop(predictionMs,trace.get(),trial,normal,video.legend,probe);
     } catch (const std::exception& e) {
         WARN("XR failed: %s",e.what());
         if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());

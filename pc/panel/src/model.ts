@@ -24,6 +24,7 @@ export type Video = {
   outer: number;
   inner: number;
   preset: number;
+  render_size: number;
   mbps: number;
 };
 
@@ -31,7 +32,6 @@ export type Snapshot = Audio & {
   phase: string;
   peer: string | null;
   video: Video;
-  peripheral_vrs: boolean;
   share_inputs: boolean;
   sharing_error: string | null;
   stream?: {
@@ -40,6 +40,8 @@ export type Snapshot = Audio & {
     hfov_deg: number | null;
     gaze_active: boolean;
     vrs_supported: boolean;
+    dynamic_supported: boolean;
+    video_error: string | null;
     error: string | null;
     frames: number;
     dropped: number;
@@ -57,6 +59,20 @@ export type Snapshot = Audio & {
 
 export const minMbps = 20;
 export const maxMbps = 1000;
+export const qualityLevels = [
+  { name: "流畅", size: 1728 },
+  { name: "标清", size: 1920 },
+  { name: "高清", size: 2208 },
+  { name: "超清", size: 2592 },
+  { name: "超高清", size: 3120 },
+  { name: "超高清+", size: 3480 },
+  { name: "传奇", size: 4320 },
+  { name: "传奇+", size: 5184 },
+].map(({ name, size }) => ({
+  name, size,
+  outer: size < 3000 ? 60 : 40,
+  color: size < 3000 ? size / 2 : 5 * size / 12,
+}));
 
 export function validBitrate(mbps: number): boolean {
   return Number.isInteger(mbps) && mbps >= minMbps && mbps <= maxMbps;
@@ -64,24 +80,32 @@ export function validBitrate(mbps: number): boolean {
 
 export function validVideo(v: Video): boolean {
   return v.legend_plus && v.foveated && !v.quad_views
-    && v.scale === 200 && v.inner === 100 && v.outer === 40 && v.preset === 1
+    && v.scale === 200 && v.inner === 100 && v.preset === 1
+    && qualityLevels.some(level => level.size === v.render_size && level.outer === v.outer)
     && validBitrate(v.mbps);
 }
 
 export function videoChanged(a: Video, b: Video): boolean {
-  return a.mbps !== b.mbps;
+  return a.render_size !== b.render_size || a.mbps !== b.mbps;
 }
 
-// The reference grid and visible colour area stay fixed even when the AVC
-// frame has extra rows for auxiliary data or padding.
-export function picture(hfov?: number | null) {
+export function applyingVideo(core: Snapshot): boolean {
+  const stream = core.stream;
+  const active = stream?.active_video;
+  return core.phase === "streaming" && !!active && !stream.video_error &&
+    (core.video.mbps !== active.mbps ||
+      (stream.dynamic_supported && core.video.render_size !== active.render_size));
+}
+
+// PPD describes SteamVR's recommended render target. The AADT colour area
+// excludes alpha and padding on the AVC canvas.
+export function picture({ size, color }: typeof qualityLevels[number], hfov?: number | null) {
   const measured = !!hfov && Number.isFinite(hfov) && hfov > 0 && hfov < 180;
   const degrees = measured ? hfov : 105;
-  const reference = 5184;
   return {
-    render: `${reference} × ${reference}`,
-    color: "2160 × 2160",
-    ppd: (reference / degrees).toFixed(1),
+    render: `${size} × ${size}`,
+    color: `${color} × ${color}`,
+    ppd: (size / degrees).toFixed(1),
     measured, degrees,
   };
 }

@@ -2,7 +2,7 @@
 //! an optional new .h264 path for the left eye. The right eye is written
 //! to a sibling file with the .right.h264 extension. A second new path logs
 //! AADT centers per frame. A second run within 30s exercises reconnect.
-use psvrp_protocol::{Frame, Gaze, Optics, Pose, VideoLayout, legend};
+use psvrp_protocol::{AadtProfile, Frame, Gaze, Optics, Pose, VideoLayout, legend};
 use std::{
     env,
     fs::File,
@@ -146,6 +146,7 @@ fn main() -> io::Result<()> {
     if !layout.legend_plus {
         return Err(invalid("expected a VID4 stereo AVC stream"));
     }
+    let profile = AadtProfile::new(layout.render_width)?;
     // Consume the audio offer without connecting any audio endpoint.
     let mut audio = [0; 40];
     stream.read_exact(&mut audio)?;
@@ -187,7 +188,7 @@ fn main() -> io::Result<()> {
             let mut max = 0;
             let mut gazes = 0;
             for number in 1..=frames {
-                let frame = Frame::read_legend(&mut input)?;
+                let (frame, _) = Frame::read_aadt(&mut input, profile, false)?;
                 verify(&frame, number, &samples.lock().unwrap(), previous)?;
                 if (frame.flags & 2 == 0) != layout.foveated() {
                     return Err(invalid("wrong FRM9 sampling mode"));

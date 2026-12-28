@@ -1,7 +1,7 @@
 //! Per-connection frame handoff. Never recycle a queue across reconnects.
 //! The slot has already been ACKed before any of this runs.
 use psvrp_channel::Frame as Picture;
-use psvrp_protocol::{Frame, Pose};
+use psvrp_protocol::{Frame, Pose, VideoLayout};
 use std::{
     collections::VecDeque,
     io,
@@ -17,16 +17,22 @@ pub enum Outcome {
     Congested,
 }
 
+// One FIFO ensures that a layout change can never overtake a queued picture.
+pub enum Output {
+    Frame(Frame),
+    Change(VideoLayout),
+}
+
 pub struct Session {
     poses: VecDeque<(u64, u64)>,
-    queue: SyncSender<Frame>,
+    queue: SyncSender<Output>,
     next: u64,
     need_key: bool,
 }
 impl Session {
     /// The network worker takes the receiver. Dropping it invalidates late
     /// submissions, even if a subsequent session reuses the same pose ID.
-    pub fn new() -> (Self, Receiver<Frame>) {
+    pub fn new() -> (Self, Receiver<Output>) {
         let (queue, rx) = mpsc::sync_channel(1);
         (
             Self {
@@ -51,6 +57,15 @@ impl Session {
         }
         self.poses.push_back((pose.id, pose.sample_ns));
         Ok(())
+    }
+    /// Retry after the writer drains the old picture. Tracking must not block.
+    pub fn change_layout(&mut self, layout: VideoLayout) -> io::Result<bool> {
+        self.need_key = true;
+        match self.queue.try_send(Output::Change(layout)) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
     pub fn submit(&mut self, source: Picture, pc_us: u32) -> io::Result<Outcome> {
         if self.need_key && !source.keyframe {
@@ -83,7 +98,7 @@ impl Session {
             aux: source.aux,
             hevc: source.hevc,
         };
-        match self.queue.try_send(frame) {
+        match self.queue.try_send(Output::Frame(frame)) {
             Ok(()) => {
                 self.need_key = false;
                 self.next += 1;
@@ -97,6 +112,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn receive(rx: &Receiver<Output>) -> Frame {
+        let Output::Frame(frame) = rx.try_recv().unwrap() else {
+            panic!("expected picture")
+        };
+        frame
+    }
     fn position(id: u64) -> Pose {
         Pose {
             id,
@@ -144,7 +165,7 @@ mod tests {
             session.submit(picture(3, false), 0).unwrap(),
             Outcome::Congested
         );
-        assert_eq!(rx.try_recv().unwrap().pose, position(2));
+        assert_eq!(receive(&rx).pose, position(2));
         assert_eq!(
             session.submit(picture(3, false), 0).unwrap(),
             Outcome::WaitingForIdr
@@ -153,7 +174,28 @@ mod tests {
             session.submit(picture(3, true), 0).unwrap(),
             Outcome::Enqueued
         );
-        assert_eq!(rx.try_recv().unwrap().id, 2);
+        assert_eq!(receive(&rx).id, 2);
+    }
+    #[test]
+    fn layout_follows_queued_frame_and_preserves_pose_history_and_sequence() {
+        let (mut session, rx) = Session::new();
+        session.track(position(7)).unwrap();
+        session.submit(picture(7, true), 0).unwrap();
+        let layout = VideoLayout::LEGEND_PLUS;
+        assert!(!session.change_layout(layout).unwrap());
+        assert_eq!(receive(&rx).id, 1);
+        assert!(session.change_layout(layout).unwrap());
+        assert!(matches!(rx.try_recv(), Ok(Output::Change(v)) if v == layout));
+        assert_eq!(
+            session.submit(picture(7, false), 0).unwrap(),
+            Outcome::WaitingForIdr
+        );
+        assert_eq!(
+            session.submit(picture(7, true), 0).unwrap(),
+            Outcome::Enqueued
+        );
+        let next = receive(&rx);
+        assert_eq!((next.id, next.pose), (2, position(7)));
     }
     #[test]
     fn old_frames_cannot_enter_a_reconnected_session() {
@@ -182,6 +224,6 @@ mod tests {
             new.submit(picture(513, true), 0).unwrap(),
             Outcome::Enqueued
         );
-        assert_eq!(rx.try_recv().unwrap().id, 1);
+        assert_eq!(receive(&rx).id, 1);
     }
 }

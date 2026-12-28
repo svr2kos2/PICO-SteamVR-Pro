@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences, validVideo, videoChanged,
+  canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences, qualityLevels, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -91,17 +91,34 @@ test("cannot retain a new device that disappeared while editing", () => {
 
 const video = {
   scale: 200, foveated: true, quad_views: false, legend_plus: true,
-  outer: 40, inner: 100, preset: 1, mbps: 600,
+  outer: 40, inner: 100, preset: 1, render_size: 5184, mbps: 600,
 };
 
 test("AADT reports reference and visible dimensions per eye", () => {
-  assert.deepEqual(picture(null), {
+  const legendPlus = qualityLevels.at(-1);
+  assert.deepEqual(picture(legendPlus, null), {
     render: "5184 × 5184", color: "2160 × 2160", ppd: "49.4", measured: false, degrees: 105,
   });
-  assert.deepEqual(picture(100), {
+  assert.deepEqual(picture(legendPlus, 100), {
     render: "5184 × 5184", color: "2160 × 2160", ppd: "51.8", measured: true, degrees: 100,
   });
-  for (const fov of [NaN, 0, -1, 180]) assert(!picture(fov).measured);
+  for (const fov of [NaN, 0, -1, 180]) assert(!picture(legendPlus, fov).measured);
+});
+
+test("quality steps pair each render target with its AADT colour area and outer density", () => {
+  const sizes = [1728, 1920, 2208, 2592, 3120, 3480, 4320, 5184];
+  const colors = [864, 960, 1104, 1296, 1300, 1450, 1800, 2160];
+  assert.deepEqual(qualityLevels.map(q => q.size), sizes);
+  for (const [i, q] of qualityLevels.entries()) {
+    const draft = { ...video, render_size: sizes[i], outer: i < 4 ? 60 : 40 };
+    assert(validVideo(draft));
+    assert(!validVideo({ ...draft, outer: i < 4 ? 40 : 60 }));
+    assert.equal(videoChanged(video, draft), i !== 7);
+    const preview = picture(q, 100);
+    assert.equal(preview.render, `${sizes[i]} × ${sizes[i]}`);
+    assert.equal(preview.color, `${colors[i]} × ${colors[i]}`);
+    assert.equal(preview.ppd, (sizes[i] / 100).toFixed(1));
+  }
 });
 
 test("AADT accepts only the dual AVC configuration", () => {
@@ -109,6 +126,7 @@ test("AADT accepts only the dual AVC configuration", () => {
   for (const changes of [
     { scale: 100 }, { outer: 41 }, { inner: 99 }, { preset: 3 }, { quad_views: true },
     { foveated: false }, { legend_plus: false }, { legend_plus: undefined },
+    { render_size: 5000 }, { render_size: 5184.1 }, { render_size: undefined },
   ]) assert(!validVideo({ ...video, ...changes }));
 });
 

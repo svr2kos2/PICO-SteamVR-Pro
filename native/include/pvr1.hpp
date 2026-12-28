@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aadt_profile.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -42,10 +43,9 @@ struct Crop {
         return x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0;
     }
 
-    // VID4 carries a snapped centre in the 5184-pixel reference space.
-    constexpr bool validAadt() const noexcept {
-        auto axis=[](u32 p) { return p>=1527 && p<=3652 && p%25==2; };
-        return axis(x) && axis(y);
+    // VID4 carries a snapped centre in this session's reference space.
+    constexpr bool validAadt(const aadt_profile::Profile& tier) const noexcept {
+        return tier.validFocus(x) && tier.validFocus(y);
     }
 };
 
@@ -87,13 +87,18 @@ struct VideoConfig {
     constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
     constexpr bool narrow() const noexcept { return (input_flags & 4u) != 0; }
     constexpr bool aadt() const noexcept { return (input_flags & 8u) != 0; }
+    constexpr aadt_profile::Profile tier() const noexcept {
+        return aadt() ? aadt_profile::profile(render_width) : aadt_profile::Profile{};
+    }
 
     constexpr bool valid() const noexcept {
         if (preset != 1 && preset != 3 && preset != 5) return false;
-        if (aadt()) return input_flags == 11 && preset == 1
-            && render_width == 5184 && render_height == 5184
-            && video_width == 2176 && (video_height == 3136 || video_height == 2176)
-            && inner_permille == 1000 && outer_permille == 400;
+        if (aadt()) {
+            const auto p=tier();
+            return input_flags == 11 && preset == 1 && render_height == render_width
+                && p.validCanvas(video_width,video_height)
+                && inner_permille == 1000 && outer_permille == p.outer;
+        }
         // Explicitly negotiated layout. The density fields identify the base
         // preset only. Its actual peripheral sampling step is six centre texels.
         if (narrow()) return input_flags == 7 && render_width == 7680 && render_height == 7104
@@ -117,6 +122,15 @@ struct VideoConfig {
 
 inline constexpr VideoConfig default_video{1920,1776,3840,1776,1000,1000,1,0};
 
+// VID4 single-flight request, separate from the immutable startup layout.
+// Publish the request/reply IDs last. frame_config_id belongs to frame_seq.
+struct VideoControl {
+    u32 capability;
+    u32 request_id, render_size, mbps;
+    u32 reply_id, error;
+    u32 frame_config_id;
+};
+
 struct Layout {
     Header header;
     byte hevc[max_hevc];
@@ -137,7 +151,8 @@ struct Layout {
     u32 request_idr; // Host coalesces requests, NVENC consumes before submitting a picture.
     VideoConfig video;
     std::array<u32,14> previous_pose_words;
-    byte extensions[4096 - 580];
+    VideoControl video_control;
+    byte extensions[4096 - 608];
     byte aux[aux_bytes];
 };
 
@@ -168,6 +183,10 @@ static_assert(offsetof(Layout, focus_flags) == trailer + 484);
 static_assert(offsetof(Layout, request_idr) == trailer + 488);
 static_assert(offsetof(Layout, video) == trailer + 492 && sizeof(VideoConfig) == 32);
 static_assert(offsetof(Layout, previous_pose_words) == trailer + 524);
+static_assert(offsetof(Layout, video_control) == trailer + 580 && sizeof(VideoControl) == 28);
+static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, render_size)==8 &&
+              offsetof(VideoControl, mbps)==12 && offsetof(VideoControl, reply_id)==16 &&
+              offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
 
 inline const VideoConfig& video_config(const Layout& slot) noexcept {
@@ -292,11 +311,12 @@ inline bool writable(Layout& slot) noexcept {
 
 // Must be called by exactly one producer. The caller retains its buffers on
 // busy; complete device map/lock operations before entering this function.
-inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexcept {
+inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
+                          const VideoConfig& video,u32 config_id) noexcept {
     if (!writable(slot)) return Result::busy;
-    const auto& video = video_config(slot);
     if (video.aadt()) {
-        if (!frame.left.validAadt() || !frame.right.validAadt() || !avc_pair(frame.hevc)
+        const auto tier=video.tier();
+        if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !avc_pair(frame.hevc)
             || frame.quad_mode || frame.focus_flags || frame.live_depth) return Result::invalid;
     } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
     if (frame.hevc.empty() || frame.hevc.size() > max_hevc || frame.aux.size() != aux_bytes
@@ -321,6 +341,7 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexc
     h.submit_qpc = frame.submit_qpc;
     h.left = frame.left;
     slot.right = frame.right;
+    slot.video_control.frame_config_id = config_id;
     h.focus_ns = frame.focus_ns;
     h.quad_mode = frame.quad_mode;
     slot.focus_flags = frame.focus_flags;
@@ -329,5 +350,9 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexc
     std::memcpy(slot.aux, frame.aux.data(), aux_bytes);
     Atomic(h.frame_seq).store(seq + 2u, std::memory_order_release);
     return Result::published;
+}
+
+inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexcept {
+    return try_publish(slot,frame,tick_ms,video_config(slot),0);
 }
 }  // namespace pvr1

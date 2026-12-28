@@ -1,31 +1,35 @@
 <script lang="ts">
-  import { CircleAlert, Check, Eye, Focus, Gauge, ScanLine } from "@lucide/svelte";
+  import { CircleAlert, Eye, Focus, Gauge, ScanLine } from "@lucide/svelte";
   import {
-    gazeStatus, maxMbps, minMbps, picture, validBitrate, validVideo, videoChanged,
+    applyingVideo, gazeStatus, maxMbps, minMbps, picture, qualityLevels,
     type Snapshot, type Video,
   } from "./model";
 
   let {
-    video, core, dirty, busy, saved, message, edit, save, vrsError, toggleVrs,
+    video, core, videoError, edit, commit,
   }: {
     video: Video;
     core: Snapshot;
-    dirty: boolean;
-    busy: boolean;
-    saved: boolean;
-    message: string;
-    edit: (next: Video | null) => void;
-    save: () => void;
-    vrsError: string;
-    toggleVrs: () => void;
+    videoError: string;
+    edit: (next: Video) => void;
+    commit: () => void;
   } = $props();
 
   const stream = $derived(core.stream);
   const active = $derived(stream?.active_video);
-  const live = $derived(picture(stream?.hfov_deg));
-  const pending = $derived(active && videoChanged(active, video));
-  const valid = $derived(validVideo(video));
-  const rateValid = $derived(validBitrate(video.mbps));
+  const level = $derived(qualityLevels.findIndex(q => q.size === video.render_size));
+  const quality = $derived(qualityLevels[level]);
+  const current = $derived(qualityLevels.find(q => q.size === active?.render_size));
+  const preview = $derived(picture(quality, stream?.hfov_deg));
+  const live = $derived(current ? picture(current, stream?.hfov_deg) : preview);
+  const error = $derived(videoError || stream?.video_error);
+  const applying = $derived(applyingVideo(core));
+
+  function editQuality(index: number) {
+    const { size, outer } = qualityLevels[index];
+    edit({ ...video, render_size: size, outer });
+  }
+
   function editRate(mbps: number) {
     edit({ ...video, mbps });
   }
@@ -33,7 +37,14 @@
 
 <section class="metrics" aria-label={active ? "当前会话" : "参数预览"}>
   <div class="headline">
-    <div><ScanLine size={16}/>{active ? "当前会话" : "参数预览"}</div>
+    <div>
+      <ScanLine size={16}/>
+      {#if active}
+        当前会话 · {current?.name} · {active.mbps} Mbps
+      {:else}
+        参数预览
+      {/if}
+    </div>
     {#if active}
       <span><Eye size={16}/>{gazeStatus(stream)}</span>
     {:else}
@@ -60,80 +71,72 @@
 <div class="controls">
   <section class="settings-card">
     <h2><Focus size={18}/>渲染与眼动</h2>
+    <div class="line target">
+      <label for="quality">画质档位</label>
+      <strong>{quality.name} · {preview.render}</strong>
+    </div>
+    <div class="levels">
+      <input id="quality" type="range" min="0" max={qualityLevels.length - 1} step="1"
+        list="levels" value={level} aria-valuetext={`${quality.name}，单眼 ${preview.render}`}
+        oninput={(e) => editQuality(e.currentTarget.valueAsNumber)} onchange={commit}
+        onpointerup={commit} onpointercancel={commit}/>
+      <datalist id="levels">
+        {#each qualityLevels as q, i}
+          <option value={i} class={{ current: i === level }}>{q.name}</option>
+        {/each}
+      </datalist>
+    </div>
     <div class="line">
       <span>注视点编码</span>
       <strong>AADT</strong>
     </div>
-    <p>在头显授权眼动后，高清区跟随视线。眼动失效时，高清区回到画面中心。</p>
+    <p>授权后高清区跟随视线，眼动失效时居中。</p>
     <div class="line">
-      <span>双眼投影</span>
-      <strong>OpenXR 单层</strong>
+      <span>外围着色</span>
+      <strong>{core.phase === "streaming" ? (stream?.vrs_supported ? "VRS 2 × 2" : "逐像素") : "自动"}</strong>
     </div>
-    <p>游戏按普通双眼渲染，头显将两眼画面展开后交给 OpenXR 处理旋转重投影。</p>
-    <div class="line">
-      <span id="vrs-label">外围 VRS</span>
-      <button class="switch" role="switch" aria-labelledby="vrs-label" aria-describedby="vrs-note"
-        aria-checked={core.peripheral_vrs} disabled={busy} onclick={toggleVrs}></button>
-    </div>
-    <p id="vrs-note" role="status">
-      {#if core.phase === "streaming" && stream?.vrs_supported === false}
-        当前头显不支持外围 VRS，本次串流全画面逐像素着色。开关仅保存偏好。
-      {:else}
-        高清区逐像素着色，外围每 2×2 像素共享一次着色。切换后自动保存，立即生效。
-      {/if}
-    </p>
-    {#if vrsError}<p class="invalid" role="alert">{vrsError}</p>{/if}
   </section>
 
   <section class="settings-card">
     <h2><Gauge size={18}/>视频编码</h2>
+    <div class="line target">
+      <label for="rate">目标码率</label>
+      <strong>{video.mbps} Mbps</strong>
+    </div>
+    <input id="rate" type="range" min={minMbps} max={maxMbps} step="1" value={video.mbps}
+      aria-describedby="rate-note" aria-valuetext={`${video.mbps} Mbps`}
+      oninput={(e) => editRate(e.currentTarget.valueAsNumber)} onchange={commit}
+      onpointerup={commit} onpointercancel={commit}/>
+    <p class="line">
+      <span>{minMbps}</span>
+      <span id="rate-note">每眼目标 {video.mbps / 2} Mbps</span>
+      <span>{maxMbps}</span>
+    </p>
     <div class="line">
       <span>编码方式</span>
       <strong>双路 AVC · P1</strong>
     </div>
-    <div class="line bitrate">
-      <label for="rate">目标码率</label>
-      <span>
-        <input type="number" id="rate" min={minMbps} max={maxMbps} step="1" aria-invalid={!rateValid}
-          aria-describedby="rate-note" value={Number.isFinite(video.mbps) ? video.mbps : ""} disabled={busy}
-          oninput={(e) => editRate(e.currentTarget.valueAsNumber)}/>
-        Mbps
-      </span>
+    <div class="line">
+      <span>双眼投影</span>
+      <strong>OpenXR 单层</strong>
     </div>
-    <input aria-label="码率滑块" type="range" min={minMbps} max={maxMbps} step="1"
-      value={rateValid ? video.mbps : minMbps} disabled={busy}
-      oninput={(e) => editRate(e.currentTarget.valueAsNumber)}/>
-    {#if !rateValid}
-      <p id="rate-note" class="invalid" role="alert">请输入 {minMbps} 至 {maxMbps} 之间的整数。</p>
-    {:else}
-      <p id="rate-note">左右眼平分总码率，每眼目标 {video.mbps / 2} Mbps。</p>
-    {/if}
-    {#if active}
-      <div class="line">
-        <span>当前会话目标</span>
-        <strong>{active.mbps} Mbps</strong>
-      </div>
-    {/if}
+    <p>OpenXR 为双眼画面做旋转重投影。</p>
   </section>
 </div>
 
-<div class="next">
-  {#if pending && valid}
-    <strong>{dirty ? "更改预览" : "下次新会话生效"} · {video.mbps} Mbps</strong>
+<div class="next" role="status">
+  {#if !active}
+    松开滑块后自动保存，下次串流时生效。
+  {:else if core.phase === "reconnecting"}
+    正在等待头显重新连接。松开滑块后自动保存。
+  {:else if stream?.dynamic_supported}
+    松开滑块后自动应用。切换画质可能短暂黑屏，部分游戏会沿用原渲染尺寸。
+  {:else}
+    当前头显仅支持实时调整码率。画质将在下次新会话生效。
   {/if}
-  <span>串流时保存码率后请停止串流并重新连接，SteamVR 将自动重启。</span>
+  {#if applying && !error}<strong>正在应用…</strong>{/if}
 </div>
-
-<div class="actions">
-  <span role="status" class={{ success: saved }}>
-    {#if message}
-      {#if saved}<Check size={16}/>{:else}<CircleAlert size={16}/>{/if}
-      {message}
-    {/if}
-  </span>
-  <button class="secondary" disabled={!dirty || busy} onclick={() => edit(null)}>还原</button>
-  <button class="primary" disabled={!dirty || busy || !valid} onclick={save}>保存设置</button>
-</div>
+{#if error}<p class="invalid" role="alert"><CircleAlert size={16}/>{error}</p>{/if}
 
 <style>
   .metrics {
@@ -141,7 +144,7 @@
     color: white; padding: 18px 26px 20px; border-radius: 17px;
     font-variant-numeric: tabular-nums;
   }
-  .headline, .headline div, .headline span, h2, .line, .bitrate span {
+  .headline, .headline div, .headline span, h2, .line, .invalid {
     display: flex; align-items: center; gap: 8px;
   }
   .headline { justify-content: space-between; margin-bottom: 16px }
@@ -163,24 +166,25 @@
     accent-color: var(--blue); cursor: pointer;
   }
   input:focus-visible { outline: 3px solid #6ca6ff; outline-offset: 3px }
-  .controls p + .line { margin-top: 15px }
+  .target { min-height: 26px }
+  .controls p + .line, .levels + .line, .line + .line { margin-top: 15px }
   .controls p { margin-top: 6px; font-size: 12px }
-  input[type="range"]:disabled { cursor: default }
-  .bitrate { margin-top: 14px }
-  .bitrate span { color: var(--secondary); font-size: 13px }
-  input[type="number"] {
-    font: inherit; font-size: 14px; text-align: right; max-width: 79px;
-    padding: 7px 5px 7px 9px; border-radius: 8px; border: 1px solid #c9d2e2;
-    color: #15203a; background: white;
+  .levels { container-type: inline-size }
+  .levels input { width: calc(87.5% + 16px); margin-inline: auto }
+  datalist { display: grid; grid-template-columns: repeat(8, 1fr); margin-top: 6px }
+  option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary) }
+  option.current { font-weight: 600; color: var(--blue) }
+  @container (max-width: 364px) {
+    .levels input { width: 100% }
+    datalist { display: flex; justify-content: space-between }
+    option:not(:first-child,:last-child) { display: none }
   }
-  input[aria-invalid="true"] { border-color: #c1402e }
-  .controls p.invalid { color: #ae3e29; overflow-wrap: anywhere }
+  p.invalid { color: #ae3e29; margin-top: 8px; overflow-wrap: anywhere }
   .next {
     display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap;
     color: #54637e; margin-top: 14px; font-size: 13px;
   }
   .next strong { font-weight: 550; color: var(--blue) }
-  .next span { font-variant-numeric: tabular-nums }
   @media (max-width: 820px) {
     .metrics { padding: 16px 18px }
     .controls .settings-card { padding: 18px 16px }
@@ -194,15 +198,14 @@
     .stats small { display: inline-block; margin-left: 10px }
     .headline { flex-wrap: wrap }
   }
-  @media (max-height: 740px) {
+  @media (max-height: 640px) {
     .metrics { padding-block: 10px }
     .headline { margin-bottom: 8px }
     .controls { margin-top: 12px }
     .controls .settings-card { padding-block: 12px }
     .controls p { margin-top: 4px; line-height: 1.45 }
     h2 { margin-bottom: 10px }
-    .bitrate, .next, .controls p + .line { margin-top: 8px }
-    .actions { margin-top: 9px }
+    .next, .controls p + .line, .levels + .line, .line + .line { margin-top: 8px }
   }
   @media (max-height: 600px) {
     .metrics { padding: 10px 16px }
@@ -215,6 +218,12 @@
     h2 { font-size: 15px; margin-bottom: 9px }
     input[type="range"] { margin-top: 3px }
     .controls p { margin-top: 4px }
-    .bitrate, .next { margin-top: 8px }
+  }
+  @media (max-height: 540px) {
+    .metrics { padding-block: 6px }
+    .headline { margin-bottom: 5px }
+    .controls .settings-card { padding-block: 8px }
+    .next, .controls p + .line, .levels + .line, .line + .line, datalist { margin-top: 4px }
+    h2 { margin-bottom: 5px }
   }
 </style>

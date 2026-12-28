@@ -303,6 +303,149 @@ fn previous_pose_is_an_atomic_companion_of_the_next_vid4_pose() {
 }
 
 #[test]
+fn aadt_configuration_and_frame_focus_use_the_same_tier() {
+    let key: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
+    let pair = [key, key, &(key.len() as u32).to_le_bytes()].concat();
+    for render in AadtProfile::SIZES {
+        let p = AadtProfile::new(render).unwrap();
+        let center = (0..u32::from(render))
+            .find(|&x| p.valid_focus([x; 2]))
+            .unwrap();
+        for square in [true, false] {
+            fixture(|mem, _| {
+                let layout = p.layout(square);
+                let [width, height] = p.coded(square).map(u32::from);
+                let cfg = Config {
+                    legend_plus: true,
+                    eye_tracking: true,
+                    openvr_gaze: true,
+                    render: [render.into(); 2],
+                    coded: [width, height],
+                    density: [1000, layout.outer.into()],
+                    ..Config::default()
+                };
+                for invalid in [
+                    Config {
+                        render: [render.into(), u32::from(render) - 8],
+                        ..cfg
+                    },
+                    Config {
+                        density: [1000, 1000 - u32::from(layout.outer)],
+                        ..cfg
+                    },
+                    Config {
+                        coded: [width, height + 64],
+                        ..cfg
+                    },
+                ] {
+                    assert!(matches!(
+                        Reader::new(mem, invalid, 100),
+                        Err(Error::InvalidConfig)
+                    ));
+                }
+                let mut reader = Reader::new(mem, cfg, 100).unwrap();
+                assert_eq!(mem.get(VIDEO), u32::from(render));
+                assert_eq!(mem.get(VIDEO + 20), u32::from(layout.outer));
+                for seq in [2, 4] {
+                    frame(mem, seq, 101, &pair);
+                    mem.word(68).store(width, Relaxed);
+                    mem.word(72).store(height, Relaxed);
+                    for offset in [184, 188, RIGHT, RIGHT + 4] {
+                        mem.word(offset).store(center, Relaxed);
+                    }
+                    if seq == 2 {
+                        assert!(reader.poll(mem, || 102).unwrap().unwrap().keyframe);
+                    } else {
+                        mem.word(RIGHT + 4).store(center + 1, Relaxed);
+                        assert!(matches!(reader.poll(mem, || 102), Err(Error::InvalidFrame)));
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
+    const I: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
+    const P: &[u8] = &[0, 0, 1, 65, 1];
+    fixture(|mem, _| {
+        // These two square profiles have identical coded dimensions, but
+        // different colour grids and incompatible focus coordinates.
+        let mut reader = Reader::new(
+            mem,
+            Config {
+                legend_plus: true,
+                eye_tracking: true,
+                openvr_gaze: true,
+                render: [2592; 2],
+                coded: [1344; 2],
+                density: [1000, 600],
+                ..Config::default()
+            },
+            100,
+        )
+        .unwrap();
+        let publish = |seq, id, center, eye: &[u8]| {
+            let pair = [eye, eye, &(eye.len() as u32).to_le_bytes()].concat();
+            frame(mem, seq, 105, &pair);
+            mem.word(FRAME_CONFIG).store(id, Relaxed);
+            for offset in [68, 72] {
+                mem.word(offset).store(1344, Relaxed);
+            }
+            for offset in [184, 188, RIGHT, RIGHT + 4] {
+                mem.word(offset).store(center, Relaxed);
+            }
+        };
+        assert!(reader.request_video(mem, 3120, 300).is_err());
+        mem.word(VIDEO_CAP).store(1, Release);
+        assert!(reader.request_video(mem, 3120, 19).is_err());
+        assert!(reader.request_video(mem, 3121, 300).is_err());
+        reader.request_video(mem, 3120, 300).unwrap();
+        assert!(reader.request_video(mem, 5184, 200).is_err());
+        assert_eq!(
+            (
+                mem.get(VIDEO_REQUEST),
+                mem.get(VIDEO_RENDER),
+                mem.get(VIDEO_MBPS)
+            ),
+            (1, 3120, 300)
+        );
+        assert_eq!(reader.video_reply(mem), None);
+        publish(2, 0, 1296, I);
+        assert!(reader.poll(mem, || 106).unwrap().is_some());
+        mem.word(VIDEO_REPLY).store(1, Release);
+        publish(4, 1, 1550, I);
+        // The producer posted the reply just after our last reply check.
+        assert!(reader.poll(mem, || 106).unwrap().is_none());
+        assert_eq!(mem.get(ACK), 2);
+        assert_eq!(reader.video_reply(mem), Some(Ok(())));
+        assert!(reader.poll(mem, || 106).unwrap().unwrap().keyframe);
+        // A bitrate-only receipt keeps the current prediction chain.
+        reader.request_video(mem, 3120, 20).unwrap();
+        mem.word(VIDEO_REPLY).store(2, Release);
+        assert_eq!(reader.video_reply(mem), Some(Ok(())));
+        publish(6, 2, 1550, P);
+        assert!(!reader.poll(mem, || 106).unwrap().unwrap().keyframe);
+        reader.request_video(mem, 5184, 1000).unwrap();
+        mem.word(VIDEO_ERROR).store(0x80004005, Relaxed);
+        mem.word(VIDEO_REPLY).store(3, Release);
+        assert_eq!(reader.video_reply(mem), Some(Err(0x80004005)));
+        publish(8, 2, 1550, P);
+        assert!(reader.poll(mem, || 106).unwrap().is_some());
+        mem.publish_pose(99, POSE, 104, 51).unwrap();
+        mem.write_gaze(302, [0., 0., 0., 1.], 104);
+        publish(10, 2, 1550, I);
+        reader.resume_video(mem, 105);
+        assert_eq!((mem.wide(16), mem.wide(152), mem.get(ACK)), (99, 302, 10));
+        for (seq, id, eye, deliver) in [(12, 2, P, false), (14, 0, I, false), (16, 2, I, true)] {
+            publish(seq, id, 1550, eye);
+            assert_eq!(reader.poll(mem, || 106).unwrap().is_some(), deliver);
+        }
+    });
+}
+
+#[test]
 fn stereo_avc_recovers_only_on_a_complete_pair_of_keyframes() {
     const I: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
     const P: &[u8] = &[0, 0, 1, 65, 1];

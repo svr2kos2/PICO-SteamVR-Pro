@@ -6,7 +6,7 @@
     Mic, Monitor, PanelBottom, RefreshCw, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
-    canApply, changed, direction, phases, preferences,
+    applyingVideo, canApply, changed, direction, phases, preferences,
     validVideo, videoChanged, type Audio, type Snapshot, type Video,
   } from "./model";
   import AudioSettings from "./AudioSettings.svelte";
@@ -23,12 +23,11 @@
   let loading = $state(false);
   let saving = $state(false);
   let videoDraft = $state.raw<Video | null>(null);
-  let videoMessage = $state("");
-  let videoSaved = $state(false);
-  let videoDirty = $derived(!!core && !!videoDraft && videoChanged(core.video, videoDraft));
+  let videoError = $state("");
+  let videoTimer: number | undefined;
   let switching = $state(false);
   let streamError = $state("");
-  let switchErrors = $state({ share_inputs: "", peripheral_vrs: "" });
+  let sharingError = $state("");
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
   let restartError = "";
@@ -43,10 +42,8 @@
     // A poll must not overwrite the user's draft while editing.
     const sync = reset || !dirty;
     if (core && changed(core, value) && saved) clearMessage();
-    if (!videoDirty || (videoDraft && !videoChanged(value.video, videoDraft))) videoDraft = null;
-    if (core && videoChanged(core.video, value.video)) clearVideoMessage();
-    if (core?.share_inputs !== value.share_inputs) switchErrors.share_inputs = "";
-    if (core?.peripheral_vrs !== value.peripheral_vrs) switchErrors.peripheral_vrs = "";
+    if (core && videoChanged(core.video, value.video)) videoError = "";
+    if (core?.share_inputs !== value.share_inputs) sharingError = "";
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
@@ -66,7 +63,7 @@
     if (manual) {
       clearMessage();
       streamError = "";
-      switchErrors = { share_inputs: "", peripheral_vrs: "" };
+      sharingError = "";
     }
     try {
       if (!isTauri()) throw "请使用桌面面板连接本机串流核心。";
@@ -80,7 +77,9 @@
         if (reconnect) restartError = reason || "无法启动串流核心。";
         failed = restartError || reason || "暂时无法获取串流状态。";
         clearMessage();
-        clearVideoMessage();
+        window.clearTimeout(videoTimer);
+        videoDraft = null;
+        videoError = "";
       }
     } finally {
       if (ticket === mine) {
@@ -106,19 +105,18 @@
     }
   }
 
-  async function togglePreference(key: "share_inputs" | "peripheral_vrs") {
+  async function toggleSharing() {
     if (saving || switching || !core) return;
     switching = true;
     ++ticket;
     loading = false;
-    switchErrors[key] = "";
+    sharingError = "";
     try {
       // Keep the last confirmed value until the core has persisted the change.
-      const command = key === "share_inputs" ? "set_input_sharing" : "set_peripheral_vrs";
-      applySnapshot(await invoke<Snapshot>(command, { enabled: !core[key] }));
+      applySnapshot(await invoke<Snapshot>("set_input_sharing", { enabled: !core.share_inputs }));
       stamp();
     } catch (error) {
-      switchErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
+      sharingError = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
     } finally {
       switching = false;
     }
@@ -134,32 +132,41 @@
     clearMessage();
   }
 
-  function clearVideoMessage() {
-    videoMessage = "";
-    videoSaved = false;
+  // Preview every input event. Only commit on release, coalescing repeated
+  // keypresses and consecutive edits to both sliders into one IPC request.
+  function editVideo(next: Video) {
+    window.clearTimeout(videoTimer);
+    videoDraft = next;
+    videoError = "";
   }
 
-  function editVideo(next: Video | null) {
-    videoDraft = next;
-    clearVideoMessage();
+  function commitVideo() {
+    window.clearTimeout(videoTimer);
+    videoTimer = window.setTimeout(saveVideo, 180);
   }
 
   async function saveVideo() {
-    if (!videoDirty || !videoDraft || !validVideo(videoDraft) || saving || switching) return;
+    if (!core || !videoDraft) return;
+    // Serialize writes without disabling the sliders. A previous save may
+    // still be in flight, even if this edit returns to the original value.
+    if (saving || switching) return commitVideo();
+    const settings = videoDraft;
+    if (!validVideo(settings) || (!videoChanged(core.video, settings) && !core.stream?.video_error)) {
+      videoDraft = null;
+      return;
+    }
     saving = true;
     ++ticket;
     loading = false;
-    clearVideoMessage();
     try {
-      const value = await invoke<Snapshot>("set_video", { settings: videoDraft });
-      videoDraft = null;
-      applySnapshot(value);
+      applySnapshot(await invoke<Snapshot>("set_video", { settings }));
       stamp();
-      videoMessage = "画面设置已保存";
-      videoSaved = true;
     } catch (error) {
-      videoMessage = typeof error === "string" ? error : "保存失败，请重试。";
+      if (videoDraft === settings) {
+        videoError = typeof error === "string" ? error : "画面设置保存失败，请重试。";
+      }
     } finally {
+      if (videoDraft === settings) videoDraft = null;
       saving = false;
     }
   }
@@ -183,6 +190,16 @@
     }
   }
 
+  // The driver replies asynchronously. Refresh the active values promptly
+  // without increasing idle polling or writing another setting.
+  $effect(() => {
+    if (page !== "video" || !core || !applyingVideo(core)) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 250);
+    return () => window.clearInterval(timer);
+  });
+
   onMount(() => {
     void refresh();
     const timer = window.setInterval(() => {
@@ -194,6 +211,7 @@
     document.addEventListener("visibilitychange", visible);
     return () => {
       ++ticket;
+      window.clearTimeout(videoTimer);
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", visible);
     };
@@ -212,7 +230,7 @@
       </button>
       <button aria-current={page === "video" ? "page" : undefined} onclick={() => page = "video"}>
         <Monitor size={17} />画面
-        {#if videoDirty}<span class="pending" aria-label="有未保存的画面设置"></span>{/if}
+        {#if videoError || core?.stream?.video_error}<span class="pending" aria-label="画面设置异常"></span>{/if}
       </button>
       <button aria-current={page === "audio" ? "page" : undefined} onclick={() => page = "audio"}>
         <SlidersHorizontal size={17} />音频
@@ -306,9 +324,7 @@
       {#if core}
         <VideoSettings
           video={videoDraft ?? core.video} {core}
-          dirty={videoDirty} busy={saving || switching} saved={videoSaved}
-          message={videoMessage} edit={editVideo} save={saveVideo}
-          vrsError={switchErrors.peripheral_vrs} toggleVrs={() => togglePreference("peripheral_vrs")}
+          {videoError} edit={editVideo} commit={commitVideo}
         />
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
@@ -326,8 +342,8 @@
       {#if !core}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取设置。"}</div>
       {:else}
-        {#if switchErrors.share_inputs || core.sharing_error}
-          <div class="notice" role="alert"><CircleAlert size={17}/>{switchErrors.share_inputs || core.sharing_error}</div>
+        {#if sharingError || core.sharing_error}
+          <div class="notice" role="alert"><CircleAlert size={17}/>{sharingError || core.sharing_error}</div>
         {/if}
         <div class="settings-card">
           <div class="option">
@@ -341,7 +357,7 @@
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"
               aria-describedby="sharing-note" aria-checked={core.share_inputs}
-              disabled={saving || switching} onclick={() => togglePreference("share_inputs")}></button>
+              disabled={saving || switching} onclick={toggleSharing}></button>
           </div>
         </div>
       {/if}

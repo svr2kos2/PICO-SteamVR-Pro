@@ -1,4 +1,4 @@
-use super::{Pose, bytes, ensure, floats, packet};
+use super::{AadtProfile, Pose, bytes, ensure, floats, packet};
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use std::{
     borrow::Cow,
@@ -49,7 +49,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn validate_metadata(&self, legend: bool) -> io::Result<()> {
+    fn validate_metadata(&self, profile: Option<AadtProfile>) -> io::Result<()> {
         self.pose.validate()?;
         ensure(
             (1..=i64::MAX as u64).contains(&self.id)
@@ -63,8 +63,8 @@ impl Frame {
         )?;
         for [x, y] in self.focus {
             ensure(
-                if legend {
-                    super::legend::valid_focus([x, y])
+                if let Some(p) = profile {
+                    p.valid_focus([x, y])
                 } else {
                     x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0
                 },
@@ -107,23 +107,29 @@ impl Frame {
         out: &mut impl Write,
         openxr_rotation: bool,
     ) -> io::Result<()> {
-        self.write_profile(
-            out,
-            if openxr_rotation { OPENXR_ROTATION } else { 0 },
-            false,
-        )
+        self.write_profile(out, if openxr_rotation { OPENXR_ROTATION } else { 0 }, None)
     }
     pub fn write_legend(&self, out: &mut impl Write) -> io::Result<()> {
-        self.write_legend_with_vrs(out, false)
+        self.write_aadt(out, AadtProfile::LEGEND_PLUS, false)
     }
-    /// Bit 4 is a per-frame rendering instruction for XRV1 peers only.
-    pub fn write_legend_with_vrs(&self, out: &mut impl Write, enabled: bool) -> io::Result<()> {
-        let controls = OPENXR_ROTATION | if enabled { PERIPHERAL_VRS } else { 0 };
-        self.write_profile(out, controls, true)
+    /// Use peripheral VRS on every frame negotiated with XRV1 or XRD1.
+    pub fn write_aadt(
+        &self,
+        out: &mut impl Write,
+        profile: AadtProfile,
+        vrs_supported: bool,
+    ) -> io::Result<()> {
+        let controls = OPENXR_ROTATION | if vrs_supported { PERIPHERAL_VRS } else { 0 };
+        self.write_profile(out, controls, Some(profile))
     }
-    fn write_profile(&self, out: &mut impl Write, controls: u32, legend: bool) -> io::Result<()> {
-        self.validate_metadata(legend)?;
-        self.validate_payload(legend)?;
+    fn write_profile(
+        &self,
+        out: &mut impl Write,
+        controls: u32,
+        profile: Option<AadtProfile>,
+    ) -> io::Result<()> {
+        self.validate_metadata(profile)?;
+        self.validate_payload(profile.is_some())?;
         let compressed = auxiliary(&self.aux)?;
         ensure(compressed.len() <= MAX_AUX, "oversized zlib payload")?;
         let mut h = [0u8; 124];
@@ -166,18 +172,22 @@ impl Frame {
     }
 
     pub fn read(input: &mut impl Read) -> io::Result<Self> {
-        Self::read_profile(input, false, false).map(|(frame, _)| frame)
+        Self::read_profile(input, None, false).map(|(frame, _)| frame)
     }
     pub fn read_legend(input: &mut impl Read) -> io::Result<Self> {
-        Self::read_profile(input, true, false).map(|(frame, _)| frame)
+        Self::read_aadt(input, AadtProfile::LEGEND_PLUS, false).map(|(frame, _)| frame)
     }
-    /// Decode a VID4 response to XRV1, keeping renderer controls separate from driver flags.
-    pub fn read_legend_with_vrs(input: &mut impl Read) -> io::Result<(Self, bool)> {
-        Self::read_profile(input, true, true)
+    /// Validate focus against the negotiated VID4 reference, even on reconnect.
+    pub fn read_aadt(
+        input: &mut impl Read,
+        profile: AadtProfile,
+        vrs_supported: bool,
+    ) -> io::Result<(Self, bool)> {
+        Self::read_profile(input, Some(profile), vrs_supported)
     }
     fn read_profile(
         input: &mut impl Read,
-        legend: bool,
+        profile: Option<AadtProfile>,
         vrs_supported: bool,
     ) -> io::Result<(Self, bool)> {
         let h = packet::<124>(input, b"FRM9")?;
@@ -207,7 +217,7 @@ impl Frame {
             hevc: Vec::new(),
         };
         let vrs = frame.flags & PERIPHERAL_VRS != 0;
-        if legend {
+        if profile.is_some() {
             ensure(
                 frame.flags == OPENXR_ROTATION
                     || (vrs_supported && frame.flags == (OPENXR_ROTATION | PERIPHERAL_VRS)),
@@ -215,7 +225,7 @@ impl Frame {
             )?;
             frame.flags = 0;
         }
-        frame.validate_metadata(legend)?;
+        frame.validate_metadata(profile)?;
         let mut compressed = vec![0; aux_len];
         input.read_exact(&mut compressed)?;
         // One extra output byte detects expansion past the agreed image size.
@@ -233,7 +243,7 @@ impl Frame {
         frame.aux.truncate(AUX_BYTES);
         frame.hevc.resize(video_len, 0);
         input.read_exact(&mut frame.hevc)?;
-        frame.validate_payload(legend)?;
+        frame.validate_payload(profile.is_some())?;
         Ok((frame, vrs))
     }
 }

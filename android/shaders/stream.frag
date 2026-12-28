@@ -5,6 +5,7 @@ layout(binding=0) uniform sampler2D video;
 layout(std430,binding=1) readonly buffer Mask { uint alphaBytes[]; };
 layout(constant_id=0) const bool narrowAtlas=false;
 layout(constant_id=1) const bool legend=false;
+layout(constant_id=3) const uint colorSide=1u;
 layout(push_constant) uniform Params {
     vec4 fov;
     vec4 rotation;
@@ -51,7 +52,7 @@ float coverage(ivec2 p) {
     return float(b&255u)/255.;
 }
 float maskAlpha(vec2 pixel) {
-    vec2 p=clamp(pixel*(vec2(960.,888.)/2160.)-.5,vec2(0.),vec2(959.,887.));
+    vec2 p=clamp(pixel*(vec2(960.,888.)/float(colorSide))-.5,vec2(0.),vec2(959.,887.));
     ivec2 a=ivec2(p), b=min(a+1,ivec2(959,887));
     vec2 w=fract(p);
     return mix(mix(coverage(a),coverage(ivec2(b.x,a.y)),w.x),
@@ -61,14 +62,16 @@ float maskAlpha(vec2 pixel) {
 void main() {
     if (legend) {
         // Keep each sample half a texel away from neighbouring atlas regions.
-        vec2 pixel=clamp(ray.xy,vec2(.5),vec2(2159.5));
+        float side=float(colorSide);
+        vec2 pixel=clamp(ray.xy,vec2(.5),vec2(side-.5));
         vec3 c=clamp(texture(video,crop.xy+(pixel/packing.zw)*crop.zw).rgb,0.,1.);
         vec3 linear=mix(pow((c+.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(.04045)));
         float alpha=settings.z;
         if (settings.w!=0.) {
             alpha*=maskAlpha(pixel);
-        } else if (packing.w==3136.) {
-            vec2 mask=vec2(pixel.x,2160.+clamp(pixel.y/3.,.5,719.5));
+        } else if (packing.w>packing.z) {
+            float rows=float((colorSide+2u)/3u);
+            vec2 mask=vec2(pixel.x,side+clamp(pixel.y*(rows/side),.5,rows-.5));
             alpha*=clamp(texture(video,crop.xy+(mask/packing.zw)*crop.zw).r,0.,1.);
         }
         color=vec4(linear*alpha,alpha);

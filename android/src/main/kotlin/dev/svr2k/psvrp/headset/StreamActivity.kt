@@ -184,10 +184,14 @@ class StreamActivity : Activity() {
     }
 
     private fun onStereoSurfaces(left: Surface, right: Surface) {
+        target?.release()
+        rightTarget?.release()
         target = left
         rightTarget = right
         if (!closed) checkNotNull(client).start(left, right)
     }
+
+    private fun nextVideo(): IntArray? = client?.nextVideo()
 
     private fun optics(values: FloatArray, peripheralVrs: Boolean) =
         checkNotNull(client).onOptics(values, peripheralVrs)

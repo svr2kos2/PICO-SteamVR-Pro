@@ -3,11 +3,6 @@
 use super::{MAX_HEVC, ensure};
 use std::io;
 
-pub fn valid_focus(eye: [u32; 2]) -> bool {
-    eye.into_iter()
-        .all(|x| (1527..=3652).contains(&x) && x % 25 == 2)
-}
-
 fn idr(mut data: &[u8]) -> io::Result<bool> {
     let mut sets = 0;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid VID4 AVC access unit");
@@ -80,8 +75,5 @@ mod tests {
         ] {
             assert!(pair_is_idr(&p).is_err());
         }
-        assert!(valid_focus([1527, 3652]));
-        assert!(!valid_focus([1527, 3651]));
-        assert!(!valid_focus([1502, 3677]));
     }
 }

@@ -1,7 +1,7 @@
 //! The live client requests a description before creating its XR session.
 //! Render dimensions are per eye. PVS9 dimensions cover a single AVC eye
 //! for VID4 and both eyes together for the older HEVC layouts.
-use super::{Hello, bytes, ensure, floats, norm2, packet};
+use super::{AadtProfile, Hello, bytes, ensure, floats, norm2, packet};
 use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,39 +36,24 @@ impl VideoLayout {
         square_aadt: false,
     };
 
-    pub const LEGEND_PLUS: Self = Self {
-        render_width: 5184,
-        render_height: 5184,
-        inner: 1000,
-        outer: 400,
-        narrow_focus: false,
-        legend_plus: true,
-        square_aadt: false,
-    };
-
-    pub const AADT_SQUARE: Self = Self {
-        square_aadt: true,
-        ..Self::LEGEND_PLUS
-    };
+    pub const LEGEND_PLUS: Self = AadtProfile::LEGEND_PLUS.layout(false);
+    pub const AADT_SQUARE: Self = AadtProfile::LEGEND_PLUS.layout(true);
 
     pub fn foveated(self) -> bool {
         self.inner != self.outer
     }
 
     pub fn hello(self) -> io::Result<Hello> {
-        if self.square_aadt {
-            ensure(self == Self::AADT_SQUARE, "invalid compact VID4 profile")?;
+        if self.legend_plus || self.square_aadt {
+            let profile = AadtProfile::new(self.render_width)?;
+            ensure(
+                self == profile.layout(self.square_aadt),
+                "invalid VID4 profile",
+            )?;
+            let [width, height] = profile.coded(self.square_aadt);
             return Ok(Hello {
-                width: 2176,
-                height: 2176,
-                ..Hello::default()
-            });
-        }
-        if self.legend_plus {
-            ensure(self == Self::LEGEND_PLUS, "invalid VID4 profile")?;
-            return Ok(Hello {
-                width: 2176,
-                height: 3136,
+                width,
+                height,
                 ..Hello::default()
             });
         }
@@ -101,6 +86,15 @@ impl VideoLayout {
 
     pub fn write(self, out: &mut impl Write) -> io::Result<()> {
         self.write_offer(out, self.foveated())
+    }
+    /// Only between complete FRM9 packets on an XRD0/XRD1 connection.
+    /// No new AUD1 offer or projection exchange accompanies a layout change.
+    pub fn write_change(self, out: &mut impl Write) -> io::Result<()> {
+        ensure(self.legend_plus, "CFG1 requires VID4")?;
+        let mut packet = Vec::with_capacity(44);
+        packet.extend_from_slice(b"CFG1");
+        self.write(&mut packet)?;
+        out.write_all(&packet)
     }
     /// VID1 implies EYE1 iff the video is packed. VID2 carries the input
     /// flag separately. Preserve the exact VID1 wire image where possible.
@@ -170,7 +164,7 @@ impl VideoLayout {
             outer: n(10),
             narrow_focus,
             legend_plus: &b[..4] == b"VID4",
-            square_aadt: &b[..4] == b"VID4" && hello.height == 2176,
+            square_aadt: &b[..4] == b"VID4" && hello.height == hello.width,
         };
         ensure(
             layout.hello()? == hello,
@@ -354,6 +348,28 @@ mod tests {
         };
         assert_eq!(legacy.hello().unwrap().width, 6720);
     }
+    #[test]
+    fn vid4_accepts_only_matching_tier_geometry_and_density() {
+        for render in AadtProfile::SIZES {
+            for square in [false, true] {
+                let layout = AadtProfile::new(render).unwrap().layout(square);
+                let mut offer = Vec::new();
+                layout.write(&mut offer).unwrap();
+                assert_eq!(VideoLayout::read(&mut offer.as_slice()).unwrap(), layout);
+                for (offset, bad) in [
+                    (4, 1920),
+                    (6, 2160),
+                    (30, render - 8),
+                    (34, 1000 - layout.outer),
+                ] {
+                    let mut broken = offer.clone();
+                    broken[offset..offset + 2].copy_from_slice(&bad.to_be_bytes());
+                    assert!(VideoLayout::read(&mut broken.as_slice()).is_err());
+                }
+            }
+        }
+    }
+
     #[test]
     fn legend_plus_is_fixed_and_explicit() {
         for (l, height) in [

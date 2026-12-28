@@ -130,6 +130,7 @@ public:
     explicit DirectDisplay(std::function<void(uint64_t)> tick={}):onPulse(std::move(tick)) {}
     DirectPoseHistory history;
     uint64_t refreshTick() const { return clock.count(); }
+    uint32_t currentRenderSide() const noexcept { return video.currentRenderSide(); }
     // Headset::publisher serializes samples with start/stop. Never wait
     // here for Present or a GPU query just to update the current ray.
     void publishQuadGaze(const HeadGaze& ray) noexcept {

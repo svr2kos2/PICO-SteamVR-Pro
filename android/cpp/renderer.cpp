@@ -495,9 +495,11 @@ void Renderer::State::pipeline(VkPipelineLayout& layout,VkPipeline& pipe) {
     try { shader(1,streamFragment); }
     catch (...) { vkDestroyShaderModule(device,stages[0].module,nullptr); throw; }
     // One negotiated mapping per session, shared by both projection layers.
-    const VkBool32 flags[]{VkBool32(video.narrowAtlas),VkBool32(video.legend)};
-    const VkSpecializationMapEntry keys[]={{0,0,sizeof(VkBool32)},{1,sizeof(VkBool32),sizeof(VkBool32)}};
-    const VkSpecializationInfo sampling{video.legend?2u:1u,keys,sizeof(flags),flags};
+    const auto profile=aadt_profile::profile(video.renderWidth);
+    const uint32_t mapping[]{VkBool32(video.narrowAtlas),VkBool32(video.legend),
+                             profile.render,profile.color,profile.outer};
+    const VkSpecializationMapEntry keys[]={{0,0,4},{1,4,4},{2,8,4},{3,12,4},{4,16,4}};
+    const VkSpecializationInfo sampling{video.legend?5u:1u,keys,sizeof(mapping),mapping};
     if (video.legend) stages[0].pSpecializationInfo=&sampling;
     stages[1].pSpecializationInfo=&sampling;
     VkPipelineVertexInputStateCreateInfo inputs{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -584,6 +586,21 @@ XrResult Renderer::State::createSurface(Surface& surface,XrSession session,proje
 
 void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver& callback,const VideoLayout& video,int retryUs,
                      bool probe) {
+    if (state->reader) {
+        // Between XR frames, with the old MediaCodecs stopped. Keep the device
+        // bound to this XR session. State teardown retires in-flight pictures,
+        // old reader callbacks and swapchains before allocating the new ones.
+        require(state->video.legend && video.legend,"Only VID4 supports live resizing");
+        auto next=std::make_unique<State>();
+        next->instance=state->instance;
+        next->physical=state->physical;
+        next->device=state->device;
+        next->family=state->family;
+        next->queue=state->queue;
+        next->properties=state->properties;
+        next->setRate=state->setRate;
+        state=std::move(next);
+    }
     auto& s=*state;
     s.video=video;
     const int w=video.width,h=video.height;
@@ -618,12 +635,14 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
     require(s.format!=VK_FORMAT_UNDEFINED,"No 8-bit RGBA swapchain");
     if (s.format==VK_FORMAT_R8G8B8A8_UNORM || s.format==VK_FORMAT_B8G8R8A8_UNORM)
         WARN("XR sRGB swapchain unavailable, using linear UNORM8");
-    auto plan=video.legend?projection::legendPlan:
+    const auto profile=aadt_profile::profile(video.renderWidth);
+    auto plan=video.legend?projection::legendPlan(graphics,vkLimit,profile):
         projection::layers(sizes,{uint32_t(w/2),uint32_t(h)},video.inner,video.outer,
                            graphics.maxLayerCount,video.narrowAtlas);
     if (video.legend) {
-        require(w==2176 && (h==3136 || h==2176) && !video.narrowAtlas,"Unexpected VID4 stereo layout");
-        require(projection::supportsLegend(graphics,vkLimit),"VID4 requires a 5184x5184 stereo array");
+        require(video.renderWidth==video.renderHeight && profile.validCanvas(w,h) && !video.narrowAtlas,
+                "Unexpected VID4 stereo layout");
+        require(plan.wide.width!=0,"VID4 stereo array exceeds OpenXR or Vulkan limits");
         INFO("XR VID4 single projection %ux%u array=2 readers=2 codedEye=%dx%d",
              plan.wide.width,plan.wide.height,w,h);
     } else if (video.narrowAtlas) {

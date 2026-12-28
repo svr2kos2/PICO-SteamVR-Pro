@@ -41,7 +41,8 @@ target_compile_features(psvrp_headset PRIVATE cxx_std_20)
 target_compile_options(psvrp_headset PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers
     "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/android")
 target_link_options(psvrp_headset PRIVATE -Wl,-z,max-page-size=16384)
-target_include_directories(psvrp_headset PRIVATE "${sdk}/prefab/modules/headers/include" "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(psvrp_headset PRIVATE "${sdk}/prefab/modules/headers/include"
+    "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../native/include")
 target_link_libraries(psvrp_headset PRIVATE openxr_loader vulkan mediandk android log)
 
 find_program(GLSLC glslc PATHS "${ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"

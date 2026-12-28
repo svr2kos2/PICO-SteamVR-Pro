@@ -32,6 +32,7 @@ struct Host final : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDri
     bool inputAvailable=true, gazeAdvertised=false, gazeCreated=false;
     VREyeTrackingData_t gaze{};
     unsigned gazeReports{};
+    unsigned renderReports{}, lastRender{};
 
     void *GetGenericInterface(const char *name, EVRInitError *err) override {
         if (err) *err=VRInitError_None;
@@ -116,7 +117,11 @@ struct Host final : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDri
     void RequestRestart(const char*,const char*,const char*,const char*) override { std::abort(); }
     uint32_t GetFrameTimings(Compositor_FrameTiming*,uint32_t) override { return 0; }
     void SetDisplayProjectionRaw(uint32_t,const HmdRect2_t&,const HmdRect2_t&) override {}
-    void SetRecommendedRenderTargetSize(uint32_t,uint32_t,uint32_t) override {}
+    void SetRecommendedRenderTargetSize(uint32_t id,uint32_t w,uint32_t h) override {
+        require(id==0 && w==h && aadt_profile::profile(w).valid(),"render target notification");
+        lastRender=w;
+        ++renderReports;
+    }
     uint32_t LoadSharedResource(const char*,char*,uint32_t) override { return 0; }
     uint32_t GetResourceFullPath(const char*,const char*,char*,uint32_t) override { return 0; }
     uint32_t GetDriverCount() const override { return 1; }
@@ -436,6 +441,86 @@ void checkKey(std::span<const uint8_t> b,bool avc) {
     require(sets==(avc?3u:7u) && idr,"missing parameter set or IDR");
 }
 
+// Start at 1728. Keep the same game's swap sets, pose sequence, OpenVR
+// activation and shared mapping through every switch, including failures.
+void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDisplayComponent& display,
+                      Direct& direct,Compositor& scene,unsigned& frames) {
+    auto& slot=*mapping.slot;
+    auto& h=slot.header;
+    auto& control=slot.video_control;
+    const bool square=slot.video.video_width==slot.video.video_height;
+    uint32_t request=0,accepted=0,render=slot.video.render_width;
+    const auto sync=reinterpret_cast<SharedTextureHandle_t>(scene.syncHandle);
+    auto change=[&](uint32_t next,uint32_t rate,bool valid=true) {
+        const auto reports=host.renderReports;
+        const bool resize=valid && render!=next;
+        control.render_size=next;
+        control.mbps=rate;
+        pvr1::Atomic(control.request_id).store(++request,std::memory_order_release);
+        if (request==1) {
+            // The host still owns frame 10. Queue one stale draw as well.
+            direct.SubmitLayer(scene.layer);
+            direct.Present(sync);
+            Sleep(25);
+            require(!pvr1::Atomic(control.reply_id).load() && !control.frame_config_id &&
+                    pvr1::Atomic(h.frame_seq).load()==2*frames,"changed before ACK");
+            pvr1::Atomic(h.ack).store(2*frames);
+        }
+        waitUntil([&]{return pvr1::Atomic(control.reply_id).load(std::memory_order_acquire)==request;},
+                  "no live video reply");
+        if (valid && control.error) std::fprintf(stderr,"live %u @ %u failed %08x\n",next,rate,control.error);
+        require((control.error==0)==valid,"unexpected live video result");
+        if (valid) { accepted=request; render=next; }
+        require(slot.video.render_width==1728 && h.mbps==600,"startup config mutated");
+        const auto tier=aadt_profile::profile(render);
+        uint32_t w=0,y=0,x0=0,y0=0;
+        display.GetRecommendedRenderTargetSize(&w,&y);
+        require(w==render && y==render,"live recommended size");
+        display.GetEyeOutputViewport(Eye_Right,&x0,&y0,&w,&y);
+        require(x0==render && !y0 && w==render && y==render,"live eye viewport");
+        int left=0,top=0;
+        display.GetWindowBounds(&left,&top,&w,&y);
+        require(w==2*render && y==render,"live display bounds");
+        const auto id=++frames;
+        const float x=float(id)/1024;
+        mapping.pose(id,x);
+        waitUntil([&] {
+            provider.RunFrame();
+            return host.pose.poseIsValid && host.pose.vecPosition[0]==x;
+        },"lost tracking during live switch");
+        require(host.renderReports==reports+unsigned(resize) && host.lastRender==render,
+                "missing or duplicate recommendation");
+        for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
+        direct.SubmitLayer(scene.layer);
+        mapping.gaze(id,0);
+        direct.Present(sync);
+        direct.PostPresent(nullptr);
+        waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no live frame");
+        require(h.pose_id==id && control.frame_config_id==accepted && h.width==tier.width &&
+                h.height==(square?tier.width:tier.height),"stale live frame metadata");
+        require(h.left.validAadt(tier) && slot.right.validAadt(tier) && h.focus_ns==0x1200000000ULL+id,
+                "live focus mismatch");
+        const std::span<const uint8_t> data(slot.hevc,h.length);
+        require(pvr1::avc_pair(data),"broken live pair");
+        if (resize) {
+            uint32_t size;
+            std::memcpy(&size,data.data()+data.size()-4,4);
+            checkKey(data.first(size),true);
+            checkKey(data.subspan(size,data.size()-4-size),true);
+        }
+        pvr1::Atomic(h.ack).store(2*id);
+    };
+    change(1920,227);
+    change(1920,20);
+    change(1920,1000);
+    change(1920,1001,false);
+    change(1936,120,false);
+    for (const auto r:aadt_profile::sizes) if (r>1920) change(r,300);
+    change(1728,600);
+    std::printf("PASS live VID4 %s, eight tiers, bitrate, ACK barrier, rollback, unchanged swap sets\n",
+                square?"square":"tall");
+}
+
 void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::filesystem::path& output,bool quad) {
     auto &slot=*mapping.slot;
     auto &h=slot.header;
@@ -449,6 +534,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     uint32_t w=0,y=0;
     display->GetRecommendedRenderTargetSize(&w,&y);
     const auto& video=pvr1::video_config(slot);
+    require(pvr1::Atomic(slot.video_control.capability).load()==unsigned(video.aadt()),"control capability");
+    const bool testLive=video.aadt() && video.render_width==1728;
     const bool expectGaze=video.openVrGaze() && host.inputAvailable;
     require(host.gazeCreated==expectGaze && host.gazeAdvertised==expectGaze,"HMD eye tracking availability");
     require(w==video.render_width && y==video.render_height,"per-eye render target");
@@ -474,11 +561,13 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     require(file.good(),"cannot create test stream");
     std::ofstream rightEye;
     if (video.aadt()) {
-        const auto name = video.video_height==3136 ? "legend-right.h264" : "aadt-square-right.h264";
-        rightEye.open(output.parent_path()/name,std::ios::binary);
+        const auto name=output.stem().wstring();
+        require(name.ends_with(L"-left"),"invalid AADT output path");
+        rightEye.open(output.parent_path()/(name.substr(0,name.size()-5)+L"-right.h264"),std::ios::binary);
+        require(rightEye.good(),"cannot create right eye stream");
     }
     const unsigned request=video.aadt()?6:20;
-    const auto frames=video.dynamic()?10u:h.fps+1;
+    auto frames=video.dynamic()?10u:h.fps+1;
     for (unsigned id=1;id<=frames;++id) {
         const float x=float(id)/1024;
         mapping.pose(id,x);
@@ -499,6 +588,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         mapping.gaze(id+100,.6f);
         direct->PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no encoded frame");
+        require(!slot.video_control.frame_config_id,"startup frame config ID");
         require(h.width==video.video_width && h.height==video.video_height && h.length && h.length<=pvr1::max_hevc,"video metadata");
         require(h.pose_id==id && h.frame_pose[0]==x && h.frame_pose[7]==.064f,"pose/frame pairing");
         require(!slot.live_depth && slot.focus_flags==unsigned(!video.dynamic()),"packing flags");
@@ -511,10 +601,12 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
                     h.left.y==1332 && slot.right.y==1332,"quad metadata lost to a later gaze");
             require(!link.data->aborted && !link.data->locked,"quad draw gate not released");
         } else if(video.aadt()) {
-            const auto edge=phase==2?1527u:3652u;
+            const auto tier=video.tier();
+            const auto edge=phase==2?tier.first:tier.last;
             const bool extreme=tracked && phase!=1;
-            require(h.focus_ns==(tracked?0x1200000000ULL+id:0) && h.left.x==(extreme?edge:2827u) &&
-                    slot.right.x==(extreme?edge:2352u) && h.left.y==2852 && slot.right.y==2852,"AADT focus mismatch");
+            require(h.focus_ns==(tracked?0x1200000000ULL+id:0) && h.left.x==(extreme?edge:tier.snap(1.2f/2.2f)) &&
+                    slot.right.x==(extreme?edge:tier.snap(1.f/2.2f)) && h.left.y==tier.snap(.55f) &&
+                    slot.right.y==h.left.y,"AADT focus mismatch");
         } else {
             require(h.focus_ns==(tracked?0x1200000000ULL+id:0),"same-frame gaze time or expired gaze");
             const auto expected=phase==2?0u:2880u;
@@ -541,8 +633,9 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         }
         file.write(reinterpret_cast<const char*>(first.data()),first.size());
         require(file.good(),"cannot write test stream");
-        pvr1::Atomic(h.ack).store(2*id);
+        if (!testLive || id!=frames) pvr1::Atomic(h.ack).store(2*id);
     }
+    if (testLive) testVideoChanges(provider,host,mapping,*display,*direct,scene,frames);
     if (expectGaze) {
         // World-space gaze points straight ahead. A rotated head must see a
         // different target in its own frame, independent of world position.
@@ -574,6 +667,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     require(!host.pose.poseIsValid,"stale sample retained");
     direct->DestroyAllSwapTextureSets(GetCurrentProcessId());
     host.hmd->Deactivate();
+    require(!pvr1::Atomic(slot.video_control.capability).load(),"control available after deactivation");
     if (quad) {
         require(!pvr1::Atomic(link.data->signature).load(),"quad queue survived deactivation");
         std::puts("PASS encoded quad modes 1 (fixed), 2 (tracked), 0 (stereo fallback)");
@@ -628,10 +722,16 @@ int wmain(int argc,wchar_t** argv) {
         std::filesystem::path output=argc==3?argv[2]:L"";
         testProfile({},output); // legacy zero-filled extension
         if (argc==3) {
-            testProfile(aadtProfile,output.parent_path()/"legend-left.h264");
-            auto square=aadtProfile;
-            square.video_height=2176;
-            testProfile(square,output.parent_path()/"aadt-square-left.h264");
+            for (const auto r:aadt_profile::sizes) {
+                const auto t=aadt_profile::profile(r);
+                pvr1::VideoConfig pair{r,r,t.width,t.height,1000,t.outer,1,11};
+                const auto prefix=L"aadt-"+std::to_wstring(r);
+                const auto tall=r==5184?L"legend-left.h264":prefix+L"-left.h264";
+                const auto square=r==5184?L"aadt-square-left.h264":prefix+L"-square-left.h264";
+                testProfile(pair,output.parent_path()/tall);
+                pair.video_height=t.width;
+                testProfile(pair,output.parent_path()/square);
+            }
             testProfile({2560,2368,2240,1040,1000,250,3,3},output.parent_path()/"gaze-p3.h265");
             testProfile({960,888,720,336,750,250,5,1},output.parent_path()/"gaze-p5.h265");
             testProfile({960,888,720,336,750,250,5,0},output.parent_path()/"fixed-center.h265");

@@ -10,6 +10,8 @@ import java.util.zip.Inflater
 internal const val END1 = 0x454e4431
 private const val PVS9 = 0x50565339
 private const val FRM9 = 0x46524d39
+private const val CFG1 = 0x43464731
+private const val RDY1 = 0x52445931
 internal const val MAX_VIDEO = 8 * 1024 * 1024
 private const val MAX_COMPRESSED = 4 * 1024 * 1024
 internal const val AUX_SIZE = 1920 * 888 * 2
@@ -43,13 +45,10 @@ internal data class Config(
     }
 }
 
-internal data class Focus(val x: Int, val y: Int, private val legend: Boolean = false) {
+internal data class Focus(val x: Int, val y: Int, private val aadt: AadtProfile? = null) {
     init {
-        if (legend) {
-            // VID4 carries the direct source coordinates x' and y' (25k+2, k=61..146).
-            require(x in 1527..3652 && y in 1527..3652 && x % 25 == 2 && y % 25 == 2) {
-                "Invalid VID4 focus"
-            }
+        if (aadt != null) {
+            require(aadt.validFocus(x) && aadt.validFocus(y)) { "Invalid VID4 focus" }
         } else {
             require(x in 0..2880 && y in 0..2664 && x % 36 == 0 && y % 36 == 0) { "Invalid focus" }
         }
@@ -135,13 +134,14 @@ private class LivePlane {
 }
 
 /** Require an AVC slice in each eye before touching either decoder, as in pc/protocol/legend.rs. */
-internal fun stereoAvcSplit(video: ByteArray): Int {
+internal fun stereoAvcSplit(video: ByteArray, requireIdr: Boolean = false): Int {
     require(video.size in 14..MAX_VIDEO) { "Invalid VID4 payload length" }
     val end = video.size - 4
     val split = ByteBuffer.wrap(video).order(ByteOrder.LITTLE_ENDIAN).getInt(end)
     require(split in 5..(end - 5)) { "Invalid VID4 left length" }
     fun checkUnit(start: Int, limit: Int) {
         var prefix = start
+        var sets = 0
         while (prefix + 5 <= limit) {
             val one = prefix + if (video[prefix + 2].toInt() == 0) 3 else 2
             require(video[prefix].toInt() == 0 && video[prefix + 1].toInt() == 0 &&
@@ -149,8 +149,17 @@ internal fun stereoAvcSplit(video: ByteArray): Int {
             val nal = video[one + 1].toInt()
             require(nal >= 0) { "Invalid VID4 AVC NAL header" }
             when (nal and 31) {
-                1, 5 -> return
-                6, 7, 8, 9, 12 -> Unit // SEI, SPS, PPS, AUD or filler before the picture.
+                5 -> {
+                    require(!requireIdr || sets == 3) { "Expected VID4 SPS and PPS after CFG1" }
+                    return
+                }
+                1 -> {
+                    require(!requireIdr) { "Expected a VID4 IDR pair after CFG1" }
+                    return
+                }
+                7 -> sets = sets or 1
+                8 -> sets = sets or 2
+                6, 9, 12 -> Unit // SEI, AUD or filler before the picture.
                 else -> throw IllegalArgumentException("Unsupported VID4 AVC NAL type")
             }
             prefix = one + 2
@@ -165,19 +174,24 @@ internal fun stereoAvcSplit(video: ByteArray): Int {
     return split
 }
 
-private fun DataInputStream.readFocus(legend: Boolean) = Focus(readInt(), readInt(), legend)
+private fun DataInputStream.readFocus(aadt: AadtProfile?) = Focus(readInt(), readInt(), aadt)
 private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
 
 /**
- * One reader and one pose writer per TCP connection. Discard the session and
+ * One reader and one pose writer per TCP connection. RDY1 shares the POS1
+ * output lock, but never holds it while waiting for decoders. Discard the session and
  * close the socket on any error. Sequence counters do not cross reconnects.
  */
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
-    val config: Config, val optics: Optics?, private val layout: VideoLayout?,
+    config: Config, val optics: Optics?, layout: VideoLayout?,
     val audio: AudioOffer?, private val rotationSupported: Boolean,
-    private val vrsSupported: Boolean,
+    private val vrsSupported: Boolean, private val dynamic: Boolean,
 ) {
+    var config = config
+        private set
+    private var layout = layout
+    private val eyeTracking = layout?.eyeTracking == true
     private var lastFrame = 0L
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
@@ -198,15 +212,18 @@ internal class Stream private constructor(
         }
 
         /** XR must provide real VIEW transforms. No tracking is sent until after the acknowledgement. */
-        fun accept(local: Optics, peripheralVrs: Boolean = false): Stream {
-            val advertiseVrs = peripheralVrs && layout?.legend == true && version == Version.PSP4
+        fun accept(local: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false): Stream {
+            val vid4 = layout?.legend == true && version == Version.PSP4
+            val advertiseVrs = peripheralVrs && vid4
+            val advertiseDynamic = dynamic && vid4
             val applied = if (config.stereo) {
-                output.write(local.packet(advertiseVrs))
+                output.write(local.packet(advertiseVrs, advertiseDynamic))
                 output.flush()
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied, layout, audio, version == Version.PSP4, advertiseVrs)
+            return Stream(input, output, config, applied, layout, audio, version == Version.PSP4,
+                advertiseVrs, advertiseDynamic)
         }
     }
 
@@ -219,9 +236,9 @@ internal class Stream private constructor(
         }
     }
 
-    fun sendPose(pose: Pose, gaze: Gaze? = null) {
+    @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
-        output.write(pose.packet(layout?.eyeTracking == true, gaze))
+        output.write(pose.packet(eyeTracking, gaze))
         output.flush()
         lastPose = pose.id
     }
@@ -232,10 +249,37 @@ internal class Stream private constructor(
         readFrame(auxiliaryBuffer, null)
 
     /** The live client reads only mask, never the reusable auxiliary bytes. */
-    fun readLiveFrame(): Frame = readFrame(livePlane.scratch, livePlane)
+    fun readLiveFrame(resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
+        readFrame(livePlane.scratch, livePlane, resize)
 
-    private fun readFrame(auxiliary: ByteArray, live: LivePlane?): Frame = with(input) {
-        val type = readInt()
+    private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
+        require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
+        val video = Config.read(input)
+        val next = VideoLayout.read(input, video, Version.PSP4)
+        require(next.legend && next.renderWidth != layout?.renderWidth &&
+            video == config.copy(width = video.width, height = video.height) &&
+            (video.width == video.height) == (config.width == config.height)) {
+            "CFG1 must change only the VID4 resolution"
+        }
+        update(video, next)
+        config = video
+        layout = next
+        synchronized(this) {
+            output.write(ByteBuffer.allocate(8).putInt(RDY1).putInt(next.renderWidth).array())
+            output.flush()
+        }
+    }
+
+    private fun readFrame(auxiliary: ByteArray, live: LivePlane?,
+                          update: ((Config, VideoLayout) -> Unit)? = null): Frame = with(input) {
+        var type = readInt()
+        var resized = false
+        while (type == CFG1) {
+            resize(update)
+            resized = true
+            type = readInt()
+        }
+        val layout = this@Stream.layout
         if (type == END1) throw HostStopped()
         require(type == FRM9) { "Expected FRM9" }
         val id = readLong()
@@ -248,9 +292,10 @@ internal class Stream private constructor(
         val totalUs = readDuration()
         val encodeUs = readDuration()
         val eyeNs = readLong()
-        val legend = layout?.legend == true
-        val left = readFocus(legend)
-        val right = if (config.stereo) readFocus(legend) else null
+        val aadt = layout?.aadt
+        val legend = aadt != null
+        val left = readFocus(aadt)
+        val right = if (config.stereo) readFocus(aadt) else null
         val opacity = readInt()
         require(opacity in 0..256) { "Invalid opacity" }
         val plane = Plane.read(input)
@@ -272,7 +317,7 @@ internal class Stream private constructor(
         val compressed = ByteArray(size).also(input::readFully)
         if (live == null) inflateAuxiliary(compressed, auxiliary) else live.read(compressed, legend)
         val video = ByteArray(length).also(input::readFully)
-        val leftBytes = if (legend) stereoAvcSplit(video) else {
+        val leftBytes = if (legend) stereoAvcSplit(video, requireIdr = resized) else {
             require(video[0] == 0.toByte() && video[1] == 0.toByte() &&
                 (video[2] == 1.toByte() || (video[2] == 0.toByte() && video[3] == 1.toByte()))) {
                 "Expected Annex B"

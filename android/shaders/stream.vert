@@ -4,6 +4,9 @@
 #endif
 layout(location=0) out vec3 ray;
 layout(constant_id=1) const bool legend=false;
+layout(constant_id=2) const uint renderSide=1u;
+layout(constant_id=3) const uint colorSide=1u;
+layout(constant_id=4) const uint outerDensity=400u;
 layout(push_constant) uniform View {
     vec4 fov;
     vec4 rotation;
@@ -31,10 +34,12 @@ void legendVertex() {
     ivec2 origin=ivec2(cell%30,cell/30);
     vec2 uv=gridUV(origin+corner[gl_VertexIndex%6]);
     vec2 t=fixedMap(uv);
-    vec2 gaze=fixedMap(packing.xy/5184.);
-    vec2 q=.64*t+.96*clamp(t-gaze+.1875,0.,.375);
+    vec2 gaze=fixedMap(packing.xy/float(renderSide));
+    vec2 inside=clamp(t-gaze+.1875,0.,.375);
+    // In the linear region these give 1:1 centre pixels and 60% or 40% edges.
+    vec2 q=outerDensity==600u ? .8*t+(8./15.)*inside : .64*t+.96*inside;
     gl_Position=vec4(uv*2.-1.,0.,1.);
-    ray=vec3(q*2160.,1.);
+    ray=vec3(q*float(colorSide),1.);
 #ifdef PSVRP_PERIPHERAL_VRS
     // Classify the entire cell using this eye's encoded focus. Both triangles
     // stay at 1x1 if any part of the cell overlaps the dense AADT rectangle.
