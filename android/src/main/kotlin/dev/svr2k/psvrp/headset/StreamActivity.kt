@@ -15,6 +15,7 @@ import android.widget.Toast
 import dev.svr2k.psvrp.headset.protocol.Gaze
 import dev.svr2k.psvrp.headset.protocol.Pose
 import dev.svr2k.psvrp.headset.protocol.Stream
+import java.io.File
 import java.util.concurrent.CompletableFuture
 import kotlin.concurrent.thread
 
@@ -26,7 +27,9 @@ private const val REQUEST_MIC = 2
 @Suppress("unused") // Private methods below are also called from the native OpenXR worker.
 class StreamActivity : Activity() {
     private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, width: Int, height: Int,
-                                renderWidth: Int, renderHeight: Int, inner: Int, outer: Int)
+                                renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean,
+                                fps: Int, timingPath: String?, comparePairs: Boolean, compareThreshold: Boolean,
+                                compareLayers: Int)
     private val eyeDecision = CompletableFuture<Boolean>()
     private val micDecision = CompletableFuture<Boolean>()
     private lateinit var connection: Connection
@@ -34,6 +37,7 @@ class StreamActivity : Activity() {
     @Volatile private var closed = false
     @Volatile private var failure: Exception? = null
     private var target: Surface? = null
+    private var rightTarget: Surface? = null
     private var deadline = 0L
     private var seconds = 0
     private var currentFrame = 0L
@@ -85,9 +89,22 @@ class StreamActivity : Activity() {
                 if (layout.eyeTracking && probe && forceCenter) sweep = createFocusSweep()
                 Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
                 System.loadLibrary("psvrp_headset")
+                // Only an explicitly armed, one-session debug comparison. No timing
+                // collection or profile changes on ordinary launches or reconnect.
+                val diagnostic = debug && (layout.narrowAtlas || layout.legend) && offer.config.fps == 90
+                val layers = if (diagnostic && !probe) intent.getIntExtra("compareLayers", 0)
+                    .takeIf { it in 1..2 } ?: 0 else 0
+                val pairTest = diagnostic && layout.narrowAtlas && layers == 0
+                val threshold = pairTest && intent.getBooleanExtra("comparePairWindow", false)
+                val pairs = pairTest && !threshold && File(filesDir, "xr-pairs.once").delete()
+                val timing = if (diagnostic && (layers != 0 || threshold || pairs || File(filesDir, "xr-timing.once").delete())) {
+                    video.enableTiming(filesDir)
+                    File(filesDir, "pick.csv").absolutePath
+                } else null
                 deadline = System.nanoTime() + 100_000_000_000L
                 render(prediction, probe, gaze, offer.config.width, offer.config.height,
-                    layout.renderWidth, layout.renderHeight, layout.inner, layout.outer)
+                    layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend,
+                    offer.config.fps, timing, pairs, threshold, layers)
             } catch (_: Stream.HostStopped) {
                 Log.i(TAG, "Session cancelled by PC")
             } catch (error: LinkageError) {
@@ -166,16 +183,26 @@ class StreamActivity : Activity() {
         if (!closed) checkNotNull(client).start(surface)
     }
 
-    private fun optics(values: FloatArray) = checkNotNull(client).onOptics(values)
+    private fun onStereoSurfaces(left: Surface, right: Surface) {
+        target = left
+        rightTarget = right
+        if (!closed) checkNotNull(client).start(left, right)
+    }
+
+    private fun optics(values: FloatArray, peripheralVrs: Boolean) =
+        checkNotNull(client).onOptics(values, peripheralVrs)
     private fun tracking(ns: Long, sensorNs: Long, values: FloatArray): Boolean =
         checkNotNull(client).onPose(ns, sensorNs, values, sweep)
     private fun decoding90Hz() = client?.decoding90Hz() == true
+    private fun futureFrame() = client?.hasFutureFrame(currentFrame) == true
+    private fun pendingImages() = client?.frames?.pendingCount() ?: 0
 
-    private fun latch(ptsUs: Long, meta: FloatArray) {
+    private fun latch(ptsUs: Long, meta: FloatArray): ByteArray? {
         val selected = checkNotNull(client).frames.latch(ptsUs)
         selected.publish(meta)
         currentFrame = selected.id
         currentPose = selected.pose.id
+        return selected.mask
     }
 
     private fun firstFrame() {
@@ -191,10 +218,15 @@ class StreamActivity : Activity() {
     }
 
     private fun closeDecoder() {
-        client?.close()
-        client = null
-        target?.release()
-        target = null
+        try {
+            client?.close()
+        } finally {
+            client = null
+            target?.release()
+            target = null
+            rightTarget?.release()
+            rightTarget = null
+        }
     }
 
     override fun onDestroy() {

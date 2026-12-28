@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.nio.ByteBuffer
 
 internal const val XRF2 = 0x58524632
+private const val XRV1 = 0x58525631
 private const val POS1 = 0x504f5331
 private const val MIN_POSE_IPD = .045f
 private const val MAX_POSE_IPD = .085f
@@ -50,7 +51,7 @@ internal data class Eye(
 
 private fun DataInputStream.readEye() = Eye(readFloat(), readFloat(), readFloat(), readFloat(), readTransform())
 
-/** XRF2 opts in to stereo focus controls only. */
+/** XRV1 advertises optional peripheral VRS. Both requests use the same XRF2 reply. */
 internal data class Optics(val left: Eye, val right: Eye) {
     init {
         val separation = right.eyeToHead.x.toDouble() - left.eyeToHead.x
@@ -61,8 +62,8 @@ internal data class Optics(val left: Eye, val right: Eye) {
     val poseIpd: Float
         get() = (right.eyeToHead.x - left.eyeToHead.x).coerceIn(MIN_POSE_IPD, MAX_POSE_IPD)
 
-    fun packet(): ByteArray {
-        val buffer = ByteBuffer.allocate(92).putInt(XRF2)
+    fun packet(peripheralVrs: Boolean = false): ByteArray {
+        val buffer = ByteBuffer.allocate(92).putInt(if (peripheralVrs) XRV1 else XRF2)
         left.put(buffer)
         right.put(buffer)
         return buffer.array()

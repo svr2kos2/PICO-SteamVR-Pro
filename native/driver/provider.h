@@ -35,10 +35,16 @@ class Headset final : public Device, public IVRDisplayComponent {
     std::mutex mutex;
     PublishedPose submitted{};
     uint64_t lastPulse=0, epoch=0;
+    unsigned reads{}, publications{}, repeated{}, skipped{}, missedPulse{};
     pvr1::Layout *channel=nullptr;
     StereoProjection optics;
     pvr1::VideoConfig video=pvr1::default_video;
-    DirectDisplay direct;
+    DirectDisplay direct{[this](uint64_t pulse) { update(pulse); }};
+    uint64_t lastPresent{};
+    bool lastWasRepeat{};
+    PosePair pair;
+    uint64_t frequency{};
+    unsigned carried{}, unavailable{}, late{};
     VRInputComponentHandle_t eyeHandle=k_ulInvalidInputComponentHandle;
     bool eyeError=false;
 
@@ -150,9 +156,14 @@ public:
             return VRInitError_Driver_Failed;
         }
         index=id;
+        LARGE_INTEGER hz{};
+        QueryPerformanceFrequency(&hz);
+        frequency=hz.QuadPart;
         char line[208];
-        sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, HEVC %ux%u, density %u/%u, P%u, %u Mbps)",
-                  video.render_width,video.render_height,video.video_width,video.video_height,
+        sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, %s %ux%u, %sdensity %u/%u, P%u, %u Mbps)",
+                  video.render_width,video.render_height,video.aadt()?"AADT dual AVC per eye":"HEVC",
+                  video.video_width,video.video_height,
+                  video.narrow() ? "narrow focus 1/6, base " : "",
                   video.inner_permille,video.outer_permille,video.preset,channel->header.mbps);
         VRDriverLog()->Log(line);
         return VRInitError_None;
@@ -164,18 +175,38 @@ public:
         eyeHandle=k_ulInvalidInputComponentHandle;
         direct.stop();
         lastPulse=0;
+        lastPresent=0;
+        lastWasRepeat=false;
+        pair={};
         store({});
     }
 
-    void update() {
+    void update(uint64_t scheduled=0) {
+        const bool present=scheduled!=0;
         std::lock_guard guard(publisher);
         if (index==k_unTrackedDeviceIndexInvalid) return;
-        const auto pulse=direct.refreshTick()+1;
-        if (pulse==lastPulse) return;
+        if (present && !video.aadt()) return;
+        ++reads;
+        const auto pulse=(std::max)(direct.refreshTick()+1,scheduled);
+        pvr1::Sample previous{};
+        auto sample=pvr1::read_pose(*channel,present ? &previous : nullptr);
+        if (video.aadt() && sample) {
+            pair.observe(*sample);
+            if (previous.pose.id) pair.older=previous;
+        }
+        if (present) lastPresent=pulse;
+        else if (lastPresent && pulse<=lastPresent+1) return;
+        if (pulse<=lastPulse) return;
         lastPulse=pulse;
-        auto sample=pvr1::read_pose(*channel);
         const auto now=GetTickCount64();
         const auto old=latest();
+        if (present && sample && old.tick && pair.carry(old.id,qpcNow(),frequency,lastWasRepeat)) {
+            sample=pair.older;
+            ++carried;
+        } else if (present && sample && old.tick && sample->pose.id>old.id+1) {
+            if (pair.older.pose.id!=old.id+1 && !(lastWasRepeat && pair.older.pose.id==old.id+2)) ++unavailable;
+            else ++late;
+        }
         PublishedPose p{};
         if (sample && pvr1::fresh(*sample,now)) {
             const auto &v=sample->pose.values;
@@ -188,6 +219,18 @@ public:
             p.receivedQpc=sample->arrival_qpc;
             if (!old.tick || p.id<old.id) ++epoch;
             p.epoch=epoch;
+            p.pulse=pulse;
+            if (video.aadt() && old.tick && old.epoch==p.epoch) {
+                repeated += p.id==old.id;
+                skipped += p.id>old.id+1;
+                missedPulse += pulse>old.pulse+1;
+                if (++publications%450==0) {
+                    char line[180];
+                    sprintf_s(line,"psvrp_pro: POS1 reads=%u published=%u same=%u jump=%u missedPulse=%u carried=%u unavailable=%u late=%u",
+                              reads,publications,repeated,skipped,missedPulse,carried,unavailable,late);
+                    VRDriverLog()->Log(line);
+                }
+            }
             p.publishedQpc=qpcNow();
             direct.history.push(p);
         } else if (!sample && fresh(old,now)) {
@@ -196,6 +239,7 @@ public:
         } else if (old.tick) {
             direct.history.clear();
         }
+        lastWasRepeat=present && old.tick && old.epoch==p.epoch && old.id==p.id;
         store(p);
         const auto pose=tracked(p);
         VRServerDriverHost()->TrackedDevicePoseUpdated(index,pose,sizeof(pose));

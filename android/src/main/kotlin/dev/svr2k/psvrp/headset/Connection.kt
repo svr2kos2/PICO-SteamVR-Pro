@@ -2,9 +2,11 @@ package dev.svr2k.psvrp.headset
 
 import dev.svr2k.psvrp.headset.protocol.Stream
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketException
 
 internal const val STREAM_PORT = 9944
 
@@ -28,9 +30,19 @@ internal fun lanAddress(host: String, port: Int): InetSocketAddress {
 internal class Connection(host: String, port: Int) {
     val address = lanAddress(host, port)
 
-    fun negotiate(input: DataInputStream, output: OutputStream): Stream.Offer {
-        output.write("PSP3".toByteArray(Charsets.US_ASCII))
+    class NoReply : EOFException("Host closed before sending a video offer")
+
+    fun negotiate(input: DataInputStream, output: OutputStream, version: Stream.Version): Stream.Offer {
+        output.write(version.name.toByteArray(Charsets.US_ASCII))
         output.flush()
-        return Stream.Offer.live(input, output)
+        // Older cores close on unknown requests. Never downgrade on a timeout,
+        // an explicit END1, or a malformed or truncated response.
+        if (version == Stream.Version.PSP4) {
+            input.mark(1)
+            val first = try { input.read() } catch (_: SocketException) { -1 }
+            if (first < 0) throw NoReply()
+            input.reset()
+        }
+        return Stream.Offer.live(input, output, version)
     }
 }

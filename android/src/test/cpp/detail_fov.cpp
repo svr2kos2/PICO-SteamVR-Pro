@@ -1,10 +1,88 @@
 // Run with test.ps1 on Windows, or compile as C++20 with OpenXR headers.
 #include "../../../cpp/geometry.hpp"
 #include "../../../cpp/eye_size.hpp"
+#include "../../../cpp/pacing.hpp"
+#include "../../../cpp/stereo_pairs.hpp"
 #include <cassert>
+#include <cstring>
 #include <limits>
+#include <memory>
 
 namespace {
+constexpr bool pacingPolicy() {
+    using namespace pacing;
+    constexpr int64_t second=1000000000;
+    if (block(12*second-1)!=-1 || block(108*second)!=-1 || mode(-1)!=Mode::Original) return false;
+    constexpr Mode expected[]={Mode::Original,Mode::Deadline,Mode::Carry,
+                                Mode::Deadline,Mode::Carry,Mode::Original};
+    for (int i=0;i<6;++i) {
+        if (mode(block((12+16*i)*second))!=expected[i] ||
+            mode(block((28+16*i)*second-1))!=expected[i]) return false;
+    }
+    if (deadline(second,second+9000000,3000)!=second+3000000 ||
+        deadline(second,second+12000,3000)!=second+12000 ||
+        deadline(second,0,3000)!=0) return false;
+    for(int n=0;n<=32;++n) {
+        if (next(Mode::Original,n) || next(Mode::Deadline,n) ||
+            next(Mode::Carry,n)!=(n==1 || n==2)) return false;
+    }
+    if (pairBlock(10*second-1)!=-1 || pairBlock(66*second)!=-1 || pairMode(-1)!=Mode::Original) return false;
+    for(int i=0;i<8;++i) {
+        const auto want=(i==1 || i==2 || i==4 || i==7)?Mode::Balanced:Mode::Original;
+        if (pairMode(pairBlock((10+i*7)*second))!=want ||
+            pairMode(pairBlock((17+i*7)*second-1))!=want) return false;
+    }
+    if (balancedDeadline(second,0)!=0 || balancedDeadline(second,second+9000000)!=second+6000000 ||
+        balancedDeadline(second,second+3750000)!=second+3000000) return false;
+    if (!keepPair(1000000,12000000,16999999) || keepPair(1000000,12000000,17000000) ||
+        keepPair(1000000,22000000,23000000) || keepPair(2,1,3)) return false;
+    if (defaultMode(true,90)!=Mode::Balanced || defaultMode(false,90)!=Mode::Original ||
+        defaultMode(true,72)!=Mode::Original) return false;
+    if (trialBlock(Trial::None,65*second)!=-1 ||
+        trialMode(Trial::None,-1,Mode::Balanced)!=Mode::Balanced ||
+        trialMode(Trial::Pairs,-1,Mode::Balanced)!=Mode::Balanced ||
+        trialMode(Trial::Timing,-1,Mode::Balanced)!=Mode::Balanced ||
+        windowNs(Trial::None,-1)!=5000000) return false;
+    constexpr auto trial=Trial::Threshold;
+    constexpr int windows[]{5,2,2,5,2,5,5,2,5,2,2,5};
+    if (trialBlock(trial,12*second-1)!=-1 || trialBlock(trial,132*second)!=-1 ||
+        windowNs(trial,-1)!=standardWindowNs || windowNs(trial,12)!=standardWindowNs ||
+        traceDuration(trial)!=134*second) return false;
+    for (int i=0;i<12;++i) {
+        const auto start=(12+10*i)*second;
+        if (trialBlock(trial,start)!=i || trialBlock(trial,start+10*second-1)!=i ||
+            windowNs(trial,i)!=windows[i]*1000000 || trialMode(trial,i,Mode::Balanced)!=Mode::Balanced)
+            return false;
+    }
+    if (!keepPair(1000000,12000000,13999999,tightWindowNs) ||
+        keepPair(1000000,12000000,14000000,tightWindowNs) ||
+        keepPair(1000000,22000000,23000000,tightWindowNs)) return false;
+    return true;
+}
+static_assert(pacingPolicy());
+
+constexpr bool layerSchedule() {
+    using namespace pacing;
+    constexpr auto first=Trial::Layers,second=Trial::LayersReverse;
+    if (layerTrial(Trial::Threshold) || layerProfile(Trial::None,1)!=2) return false;
+    int seen[6]{};
+    for (int i=0;i<12;++i) {
+        const int p=layerProfile(first,i);
+        if (p<0 || p>=6 || layerProfile(second,11-i)!=p) return false;
+        ++seen[p];
+        for (auto trial:{first,second}) {
+            const int64_t start=(12+10*i)*1000000000LL;
+            if (trialBlock(trial,start-1)!=i-1 || trialBlock(trial,start)!=i ||
+                trialBlock(trial,132000000000LL)!=-1 || traceDuration(trial)!=134000000000LL ||
+                layerProfile(trial,-1)!=2 || layerProfile(trial,12)!=2 ||
+                windowNs(trial,i)!=standardWindowNs || trialMode(trial,i,Mode::Balanced)!=Mode::Balanced)
+                return false;
+        }
+    }
+    for (int count:seen) if (count!=2) return false;
+    return true;
+}
+static_assert(layerSchedule());
 constexpr XrQuaternionf identityQ{0,0,0,1};
 constexpr VideoLayout video{3840,1776,3840,3552,1.f,1.f/3};
 constexpr XrVector4f crop{0,0,1,1};
@@ -27,7 +105,6 @@ Push centered() {
     p.rotation=identityQ;
     p.fov=p.optics={-1,1,1,-1};
     p.packing={1440,1332,1920,1776};
-    p.settings.y=1.f/6;
     return p;
 }
 
@@ -39,6 +116,31 @@ void focusGrid() {
         p.packing.y=float(y);
         float left=x/1920.f-1,up=1-y/1776.f;
         expect(p,left,left+.5f,up,up-.5f);
+    }
+}
+
+void narrowFocusGrid() {
+    auto p=centered();
+    p.packing={0,0,2224,2056};
+    p.fov=p.optics={-1.0912549f,1.0912549f,.9324737f,-.9324737f};
+    // Same decoder extent as VID1, but C must have a smaller field of view.
+    for (int x=0;x<=2880;x+=36) for (int y=0;y<=2664;y+=36) {
+        p.packing.x=float(x);
+        p.packing.y=float(y);
+        XrFovf f{};
+        assert(detailFov(p,f,true));
+        for (bool vertical:{false,true}) {
+            const float lo=vertical?p.optics.z:p.optics.x,hi=vertical?p.optics.w:p.optics.y;
+            const float density=vertical?7104.f:7680.f,extent=vertical?1472.f:1592.f;
+            const float mid=(vertical?y:x)/(.5f*density)+.125f;
+            const float start=tanf(vertical?f.angleUp:f.angleLeft),end=tanf(vertical?f.angleDown:f.angleRight);
+            for (float t:{0.f,.25f,.5f,.75f,1.f}) {
+                const float slope=start+(end-start)*t;
+                const float uv=(slope-lo)/(hi-lo);
+                const float error=(uv-mid)*density*1.25f-(t-.5f)*extent;
+                assert(std::abs(error)<.005f);
+            }
+        }
     }
 }
 
@@ -65,18 +167,235 @@ void stereo() {
     XrView v{};
     v.pose.orientation=identityQ;
     v.fov={-1,1,1,-1};
-    // Current IPD differs from source IPD. Include a translated head with
-    // a nonzero Z component and compare to the original 6 m source plane.
+    // A translated head and a different current IPD must leave each eye's
+    // source tile at its original angular coordinates.
     v.pose.position={1.12f-.035f,1.94f,3.3f};
-    auto left=project(m,v,0,video,crop);
+    auto left=project(m,v,0,video,crop).sampling;
     const float up=1-684.f/1776;
-    expect(left,(-.825f*6-.117f)/6.3f,(-.325f*6-.117f)/6.3f,
-           (up*6+.06f)/6.3f,((up-.5f)*6+.06f)/6.3f);
+    closeTo(left.settings.y,0);
+    expect(left,-.825f,-.325f,up,up-.5f);
     v.pose.position.x=1.12f+.035f;
     // The reference grid is independent of decoder size, PC supersampling and crop.
-    auto right=project(m,v,1,{7680,3552,7680,7104,1.f,1.f/3},{.01f,.02f,.97f,.95f});
-    expect(right,(.325f*6-.123f)/6.3f,(.825f*6-.123f)/6.3f,
-           (.15f*6+.06f)/6.3f,(-.35f*6+.06f)/6.3f);
+    auto right=project(m,v,1,{7680,3552,7680,7104,1.f,1.f/3},{.01f,.02f,.97f,.95f}).sampling;
+    closeTo(right.settings.y,1);
+    expect(right,.325f,.825f,.15f,-.35f);
+}
+
+void legendProjection() {
+    constexpr VideoLayout legend{2176,3136,5184,5184,1.f,0.f,false,true};
+    Meta m{};
+    m.opacity=.625f;
+    m.orientation=identityQ;
+    m.eyes[0]={{-1.2f,.8f,1,-1},{-.032f,0,0},identityQ};
+    m.eyes[1]={{-.8f,1.2f,1,-1},{.032f,0,0},identityQ};
+    m.focus[0]={1527,3652};
+    m.focus[1]={3652,1527};
+    XrView view{};
+    view.pose.orientation={0,sinf(.1f),0,cosf(.1f)};
+    view.fov={-.85f,.9f,.7f,-.9f};
+    for (unsigned eye=0;eye<2;eye++) {
+        XrVector4f codedCrop=eye?XrVector4f{.01f,.02f,.97f,.95f}:crop;
+        auto v=project(m,view,eye,legend,codedCrop);
+        const auto& p=v.sampling;
+        assert(p.settings.x==2 && p.settings.y==eye);
+        assert(p.packing.x==m.focus[eye].x && p.packing.y==m.focus[eye].y);
+        assert(p.packing.z==2176 && p.packing.w==3136);
+        assert(p.settings.z==m.opacity);
+        auto square=legend;
+        square.height=2176;
+        const auto trial=project(m,view,eye,square,codedCrop).sampling;
+        assert(trial.packing.z==2176 && trial.packing.w==2176);
+        assert(trial.settings.z==m.opacity);
+        assert(trial.packing.x==p.packing.x && trial.packing.y==p.packing.y);
+        assert(p.crop.x==codedCrop.x && p.crop.w==codedCrop.w);
+        closeTo(tanf(v.fov.angleLeft),m.eyes[eye].fov.x);
+        closeTo(v.pose.orientation.y,0);
+        closeTo(p.rotation.w,1);
+        XrFovf detail{};
+        assert(!detailFov(p,detail));
+    }
+    static_assert(projection::legendPlan.wide==projection::Size{5184,5184});
+    static_assert(projection::legendPlan.detail==projection::Size{});
+    XrSystemGraphicsProperties xr{};
+    xr.maxLayerCount=1;
+    xr.maxSwapchainImageWidth=xr.maxSwapchainImageHeight=5184;
+    assert(projection::supportsLegend(xr,{5184,5184}));
+    assert(!projection::supportsLegend(xr,{5183,5184}));
+    --xr.maxSwapchainImageHeight;
+    assert(!projection::supportsLegend(xr,{8192,8192}));
+}
+
+void stereoPairing() {
+    struct Image { unsigned eye; int64_t stamp; bool ready; };
+    using Handle=std::unique_ptr<Image>;
+    StereoPairs<Handle> queue;
+    std::array<Handle,2> output{};
+    auto push=[&](unsigned eye,int64_t stamp,bool ready=true) {
+        queue.push(eye,stamp,std::make_unique<Image>(Image{eye,stamp,ready}));
+    };
+    auto take=[&] {
+        auto stamp=queue.take(output,[](const Handle& left,const Handle& right) {
+            assert(left->stamp==right->stamp && left->eye==0 && right->eye==1);
+            return left->ready && right->ready;
+        });
+        if (stamp) assert(output[0]->stamp==stamp && output[1]->stamp==stamp);
+        return stamp;
+    };
+    // Even a one-nanosecond difference is not a match.
+    push(0,1000); push(1,1001);
+    assert(!take() && queue.pending());
+    push(0,2000); push(1,2000);
+    assert(take()==2000 && queue.paired==1 && !queue.pending());
+    assert(queue.dropped[0]==1 && queue.dropped[1]==1);
+    push(1,3000); push(1,3000); push(0,2000);
+    assert(!take() && output[0]->stamp==2000 && output[1]->stamp==2000);
+    push(0,3000); push(0,4000); push(1,4000,false);
+    assert(take()==3000 && !take() && queue.pending());
+    // The pending pair survives its fence timeout.
+    assert(queue.take(output,[](const Handle&,Handle& right){right->ready=true;return true;})==4000);
+    assert(!queue.pending());
+    push(0,6000); push(0,5000); push(1,5000); push(1,6000);
+    assert(take()==6000 && !queue.pending());
+    for (int i=7;i<=100;i++) push(0,i*1000);
+    push(1,97000);
+    assert(!take() && output[0]->stamp==6000 && output[1]->stamp==6000);
+    push(1,98000);
+    assert(take()==98000 && queue.pending());
+    push(1,100000);
+    assert(take()==100000 && !queue.pending() && queue.paired==6);
+    push(0,101000); queue.clear();
+    assert(!queue.pending());
+}
+
+void stereoRetention() {
+    using Buffer=std::unique_ptr<int64_t>;
+    constexpr int64_t now=50000000;
+    // Timestamps belong to the image callbacks. In particular a right-eye
+    // lag can move pair completion into the 5 ms window while the left
+    // buffer alone is much older.
+    auto check=[](int64_t olderAge,int64_t newerAge,int64_t window,int64_t blocked,int64_t expected) {
+        StereoPairs<Buffer> queue;
+        std::array<Buffer,2> output{};
+        auto push=[&](unsigned eye,int64_t pts,int64_t age) {
+            queue.push(eye,pts,std::make_unique<int64_t>(pts),now-age);
+        };
+        push(0,1,33000000); push(1,1,olderAge);
+        push(0,2,11000000); push(1,2,newerAge);
+        push(0,3,100000); // Do not count a lone left eye.
+        pacing::Pick timing{};
+        timing.pairWindowNs=window;
+        auto ready=[&](const Buffer& l,const Buffer& r){return *l==*r && *l!=blocked;};
+        assert(queue.take(output,ready,now,&timing)==expected);
+        assert(timing.queued==2 && timing.next==(expected==1 && !blocked));
+        if (expected==1) {
+            blocked=0;
+            assert(queue.take(output,ready,now+11000000,&timing)==2);
+            assert(timing.queued==1 && !timing.next);
+        }
+        assert(!queue.take(output,ready,now+12000000,&timing));
+        push(1,3,0);
+        assert(queue.take(output,ready,now+12000000,&timing)==3);
+        assert(!queue.pending());
+    };
+    constexpr auto window=pacing::standardWindowNs;
+    check(21999999,4999999,window,0,1);
+    check(22000000,1000000,window,0,2);
+    check(12000000,5000000,window,0,2);
+    check(12000000,1000000,0,0,2);
+    check(12000000,1000000,window,1,2);
+    check(12000000,6000000,window,2,1);
+    check(1000000,2000000,window,0,2);
+}
+
+// A roll changes the phase across the height of a grating. Deferring rotation
+// must keep the decoded picture on the same sampling grid, without locking it
+// to the headset. Verify noncommuting eye cant, head pitch and late roll.
+void rotationHandoff() {
+    Meta m{};
+    m.position={1,2,3};
+    m.orientation={sinf(.18f),0,0,cosf(.18f)};
+    constexpr VideoLayout packed{4224,1952,4224,3904,1.f,.333f};
+    for (unsigned i=0;i<2;i++) {
+        const float sign=i?-1.f:1.f;
+        const XrQuaternionf eye{0,sign*sinf(.012f),0,cosf(.012f)};
+        auto& src=m.eyes[i];
+        src={{-1.1f,.9f,.87f,-.96f},{-.032f*sign,0,0},eye};
+        m.focus[i]={1440.f+sign*144,1332};
+        const auto offset=rotate(m.orientation,src.position);
+        const auto orientation=compose(m.orientation,eye);
+        XrView v{};
+        v.pose.position={1+offset.x,2+offset.y,3+offset.z};
+        v.fov={-.81f,.75f,.72f,-.82f};
+        for (float roll:{-.09f,-.00175f,0.f,.00175f,.09f}) {
+            v.pose.orientation=compose(m.orientation,compose({0,0,sinf(roll/2),cosf(roll/2)},eye));
+            m.openxrRotation=0;
+            auto old=project(m,v,i,packed,crop);
+            closeTo(old.pose.orientation.z,v.pose.orientation.z);
+            closeTo(old.sampling.fov.x,tanf(v.fov.angleLeft));
+            m.openxrRotation=1;
+            auto xr=project(m,v,i,packed,crop);
+            closeTo(xr.pose.orientation.x,orientation.x);
+            closeTo(xr.pose.orientation.y,orientation.y);
+            closeTo(xr.pose.orientation.z,orientation.z);
+            closeTo(xr.pose.orientation.w,orientation.w);
+            closeTo(tanf(xr.fov.angleLeft),src.fov.x);
+            closeTo(tanf(xr.fov.angleRight),src.fov.y);
+            closeTo(tanf(xr.fov.angleUp),src.fov.z);
+            closeTo(tanf(xr.fov.angleDown),src.fov.w);
+            const auto& p=xr.sampling;
+            assert(p.rotation.x==0 && p.rotation.y==0 && p.rotation.z==0 && p.rotation.w==1);
+            const float left=src.fov.x+2*m.focus[i].x/3840.f;
+            expect(p,left,left+.5f,.87f-1.83f*.375f,.87f-1.83f*.625f);
+            const VideoLayout narrow{4448,2056,7680,7104,1.f,.25f,true};
+            auto c=project(m,v,i,narrow,crop);
+            XrFovf detail{};
+            assert(detailFov(c.sampling,detail,narrow.narrowAtlas));
+            closeTo(c.pose.orientation.z,orientation.z);
+            closeTo(tanf(detail.angleLeft),left+.25f-1592.f/(1.25f*7680.f));
+            closeTo(tanf(detail.angleDown),.87f-1.83f*(.5f+1472.f/(2*1.25f*7104.f)));
+            // Applying the pose delta once at composition gives the original
+            // shader ray. A current pose with a zero shader delta would fail.
+            const XrVector3f ray{.15f,.11f,-1};
+            auto a=rotate(old.sampling.rotation,ray);
+            auto b=rotate(inverse(xr.pose.orientation),rotate(v.pose.orientation,ray));
+            closeTo(a.x,b.x); closeTo(a.y,b.y); closeTo(a.z,b.z);
+        }
+        // A later eye position changes the submitted pose, but neither the
+        // source rays nor the derived detail bounds, even on a reused frame.
+        auto moved=v;
+        moved.pose.position.x+=.06f;
+        moved.pose.position.y-=.02f;
+        moved.pose.position.z-=.03f;
+        for (float mode:{0.f,1.f}) for (VideoLayout layout:{packed,VideoLayout{4448,2056,7680,7104,1,.25f,true}}) {
+            m.openxrRotation=mode;
+            const auto before=project(m,v,i,layout,crop);
+            const auto after=project(m,moved,i,layout,crop);
+            closeTo(after.pose.position.x,moved.pose.position.x);
+            closeTo(after.pose.position.y,moved.pose.position.y);
+            closeTo(after.pose.position.z,moved.pose.position.z);
+            closeTo(after.sampling.settings.y,float(i));
+            assert(std::memcmp(&before.sampling,&after.sampling,sizeof(Push))==0);
+            XrFovf oldDetail{},newDetail{};
+            assert(detailFov(before.sampling,oldDetail,layout.narrowAtlas));
+            assert(detailFov(after.sampling,newDetail,layout.narrowAtlas));
+            closeTo(oldDetail.angleLeft,newDetail.angleLeft);
+            closeTo(oldDetail.angleRight,newDetail.angleRight);
+            closeTo(oldDetail.angleUp,newDetail.angleUp);
+            closeTo(oldDetail.angleDown,newDetail.angleDown);
+        }
+        XrFovf detail{};
+        // The same handoff is valid for a single uniform layer.
+        m.openxrRotation=1;
+        m.uniform=1;
+        auto flat=project(m,v,i,{7680,3552,3840,3552,1,1},crop);
+        auto flatMoved=project(m,moved,i,{7680,3552,3840,3552,1,1},crop);
+        assert(std::memcmp(&flat.sampling,&flatMoved.sampling,sizeof(Push))==0);
+        closeTo(flat.sampling.settings.y,float(i));
+        assert(!detailFov(flat.sampling,detail));
+        closeTo(flat.pose.orientation.z,orientation.z);
+        closeTo(flat.sampling.rotation.w,1);
+        m.uniform=0;
+    }
 }
 
 void clippingAndInvalid() {
@@ -84,11 +403,8 @@ void clippingAndInvalid() {
     p.fov={-.1f,.6f,.2f,-1};
     expect(p,-.1f,.25f,.2f,-.25f);
     XrFovf result{};
-    p.eye.x=3;
+    p.packing.x=0;
     assert(!detailFov(p,result)); // Entirely outside current view.
-    p=centered();
-    p.eye.z=-6;
-    assert(!detailFov(p,result));
     p=centered();
     p.rotation={0,1,0,0};
     assert(!detailFov(p,result));
@@ -151,6 +467,14 @@ void layerSizes() {
     const Size limit{1231,999};
     auto clipped=projection::layers({limit,limit,limit},{3840,3552},1,.333f,16);
     assert(clipped.wide==limit && clipped.detail==limit);
+
+    // The layout bit, not the image size, selects the fixed C plan.
+    auto c=projection::layers(full,{2224,2056},1,.25f,2,true);
+    assert((c.wide==Size{2592,2400} && c.detail==Size{1592,1472}));
+    auto singleC=projection::layers(full,{2224,2056},1,.25f,1,true);
+    assert(singleC.wide==full.selected && singleC.detail==Size{});
+    auto smallC=projection::layers({limit,limit,limit},{2224,2056},1,.25f,2,true);
+    assert(smallC.wide==limit && smallC.detail==Size{});
 }
 
 void allPanelProfiles() {
@@ -183,8 +507,13 @@ void allPanelProfiles() {
 
 int main() {
     focusGrid();
+    narrowFocusGrid();
     latePose();
     stereo();
+    legendProjection();
+    stereoPairing();
+    stereoRetention();
+    rotationHandoff();
     clippingAndInvalid();
     layerSizes();
     allPanelProfiles();

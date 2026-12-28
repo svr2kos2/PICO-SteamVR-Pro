@@ -22,10 +22,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.next().as_deref() {
         #[cfg(windows)]
         Some("serve") => {
-            let option = args.next();
+            let mut option = args.next();
             let managed = option.as_deref() == Some("--managed");
+            if managed {
+                option = args.next();
+            }
             let state_dir = match option.as_deref() {
-                Some("--managed") => None,
                 None => None,
                 Some("--state-dir") => {
                     Some(PathBuf::from(args.next().ok_or("missing state directory")?))
@@ -56,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--help") | None => {
             println!(
-                "psvrp-core serve [--state-dir <dir> | --managed] (Windows)\npsvrp-core probe [--port 37695] [--native <pvr1-probe.exe>]"
+                "psvrp-core serve [--managed] [--state-dir <dir>] (Windows)\npsvrp-core probe [--port 37695] [--native <pvr1-probe.exe>]"
             );
             Ok(())
         }

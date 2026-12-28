@@ -9,6 +9,8 @@ use std::{
 pub const AUX_BYTES: usize = 1920 * 888 * 2;
 pub const MAX_AUX: usize = 4 * 1024 * 1024;
 pub const MAX_HEVC: usize = 8 * 1024 * 1024;
+const OPENXR_ROTATION: u32 = 1 << 3;
+const PERIPHERAL_VRS: u32 = 1 << 4;
 
 fn compress(plane: &[u8]) -> io::Result<Vec<u8>> {
     let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -47,7 +49,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn validate_metadata(&self) -> io::Result<()> {
+    fn validate_metadata(&self, legend: bool) -> io::Result<()> {
         self.pose.validate()?;
         ensure(
             (1..=i64::MAX as u64).contains(&self.id)
@@ -61,14 +63,26 @@ impl Frame {
         )?;
         for [x, y] in self.focus {
             ensure(
-                x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0,
+                if legend {
+                    super::legend::valid_focus([x, y])
+                } else {
+                    x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0
+                },
                 "invalid packed focus",
             )?;
         }
         Ok(())
     }
 
-    fn validate_payload(&self) -> io::Result<()> {
+    fn validate_payload(&self, legend: bool) -> io::Result<()> {
+        if legend {
+            ensure(
+                self.aux.len() == AUX_BYTES && self.flags == 0,
+                "unexpected VID4 plane or flags",
+            )?;
+            super::legend::pair_is_idr(&self.hevc)?;
+            return Ok(());
+        }
         ensure(self.aux.len() == AUX_BYTES, "invalid RG8 plane length")?;
         let nal = self
             .hevc
@@ -83,8 +97,33 @@ impl Frame {
 
     /// Send the metadata, one zlib stream and a matching HEVC access unit.
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        self.validate_metadata()?;
-        self.validate_payload()?;
+        self.write_with_rotation(out, false)
+    }
+
+    /// Only PSP4 peers can receive bit 3. Set it at send time so changing the
+    /// renderer does not change the driver frame or require a new keyframe.
+    pub fn write_with_rotation(
+        &self,
+        out: &mut impl Write,
+        openxr_rotation: bool,
+    ) -> io::Result<()> {
+        self.write_profile(
+            out,
+            if openxr_rotation { OPENXR_ROTATION } else { 0 },
+            false,
+        )
+    }
+    pub fn write_legend(&self, out: &mut impl Write) -> io::Result<()> {
+        self.write_legend_with_vrs(out, false)
+    }
+    /// Bit 4 is a per-frame rendering instruction for XRV1 peers only.
+    pub fn write_legend_with_vrs(&self, out: &mut impl Write, enabled: bool) -> io::Result<()> {
+        let controls = OPENXR_ROTATION | if enabled { PERIPHERAL_VRS } else { 0 };
+        self.write_profile(out, controls, true)
+    }
+    fn write_profile(&self, out: &mut impl Write, controls: u32, legend: bool) -> io::Result<()> {
+        self.validate_metadata(legend)?;
+        self.validate_payload(legend)?;
         let compressed = auxiliary(&self.aux)?;
         ensure(compressed.len() <= MAX_AUX, "oversized zlib payload")?;
         let mut h = [0u8; 124];
@@ -116,7 +155,7 @@ impl Frame {
             (88, rx),
             (92, ry),
             (96, self.opacity),
-            (116, self.flags),
+            (116, self.flags | controls),
             (120, compressed.len() as u32),
         ] {
             h[start..start + 4].copy_from_slice(&n.to_be_bytes());
@@ -127,6 +166,20 @@ impl Frame {
     }
 
     pub fn read(input: &mut impl Read) -> io::Result<Self> {
+        Self::read_profile(input, false, false).map(|(frame, _)| frame)
+    }
+    pub fn read_legend(input: &mut impl Read) -> io::Result<Self> {
+        Self::read_profile(input, true, false).map(|(frame, _)| frame)
+    }
+    /// Decode a VID4 response to XRV1, keeping renderer controls separate from driver flags.
+    pub fn read_legend_with_vrs(input: &mut impl Read) -> io::Result<(Self, bool)> {
+        Self::read_profile(input, true, true)
+    }
+    fn read_profile(
+        input: &mut impl Read,
+        legend: bool,
+        vrs_supported: bool,
+    ) -> io::Result<(Self, bool)> {
         let h = packet::<124>(input, b"FRM9")?;
         let u32_at = |i| u32::from_be_bytes(bytes(&h, i));
         let u64_at = |i| u64::from_be_bytes(bytes(&h, i));
@@ -153,7 +206,16 @@ impl Frame {
             aux: Vec::new(),
             hevc: Vec::new(),
         };
-        frame.validate_metadata()?;
+        let vrs = frame.flags & PERIPHERAL_VRS != 0;
+        if legend {
+            ensure(
+                frame.flags == OPENXR_ROTATION
+                    || (vrs_supported && frame.flags == (OPENXR_ROTATION | PERIPHERAL_VRS)),
+                "unsupported VID4 renderer controls",
+            )?;
+            frame.flags = 0;
+        }
+        frame.validate_metadata(legend)?;
         let mut compressed = vec![0; aux_len];
         input.read_exact(&mut compressed)?;
         // One extra output byte detects expansion past the agreed image size.
@@ -171,7 +233,7 @@ impl Frame {
         frame.aux.truncate(AUX_BYTES);
         frame.hevc.resize(video_len, 0);
         input.read_exact(&mut frame.hevc)?;
-        frame.validate_payload()?;
-        Ok(frame)
+        frame.validate_payload(legend)?;
+        Ok((frame, vrs))
     }
 }

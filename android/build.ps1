@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Offline,
+    [switch]$LegendPlus,
     [switch]$Release,
     [ValidateRange(1, 65535)][int]$ProbePort = 37695,
     [ValidateRange(1, 65535)][int]$AudioProbePort,
@@ -36,12 +37,14 @@ try {
     $variant = if ($Release) { 'Release' } else { 'Debug' }
     $options = @('-p', $PSScriptRoot, '--console=plain')
     if ($Offline) { $options += '--offline' }
+    if ($LegendPlus) { $options += '-PlegendPlus=true' }
     if (!$ProbeOnly) {
         & $gradle @options "test$($variant)UnitTest" "assemble$variant"
         if ($LASTEXITCODE) { throw 'Headset tests or APK build failed.' }
         $output = Join-Path $PSScriptRoot "build\outputs\apk\$variant"
         $meta = Get-Content -LiteralPath (Join-Path $output 'output-metadata.json') -Raw | ConvertFrom-Json
-        if ($meta.applicationId -ne 'dev.svr2k.psvrp.headset' -or $meta.elements.Count -ne 1) {
+        $appId = if ($LegendPlus) { 'dev.svr2k.psvrp.legend' } else { 'dev.svr2k.psvrp.headset' }
+        if ($meta.applicationId -ne $appId -or $meta.elements.Count -ne 1) {
             throw 'Expected one PSVRP headset APK.'
         }
         $apk = Join-Path $output $meta.elements[0].outputFile

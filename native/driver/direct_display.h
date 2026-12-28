@@ -47,7 +47,11 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     ComPtr<IDXGIKeyedMutex> syncKey;
     uint64_t nextTick=0, reportAt=0;
     unsigned count=0, matches=0, raw=0, invalid=0, dropped=0, stacked=0;
+    uint64_t sourcePulse{}, sourceId{};
+    unsigned repeats{}, jumps{}, pulseRepeats{}, pulseJumps{};
     Clock clock;
+    const std::function<void(uint64_t)> onPulse;
+    std::atomic<bool> sampleOnPresent{};
 
     void report(const char *reason,HRESULT hr) {
         if (GetTickCount64()<reportAt) return;
@@ -106,6 +110,14 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
         const HRESULT hr=video.enqueueLocked(context,source,*composite,layers);
         if(attached)quad.waitForDraw(video.graphicsDevice());
         if (hr==S_OK) {
+            if (sourcePulse && source.pulse) {
+                repeats += source.id==sourceId;
+                jumps += source.id>sourceId+1;
+                pulseRepeats += source.pulse==sourcePulse;
+                pulseJumps += source.pulse>sourcePulse+1;
+            }
+            sourcePulse=source.pulse;
+            sourceId=source.id;
             poseOrder.enqueued(source);
             nextTick=tick+2;
         } else {
@@ -115,6 +127,7 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     }
 
 public:
+    explicit DirectDisplay(std::function<void(uint64_t)> tick={}):onPulse(std::move(tick)) {}
     DirectPoseHistory history;
     uint64_t refreshTick() const { return clock.count(); }
     // Headset::publisher serializes samples with start/stop. Never wait
@@ -143,7 +156,7 @@ public:
         v->SetBoolProperty(props,vr::Prop_ForceSystemLayerUseAppPoses_Bool,true);
         composite=std::make_unique<DirectComposite>();
         const auto& config=pvr1::video_config(c);
-        bool enableQuad=psvrp_quad::requested(config);
+        bool enableQuad=!config.narrow() && !config.aadt() && psvrp_quad::requested(config);
         hr=composite->init(dev,optics,tanHalf,config,enableQuad);
         if (FAILED(hr) && enableQuad) {
             report("quad shader init failed, retrying stereo",hr);
@@ -158,12 +171,14 @@ public:
         poseOrder={};
         regressed=0;
         channel=&c;
+        sampleOnPresent.store(config.aadt() && bool(onPulse));
         latest=std::move(read);
         vr::VRDriverLog()->Log("psvrp_pro: Direct Mode activated");
         return S_OK;
     }
     void stop() {
         std::lock_guard<std::mutex> guard(mutex);
+        sampleOnPresent.store(false);
         resetLayers();
         sets.clear();
         quad.stop();
@@ -286,10 +301,22 @@ public:
             sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u regressed=%u",
                       count,matches,raw,invalid,dropped,stacked,regressed);
             vr::VRDriverLog()->Log(line);
+            if (pvr1::video_config(*channel).aadt()) {
+                sprintf_s(line,"psvrp_pro: Source poses frames=%u same=%u jump=%u pulseSame=%u pulseJump=%u",
+                          count,repeats,jumps,pulseRepeats,pulseJumps);
+                vr::VRDriverLog()->Log(line);
+            }
         }
     }
     void PostPresent(const Throttling_t*) override {
-        clock.until(clock.count()+1);
+        const auto target=clock.count()+1;
+        if (sampleOnPresent.load()) {
+            // Publish in time for the next application pose query. Keep
+            // the same scan deadline and reserve its one-based pulse ID.
+            clock.until(target,0.001);
+            onPulse(target+1);
+        }
+        clock.until(target);
     }
 };
 } // namespace pvr

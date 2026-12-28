@@ -1,6 +1,6 @@
 # Windows 桌面预览
 
-运行环境为 Windows x64 和 WebView2。构建完成后保留 `dist` 下的两份程序与 `psvrp_pro` 文件夹，双击 **PSVRP.exe**。单独打开面板无需 SteamVR，实际串流需要已安装并初始化的 SteamVR 与 NVIDIA HEVC 硬件编码支持。
+运行环境为 Windows x64 和 WebView2。构建完成后保留 `dist` 下的两份程序与 `psvrp_pro` 文件夹，双击 **PSVRP.exe**。单独打开面板无需 SteamVR，实际串流需要已安装并初始化的 SteamVR 与 NVIDIA 双路 H.264 硬件编码支持。
 
 ## 运行
 

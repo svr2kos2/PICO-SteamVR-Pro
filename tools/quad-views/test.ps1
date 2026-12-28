@@ -93,11 +93,14 @@ function Start-QuadTestProcess([Diagnostics.ProcessStartInfo]$Info){
     $p=Start-QuadProgram $Info
     @{process=$p;stdout=$p.StandardOutput.ReadToEndAsync();stderr=$p.StandardError.ReadToEndAsync()}
 }
+$saved=Invoke-QuadControl $panelCore
+if($saved.video.legend_plus){
+    throw 'The Quad Views streaming fixture requires the legacy HEVC host. This listener uses VID4 AADT. Use native/build-driver.ps1 -TestGpu for offline Quad Views checks.'
+}
 if(!$Headset){
     cargo build --manifest-path "$repo/Cargo.toml" --locked --offline --release --example check_video
     if($LASTEXITCODE){throw 'Build check_video failed.'}
 }
-$saved=Invoke-QuadControl $panelCore
 if ($saved.stream.phase -ne 'listening' -or ($saved.uplink -and !$TextureApi) -or (Get-Process vrserver,vrmonitor,vrcompositor -ErrorAction SilentlyContinue)){
     throw 'Requires idle PSVRP listener, microphone off and SteamVR stopped.'
 }

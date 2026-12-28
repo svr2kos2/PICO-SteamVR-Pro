@@ -41,6 +41,12 @@ struct Crop {
     bool valid() const noexcept {
         return x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0;
     }
+
+    // VID4 carries a snapped centre in the 5184-pixel reference space.
+    constexpr bool validAadt() const noexcept {
+        auto axis=[](u32 p) { return p>=1527 && p<=3652 && p%25==2; };
+        return axis(x) && axis(y);
+    }
 };
 
 struct Header {
@@ -73,14 +79,26 @@ inline constexpr u32 max_coded_eye_width = 3840, max_coded_eye_height = 3552;
 // producer sees a zero-filled extension. Keep it on the original profile.
 struct VideoConfig {
     u32 render_width, render_height; // single eye
-    u32 video_width, video_height;   // stereo
+    u32 video_width, video_height;   // stereo HEVC, or one AVC eye for VID4
     u32 inner_permille, outer_permille, preset, input_flags;
 
     constexpr bool dynamic() const noexcept { return inner_permille != outer_permille; }
     constexpr bool eyeTracking() const noexcept { return (input_flags & 1u) != 0; }
     constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
+    constexpr bool narrow() const noexcept { return (input_flags & 4u) != 0; }
+    constexpr bool aadt() const noexcept { return (input_flags & 8u) != 0; }
 
     constexpr bool valid() const noexcept {
+        if (preset != 1 && preset != 3 && preset != 5) return false;
+        if (aadt()) return input_flags == 11 && preset == 1
+            && render_width == 5184 && render_height == 5184
+            && video_width == 2176 && (video_height == 3136 || video_height == 2176)
+            && inner_permille == 1000 && outer_permille == 400;
+        // Explicitly negotiated layout. The density fields identify the base
+        // preset only. Its actual peripheral sampling step is six centre texels.
+        if (narrow()) return input_flags == 7 && render_width == 7680 && render_height == 7104
+            && video_width == 4448 && video_height == 2056
+            && inner_permille == 1000 && outer_permille == 250;
         const bool density = (inner_permille == 1000 && outer_permille == 1000)
             || (inner_permille >= 750 && inner_permille <= 1000
                 && outer_permille >= 250 && outer_permille <= 670);
@@ -90,7 +108,6 @@ struct VideoConfig {
             return std::min(limit, (axis * weight + 16000) / 32000 * 8);
         };
         return density && !(input_flags & ~3u) && (!openVrGaze() || eyeTracking())
-            && (preset == 1 || preset == 3 || preset == 5)
             && render_width >= 960 && render_width <= max_render_width && render_width % 8 == 0
             && render_height >= 888 && render_height <= max_render_height && render_height % 8 == 0
             && video_width == 2 * coded(render_width, max_coded_eye_width)
@@ -119,7 +136,8 @@ struct Layout {
     u32 focus_flags;
     u32 request_idr; // Host coalesces requests, NVENC consumes before submitting a picture.
     VideoConfig video;
-    byte extensions[4096 - 524];
+    std::array<u32,14> previous_pose_words;
+    byte extensions[4096 - 580];
     byte aux[aux_bytes];
 };
 
@@ -149,10 +167,11 @@ static_assert(offsetof(Layout, right) == trailer + 352);
 static_assert(offsetof(Layout, focus_flags) == trailer + 484);
 static_assert(offsetof(Layout, request_idr) == trailer + 488);
 static_assert(offsetof(Layout, video) == trailer + 492 && sizeof(VideoConfig) == 32);
+static_assert(offsetof(Layout, previous_pose_words) == trailer + 524);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
 
 inline const VideoConfig& video_config(const Layout& slot) noexcept {
-    return slot.video.render_width ? slot.video : default_video;
+    return slot.video.render_width || slot.video.narrow() || slot.video.aadt() ? slot.video : default_video;
 }
 
 inline bool configured(Layout& slot) noexcept {
@@ -160,6 +179,7 @@ inline bool configured(Layout& slot) noexcept {
     return Atomic(h.magic).load(std::memory_order_acquire) == magic
         && h.mode == 1 && h.foveation == 2 && h.binding == 11 && slot.profile == profile
         && h.mbps > 0 && h.mbps <= 1000 && (h.fps == 45 || h.fps == 90)
+        && (!video_config(slot).aadt() || (h.mbps >= 20 && h.fps == 90))
         && h.tan_half >= 1.0f && h.tan_half <= 2.5f && video_config(slot).valid();
 }
 
@@ -207,8 +227,9 @@ inline bool valid_pose(const Values& v) noexcept {
 
 // One nonblocking seqlock attempt. Every data word is atomic as well, so
 // crossing a concurrent pose update cannot cause a data race.
-inline std::optional<Sample> read_pose(Layout& slot) noexcept {
+inline std::optional<Sample> read_pose(Layout& slot, Sample* previous=nullptr) noexcept {
     auto& h = slot.header;
+    if (previous) *previous={};
     const auto before = Atomic(h.pose_seq).load(std::memory_order_acquire);
     if (before & 1u) return {};
     std::array<u32, 12> words;
@@ -216,9 +237,20 @@ inline std::optional<Sample> read_pose(Layout& slot) noexcept {
         words[i] = Atomic(h.pose_words[i]).load(std::memory_order_acquire);
     const auto lo = Atomic(slot.arrival_words[0]).load(std::memory_order_acquire);
     const auto hi = Atomic(slot.arrival_words[1]).load(std::memory_order_acquire);
+    std::array<u32,14> old;
+    if (previous) {
+        for (std::size_t i=0;i<old.size();++i)
+            old[i]=Atomic(slot.previous_pose_words[i]).load(std::memory_order_acquire);
+    }
     if (before != Atomic(h.pose_seq).load(std::memory_order_acquire)) return {};
     const auto pose = std::bit_cast<Pose>(words);
     if (!pose.tick_ms || pose.id == 0 || pose.id > INT64_MAX || !valid_pose(pose.values)) return {};
+    if (previous) {
+        const auto preceding=std::bit_cast<Sample>(old);
+        if (preceding.pose.tick_ms && preceding.pose.tick_ms<=pose.tick_ms &&
+            preceding.pose.id && preceding.pose.id==pose.id-1 && valid_pose(preceding.pose.values))
+            *previous=preceding;
+    }
     return Sample{pose, lo | (static_cast<u64>(hi) << 32)};
 }
 
@@ -241,6 +273,17 @@ struct Picture {
 
 enum class Result { published, busy, invalid };
 
+// VID4 reuses the payload slot for left AU | right AU | little-endian left size.
+inline bool avc_pair(std::span<const byte> data) noexcept {
+    if (data.size()<14 || data.size()>max_hevc) return false;
+    u32 left;
+    std::memcpy(&left,data.data()+data.size()-4,4);
+    auto annex=[](const byte* s) {
+        return !s[0] && !s[1] && (s[2]==1 || (!s[2] && s[3]==1));
+    };
+    return left>=5 && left<=data.size()-9 && annex(data.data()) && annex(data.data()+left);
+}
+
 inline bool writable(Layout& slot) noexcept {
     auto& h = slot.header;
     const auto seq = Atomic(h.frame_seq).load(std::memory_order_relaxed);
@@ -251,16 +294,21 @@ inline bool writable(Layout& slot) noexcept {
 // busy; complete device map/lock operations before entering this function.
 inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms) noexcept {
     if (!writable(slot)) return Result::busy;
+    const auto& video = video_config(slot);
+    if (video.aadt()) {
+        if (!frame.left.validAadt() || !frame.right.validAadt() || !avc_pair(frame.hevc)
+            || frame.quad_mode || frame.focus_flags || frame.live_depth) return Result::invalid;
+    } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
     if (frame.hevc.empty() || frame.hevc.size() > max_hevc || frame.aux.size() != aux_bytes
-        || !valid_pose(frame.pose.values) || !frame.left.valid() || !frame.right.valid()
+        || !valid_pose(frame.pose.values)
         || frame.pose.id == 0 || frame.pose.id > INT64_MAX || frame.encode_us > INT32_MAX
         || (frame.focus_flags & 1u && frame.focus_ns) || frame.focus_ns > INT64_MAX
+        || (video.narrow() && (frame.quad_mode || (frame.focus_flags & 1u)))
         || (frame.quad_mode && ((frame.focus_flags & 1u) || frame.quad_mode != (frame.focus_ns ? 2u : 1u)))
         || frame.focus_flags > 3 || !tick_ms) return Result::invalid;
     auto& h = slot.header;
     const auto seq = Atomic(h.frame_seq).load(std::memory_order_relaxed);
     Atomic(h.frame_seq).exchange(seq + 1u, std::memory_order_acq_rel);
-    const auto& video = video_config(slot);
     h.width = video.video_width;
     h.height = video.video_height;
     h.length = static_cast<u32>(frame.hevc.size());

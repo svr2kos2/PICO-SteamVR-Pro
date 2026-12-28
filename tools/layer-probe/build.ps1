@@ -25,6 +25,7 @@ try {
         $dir = if ($shader.StartsWith('chart')) { $src } else { "$android\shaders" }
         & $glslc --target-env=vulkan1.1 -O -mfmt=c "$dir\$shader" -o "$shader.h"
     }
+    & $glslc --target-env=vulkan1.1 -O -mfmt=c -DPSVRP_PERIPHERAL_VRS "$android\shaders\stream.vert" -o stream.vrs.vert.h
     $options = @('--target=aarch64-linux-android31','-std=c++20','-fPIC','-shared','-static-libstdc++',
         '-O2','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers','-Wl,-z,max-page-size=16384',
         '-Wl,--no-undefined','-Iprefab/modules/headers/include',"-I$android\cpp",'-I.')

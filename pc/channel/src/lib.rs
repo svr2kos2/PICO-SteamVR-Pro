@@ -29,6 +29,8 @@ pub struct Config {
     pub preset: u32,
     pub eye_tracking: bool,
     pub openvr_gaze: bool,
+    pub narrow_focus: bool,
+    pub legend_plus: bool,
 }
 
 impl Default for Config {
@@ -43,6 +45,8 @@ impl Default for Config {
             preset: 1,
             eye_tracking: false,
             openvr_gaze: false,
+            narrow_focus: false,
+            legend_plus: false,
         }
     }
 }

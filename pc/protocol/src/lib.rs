@@ -2,6 +2,7 @@
 //! on the wire are big endian. Never use a native PVR1 struct as a packet.
 pub mod audio;
 mod frame;
+pub mod legend;
 mod video;
 pub use frame::{AUX_BYTES, Frame, MAX_AUX, MAX_HEVC};
 pub use video::{Gaze, VideoLayout};
@@ -126,7 +127,19 @@ impl Optics {
     }
     pub fn read(input: &mut impl Read) -> io::Result<Self> {
         let b = packet::<92>(input, b"XRF2")?;
-        let result = Self([floats(&b, 4), floats(&b, 48)]);
+        Self::decode(&b)
+    }
+    /// In a VID4 request only, XRV1 advertises peripheral VRS. The host
+    /// always acknowledges the applied optics with an ordinary XRF2.
+    pub fn read_legend_request(input: &mut impl Read) -> io::Result<(Self, bool)> {
+        let mut b = [0; 92];
+        input.read_exact(&mut b)?;
+        let vrs = &b[..4] == b"XRV1";
+        ensure(vrs || &b[..4] == b"XRF2", "unexpected VID4 optics request")?;
+        Ok((Self::decode(&b)?, vrs))
+    }
+    fn decode(b: &[u8; 92]) -> io::Result<Self> {
+        let result = Self([floats(b, 4), floats(b, 48)]);
         result.validate()?;
         Ok(result)
     }

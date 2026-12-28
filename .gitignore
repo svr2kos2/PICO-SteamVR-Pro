@@ -45,3 +45,8 @@ local.properties
 *.dmp
 pairing.json
 *.local.json
+
+# Local PICO Connect research, swapchain probe and standalone AADT trials
+/docs/pico-connect/
+/tools/xr-rect-probe/
+/tools/legend-plus/

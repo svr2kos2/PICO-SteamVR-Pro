@@ -1,10 +1,11 @@
 #pragma once
 
 #include "eye_projection.h"
+#include "aadt.h"
 
 namespace pvr {
-// Immutable for one texture submission. A tracking dropout retains the same
-// packing density and recentres both eyes. Uniform frames never consult gaze.
+// Immutable for one texture submission. A zero timestamp denotes a fallback
+// position. Uniform frames never consult gaze.
 struct Focus {
     pvr1::Crop eye[2]{{1440,1332},{1440,1332}};
     uint64_t ns{};
@@ -48,11 +49,7 @@ inline HeadGaze headGaze(pvr1::Header& header, const Pose& pose, uint32_t now) n
     return {dx,dy,dz,tick,ns};
 }
 
-inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
-                          const StereoProjection& optics, uint32_t now) noexcept {
-    const auto ray=headGaze(header,pose,now);
-    if (!ray.ns) return {};
-
+inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,bool legend=false) noexcept {
     // PVS9 retains its fixed virtual coordinate system at every resolution.
     auto origin=[](float uv, float dimension) {
         return uint32_t(std::round((std::clamp(uv,.125f,.875f)-.125f)*dimension/36))*36;
@@ -65,11 +62,24 @@ inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
         // Directions have no translation component, including the IPD.
         auto local=[&](int j) { return m.m[0][j]*ray.x+m.m[1][j]*ray.y+m.m[2][j]*ray.z; };
         const auto d=-local(2);
-        if (!(d>.1f)) return {};
+        if (!(d>.1f)) return legend ? Focus{{{2602,2602},{2602,2602}},0} : Focus{};
         const float u=(local(0)/d-eye.left)/(eye.right-eye.left);
         const float v=(eye.up-local(1)/d)/(eye.up-eye.down);
-        result.eye[side]={origin(u,3840),origin(v,3552)};
+        result.eye[side]=legend ? pvr1::Crop{aadt::snap(u),aadt::snap(v)}
+                                : pvr1::Crop{origin(u,3840),origin(v,3552)};
     }
     return result;
+}
+
+inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
+                          const StereoProjection& optics, uint32_t now, bool narrow=false,bool legend=false) noexcept {
+    const auto ray=headGaze(header,pose,now);
+    if (ray.ns) {
+        const auto tracked=projectFocus(ray,optics,legend);
+        if (tracked.ns) return tracked;
+    }
+    // With canted eyes the middle of either texture can miss a head-forward
+    // target. The narrow fallback projects head-local -Z without reporting gaze.
+    return (narrow || legend) ? projectFocus(HeadGaze{},optics,legend) : Focus{};
 }
 } // namespace pvr

@@ -54,6 +54,8 @@ pub struct Status {
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
+    rotation_supported: bool,
+    vrs_supported: bool,
     quad_mode: QuadMode,
     #[serde(skip)]
     gaze_at: Option<Instant>,
@@ -65,6 +67,7 @@ struct Shared {
     audio: Arc<audio_live::Control>,
     snapshot: Mutex<Status>,
     video: Mutex<Video>,
+    peripheral_vrs: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
 }
 impl Shared {
@@ -95,6 +98,17 @@ impl Shared {
     fn video(&self) -> Video {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn write_video(
+        &self,
+        out: &mut impl Write,
+        frame: &psvrp_protocol::Frame,
+        vrs_supported: bool,
+    ) -> io::Result<()> {
+        // Use the preference at transmission time, including queued frames.
+        frame.write_legend_with_vrs(out, vrs_supported && self.peripheral_vrs.load(Relaxed))
+    }
+
     fn listening(&self, error: Option<String>) {
         self.update(|s| {
             *s = Status {
@@ -145,6 +159,13 @@ impl Controller {
     pub fn share_inputs(&self) -> bool {
         self.preferences.share_inputs
     }
+    pub fn openxr_rotation(&self) -> bool {
+        // VID4 always sends FRM9 bit 3. Ignore previously saved rotation choices.
+        true
+    }
+    pub fn peripheral_vrs(&self) -> bool {
+        self.preferences.peripheral_vrs
+    }
     fn running(&self) -> bool {
         !self.shared.stopped() && self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
@@ -152,14 +173,26 @@ impl Controller {
         (self.share_inputs() && self.running() && self.shared.inputs().is_none())
             .then_some("无法创建共享内存，请检查是否有其他实例占用，再重新开启共享。")
     }
-    pub fn save_sharing(&mut self, enabled: bool) -> Result<(), String> {
-        let next = Preferences {
-            share_inputs: enabled,
-        };
+    fn save_preferences(&mut self, next: Preferences) -> Result<(), String> {
         settings::persist(&next, &self.path.with_file_name("settings-v1.json"))
-            .map_err(|_| "无法保存共享设置，请检查配置目录。".to_string())?;
+            .map_err(|_| "无法保存设置，请检查配置目录。".to_string())?;
         self.preferences = next;
+        Ok(())
+    }
+    pub fn save_sharing(&mut self, enabled: bool) -> Result<(), String> {
+        self.save_preferences(Preferences {
+            share_inputs: enabled,
+            ..self.preferences
+        })?;
         self.shared.set_sharing(enabled && self.running());
+        Ok(())
+    }
+    pub fn save_peripheral_vrs(&mut self, enabled: bool) -> Result<(), String> {
+        self.save_preferences(Preferences {
+            peripheral_vrs: enabled,
+            ..self.preferences
+        })?;
+        self.shared.peripheral_vrs.store(enabled, Relaxed);
         Ok(())
     }
 
@@ -193,10 +226,14 @@ impl Controller {
             current.peer = None;
             current.active_video = None;
             current.gaze_active = false;
+            current.rotation_supported = false;
+            current.vrs_supported = false;
             current.quad_mode = QuadMode::Stereo;
         } else if self.shared.stopped() {
             current.phase = "stopping";
             current.gaze_active = false;
+            current.rotation_supported = false;
+            current.vrs_supported = false;
         }
         current
     }
@@ -216,6 +253,7 @@ impl Controller {
         let shared = Arc::new(Shared {
             audio: Arc::clone(&self.shared.audio),
             video: Mutex::new(self.video()),
+            peripheral_vrs: AtomicBool::new(self.peripheral_vrs()),
             ..Default::default()
         });
         shared.update(|s| {
@@ -335,6 +373,7 @@ enum Step {
 struct Pending {
     socket: TcpStream,
     audio: Option<audio_live::Offer>,
+    vrs_supported: bool,
     ip: IpAddr,
     step: Step,
     deadline: Instant,
@@ -348,6 +387,7 @@ impl Pending {
         Ok(Self {
             socket,
             audio: None,
+            vrs_supported: false,
             ip,
             step: Step::Version,
             deadline: Instant::now() + Duration::from_secs(3),
@@ -393,18 +433,22 @@ impl Pending {
             let mut input = &self.data[..length];
             match self.step {
                 Step::Version => {
-                    if !matches!(input, b"PSP2" | b"PSP3") {
-                        return Err(io::ErrorKind::InvalidData.into());
+                    if input != b"PSP4" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "VID4 requires PSP4",
+                        ));
                     }
                     video.layout()?.write_offer(&mut self.socket, true)?;
-                    if input == b"PSP3" {
-                        self.audio = Some(audio.offer(&mut self.socket)?);
-                    }
+                    self.audio = Some(audio.offer(&mut self.socket)?);
                     self.step = Step::Projection(video);
                     self.deadline = Instant::now() + XR_READY;
                 }
                 Step::Projection(v) => {
-                    let requested = Optics::read(&mut input)?;
+                    // Reuse the applied projection across short reconnects,
+                    // but always negotiate VRS again for the new renderer.
+                    let (requested, vrs_supported) = Optics::read_legend_request(&mut input)?;
+                    self.vrs_supported = vrs_supported;
                     let applied = previous.unwrap_or(requested);
                     applied.write(&mut self.socket)?;
                     self.step = Step::Tracking(v, applied);
@@ -538,6 +582,8 @@ fn serve(
                 phase: "connected",
                 address: s.address,
                 peer: Some(client.ip),
+                rotation_supported: true,
+                vrs_supported: client.vrs_supported,
                 hfov_deg: Some(horizontal_fov(optics)),
                 active_video: Some(video),
                 ..Status::default()
@@ -557,12 +603,23 @@ fn serve(
             },
         };
         let sound = shared.audio.start(client.audio, client.ip);
-        let result = pump(shared, run, client.socket, first, &tcp);
+        let result = pump(
+            shared,
+            run,
+            client.socket,
+            first,
+            &tcp,
+            client.vrs_supported,
+        );
+        shared.update(|s| {
+            s.gaze_at = None;
+            s.rotation_supported = false;
+            s.vrs_supported = false;
+        });
         drop(sound);
         if let Some(writer) = shared.inputs().as_mut() {
             writer.clear();
         }
-        shared.update(|s| s.gaze_at = None);
         if shared.stopped() {
             break;
         }
@@ -602,6 +659,7 @@ fn pump(
     stream: TcpStream,
     first: Tracking,
     tcp: &TcpListener,
+    vrs_supported: bool,
 ) -> io::Result<()> {
     // SAFETY: process-local timing request for the PVR1 polling loop.
     let _resolution = Resolution(unsafe { timeBeginPeriod(1) } == 0);
@@ -611,11 +669,10 @@ fn pump(
         QueryPerformanceFrequency(&mut frequency);
     }
     let (mut session, frames) = Session::new();
-    let last = Mutex::new(Some(first));
+    let last = Mutex::new([None, Some(first)]);
     let mut reader = stream.try_clone()?;
     let mut writer = stream.try_clone()?;
     let base = run.pose_base;
-    let foveated = run.video.foveated;
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
             let mut id = first.pose.id;
@@ -625,7 +682,11 @@ fn pump(
                     break;
                 }
                 id = pose.id;
-                *last.lock().unwrap() = Some(sample);
+                let mut pending = last.lock().unwrap();
+                // An early/late pair must survive a single pump iteration.
+                // Keep this bounded even when the socket resumes after a stall.
+                pending[0] = pending[1].take();
+                pending[1] = Some(sample);
             }
         });
         let tx = scope.spawn(move || {
@@ -635,7 +696,8 @@ fn pump(
                 if shared.stopped() {
                     break;
                 }
-                if frame.write(&mut writer).is_err() {
+                if let Err(e) = shared.write_video(&mut writer, &frame, vrs_supported) {
+                    eprintln!("Video send failed: {e}");
                     return;
                 }
                 shared.update(|s| {
@@ -665,7 +727,8 @@ fn pump(
             let mut first_frame = true;
             let mut check = None;
             while !shared.stopped() && !rx.is_finished() && !tx.is_finished() {
-                if let Some(sample) = last.lock().unwrap().take() {
+                let samples = std::mem::take(&mut *last.lock().unwrap());
+                for sample in samples.into_iter().flatten() {
                     let pose = sample.pose;
                     let id = pose
                         .id
@@ -719,7 +782,7 @@ fn pump(
                     }));
                 }
                 if ready && let Some(mut frame) = run.host.try_frame().map_err(io::Error::other)? {
-                    if (frame.focus_flags & 1 == 0) != foveated {
+                    if frame.focus_flags & 1 != 0 {
                         return Err(io::Error::other("驱动返回的注视点布局与本次会话不一致。"));
                     }
                     // A late frame from before reset can never match a fresh POS1.
@@ -801,11 +864,10 @@ mod tests {
     }
     #[test]
     fn direct_negotiation_and_tracking() -> io::Result<()> {
-        for (foveated, valid_gaze) in [(false, false), (false, true), (true, false), (true, true)] {
-            let video = Video {
-                foveated,
-                ..Video::default()
-            };
+        for (valid_gaze, vrs_supported) in
+            [(false, false), (true, true), (false, true), (true, false)]
+        {
+            let video = Video::default();
             let tcp = TcpListener::bind("127.0.0.1:0")?;
             let addr = tcp.local_addr()?;
             let optics = Optics([
@@ -827,21 +889,25 @@ mod tests {
                 Gaze::MISSING
             };
             let expected_layout = video.layout()?;
+            assert!(expected_layout.legend_plus);
             let client = thread::spawn(move || -> io::Result<()> {
                 let mut s = TcpStream::connect(addr)?;
                 s.set_read_timeout(Some(Duration::from_secs(3)))?;
-                s.write_all(if valid_gaze { b"PSP3" } else { b"PSP2" })?;
+                s.write_all(b"PSP4")?;
                 assert_eq!(
                     psvrp_protocol::VideoLayout::read_offer(&mut s)?,
                     (expected_layout, true)
                 );
-                if valid_gaze {
-                    let mut header = [0; 40];
-                    s.read_exact(&mut header)?;
-                    assert_eq!(&header[..6], b"AUD1\x01\x00");
-                    assert_ne!(&header[6..8], &[0, 0]);
+                let mut header = [0; 40];
+                s.read_exact(&mut header)?;
+                assert_eq!(&header[..6], b"AUD1\x01\x00");
+                assert_ne!(&header[6..8], &[0, 0]);
+                let mut request = Vec::new();
+                optics.write(&mut request)?;
+                if vrs_supported {
+                    request[..4].copy_from_slice(b"XRV1");
                 }
-                optics.write(&mut s)?;
+                s.write_all(&request)?;
                 assert_eq!(Optics::read(&mut s)?, optics);
                 first.write(&mut s)?;
                 gaze.write(&mut s)?;
@@ -850,10 +916,14 @@ mod tests {
             let (stream, src) = tcp.accept()?;
             let mut pending = Pending::new(stream, src.ip())?;
             loop {
-                if let Some((chosen, applied, sample)) =
-                    pending.advance(video, None, &audio_live::Control::default())?
-                {
+                if let Some((chosen, applied, sample)) = pending.advance(
+                    video,
+                    valid_gaze.then_some(optics),
+                    &audio_live::Control::default(),
+                )? {
                     assert_eq!(chosen, video);
+                    assert!(pending.audio.is_some());
+                    assert_eq!(pending.vrs_supported, vrs_supported);
                     assert_eq!(applied, optics);
                     assert_eq!(horizontal_fov(applied), 90.);
                     assert_eq!(sample, Tracking { pose: first, gaze });
@@ -863,6 +933,49 @@ mod tests {
             }
             client.join().unwrap()?;
         }
+        Ok(())
+    }
+    #[test]
+    fn vid4_uses_openxr_rotation_and_keeps_the_auxiliary_plane() -> io::Result<()> {
+        let left = [0, 0, 1, 0x41, 1];
+        let mut aux = [255, 0].repeat(psvrp_protocol::AUX_BYTES / 2);
+        // Exercise non-opaque samples in both halves of the RG8 plane.
+        aux[0] = 0;
+        aux[psvrp_protocol::AUX_BYTES / 2] = 127;
+        let frame = psvrp_protocol::Frame {
+            id: 1,
+            pose: Pose {
+                id: 1,
+                sample_ns: 900,
+                values: [0., 1.6, 0., 0., 0., 0., 1., 0.064],
+            },
+            pc_us: 100,
+            encode_us: 50,
+            focus_ns: 0,
+            focus: [[2602, 2602]; 2],
+            opacity: 128,
+            flags: 0,
+            aux,
+            hevc: [left.as_slice(), &left, &5u32.to_le_bytes()].concat(),
+        };
+        let mut wire = Vec::new();
+        let shared = Shared::default();
+        shared.write_video(&mut wire, &frame, true)?;
+        assert_eq!(wire[119], 8);
+        let decoded = psvrp_protocol::Frame::read_legend(&mut wire.as_slice())?;
+        assert_eq!(decoded.opacity, frame.opacity);
+        assert_eq!(decoded.aux, frame.aux);
+        assert_eq!(decoded.hevc, frame.hevc);
+        for (enabled, capable, flags) in [(true, true, 24), (true, false, 8), (false, true, 8)] {
+            shared.peripheral_vrs.store(enabled, Relaxed);
+            let mut next = Vec::new();
+            shared.write_video(&mut next, &frame, capable)?;
+            assert_eq!(next[119], flags);
+            next[119] = 8;
+            assert_eq!(next, wire);
+        }
+        wire[119] = 0;
+        assert!(psvrp_protocol::Frame::read_legend(&mut wire.as_slice()).is_err());
         Ok(())
     }
     #[test]
@@ -877,9 +990,12 @@ mod tests {
         for _ in 0..2 {
             let mut s = TcpStream::connect(addr)?;
             s.set_read_timeout(Some(Duration::from_secs(2)))?;
-            s.write_all(b"PSP2")?;
+            s.write_all(b"PSP4")?;
             let (_, tracking) = psvrp_protocol::VideoLayout::read_offer(&mut s)?;
             assert!(tracking);
+            let mut audio = [0; 40];
+            s.read_exact(&mut audio)?;
+            assert_eq!(&audio[..4], b"AUD1");
             clients.push(s);
         }
         shared.stop.store(true, Relaxed);
@@ -909,10 +1025,17 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn unsupported_version_is_dropped() -> io::Result<()> {
+    fn vid4_requires_psp4() -> io::Result<()> {
+        for version in [b"JUNK", b"PSP2", b"PSP3"] {
+            reject_version(version)?;
+        }
+        Ok(())
+    }
+
+    fn reject_version(version: &[u8; 4]) -> io::Result<()> {
         let tcp = TcpListener::bind("127.0.0.1:0")?;
         let mut client = TcpStream::connect(tcp.local_addr()?)?;
-        client.write_all(b"JUNK")?;
+        client.write_all(version)?;
         let (stream, src) = tcp.accept()?;
         let mut p = Pending::new(stream, src.ip())?;
         loop {

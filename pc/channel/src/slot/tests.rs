@@ -113,6 +113,51 @@ fn negotiated_geometry_gaze_and_reset() {
     })
 }
 #[test]
+fn narrow_profile_requires_explicit_pvr1_flag_and_exact_geometry() {
+    fixture(|mem, _| {
+        let c = Config {
+            render: [7680, 7104],
+            coded: [4448, 2056],
+            density: [1000, 250],
+            narrow_focus: true,
+            eye_tracking: true,
+            openvr_gaze: true,
+            ..Config::default()
+        };
+        for invalid in [
+            Config {
+                narrow_focus: false,
+                ..c
+            },
+            Config {
+                coded: [6720, 3112],
+                ..c
+            },
+            Config {
+                render: [5088, 4704],
+                ..c
+            },
+            Config {
+                openvr_gaze: false,
+                ..c
+            },
+            Config {
+                density: [1000, 333],
+                ..c
+            },
+        ] {
+            assert!(matches!(
+                Reader::new(mem, invalid, 100),
+                Err(Error::InvalidConfig)
+            ));
+        }
+        Reader::new(mem, c, 100).unwrap();
+        assert_eq!(mem.get(VIDEO + 28), 7);
+        assert_eq!((mem.get(VIDEO + 8), mem.get(VIDEO + 12)), (4448, 2056));
+    })
+}
+
+#[test]
 fn supersampled_render_and_capped_atlas_are_independent() {
     fixture(|mem, _| {
         for (render, density, coded) in [
@@ -234,6 +279,76 @@ fn invalid_frames_are_acknowledged_and_invalidate_the_decoder() {
         assert!(matches!(reader.poll(mem, || 101), Err(Error::InvalidPose)));
         assert_eq!(mem.get(ACK), seq + 6);
     })
+}
+
+#[test]
+fn previous_pose_is_an_atomic_companion_of_the_next_vid4_pose() {
+    fixture(|mem, mut reader| {
+        mem.word(VIDEO + 28).store(11, Relaxed);
+        mem.publish_pose(12, POSE, 100, 123456).unwrap();
+        assert_eq!(mem.wide(PREVIOUS_POSE + 8), 0);
+        let mut next = POSE;
+        next[0] = 0.1;
+        mem.publish_pose(13, next, 111, 155555).unwrap();
+        assert_eq!(mem.wide(PREVIOUS_POSE), 100);
+        assert_eq!(mem.wide(PREVIOUS_POSE + 8), 12);
+        assert_eq!(mem.get(PREVIOUS_POSE + 16), POSE[0].to_bits());
+        assert_eq!(mem.wide(PREVIOUS_POSE + 48), 123456);
+        mem.publish_pose(15, next, 135, 200000).unwrap();
+        assert_eq!(mem.wide(PREVIOUS_POSE + 8), 0);
+        mem.publish_pose(16, next, 146, 201000).unwrap();
+        reader.reset(mem, 150);
+        assert_eq!(mem.wide(PREVIOUS_POSE + 8), 0);
+    });
+}
+
+#[test]
+fn stereo_avc_recovers_only_on_a_complete_pair_of_keyframes() {
+    const I: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
+    const P: &[u8] = &[0, 0, 1, 65, 1];
+    for height in [3136, 2176] {
+        fixture(|mem, _| {
+            let config = Config {
+                legend_plus: true,
+                eye_tracking: true,
+                openvr_gaze: true,
+                render: [5184; 2],
+                coded: [2176, height],
+                density: [1000, 400],
+                preset: 1,
+                mbps: 600,
+                fps: 90,
+                ..Config::default()
+            };
+            for coded in [[2160, height], [2176, 2160], [2176, 3088]] {
+                assert!(matches!(
+                    Reader::new(mem, Config { coded, ..config }, 100),
+                    Err(Error::InvalidConfig)
+                ));
+            }
+            let mut reader = Reader::new(mem, config, 100).unwrap();
+            assert_eq!(mem.get(VIDEO + 8), 2176);
+            assert_eq!(mem.get(VIDEO + 12), height);
+            for (seq, left, right, deliver) in [
+                (2, I, P, false),
+                (4, I, I, true),
+                (6, P, P, true),
+                (10, P, I, false),
+                (12, P, P, false),
+                (14, I, I, true),
+            ] {
+                let data = [left, right, &(left.len() as u32).to_le_bytes()].concat();
+                frame(mem, seq, 101, &data);
+                mem.word(68).store(2176, Relaxed);
+                mem.word(72).store(height, Relaxed);
+                for offset in [184, 188, RIGHT, RIGHT + 4] {
+                    mem.word(offset).store(2602, Relaxed);
+                }
+                assert_eq!(reader.poll(mem, || 102).unwrap().is_some(), deliver);
+                assert_eq!(mem.get(ACK), seq);
+            }
+        });
+    }
 }
 
 #[test]

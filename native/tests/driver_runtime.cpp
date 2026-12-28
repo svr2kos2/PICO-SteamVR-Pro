@@ -147,7 +147,7 @@ struct Mapping {
         require(p!=nullptr,"map view");
         slot=::new(p) pvr1::Layout;
         auto &h=slot->header;
-        h.fps=90; h.mbps=100; h.mode=1; h.foveation=2; h.binding=11; h.tan_half=1.15f;
+        h.fps=90; h.mbps=config.aadt()?600:100; h.mode=1; h.foveation=2; h.binding=11; h.tan_half=1.15f;
         slot->profile=pvr1::profile;
         slot->video=config;
         pvr1::Atomic(h.magic).store(pvr1::magic);
@@ -196,6 +196,62 @@ void checkQuadPublication() {
     pvr1::Atomic(h.ack).store(2);
     require(try_publish(slot,picture,2)==pvr1::Result::published &&
             pvr1::Atomic(h.frame_seq).load()==4 && !h.quad_mode,"stereo retained the previous mode");
+}
+
+void checkNarrowPublication() {
+    Mapping mapping({7680,7104,4448,2056,1000,250,3,7});
+    auto& slot=*mapping.slot;
+    require(pvr1::configured(slot),"narrow profile rejected");
+    slot.video.render_width=0;
+    require(!pvr1::configured(slot),"malformed narrow profile treated as legacy");
+    slot.video.render_width=7680;
+    const pvr1::Pose pose{1,1,{0,0,0,0,0,0,1,.064f}};
+    const uint8_t bytes[]{0,0,1,38,1};
+    std::vector<uint8_t> plane(pvr1::aux_bytes);
+    pvr1::Picture picture{pose,bytes,plane,{1584,1332},{1296,1332}};
+    picture.quad_mode=1;
+    require(try_publish(slot,picture,1)==pvr1::Result::invalid,"narrow quad accepted");
+    picture.quad_mode=0;
+    picture.focus_flags=1;
+    require(try_publish(slot,picture,1)==pvr1::Result::invalid,"narrow uniform accepted");
+    picture.focus_flags=0;
+    require(try_publish(slot,picture,1)==pvr1::Result::published,"narrow fallback publication");
+    auto& h=slot.header;
+    require(h.width==4448 && h.height==2056 && h.left.x==1584 && slot.right.x==1296
+            && !h.focus_ns && !h.quad_mode && !slot.focus_flags,"narrow fallback metadata");
+}
+
+constexpr pvr1::VideoConfig aadtProfile{5184,5184,2176,3136,1000,400,1,11};
+
+void checkAadtPublication() {
+    Mapping mapping(aadtProfile);
+    auto& slot=*mapping.slot;
+    auto& h=slot.header;
+    for (unsigned rate:{19u,20u,600u,1000u,1001u}) {
+        h.mbps=rate;
+        require(pvr1::configured(slot)==(rate>=20 && rate<=1000),"AADT bitrate");
+    }
+    h.mbps=600;
+    h.fps=45;
+    require(!pvr1::configured(slot),"AADT fps");
+    h.fps=90;
+    slot.video.render_width=0;
+    require(!pvr1::configured(slot),"AADT treated as legacy");
+    slot.video=aadtProfile;
+    const pvr1::Pose pose{1,1,{0,0,0,0,0,0,1,.064f}};
+    uint8_t bytes[]{0,0,0,1,0x65,0,0,1,0x65,0x80,5,0,0,0};
+    std::vector<uint8_t> plane(pvr1::aux_bytes);
+    pvr1::Picture picture{pose,bytes,plane,{1527,3652},{2602,2602}};
+    auto reject=[&](const char* why) { require(try_publish(slot,picture,1)==pvr1::Result::invalid,why); };
+    bytes[10]=6; reject("truncated right eye"); bytes[10]=5;
+    bytes[5]=1; reject("missing right Annex B"); bytes[5]=0;
+    picture.right.x=2600; reject("unsnapped right centre"); picture.right.x=2602;
+    picture.live_depth=true; reject("AADT depth"); picture.live_depth=false;
+    picture.quad_mode=1; reject("AADT quad"); picture.quad_mode=0;
+    picture.focus_flags=1; reject("AADT uniform"); picture.focus_flags=0;
+    require(try_publish(slot,picture,1)==pvr1::Result::published,"AADT publication");
+    require(h.width==2176 && h.height==3136 && h.left.x==1527 && slot.right.x==2602 &&
+            h.length==sizeof(bytes) && !std::memcmp(slot.hevc,bytes,sizeof(bytes)),"AADT pair metadata");
 }
 
 void checkFactory(const wchar_t* path) {
@@ -359,17 +415,25 @@ void submitQuad(Direct& direct,Compositor& scene,psvrp_quad::Queue& queue,unsign
     direct.SubmitLayer(views);
 }
 
-void checkKey(const pvr1::Layout& slot) {
+void checkKey(std::span<const uint8_t> b,bool avc) {
     unsigned sets=0;
     bool idr=false;
-    const auto *b=slot.hevc;
-    for (size_t i=0;i+4<slot.header.length;++i) {
+    for (size_t i=0;i+4<b.size();++i) {
         if (b[i] || b[i+1] || b[i+2]!=1) continue;
+        if (avc) {
+            const auto type=b[i+3]&31;
+            if (type==7 || type==8) sets|=1u<<(type-7);
+            // NVENC emits PPS and SPS IDs of zero (one '1' bit each).
+            // The following bit is entropy_coding_mode_flag, 0 for CAVLC.
+            if (type==8) require((b[i+4]&0xe0)==0xc0,"expected AVC PPS 0, SPS 0 and CAVLC");
+            if (type==5) idr=true;
+            continue;
+        }
         const auto type=(b[i+3]>>1)&63;
         if (type>=32 && type<=34) sets|=1u<<(type-32);
         if (type==19 || type==20) idr=true;
     }
-    require(sets==7 && idr,"missing VPS, SPS, PPS or IDR");
+    require(sets==(avc?3u:7u) && idr,"missing parameter set or IDR");
 }
 
 void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::filesystem::path& output,bool quad) {
@@ -408,6 +472,12 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     }
     std::ofstream file(output,std::ios::binary);
     require(file.good(),"cannot create test stream");
+    std::ofstream rightEye;
+    if (video.aadt()) {
+        const auto name = video.video_height==3136 ? "legend-right.h264" : "aadt-square-right.h264";
+        rightEye.open(output.parent_path()/name,std::ios::binary);
+    }
+    const unsigned request=video.aadt()?6:20;
     const auto frames=video.dynamic()?10u:h.fps+1;
     for (unsigned id=1;id<=frames;++id) {
         const float x=float(id)/1024;
@@ -417,7 +487,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
             return host.pose.poseIsValid && host.pose.vecPosition[0]==x;
         },"no matching tracked pose");
         for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
-        if (id==20) pvr1::Atomic(slot.request_idr).store(1);
+        if (id==request) pvr1::Atomic(slot.request_idr).store(1);
         const bool inset=quad && id<=2;
         if(inset) submitQuad(*direct,scene,*link.data,id);
         else direct->SubmitLayer(scene.layer);
@@ -429,7 +499,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         mapping.gaze(id+100,.6f);
         direct->PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no encoded frame");
-        require(h.width==video.video_width && h.height==video.video_height && h.length && h.length<=pvr1::max_hevc,"HEVC metadata");
+        require(h.width==video.video_width && h.height==video.video_height && h.length && h.length<=pvr1::max_hevc,"video metadata");
         require(h.pose_id==id && h.frame_pose[0]==x && h.frame_pose[7]==.064f,"pose/frame pairing");
         require(!slot.live_depth && slot.focus_flags==unsigned(!video.dynamic()),"packing flags");
         const bool tracked=video.dynamic() && video.eyeTracking() && phase>0 && phase<4;
@@ -440,6 +510,11 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
             require(h.focus_ns==(id==1?0:1234567+id) && h.left.x==1440 && slot.right.x==(id==1?1440u:1368u) &&
                     h.left.y==1332 && slot.right.y==1332,"quad metadata lost to a later gaze");
             require(!link.data->aborted && !link.data->locked,"quad draw gate not released");
+        } else if(video.aadt()) {
+            const auto edge=phase==2?1527u:3652u;
+            const bool extreme=tracked && phase!=1;
+            require(h.focus_ns==(tracked?0x1200000000ULL+id:0) && h.left.x==(extreme?edge:2827u) &&
+                    slot.right.x==(extreme?edge:2352u) && h.left.y==2852 && slot.right.y==2852,"AADT focus mismatch");
         } else {
             require(h.focus_ns==(tracked?0x1200000000ULL+id:0),"same-frame gaze time or expired gaze");
             const auto expected=phase==2?0u:2880u;
@@ -447,13 +522,24 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
                     slot.right.x==(tracked?(phase==1?1260:expected):1440) &&
                     h.left.y==(tracked?1512u:1332u) && slot.right.y==h.left.y,"same-frame eye regions");
         }
-        if (id==1 || id==20 || id==h.fps+1) {
-            checkKey(slot);
+        std::span<const uint8_t> first(slot.hevc,h.length),second;
+        if (video.aadt()) {
+            require(pvr1::avc_pair(first),"invalid AVC pair");
+            uint32_t size;
+            std::memcpy(&size,slot.hevc+h.length-4,4);
+            second=first.subspan(size,h.length-size-4);
+            first=first.first(size);
+            rightEye.write(reinterpret_cast<const char*>(second.data()),second.size());
+            require(rightEye.good(),"cannot write right eye");
+        }
+        if (id==1 || id==request || id==h.fps+1) {
+            checkKey(first,video.aadt());
+            if (video.aadt()) checkKey(second,true);
             require(!pvr1::Atomic(slot.request_idr).load(),"unconsumed IDR request");
             for (size_t i=0;i<pvr1::aux_bytes;i+=2)
                 require(slot.aux[i]==255 && slot.aux[i+1]==0,"opaque RG8");
         }
-        file.write(reinterpret_cast<const char*>(slot.hevc),h.length);
+        file.write(reinterpret_cast<const char*>(first.data()),first.size());
         require(file.good(),"cannot write test stream");
         pvr1::Atomic(h.ack).store(2*id);
     }
@@ -492,8 +578,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         require(!pvr1::Atomic(link.data->signature).load(),"quad queue survived deactivation");
         std::puts("PASS encoded quad modes 1 (fixed), 2 (tracked), 0 (stereo fallback)");
     }
-    std::printf("PASS P%u %ux%u, %u tracked frames, separate D3D11 device, HEVC, %s, RG8, tracking loss\n",
-                video.preset,video.video_width,video.video_height,frames,
+    std::printf("PASS P%u %ux%u, %u tracked frames, separate D3D11 device, %s, %s, RG8, tracking loss\n",
+                video.preset,video.video_width,video.video_height,frames,video.aadt()?"dual AVC":"HEVC",
                 video.dynamic()?"gaze + fallback":"uniform IDR 1/20/91");
 }
 } // namespace
@@ -520,6 +606,8 @@ int wmain(int argc,wchar_t** argv) {
         require(argc==2 || argc==3,"expected driver DLL and optional GPU test output path");
         checkFactory(argv[1]);
         checkQuadPublication();
+        checkNarrowPublication();
+        checkAadtPublication();
         constexpr pvr1::VideoConfig quadProfile{960,888,720,336,750,250,1,1};
         // Only this standalone test process changes its own environment.
         const auto optIn=[](const wchar_t* text) {
@@ -532,11 +620,18 @@ int wmain(int argc,wchar_t** argv) {
         optIn(L"1");
         require(psvrp_quad::requested(quadProfile) && !psvrp_quad::requested(pvr1::default_video),
                 "quad requires opt-in and dynamic sampling");
+        require(!psvrp_quad::requested({7680,7104,4448,2056,1000,250,1,7}),
+                "quad requested for narrow layout");
+        require(!psvrp_quad::requested(aadtProfile),"quad requested for AADT");
         optIn(nullptr);
         require(!psvrp_quad::requested(quadProfile),"quad default must be off");
         std::filesystem::path output=argc==3?argv[2]:L"";
         testProfile({},output); // legacy zero-filled extension
         if (argc==3) {
+            testProfile(aadtProfile,output.parent_path()/"legend-left.h264");
+            auto square=aadtProfile;
+            square.video_height=2176;
+            testProfile(square,output.parent_path()/"aadt-square-left.h264");
             testProfile({2560,2368,2240,1040,1000,250,3,3},output.parent_path()/"gaze-p3.h265");
             testProfile({960,888,720,336,750,250,5,1},output.parent_path()/"gaze-p5.h265");
             testProfile({960,888,720,336,750,250,5,0},output.parent_path()/"fixed-center.h265");

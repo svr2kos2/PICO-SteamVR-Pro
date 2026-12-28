@@ -48,6 +48,7 @@ fn main() -> tauri::Result<()> {
             core::start_stream,
             core::stop_stream,
             core::set_video,
+            core::set_peripheral_vrs,
             core::set_audio,
             core::set_input_sharing,
             core::restart_core

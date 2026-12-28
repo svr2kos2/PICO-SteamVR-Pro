@@ -5,6 +5,7 @@
 #include "focus.h"
 #include <cassert>
 #include <cstdio>
+#include <memory>
 #include <thread>
 
 using namespace pvr;
@@ -94,6 +95,72 @@ static void matching() {
     assert(!history.match(raw,out));
 }
 
+static void posePair() {
+    // Use an exact 1,000 QPC ticks per refresh to isolate both strict limits.
+    constexpr uint64_t frequency=90'000, now=5'000;
+    auto raw=[](uint64_t id,uint64_t arrival) {
+        return pvr1::Sample{sample(id).packet(),arrival};
+    };
+    PosePair pair{};
+    assert(!pair.carry(10,now,frequency));
+    pair.observe(raw(11,3001));
+    assert(!pair.carry(10,now,frequency));
+    pair.observe(raw(12,4001));
+    assert(pair.carry(10,now,frequency));
+    pair.observe(raw(12,4001)); // rereading the same publication keeps 11
+    assert(pair.carry(10,now,frequency) && pair.older.pose.id==11);
+    assert(!pair.carry(11,now,frequency)); // already carried
+    assert(!pair.carry(10,now+3000,frequency)); // stalled producer
+
+    auto eligible=[&](uint64_t older,uint64_t newest) {
+        PosePair candidate{};
+        candidate.observe(raw(11,older));
+        candidate.observe(raw(12,newest));
+        return candidate.carry(10,now,frequency);
+    };
+    assert(!eligible(3000,4500)); // older exactly two refreshes old
+    assert(eligible(3001,4500));
+    assert(!eligible(3500,4000)); // newest exactly one refresh old
+    assert(eligible(3500,4001));
+    assert(eligible(now,now));
+    assert(!eligible(now,now+1));
+    assert(!eligible(now,now-1)); // arrival clock regressed
+    PosePair unstamped{};
+    unstamped.observe(raw(11,0));
+    unstamped.observe(raw(12,500));
+    assert(!unstamped.carry(10,500,frequency)); // missing QPC, otherwise fresh
+
+    pair.observe(raw(14,4500)); // lost 13 between consecutive reads
+    assert(!pair.carry(11,now,frequency) && !pair.carry(12,now,frequency));
+    assert(!pair.carry(10,now,frequency,true)); // pair must be adjacent
+    pair.observe(raw(15,4600));
+    assert(!pair.carry(12,now,frequency) && pair.carry(13,now,frequency));
+    assert(pair.carry(12,now,frequency,true)); // N, N, N+2 catches up in phase
+    assert(!pair.carry(11,now,frequency,true)); // larger gap
+    assert(!pair.carry(12,5600,frequency,true)); // same age limits
+    pair.observe(raw(1,4700)); // a restarted stream cannot inherit 15
+    assert(!pair.older.pose.id && !pair.carry(13,now,frequency));
+    pair.observe(raw(2,4800));
+    assert(!pair.carry(0,now,frequency)); // no prior publication
+    pair.observe(raw(3,4900));
+    assert(pair.carry(1,now,frequency));
+
+    auto layout=std::make_unique<pvr1::Layout>();
+    layout->header.pose_words=std::bit_cast<std::array<uint32_t,12>>(sample(12).packet());
+    auto setOlder=[&](uint64_t id) {
+        layout->previous_pose_words=std::bit_cast<std::array<uint32_t,14>>(raw(id,3500));
+    };
+    pvr1::Sample prior{};
+    setOlder(11);
+    assert(pvr1::read_pose(*layout,&prior)->pose.id==12);
+    assert(prior.pose.id==11 && prior.arrival_qpc==3500);
+    setOlder(10);
+    assert(pvr1::read_pose(*layout,&prior) && !prior.pose.id);
+    setOlder(11);
+    layout->header.pose_seq=3;
+    assert(!pvr1::read_pose(*layout,&prior) && !prior.pose.id);
+}
+
 static void frameOrder() {
     DirectPoseOrder order;
     DirectPoseHistory history;
@@ -174,6 +241,35 @@ static void gaze() {
     optics.eyes[1].w=std::sqrt(.99f);
     f=captureFocus(h,head,optics,49);
     assert(f.ns==1 && f.eye[0].x==1620 && f.eye[1].x<1260);
+    // A stale or absent narrow-layout ray must use head-forward, even if
+    // the head is currently yawed in world space. It is not a gaze sample.
+    for (int i=0;i<2;++i) {
+        const float a=i?-.08726646f:.08726646f;
+        optics.eyes[i]={-1.0912549f,1.0912549f,.9324737f,-.9324737f,i?.032f:-.032f,
+                        0,0,0,sinf(a/2),0,cosf(a/2)};
+    }
+    auto forwardCrop=[](const Focus& v,uint64_t ns) {
+        assert(v.ns==ns && v.eye[0].x==1584 && v.eye[1].x==1296);
+        for (const auto& crop:v.eye) assert(crop.y==1332 && crop.valid());
+    };
+    auto forwardAadt=[](const Focus& v,uint64_t ns) {
+        assert(v.ns==ns && v.eye[0].x==2802 && v.eye[1].x==2377);
+        for (const auto& crop:v.eye) assert(crop.y==2602 && crop.validAadt());
+    };
+    forwardCrop(captureFocus(h,head,optics,49,true),1);
+    forwardAadt(captureFocus(h,head,optics,49,false,true),1);
+    head=sample(3);
+    forwardCrop(captureFocus(h,head,optics,50,true),0);
+    forwardAadt(captureFocus(h,head,optics,50,false,true),0);
+    centre(captureFocus(h,head,optics,50));
+    g[0]=5;
+    forwardCrop(captureFocus(h,head,optics,49,true),0);
+    g[0]=6;
+    g[2]=0;
+    forwardCrop(captureFocus(h,head,optics,49,true),0);
+    g[2]=123;
+    const auto right=captureFocus(h,head,optics,49,true);
+    assert(right.ns==123 && right.eye[0].x==2880 && right.eye[1].x==2880);
     assert(pvr1::default_video.valid() && !pvr1::default_video.dynamic());
     auto c=pvr1::default_video;
     c.video_width=3832;
@@ -204,12 +300,68 @@ static void gaze() {
     static_assert(!pvr1::VideoConfig{7680,7104,7680,3552,1000,671,1,0}.valid());
     static_assert(!pvr1::VideoConfig{7680,7104,7680,3552,749,670,1,0}.valid());
     static_assert(!pvr1::VideoConfig{7680,7104,7680,3552,1001,670,1,0}.valid());
+    constexpr pvr1::VideoConfig narrow{7680,7104,4448,2056,1000,250,1,7};
+    static_assert(narrow.valid() && narrow.narrow() && narrow.dynamic()
+                  && narrow.eyeTracking() && narrow.openVrGaze());
+    constexpr pvr1::VideoConfig ordinary{5088,4704,4448,2056,1000,250,1,3};
+    static_assert(ordinary.valid() && !ordinary.narrow());
+    static_assert(!pvr1::VideoConfig{5088,4704,4448,2056,1000,250,1,7}.valid());
+    static_assert(!pvr1::VideoConfig{7680,7104,6720,3112,1000,250,1,7}.valid());
+    static_assert(!pvr1::VideoConfig{7680,7104,4448,2056,1000,251,1,7}.valid());
+    static_assert(!pvr1::VideoConfig{7680,7104,4448,2056,999,250,1,7}.valid());
+    c=narrow;
+    for (uint32_t preset:{1u,2u,3u,4u,5u}) {
+        c.preset=preset;
+        assert(c.valid()==bool(preset%2));
+    }
+    for (uint32_t flags=0;flags<16;++flags) {
+        c.input_flags=flags;
+        assert(c.valid()==(flags==7));
+    }
+}
+
+static void aadtModel() {
+    constexpr pvr1::VideoConfig pair{5184,5184,2176,3136,1000,400,1,11};
+    static_assert(pair.valid() && pair.aadt() && !pair.narrow() && pair.dynamic());
+    static_assert(pvr1::VideoConfig{5184,5184,2176,2176,1000,400,1,11}.valid());
+    static_assert(!pvr1::VideoConfig{5184,5184,2176,2160,1000,400,1,11}.valid());
+    static_assert(!pvr1::VideoConfig{5184,5184,4352,3136,1000,400,1,11}.valid());
+    static_assert(!pvr1::VideoConfig{5184,5184,2176,3136,1000,400,3,11}.valid());
+    for (uint32_t flags=0;flags<16;++flags) {
+        auto c=pair;
+        c.input_flags=flags;
+        assert(c.valid()==(flags==11));
+    }
+    static_assert(aadt::nodes==31 && std::tuple_size_v<decltype(aadt::triangles())> == 5400);
+    assert(aadt::snap(0)==1527 && aadt::snap(.5f)==2602 && aadt::snap(1)==3652);
+    // Compare all 86 grid stops to the unit-density invariant from aadt_model.py.
+    int counts[8]{};
+    for (int k=61;k<=146;++k) {
+        const unsigned center=25*k+2;
+        assert(aadt::snap(center/5184.f)==center);
+        assert(aadt::pixel(0,center)==0 && aadt::pixel(30,center)==2160);
+        int full=0;
+        for (int i=0;i<30;++i) {
+            const auto x=aadt::pixel(i,center),dx=aadt::pixel(i+1,center)-x;
+            const int width=162*(aadt::index(i+1)-aadt::index(i));
+            assert(dx>0 && dx<=width);
+            if (dx==width) {
+                assert(x==162*aadt::index(i)+42-15*k);
+                full+=width;
+            }
+        }
+        assert(full>=810 && full<=1134 && (center!=2602 || full==1134));
+        ++counts[full/162];
+    }
+    assert(counts[5]==8 && counts[6]==13 && counts[7]==65);
 }
 
 int main() {
     gaze();
+    aadtModel();
     conversion();
     matching();
+    posePair();
     frameOrder();
     DirectPoseHistory history;
     auto raw = matrix(sample(1));

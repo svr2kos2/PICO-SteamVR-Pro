@@ -47,11 +47,15 @@ target_link_libraries(psvrp_headset PRIVATE openxr_loader vulkan mediandk androi
 find_program(GLSLC glslc PATHS "${ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"
     "${ANDROID_NDK}/shader-tools/windows-x86_64" "${ANDROID_NDK}/shader-tools/linux-x86_64"
     "${ANDROID_NDK}/shader-tools/darwin-x86_64" REQUIRED)
-foreach(shader IN ITEMS stream.vert stream.frag)
+function(compile_shader shader output)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
-    set(out "${CMAKE_CURRENT_BINARY_DIR}/${shader}.h")
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/${output}.h")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -mfmt=c "${src}" -o "${out}"
+        COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -mfmt=c ${ARGN} "${src}" -o "${out}"
         DEPENDS "${src}" VERBATIM)
     target_sources(psvrp_headset PRIVATE "${out}")
-endforeach()
+endfunction()
+compile_shader(stream.vert stream.vert)
+# Keep the baseline module free of FragmentShadingRateKHR capabilities.
+compile_shader(stream.vert stream.vrs.vert -DPSVRP_PERIPHERAL_VRS)
+compile_shader(stream.frag stream.frag)

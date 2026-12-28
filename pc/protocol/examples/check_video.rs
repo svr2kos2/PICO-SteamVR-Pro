@@ -1,12 +1,14 @@
 //! Local SteamVR integration check. With the desktop listener running, pass
-//! an optional new .h265 path. A second run within 30s exercises reconnect.
-//! Pass a second new path to log the Atlas geometry per frame for Quad Views.
-use psvrp_protocol::{Frame, Gaze, Optics, Pose, VideoLayout};
+//! an optional new .h264 path for the left eye. The right eye is written
+//! to a sibling file with the .right.h264 extension. A second new path logs
+//! AADT centers per frame. A second run within 30s exercises reconnect.
+use psvrp_protocol::{Frame, Gaze, Optics, Pose, VideoLayout, legend};
 use std::{
     env,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpStream},
+    path::PathBuf,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -94,18 +96,8 @@ fn verify(frame: &Frame, expected: u64, samples: &[u64], last_ns: u64) -> io::Re
             samples.len()
         )));
     }
-    // Frame::read already checks the Annex B prefix and the full RG8 plane.
-    // Find an actual coded picture, not merely parameter sets or metadata.
-    let vcl = frame
-        .hevc
-        .windows(5)
-        .filter(|n| n[..3] == [0, 0, 1] && n[3] & 0x80 == 0 && n[4] & 7 != 0)
-        .map(|n| n[3] >> 1)
-        .find(|&kind| kind < 32);
-    if vcl.is_none() || (expected == 1 && !matches!(vcl, Some(16..=21))) {
-        return Err(invalid(format!(
-            "FRM9 {expected}: missing HEVC picture or initial keyframe ({vcl:?})"
-        )));
+    if !legend::pair_is_idr(&frame.hevc)? && expected == 1 {
+        return Err(invalid("VID4 must begin with a stereo IDR pair"));
     }
     Ok(())
 }
@@ -114,23 +106,34 @@ fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let first = args.next();
     let timing = first.as_deref() == Some(std::ffi::OsStr::new("--timing"));
-    let output = first
-        .filter(|_| !timing)
-        .map(File::create_new)
-        .transpose()?;
+    let output = first.filter(|_| !timing).map(PathBuf::from);
+    if output
+        .as_ref()
+        .and_then(|p| p.extension())
+        .is_some_and(|ext| ext == "h265")
+    {
+        return Err(invalid("VID4 requires an AVC output path (.h264)"));
+    }
     let mut metadata = args
         .next()
         .map(File::create_new)
         .transpose()?
         .map(BufWriter::new);
     let frames = if timing {
-        1620 // 18 seconds at 90 Hz for the timing probe, no HEVC dump.
+        1620 // 18 seconds at 90 Hz for the timing probe, no AVC dump.
     } else if metadata.is_some() {
         480
     } else {
         FRAMES
     };
-    let mut dump = output.map(BufWriter::new);
+    let mut dump = if let Some(path) = output {
+        Some((
+            BufWriter::new(File::create_new(&path)?),
+            BufWriter::new(File::create_new(path.with_extension("right.h264"))?),
+        ))
+    } else {
+        None
+    };
     let start = Instant::now();
     let deadline = start + Duration::from_secs(60);
     let mut stream =
@@ -138,8 +141,17 @@ fn main() -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(b"PSP2")?;
+    stream.write_all(b"PSP4")?;
     let (layout, eye_tracking) = VideoLayout::read_offer(&mut stream)?;
+    if !layout.legend_plus {
+        return Err(invalid("expected a VID4 stereo AVC stream"));
+    }
+    // Consume the audio offer without connecting any audio endpoint.
+    let mut audio = [0; 40];
+    stream.read_exact(&mut audio)?;
+    if &audio[..4] != b"AUD1" {
+        return Err(invalid("missing AUD1 offer"));
+    }
     let hello = layout.hello()?;
     let offset = hello.ipd * 0.5;
     let optics = Optics([
@@ -175,7 +187,7 @@ fn main() -> io::Result<()> {
             let mut max = 0;
             let mut gazes = 0;
             for number in 1..=frames {
-                let frame = Frame::read(&mut input)?;
+                let frame = Frame::read_legend(&mut input)?;
                 verify(&frame, number, &samples.lock().unwrap(), previous)?;
                 if (frame.flags & 2 == 0) != layout.foveated() {
                     return Err(invalid("wrong FRM9 sampling mode"));
@@ -197,8 +209,10 @@ fn main() -> io::Result<()> {
                 }
                 previous = frame.pose.sample_ns;
                 bytes += frame.hevc.len();
-                if let Some(writer) = &mut dump {
-                    writer.write_all(&frame.hevc)?;
+                if let Some((left, right)) = &mut dump {
+                    let (l, r) = legend::split_pair(&frame.hevc)?;
+                    left.write_all(l)?;
+                    right.write_all(r)?;
                 }
                 if let Some(csv) = &mut metadata {
                     let [[lx, ly], [rx, ry]] = frame.focus;
@@ -211,28 +225,29 @@ fn main() -> io::Result<()> {
                 if number == 1 {
                     first = Some(Instant::now());
                     println!(
-                        "first HEVC picture {:.3}s, pose {}, {} bytes",
+                        "first stereo AVC pair {:.3}s, pose {}, {} bytes",
                         start.elapsed().as_secs_f64(),
                         frame.pose.id,
                         frame.hevc.len()
                     );
                 }
             }
-            if let Some(writer) = &mut dump {
-                writer.flush()?;
+            if let Some((left, right)) = &mut dump {
+                left.flush()?;
+                right.flush()?;
             }
             if let Some(csv) = &mut metadata {
                 csv.flush()?;
             }
             if layout.foveated() && eye_tracking {
                 println!("synthetic gaze {gazes}/{frames} left focus x {min}..{max}");
-                if gazes < 2 || max - min < 36 {
+                if gazes < 2 || max - min < 25 {
                     return Err(invalid("gaze did not move"));
                 }
             }
             let seconds = first.unwrap().elapsed().as_secs_f64();
             println!(
-                "{frames} FRM9 verified, {bytes} HEVC bytes, {:.2} received fps",
+                "{frames} FRM9 verified, {bytes} stereo payload bytes, {:.2} received fps",
                 (frames - 1) as f64 / seconds
             );
             Ok(())
@@ -256,6 +271,8 @@ mod tests {
     #[test]
     fn binds_picture_to_this_connection_and_requires_first_random_access() {
         let times = [100, 200];
+        let key: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
+        let pred: &[u8] = &[0, 0, 1, 65, 1];
         let mut frame = Frame {
             id: 1,
             pose: Pose {
@@ -266,18 +283,18 @@ mod tests {
             pc_us: 0,
             encode_us: 0,
             focus_ns: 0,
-            focus: [[0; 2]; 2],
+            focus: [[2602; 2]; 2],
             opacity: 256,
-            flags: 2,
+            flags: 0,
             aux: vec![],
             // Minimal synthetic NAL headers, not a decodable bitstream.
-            hevc: vec![0, 0, 0, 1, 64, 1, 0, 0, 1, 38, 1],
+            hevc: [key, key, &(key.len() as u32).to_le_bytes()].concat(),
         };
         verify(&frame, 1, &times, 0).unwrap();
         assert!(verify(&frame, 1, &[300, 400], 0).is_err());
         assert!(verify(&frame, 1, &times, 200).is_err());
         assert!(verify(&frame, 2, &times, 0).is_err());
-        frame.hevc[9] = 2;
+        frame.hevc = [key, pred, &(key.len() as u32).to_le_bytes()].concat();
         assert!(verify(&frame, 1, &times, 0).is_err());
         frame.id = 2;
         verify(&frame, 2, &times, 100).unwrap();

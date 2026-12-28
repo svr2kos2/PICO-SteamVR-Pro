@@ -13,6 +13,7 @@ pub struct Status {
     peer: Option<String>,
     stream: Option<Stream>,
     video: Video,
+    peripheral_vrs: bool,
     share_inputs: bool,
     sharing_error: Option<String>,
     #[serde(flatten)]
@@ -31,8 +32,7 @@ struct Stream {
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
-    #[serde(default)]
-    quad_mode: QuadModeStatus,
+    vrs_supported: bool,
     error: Option<String>,
     frames: u64,
     dropped: u64,
@@ -41,23 +41,14 @@ struct Stream {
     server_pid: Option<u32>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum QuadModeStatus {
-    #[default]
-    Stereo,
-    Fixed,
-    Gaze,
-}
-
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
-    // Units are 0.5% to keep the existing settings and their dimensions.
+    // The fixed fields select the VID4 layout in the core's IPC schema.
     scale: u16,
     foveated: bool,
-    #[serde(default)]
     quad_views: bool,
+    legend_plus: bool,
     outer: u8,
     inner: u8,
     preset: u8,
@@ -66,13 +57,14 @@ pub struct Video {
 
 impl Video {
     fn valid(&self) -> bool {
-        (50..=400).contains(&self.scale)
-            && (!self.quad_views || self.foveated)
-            && self.scale.is_multiple_of(5)
-            && (25..=67).contains(&self.outer)
-            && (75..=100).contains(&self.inner)
-            && matches!(self.preset, 1 | 3 | 5)
-            && (10..=500).contains(&self.mbps)
+        self.legend_plus
+            && self.foveated
+            && !self.quad_views
+            && self.scale == 200
+            && self.inner == 100
+            && self.outer == 40
+            && self.preset == 1
+            && (20..=1000).contains(&self.mbps)
     }
 }
 
@@ -102,6 +94,7 @@ enum Request {
     StopStream,
     SetAudio(Audio),
     SetVideo(Video),
+    SetPeripheralVrs { enabled: bool },
     SetInputSharing { enabled: bool },
 }
 
@@ -129,7 +122,12 @@ async fn response(reader: impl AsyncRead + Unpin) -> Result<Status, String> {
     if !reply.ok {
         return Err(reply.error.unwrap_or_else(|| "核心拒绝了此操作。".into()));
     }
-    reply.status.ok_or_else(|| INVALID.into())
+    let status = reply.status.ok_or_else(|| INVALID.to_string())?;
+    let active = status.stream.as_ref().and_then(|s| s.active_video.as_ref());
+    if !status.video.valid() || active.is_some_and(|v| !v.valid()) {
+        return Err(INVALID.into());
+    }
+    Ok(status)
 }
 
 #[cfg(windows)]
@@ -295,6 +293,14 @@ pub async fn set_video(
 }
 
 #[tauri::command]
+pub async fn set_peripheral_vrs(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetPeripheralVrs { enabled }).await
+}
+
+#[tauri::command]
 pub async fn set_input_sharing(
     core: tauri::State<'_, crate::lifecycle::Core>,
     enabled: bool,
@@ -331,7 +337,7 @@ mod tests {
     use tokio::{net::windows::named_pipe::ServerOptions, runtime::Builder};
 
     const SAMPLE: &str = concat!(
-        r#"{"ok":true,"status":{"phase":"idle","peer":null,"stream":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"output_id":null,"outputs":[],"mic_source":"UNPROCESSED","audio_error":null,"active_audio":null,"downlink_active":false,"uplink_active":false,"video":{"scale":100,"foveated":false,"quad_views":false,"outer":33,"inner":100,"preset":1,"mbps":100}}}"#,
+        r#"{"ok":true,"status":{"phase":"idle","peer":null,"stream":null,"peripheral_vrs":false,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"output_id":null,"outputs":[],"mic_source":"UNPROCESSED","audio_error":null,"active_audio":null,"downlink_active":false,"uplink_active":false,"video":{"scale":200,"foveated":true,"quad_views":false,"legend_plus":true,"outer":40,"inner":100,"preset":1,"mbps":600}}}"#,
         "\n"
     );
 
@@ -380,6 +386,22 @@ mod tests {
     }
 
     #[test]
+    fn peripheral_vrs_is_a_live_preference_separate_from_video() {
+        for enabled in [true, false] {
+            assert_eq!(
+                serde_json::to_value(Request::SetPeripheralVrs { enabled }).unwrap(),
+                serde_json::json!({"op":"set_peripheral_vrs","enabled":enabled})
+            );
+        }
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        status["peripheral_vrs"] = true.into();
+        let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(parsed.peripheral_vrs);
+        assert_eq!(serde_json::to_value(parsed.video).unwrap(), status["video"]);
+    }
+
+    #[test]
     fn sharing_is_independent_of_video_settings() {
         for enabled in [true, false] {
             let request = Request::SetInputSharing { enabled };
@@ -401,104 +423,95 @@ mod tests {
     }
 
     #[test]
-    fn accepts_intermediate_sampling_rates_and_supersampling() {
-        let mut video = Video {
-            scale: 400,
-            foveated: true,
-            quad_views: false,
-            outer: 42,
-            inner: 88,
-            preset: 5,
-            mbps: 500,
-        };
-        assert!(video.valid());
-        for scale in (50..=400).step_by(5) {
-            video.scale = scale;
+    fn only_aadt_bitrates_are_adjustable() {
+        let status = serde_json::from_str::<Response>(SAMPLE)
+            .unwrap()
+            .status
+            .unwrap();
+        let mut video = status.video;
+        for rate in [20, 21, 600, 1000] {
+            video.mbps = rate;
             assert!(video.valid());
         }
-        for (scale, inner, outer) in [
-            (45, 75, 25),
-            (103, 100, 67),
-            (405, 100, 67),
-            (200, 74, 33),
-            (200, 101, 33),
-            (200, 80, 24),
-            (200, 80, 68),
-        ] {
-            video.scale = scale;
-            video.inner = inner;
-            video.outer = outer;
+        for rate in [0, 19, 1001] {
+            video.mbps = rate;
             assert!(!video.valid());
+        }
+        video.mbps = 600;
+        let valid = serde_json::to_value(video).unwrap();
+        for (field, value) in [
+            ("legend_plus", false.into()),
+            ("quad_views", true.into()),
+            ("foveated", false.into()),
+            ("scale", 100.into()),
+            ("outer", 39.into()),
+            ("inner", 99.into()),
+            ("preset", 3.into()),
+        ] {
+            let mut edited = valid.clone();
+            edited[field] = value;
+            assert!(!serde_json::from_value::<Video>(edited).unwrap().valid());
         }
     }
 
     #[test]
-    fn quad_views_defaults_off_and_only_requires_foveated_encoding() {
+    fn rejects_legacy_or_inconsistent_settings_before_display() {
+        tauri::async_runtime::block_on(async {
+            for stale in [
+                SAMPLE.replace("\"legend_plus\":true,", ""),
+                SAMPLE.replace("\"legend_plus\":true", "\"legend_plus\":false"),
+                SAMPLE.replace(
+                    "\"legend_plus\":true",
+                    "\"legend_plus\":true,\"narrow_focus\":true",
+                ),
+            ] {
+                assert_eq!(response(stale.as_bytes()).await.unwrap_err(), INVALID);
+            }
+        });
+    }
+
+    #[test]
+    fn video_commands_include_the_vid4_selector() {
         let mut video = serde_json::from_str::<Response>(SAMPLE)
             .unwrap()
             .status
             .unwrap()
             .video;
-        assert!(!video.quad_views);
-        assert!(video.valid());
-        video.quad_views = true;
-        assert!(!video.valid());
-        video.foveated = true;
-        assert!(video.valid());
-        let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
-        assert_eq!(request["quad_views"], true);
-    }
-
-    #[test]
-    fn video_commands_are_flat_and_independent_of_the_live_session() {
-        let video = Video {
-            scale: 125,
-            foveated: false,
-            quad_views: false,
-            outer: 33,
-            inner: 90,
-            preset: 3,
-            mbps: 160,
-        };
-        assert!(video.valid());
+        video.mbps = 750;
         let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
         assert_eq!(
             request,
             serde_json::json!({
-                "op":"set_video", "scale":125,
-                "foveated":false, "quad_views":false,
-                "outer":33, "inner":90, "preset":3, "mbps":160
+                "op":"set_video", "scale":200, "foveated":true, "quad_views":false,
+                "legend_plus":true, "outer":40, "inner":100, "preset":1, "mbps":750
             })
         );
-        let mut saved: Status = serde_json::from_value(serde_json::json!({
-            "phase":"streaming", "peer":"127.0.0.1", "devices":[], "outputs":[],
-            "mic_source":"UNPROCESSED",
-            "downlink":true, "uplink":false, "downlink_active":false, "uplink_active":false,
-            "share_inputs":false, "sharing_error":null,
-            "video":{"scale":125,"foveated":false,"outer":33,"inner":90,"preset":3,"mbps":160},
-            "stream":{
+    }
+
+    #[test]
+    fn active_video_is_distinct_from_saved_settings_and_must_also_be_vid4() {
+        tauri::async_runtime::block_on(async {
+            let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+            let status = &mut raw["status"];
+            status["phase"] = "streaming".into();
+            status["stream"] = serde_json::json!({
                 "frames":17,"dropped":1,"fps":90.0,"encode_us":1300,
-                "active_video":{"scale":100,"foveated":true,"outer":50,"inner":100,"preset":1,"mbps":100},
-                "hfov_deg":99.5, "gaze_active":false
-            }
-        })).unwrap();
-        let stream = saved.stream.unwrap();
-        assert_eq!(stream.hfov_deg, Some(99.5));
-        assert!(!stream.gaze_active);
-        assert_eq!(stream.quad_mode, QuadModeStatus::Stereo);
-        for mode in ["stereo", "fixed", "gaze"] {
-            let mut payload = serde_json::to_value(&stream).unwrap();
-            payload["quad_mode"] = mode.into();
-            let parsed: Stream = serde_json::from_value(payload).unwrap();
-            assert_eq!(serde_json::to_value(parsed).unwrap()["quad_mode"], mode);
-        }
-        assert_ne!(stream.active_video.unwrap(), saved.video);
-        assert!(saved.video.valid());
-        saved.video.scale = 101;
-        assert!(!saved.video.valid());
-        saved.video.scale = 100;
-        saved.video.mbps = 501;
-        assert!(!saved.video.valid());
+                "active_video":status["video"],"hfov_deg":99.5,"gaze_active":true,
+                "vrs_supported":true
+            });
+            status["video"]["mbps"] = 700.into();
+            let line = format!("{raw}\n");
+            let saved = response(line.as_bytes()).await.unwrap();
+            let stream = saved.stream.unwrap();
+            assert_eq!(stream.hfov_deg, Some(99.5));
+            assert!(stream.gaze_active);
+            assert!(stream.vrs_supported && !saved.peripheral_vrs);
+            assert_eq!(stream.active_video.unwrap().mbps, 600);
+            assert_eq!(saved.video.mbps, 700);
+            raw["status"]["stream"]["active_video"]["quad_views"] = true.into();
+            let line = format!("{raw}\n");
+            assert_eq!(response(line.as_bytes()).await.unwrap_err(), INVALID);
+        });
     }
 
     #[test]

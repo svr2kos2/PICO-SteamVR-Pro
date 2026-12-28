@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include "eye_size.hpp"
 
 inline XrQuaternionf inverse(XrQuaternionf q) {
     float inv=1.f/std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w);
@@ -35,55 +36,84 @@ struct Meta {
     XrQuaternionf orientation;
     SourceEye eyes[2];
     XrVector2f focus[2];
-    float uniform;
+    float uniform,openxrRotation,opacity,peripheralVrs;
 };
-static_assert(sizeof(Meta)==34*sizeof(float) && offsetof(Meta,eyes)==7*sizeof(float));
+static_assert(sizeof(Meta)==37*sizeof(float) && offsetof(Meta,eyes)==7*sizeof(float)
+              && offsetof(Meta,openxrRotation)==34*sizeof(float) && offsetof(Meta,opacity)==35*sizeof(float)
+              && offsetof(Meta,peripheralVrs)==36*sizeof(float));
 
 struct VideoLayout {
-    int width, height;              // Encoded stereo image, including both eyes.
+    int width, height;              // Encoded canvas, one eye for VID4, SBS otherwise.
     int renderWidth, renderHeight;  // PC source per eye, possibly supersampled.
     float inner, outer;
+    bool narrowAtlas=false;
+    bool legend=false;
 };
 
 struct Push {
     XrVector4f fov;
     XrQuaternionf rotation;
-    XrVector4f eye,optics,packing,crop,settings;
+    XrVector4f optics,packing,crop,settings;
 };
-static_assert(sizeof(Push)==112);
+static_assert(sizeof(Push)==96 && offsetof(Push,optics)==32 && offsetof(Push,settings)==80);
 
-inline Push project(const Meta& m,const XrView& v,unsigned side,const VideoLayout& video,XrVector4f crop) {
+// Sampling and the pose reported to the compositor must describe the same rays.
+// Both the wide and the detail layer use this pose, even on a repeated frame.
+struct ProjectedEye {
+    XrPosef pose;
+    XrFovf fov;
+    Push sampling;
+};
+
+inline ProjectedEye project(const Meta& m,const XrView& v,unsigned side,const VideoLayout& video,XrVector4f crop) {
     const auto& source=m.eyes[side];
     const auto invEye=inverse(source.orientation);
     const auto invHead=inverse(m.orientation);
-    const auto a=m.position,b=v.pose.position,e=source.position;
-    auto h=rotate(invHead,{b.x-a.x,b.y-a.y,b.z-a.z});
-    auto p=rotate(invEye,{h.x-e.x,h.y-e.y,h.z-e.z});
-    const auto f=v.fov;
-    return {{tanf(f.angleLeft),tanf(f.angleRight),tanf(f.angleUp),tanf(f.angleDown)},
-            compose(invEye,compose(invHead,v.pose.orientation)),{p.x,p.y,p.z,float(side)},
-            source.fov,{m.focus[side].x,m.focus[side].y,video.width*.5f,float(video.height)},
-            crop,{m.uniform,1.f/6.f,video.inner,video.outer}};
+    // The PC image already contains stereo parallax. Use the current view
+    // position for submission, without shifting the decoded rays locally.
+    ProjectedEye out{v.pose,v.fov,{}};
+    auto& s=out.sampling;
+    s.optics=source.fov;
+    s.packing={m.focus[side].x,m.focus[side].y,video.width*(video.legend?1.f:.5f),float(video.height)};
+    s.crop=crop;
+    // VID4's sampling density is set by the mesh. Use z for the latched FRM9 opacity.
+    s.settings={video.legend?2.f:m.uniform,float(side),video.legend?m.opacity:video.inner,video.outer};
+    // The VID4 mesh is defined in the original source frustum. Delegate the
+    // change in viewing direction to the compositor, including on repeats.
+    if (video.legend || m.openxrRotation!=0.f) {
+        // invEye * invHead is world -> source eye. Its inverse includes cant.
+        out.pose.orientation=inverse(compose(invEye,invHead));
+        const auto f=source.fov;
+        out.fov={atanf(f.x),atanf(f.y),atanf(f.z),atanf(f.w)};
+        s.fov=f;
+        s.rotation={0,0,0,1};
+    } else {
+        const auto f=v.fov;
+        s.fov={tanf(f.angleLeft),tanf(f.angleRight),tanf(f.angleUp),tanf(f.angleDown)};
+        s.rotation=compose(invEye,compose(invHead,v.pose.orientation));
+    }
+    return out;
 }
 
-// Bound the latched FRM9 tile in the current eye's tangent plane. A reused
+// Bound the latched FRM9 tile in the submitted eye's tangent plane. A reused
 // decoder image keeps its original tile even as the display pose changes.
-inline bool detailFov(const Push& wide,XrFovf& out) noexcept {
+inline bool detailFov(const Push& wide,XrFovf& out,bool narrowAtlas=false) noexcept {
     const float u=wide.packing.x/3840.f,v=wide.packing.y/3552.f;
     const auto f=wide.fov,s=wide.optics;
     if (wide.settings.x!=0 || !(u>=0 && u<=.75f && v>=0 && v<=.75f) ||
         !(s.x<s.y && s.z>s.w && f.x<f.y && f.z>f.w) ||
         !std::isfinite(f.x) || !std::isfinite(f.y) || !std::isfinite(f.z) || !std::isfinite(f.w)) return false;
 
-    // Undo stream.frag's translation on the source plane at unit scale,
-    // then undo stream.vert's rotation. Roll can make any corner an extremum.
-    const float k=wide.settings.y,depth=1.f+wide.eye.z*k;
-    if (!(depth>1e-5f)) return false;
+    // Undo only stream.vert's rotation. Roll can make any corner an extremum.
     const auto toView=inverse(wide.rotation);
     float left=f.y,right=f.x,up=f.w,down=f.z;
-    for (float x:{u,u+.25f}) for (float y:{v,v+.25f}) {
-        const auto ray=rotate(toView,{s.x+(s.y-s.x)*x-wide.eye.x*k,
-                                      s.z+(s.w-s.z)*y-wide.eye.y*k,-depth});
+    // VID3 keeps the old focus grid and centre, with 1.25 layer pixels per
+    // central atlas sample. The wider feathered shoulders belong to the shader.
+    constexpr auto detail=projection::narrowPlan.detail;
+    const float rx=narrowAtlas ? detail.width/(2*1.25f*7680.f) : .125f;
+    const float ry=narrowAtlas ? detail.height/(2*1.25f*7104.f) : .125f;
+    for (float x:{u+.125f-rx,u+.125f+rx}) for (float y:{v+.125f-ry,v+.125f+ry}) {
+        const auto ray=rotate(toView,{s.x+(s.y-s.x)*x,s.z+(s.w-s.z)*y,-1.f});
         if (!(ray.z < -1e-5f)) return false;
         const float tx=ray.x/-ray.z,ty=ray.y/-ray.z;
         if (!std::isfinite(tx) || !std::isfinite(ty)) return false;

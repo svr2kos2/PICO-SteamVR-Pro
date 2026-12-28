@@ -30,6 +30,64 @@ fn fixed_packets_match_reference() -> io::Result<()> {
 }
 
 struct Fragmented<'a>(&'a [u8]);
+
+#[test]
+fn xrv1_is_an_opt_in_restricted_to_vid4_requests() -> io::Result<()> {
+    let mut request = fixture(EYES);
+    let eyes = Optics::read(&mut request.as_slice())?;
+    assert_eq!(
+        Optics::read_legend_request(&mut Fragmented(&request))?,
+        (eyes, false)
+    );
+    request[..4].copy_from_slice(b"XRV1");
+    assert_eq!(
+        Optics::read_legend_request(&mut Fragmented(&request))?,
+        (eyes, true)
+    );
+    assert!(Optics::read(&mut request.as_slice()).is_err());
+    assert!(Optics::read_legend_request(&mut &request[..91]).is_err());
+    request[..4].copy_from_slice(b"XRV2");
+    assert!(Optics::read_legend_request(&mut request.as_slice()).is_err());
+    request[..4].copy_from_slice(b"XRV1");
+    request[4..8].copy_from_slice(&f32::NAN.to_be_bytes());
+    assert!(Optics::read_legend_request(&mut request.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+fn dual_avc_keeps_pose_focus_and_eyes_together() -> io::Result<()> {
+    let mut f = Frame::read(&mut fixture(FRAME).as_slice())?;
+    f.focus = [[1527, 2602], [3652, 2627]];
+    f.flags = 0;
+    let left = [0, 0, 0, 1, 0x41, 0x80];
+    let right = [0, 0, 1, 0x41, 0xA0];
+    f.hevc = [&left[..], &right, &(left.len() as u32).to_le_bytes()].concat();
+    let mut buf = vec![];
+    f.write_legend(&mut buf)?;
+    assert!(Frame::read(&mut buf.as_slice()).is_err());
+    assert_eq!(Frame::read_legend(&mut Fragmented(&buf))?, f);
+    let (disabled, vrs) = Frame::read_legend_with_vrs(&mut Fragmented(&buf))?;
+    assert!(!vrs);
+    assert_eq!(disabled, f);
+    let mut enabled = Vec::new();
+    f.write_legend_with_vrs(&mut enabled, true)?;
+    assert!(Frame::read_legend(&mut enabled.as_slice()).is_err());
+    let (decoded, vrs) = Frame::read_legend_with_vrs(&mut Fragmented(&enabled))?;
+    assert!(vrs);
+    assert_eq!(decoded, f);
+    assert_eq!(enabled[119], 24);
+    enabled[119] ^= 16;
+    assert_eq!(enabled, buf);
+    for flags in [0, 9, 16, 25, 40] {
+        enabled[119] = flags;
+        assert!(Frame::read_legend_with_vrs(&mut enabled.as_slice()).is_err());
+    }
+    *buf.last_mut().unwrap() = 0xff;
+    assert!(Frame::read_legend(&mut buf.as_slice()).is_err());
+    f.focus[0][0] += 1;
+    assert!(f.write_legend(&mut vec![]).is_err());
+    Ok(())
+}
 impl Read for Fragmented<'_> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let n = b.len().min(7);
@@ -51,6 +109,25 @@ fn complete_frame_survives_fragmentation_and_recompression() -> io::Result<()> {
     let mut reader = out.as_slice();
     assert_eq!(Frame::read(&mut reader)?, f);
     assert!(reader.is_empty());
+    Ok(())
+}
+#[test]
+fn only_explicit_psp4_writes_may_set_the_rotation_bit() -> io::Result<()> {
+    let mut f = Frame::read(&mut fixture(FRAME).as_slice())?;
+    let mut legacy = Vec::new();
+    f.write(&mut legacy)?;
+    let mut live = Vec::new();
+    f.write_with_rotation(&mut live, true)?;
+    assert!(Frame::read(&mut live.as_slice()).is_err());
+    live[119] ^= 8;
+    assert_eq!(live, legacy);
+    for unknown in [8, 16, u32::MAX] {
+        f.flags = unknown;
+        let mut bytes = Vec::new();
+        assert!(f.write(&mut bytes).is_err());
+        assert!(f.write_with_rotation(&mut bytes, true).is_err());
+        assert!(bytes.is_empty());
+    }
     Ok(())
 }
 #[test]

@@ -1,5 +1,6 @@
 //! The live client requests a description before creating its XR session.
-//! Render dimensions are per eye. PVS9 dimensions cover both eyes together.
+//! Render dimensions are per eye. PVS9 dimensions cover a single AVC eye
+//! for VID4 and both eyes together for the older HEVC layouts.
 use super::{Hello, bytes, ensure, floats, norm2, packet};
 use std::io::{self, Read, Write};
 
@@ -9,6 +10,12 @@ pub struct VideoLayout {
     pub render_height: u16,
     pub inner: u16,
     pub outer: u16,
+    /// VID3's fixed central packing, distinct from both VID1 and VID2.
+    pub narrow_focus: bool,
+    /// VID4, one independent AVC access unit for each eye.
+    pub legend_plus: bool,
+    /// VID4 compact canvas. PVS9 carries its dimensions, the AADT grid is unchanged.
+    pub square_aadt: bool,
 }
 
 impl VideoLayout {
@@ -17,11 +24,62 @@ impl VideoLayout {
     pub const NATIVE_WIDTH: u16 = 3840;
     pub const NATIVE_HEIGHT: u16 = 3552;
 
+    // The reference scale/densities describe the full-size B profile. VID3
+    // replaces its mapping, not just its dimensions. See protocol/README.md.
+    pub const NARROW: Self = Self {
+        render_width: 7680,
+        render_height: 7104,
+        inner: 1000,
+        outer: 250,
+        narrow_focus: true,
+        legend_plus: false,
+        square_aadt: false,
+    };
+
+    pub const LEGEND_PLUS: Self = Self {
+        render_width: 5184,
+        render_height: 5184,
+        inner: 1000,
+        outer: 400,
+        narrow_focus: false,
+        legend_plus: true,
+        square_aadt: false,
+    };
+
+    pub const AADT_SQUARE: Self = Self {
+        square_aadt: true,
+        ..Self::LEGEND_PLUS
+    };
+
     pub fn foveated(self) -> bool {
         self.inner != self.outer
     }
 
     pub fn hello(self) -> io::Result<Hello> {
+        if self.square_aadt {
+            ensure(self == Self::AADT_SQUARE, "invalid compact VID4 profile")?;
+            return Ok(Hello {
+                width: 2176,
+                height: 2176,
+                ..Hello::default()
+            });
+        }
+        if self.legend_plus {
+            ensure(self == Self::LEGEND_PLUS, "invalid VID4 profile")?;
+            return Ok(Hello {
+                width: 2176,
+                height: 3136,
+                ..Hello::default()
+            });
+        }
+        if self.narrow_focus {
+            ensure(self == Self::NARROW, "invalid VID3 profile")?;
+            return Ok(Hello {
+                width: 4448,
+                height: 2056,
+                ..Hello::default()
+            });
+        }
         ensure(
             (960..=2 * Self::NATIVE_WIDTH).contains(&self.render_width)
                 && self.render_width.is_multiple_of(8)
@@ -47,10 +105,22 @@ impl VideoLayout {
     /// VID1 implies EYE1 iff the video is packed. VID2 carries the input
     /// flag separately. Preserve the exact VID1 wire image where possible.
     pub fn write_offer(self, out: &mut impl Write, eye_tracking: bool) -> io::Result<()> {
+        ensure(
+            !(self.narrow_focus || self.legend_plus) || eye_tracking,
+            "fixed atlas requires EYE1",
+        )?;
         let separate = eye_tracking != self.foveated();
         let mut b = Vec::with_capacity(40);
         self.hello()?.write(&mut b)?;
-        b.extend(if separate { b"VID2" } else { b"VID1" });
+        b.extend(if self.legend_plus {
+            b"VID4"
+        } else if self.narrow_focus {
+            b"VID3"
+        } else if separate {
+            b"VID2"
+        } else {
+            b"VID1"
+        });
         for x in [
             self.render_width,
             self.render_height,
@@ -59,7 +129,11 @@ impl VideoLayout {
         ] {
             b.extend(x.to_be_bytes());
         }
-        if separate {
+        if self.legend_plus {
+            b.extend(1u32.to_be_bytes());
+        } else if self.narrow_focus {
+            b.extend(3u32.to_be_bytes()); // EYE1 + narrow focus
+        } else if separate {
             b.extend(u32::from(eye_tracking).to_be_bytes());
         }
         out.write_all(&b)
@@ -76,9 +150,11 @@ impl VideoLayout {
         let hello = Hello::read(input)?;
         let mut b = [0; 12];
         input.read_exact(&mut b)?;
-        let separate = match &b[..4] {
-            b"VID1" => false,
-            b"VID2" => true,
+        let (separate, narrow_focus) = match &b[..4] {
+            b"VID1" => (false, false),
+            b"VID2" => (true, false),
+            b"VID3" => (true, true),
+            b"VID4" => (true, false),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -92,6 +168,9 @@ impl VideoLayout {
             render_height: n(6),
             inner: n(8),
             outer: n(10),
+            narrow_focus,
+            legend_plus: &b[..4] == b"VID4",
+            square_aadt: &b[..4] == b"VID4" && hello.height == 2176,
         };
         ensure(
             layout.hello()? == hello,
@@ -101,8 +180,14 @@ impl VideoLayout {
             let mut flags = [0; 4];
             input.read_exact(&mut flags)?;
             let flags = u32::from_be_bytes(flags);
-            ensure(flags <= 1, "invalid VID2 input flags")?;
-            flags == 1
+            if layout.legend_plus {
+                ensure(flags == 1, "invalid VID4 flags")?;
+            } else if narrow_focus {
+                ensure(flags == 3, "invalid VID3 flags")?;
+            } else {
+                ensure(flags <= 1, "invalid VID2 input flags")?;
+            }
+            flags & 1 != 0
         } else {
             layout.foveated()
         };
@@ -171,6 +256,9 @@ mod tests {
                 render_height: h,
                 inner: i,
                 outer: o,
+                narrow_focus: false,
+                legend_plus: false,
+                square_aadt: false,
             };
             let mut b = vec![];
             config.write(&mut b).unwrap();
@@ -198,7 +286,10 @@ mod tests {
                     render_width,
                     render_height,
                     inner,
-                    outer
+                    outer,
+                    narrow_focus: false,
+                    legend_plus: false,
+                    square_aadt: false,
                 }
                 .hello()
                 .is_err()
@@ -214,6 +305,9 @@ mod tests {
                     render_height: 1776,
                     inner: 1000,
                     outer,
+                    narrow_focus: false,
+                    legend_plus: false,
+                    square_aadt: false,
                 };
                 let mut bytes = Vec::new();
                 layout.write_offer(&mut bytes, eyes).unwrap();
@@ -233,6 +327,62 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn narrow_is_explicit_and_cannot_be_mistaken_for_either_legacy_layout() {
+        let c = VideoLayout::NARROW;
+        let mut b = vec![];
+        c.write_offer(&mut b, true).unwrap();
+        assert_eq!(&b[24..], b"VID3\x1e\x00\x1b\xc0\x03\xe8\x00\xfa\0\0\0\x03");
+        let hello = c.hello().unwrap();
+        assert_eq!((hello.width, hello.height), (4448, 2056));
+        assert_eq!(
+            VideoLayout::read_offer(&mut b.as_slice()).unwrap(),
+            (c, true)
+        );
+        assert!(c.write_offer(&mut Vec::new(), false).is_err());
+        assert!(VideoLayout::read_offer(&mut &b[..39]).is_err());
+        for i in [5, 27, 29, 31, 33, 35, 36, 39] {
+            let mut broken = b.clone();
+            broken[i] ^= 1;
+            assert!(VideoLayout::read_offer(&mut broken.as_slice()).is_err());
+        }
+        let legacy = VideoLayout {
+            narrow_focus: false,
+            legend_plus: false,
+            ..c
+        };
+        assert_eq!(legacy.hello().unwrap().width, 6720);
+    }
+    #[test]
+    fn legend_plus_is_fixed_and_explicit() {
+        for (l, height) in [
+            (VideoLayout::LEGEND_PLUS, 3136u16),
+            (VideoLayout::AADT_SQUARE, 2176),
+        ] {
+            let mut b = vec![];
+            assert!(l.write_offer(&mut b, false).is_err());
+            l.write(&mut b).unwrap();
+            assert_eq!(&b[4..6], &2176u16.to_be_bytes());
+            assert_eq!(&b[6..8], &height.to_be_bytes());
+            assert_eq!(&b[24..28], b"VID4");
+            assert_eq!(VideoLayout::read(&mut b.as_slice()).unwrap(), l);
+            for i in [5, 7, 27, 29, 31, 33, 35, 36, 39] {
+                let mut other = b.clone();
+                other[i] ^= 1;
+                assert!(VideoLayout::read_offer(&mut other.as_slice()).is_err());
+            }
+            b[6..8].copy_from_slice(&2160u16.to_be_bytes());
+            assert!(VideoLayout::read_offer(&mut b.as_slice()).is_err());
+        }
+        assert!(
+            VideoLayout {
+                square_aadt: true,
+                ..VideoLayout::NARROW
+            }
+            .hello()
+            .is_err()
+        );
     }
     #[test]
     fn gaze_requires_a_unit_orientation() {

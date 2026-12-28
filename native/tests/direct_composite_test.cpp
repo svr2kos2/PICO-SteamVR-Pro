@@ -195,6 +195,62 @@ int main() {
     check(composite.init(dev.Get(),optics,1,config));
     verify({{{0,2664},{2880,0}},6},false);
 
+    // Identical transport size, two different mappings. The ordinary profile
+    // must still select the original quarter-width warp.
+    config={5088,4704,4448,2056,1000,250,1,3};
+    check(composite.init(dev.Get(),optics,1,config));
+    verify({{{1584,1332},{1296,1332}},7},true);
+    config={7680,7104,4448,2056,1000,250,1,7};
+    assert(composite.init(dev.Get(),optics,1,config,true)==E_INVALIDARG);
+    check(composite.init(dev.Get(),optics,1,config));
+    assert(composite.draw(ctx.Get(),{gradient},target.Get())==E_INVALIDARG);
+    {
+        pvr1::Header h{};
+        const auto fallback=composite.snapshot(h,{});
+        assert(!fallback.ns && fallback.eye[0].x!=fallback.eye[1].x);
+        constexpr unsigned W=2224,H=2056;
+        auto packed=texture(W*2,H,unorm,draw),cpu=texture(W*2,H,unorm,0);
+        auto lines=[&](unsigned n,bool horizontal) {
+            std::vector<uint32_t> pixels(n);
+            for (unsigned i=0;i<n;++i)
+                pixels[i]=0xff000000u | ((i*255+n/2)/n) | ((i&1)?0xff00u:0u);
+            return texture(horizontal?n:1,horizontal?1:n,srgb,read,pixels.data());
+        };
+        auto stripes=layer();
+        stripes.color[0]=lines(7680,true);
+        stripes.color[1]=lines(7104,false);
+        // Red locates each tap on a ramp. Green alternates every source texel,
+        // testing both the flat band's phase and its full sampling density.
+        auto scan=[](const unsigned char* row,unsigned stride,unsigned size,unsigned k,unsigned origin) {
+            const double l=k/6., w=(size-l)/(k-l), m=.125+2.*origin/k;
+            auto ramp=[](double t) {
+                return t<=-.015 ? 0. : t>=.015 ? t : (t+.015)*(t+.015)/.06;
+            };
+            for (unsigned i=0;i<size;++i) {
+                const auto* pixel=row+i*stride;
+                const double u=pixel[0]/255.;
+                const double dense=ramp(u-m+w/2)-ramp(u-m-w/2);
+                assert(std::abs((l*u+(k-l)*dense-(i+.5))/size)<.01);
+                const double distance=i+.5-size/2.-l*(m-.5);
+                if (std::abs(distance)<k*(w/2-.015)-1) {
+                    const auto source=long(std::floor(m*k+distance));
+                    assert((source&1) ? pixel[1]>245 : pixel[1]<24);
+                }
+            }
+        };
+        for (const auto& focus:{fallback,Focus{{{0,2664},{2880,0}},1},
+                                Focus{{{2880,0},{0,2664}},2}}) {
+            check(composite.draw(ctx.Get(),{stripes},packed.Get(),focus));
+            ctx->CopyResource(cpu.Get(),packed.Get());
+            D3D11_MAPPED_SUBRESOURCE data{};
+            check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
+            const auto* p=static_cast<const unsigned char*>(data.pData);
+            scan(p+data.RowPitch*(H/2),4,W,7680,focus.eye[0].x);
+            scan(p+4*(W+W/2),data.RowPitch,H,7104,focus.eye[1].y);
+            ctx->Unmap(cpu.Get(),0);
+        }
+    }
+
     // Maximum stereo atlas width. The first and last texel must not pull in
     // the other eye, even with the uniform supersampling filter enabled.
     config={7680,7104,7680,3552,1000,1000,1,0};
@@ -259,5 +315,35 @@ int main() {
     // Blend the half-red overlay in linear space before clamping to SDR.
     render({base,overlay});
     expect(N+N/2,N/2,165,224,71,255);
-    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, quad insets, FP16, overlay, stereo fallback)");
+    config={5184,5184,2176,3136,1000,400,1,11};
+    assert(composite.init(dev.Get(),optics,1,config,true)==E_INVALIDARG);
+    check(composite.init(dev.Get(),optics,1,config));
+    auto left=texture(2176,3136,unorm,draw),right=texture(2176,3136,unorm,draw);
+    auto cpu=texture(2176,3136,unorm,0);
+    base=layer();
+    std::vector<uint32_t> bars(5184);
+    for (int i=0;i<5184;++i) bars[i]=(i&1)?0xff0000ffu:0xff000000u;
+    base.color[0]=texture(5184,1,srgb,read,bars.data());
+    for (int i=0;i<5184;++i) bars[i]=(i&1)?0xff00ff00u:0xff000000u;
+    base.color[1]=texture(1,5184,srgb,read,bars.data());
+    const Focus focus{{{2602,2602},{2602,2727}},1};
+    assert(composite.draw(ctx.Get(),{base},left.Get(),focus)==E_INVALIDARG);
+    assert(composite.draw(ctx.Get(),{base},left.Get(),{},right.Get())==E_INVALIDARG);
+    check(composite.draw(ctx.Get(),{base},left.Get(),focus,right.Get()));
+    // Distinct axes, channels and offsets. The two independent eyes must
+    // each preserve alternating one-pixel bars in the flat centre.
+    for (int e=0;e<2;++e) {
+        ctx->CopyResource(cpu.Get(),e?right.Get():left.Get());
+        D3D11_MAPPED_SUBRESOURCE data{};
+        check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
+        const int center=e?2727:2602;
+        for (int i=center-96;i<center+96;++i) {
+            const int q=i+42-15*(center/25);
+            auto* p=static_cast<uint8_t*>(data.pData)+data.RowPitch*(e?q:1080)+4*(e?1080:q);
+            assert(p[!e]==0 && p[2]==0 && p[3]==255);
+            assert((i&1)?p[e]>245:p[e]<24);
+        }
+        ctx->Unmap(cpu.Get(),0);
+    }
+    std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, narrow and AADT phase, quad insets, FP16, overlay, stereo fallback)");
 }

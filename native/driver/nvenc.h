@@ -10,6 +10,7 @@
 
 namespace pvr {
 using Steady = std::chrono::steady_clock;
+inline constexpr uint32_t aadtGop = 500;
 
 struct Submission {
     PublishedPose source;
@@ -30,7 +31,7 @@ class Encoder {
     NV_ENC_EVENT_PARAMS done{};
     bool eventRegistered = false;
     NV_ENC_INPUT_PTR input = nullptr;
-    uint32_t frame = 0;
+    bool submitted = false;
     bool locked = false;
     uint32_t codedW=0, codedH=0;
     static void check(NVENCSTATUS status) {
@@ -41,6 +42,7 @@ public:
     Encoder(const Encoder &) = delete;
     ~Encoder() {
         if (session) {
+            if (submitted && eventRegistered) WaitForSingleObject(done.completionEvent,5000);
             if (locked) nv.nvEncUnlockBitstream(session, output);
             if (input) nv.nvEncUnmapInputResource(session, input);
             for (auto resource : registered)
@@ -53,7 +55,7 @@ public:
         if (module) FreeLibrary(module);
     }
     void start(ID3D11Device *device, ID3D11Texture2D *first, ID3D11Texture2D *second,
-               uint32_t fps, uint32_t mbps, uint32_t quality) {
+               uint32_t fps, uint32_t mbps, uint32_t quality,bool avc) {
         const GUID presetId = quality == 5 ? NV_ENC_PRESET_P5_GUID :
                               quality == 3 ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
         D3D11_TEXTURE2D_DESC desc{};
@@ -76,33 +78,46 @@ public:
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
         const auto tune = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-        check(nv.nvEncGetEncodePresetConfigEx(session, NV_ENC_CODEC_HEVC_GUID,
+        const auto codec=avc ? NV_ENC_CODEC_H264_GUID : NV_ENC_CODEC_HEVC_GUID;
+        check(nv.nvEncGetEncodePresetConfigEx(session, codec,
                                               presetId, tune, &preset));
         auto &cfg = preset.presetCfg;
-        cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
-        cfg.gopLength = fps;
+        cfg.profileGUID = avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        cfg.gopLength = avc ? aadtGop : fps;
         cfg.frameIntervalP = 1;
         auto &rc = cfg.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        rc.averageBitRate = rc.maxBitRate = mbps * 1000000;
-        rc.vbvBufferSize = rc.vbvInitialDelay = rc.averageBitRate / fps;
+        rc.averageBitRate = rc.maxBitRate = mbps * (avc ? 500000u : 1000000u);
+        // Capacity in bits. Two AVC budgets sustained the paired decoder on
+        // B3110, while three saturated it with dense full-field motion.
+        rc.vbvBufferSize = rc.vbvInitialDelay = (avc ? 2u : 1u) * (rc.averageBitRate / fps);
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = 0;
         rc.zeroReorderDelay = 1;
-        auto &hevc = cfg.encodeCodecConfig.hevcConfig;
-        hevc.tier = NV_ENC_TIER_HEVC_HIGH;
-        hevc.idrPeriod = fps;
-        hevc.repeatSPSPPS = 1;
-        hevc.enableFillerDataInsertion = 0; // Host handles optional transport padding.
-        hevc.chromaFormatIDC = 1;
-        auto &vui = hevc.hevcVUIParameters;
+        auto configure=[&](auto& c) {
+            c.idrPeriod = cfg.gopLength;
+            c.repeatSPSPPS = 1;
+            c.enableFillerDataInsertion = 0;
+            c.chromaFormatIDC = 1;
+        };
+        auto &params=cfg.encodeCodecConfig;
+        if (avc) {
+            configure(params.h264Config);
+            // Dual 2176x3136 AVC at 90 Hz can outrun B3110's CABAC decode
+            // throughput on dense motion. Keep the bitrate and VBV budgets.
+            params.h264Config.entropyCodingMode=NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
+        } else {
+            configure(params.hevcConfig);
+            params.hevcConfig.tier = NV_ENC_TIER_HEVC_HIGH;
+        }
+        auto &vui = avc ? params.h264Config.h264VUIParameters : params.hevcConfig.hevcVUIParameters;
         vui.videoSignalTypePresentFlag = vui.colourDescriptionPresentFlag = 1;
         vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
         vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
         vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        init.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
+        init.encodeGUID = codec;
         init.presetGUID = presetId;
         init.tuningInfo = tune;
         init.encodeWidth = init.darWidth = codedW;
@@ -152,9 +167,7 @@ public:
             registered[i] = reg.registeredResource;
         }
     }
-    void submit(std::unique_lock<std::mutex> &guard, int slot,
-                pvr1::Layout &channel, const Submission &sample,
-                const std::vector<uint8_t> &aux, unsigned fps) {
+    void submit(int slot,uint32_t frame,bool idr) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = registered[slot];
@@ -170,17 +183,20 @@ public:
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.inputTimeStamp = frame;
         pic.completionEvent = done.completionEvent;
-        const bool recover = pvr1::Atomic(channel.request_idr).exchange(0, std::memory_order_acq_rel) != 0;
-        if (recover || frame % fps == 0)
+        if (idr)
             pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-        const auto submitQpc = qpcNow();
         check(nv.nvEncEncodePicture(session, &pic));
+        submitted=true;
+    }
+
+    std::span<const uint8_t> finish(std::unique_lock<std::mutex>& guard,uint32_t frame) {
         // NVENC owns this input until completion. Only release the device
         // while waiting on the event, never inside a DXGI/NVENC API call.
         if (eventRegistered) {
             guard.unlock();
             DWORD result = WaitForSingleObject(done.completionEvent, 5000);
             guard.lock();
+            submitted=false;
             if (result==WAIT_TIMEOUT) throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             if (result!=WAIT_OBJECT_0) throw E_FAIL;
         }
@@ -188,24 +204,13 @@ public:
         lock.version = NV_ENC_LOCK_BITSTREAM_VER;
         lock.outputBitstream = output;
         check(nv.nvEncLockBitstream(session, &lock));
+        submitted=false;
         locked = true;
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Steady::now() - sample.start).count();
         const auto size = lock.bitstreamSizeInBytes;
         if (!size || size > pvr1::max_hevc || lock.outputTimeStamp != frame) throw E_UNEXPECTED;
-        pvr1::Picture packet{sample.source.packet(),
-            {static_cast<const uint8_t*>(lock.bitstreamBufferPtr), size}, aux};
-        packet.left = sample.focus.eye[0];
-        packet.right = sample.focus.eye[1];
-        packet.focus_ns = sample.focus.ns;
-        packet.focus_flags = sample.flags;
-        packet.quad_mode = sample.quad ? (sample.focus.ns ? 2u : 1u) : 0u;
-        packet.published_qpc = sample.source.publishedQpc;
-        packet.copy_qpc = sample.copyQpc;
-        packet.submit_qpc = submitQpc;
-        packet.encode_us = static_cast<uint32_t>(us);
-        if (pvr1::try_publish(channel, packet, GetTickCount64()) != pvr1::Result::published)
-            throw E_UNEXPECTED;
-        ++frame;
+        return {static_cast<const uint8_t*>(lock.bitstreamBufferPtr),size};
+    }
+    void release() {
         check(nv.nvEncUnlockBitstream(session, output));
         locked = false;
         check(nv.nvEncUnmapInputResource(session, input));
@@ -217,7 +222,7 @@ public:
 // surface the compositor may replace only the other (not yet submitted) one.
 class DirectVideo {
     struct Slot {
-        ComPtr<ID3D11Texture2D> target;
+        ComPtr<ID3D11Texture2D> target[2];
         Submission timing{};
     } slots[2];
     std::mutex device;
@@ -230,7 +235,10 @@ class DirectVideo {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> context;
     std::vector<uint8_t> aux;
-    std::unique_ptr<Encoder> encoder;
+    std::unique_ptr<Encoder[]> encoder;
+    std::vector<uint8_t> joined;
+    unsigned streams=1;
+    uint32_t frame=0;
 
     HRESULT createDevice() {
         ComPtr<IDXGIFactory1> factory;
@@ -250,10 +258,47 @@ class DirectVideo {
     }
 
     void initializeEncoder() {
-        auto next=std::make_unique<Encoder>();
-        next->start(dev.Get(),slots[0].target.Get(),slots[1].target.Get(),
-                    channel->header.fps,channel->header.mbps,pvr1::video_config(*channel).preset);
+        auto next=std::make_unique<Encoder[]>(streams);
+        for (unsigned i=0;i<streams;++i)
+            next[i].start(dev.Get(),slots[0].target[i].Get(),slots[1].target[i].Get(),
+                          channel->header.fps,channel->header.mbps,pvr1::video_config(*channel).preset,streams==2);
+        frame=0;
         encoder=std::move(next);
+    }
+
+    void encode(std::unique_lock<std::mutex>& guard,const Submission& sample) {
+        const bool recover=pvr1::Atomic(channel->request_idr).exchange(0,std::memory_order_acq_rel)!=0;
+        const bool idr=recover || frame%(streams==2 ? aadtGop : channel->header.fps)==0;
+        const auto submitQpc=qpcNow();
+        // Dispatch both sessions before waiting on either eye. No partial
+        // access unit is published. A failure restarts the pair together.
+        for (unsigned i=0;i<streams;++i) encoder[i].submit(active,frame,idr);
+        auto payload=encoder[0].finish(guard,frame);
+        if (streams==2) {
+            const auto right=encoder[1].finish(guard,frame);
+            const auto left=uint32_t(payload.size());
+            if (left<5 || right.size()<5 || left+right.size()+4>pvr1::max_hevc) throw E_UNEXPECTED;
+            joined.resize(left+right.size()+4);
+            std::memcpy(joined.data(),payload.data(),left);
+            std::memcpy(joined.data()+left,right.data(),right.size());
+            std::memcpy(joined.data()+left+right.size(),&left,4);
+            payload=joined;
+        }
+        const auto us=std::chrono::duration_cast<std::chrono::microseconds>(Steady::now()-sample.start).count();
+        pvr1::Picture packet{sample.source.packet(),payload,aux};
+        packet.left=sample.focus.eye[0];
+        packet.right=sample.focus.eye[1];
+        packet.focus_ns=sample.focus.ns;
+        packet.focus_flags=sample.flags;
+        packet.quad_mode=sample.quad ? (sample.focus.ns ? 2u : 1u) : 0u;
+        packet.published_qpc=sample.source.publishedQpc;
+        packet.copy_qpc=sample.copyQpc;
+        packet.submit_qpc=submitQpc;
+        packet.encode_us=static_cast<uint32_t>(us);
+        if (pvr1::try_publish(*channel,packet,GetTickCount64())!=pvr1::Result::published)
+            throw E_UNEXPECTED;
+        ++frame;
+        for (unsigned i=0;i<streams;++i) encoder[i].release();
     }
 
     void run() {
@@ -273,7 +318,7 @@ class DirectVideo {
                 const auto maxWait=std::chrono::microseconds(1000000/channel->header.fps);
                 if (Steady::now()-s.start <= maxWait) {
                     if (!encoder) initializeEncoder();
-                    encoder->submit(guard,active,*channel,s,aux,channel->header.fps);
+                    encode(guard,s);
                 }
             } catch (HRESULT hr) {
                 failure=hr;
@@ -307,9 +352,21 @@ public:
         d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
         d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
         d.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        for (auto &s:slots)
-            if (FAILED(hr=dev->CreateTexture2D(&d,nullptr,&s.target))) return hr;
         try {
+            streams=config.aadt()?2:1;
+            // The colour viewport is identical on both canvases. Only the
+            // tall canvas has storage for a separate 2160 x 720 alpha band.
+            std::vector<uint32_t> canvas;
+            if (config.aadt()) {
+                canvas.resize(d.Width*d.Height,0xff000000);
+                if (d.Height == 3136) {
+                    for (unsigned y=aadt::color;y<aadt::color+aadt::color/3;++y)
+                        std::fill_n(canvas.data()+d.Width*y,aadt::color,0xffffffffu);
+                }
+            }
+            D3D11_SUBRESOURCE_DATA initial{canvas.data(),d.Width*4,0};
+            for (auto &s:slots) for (unsigned i=0;i<streams;++i)
+                if (FAILED(hr=dev->CreateTexture2D(&d,config.aadt()?&initial:nullptr,&s.target[i]))) return hr;
             // A constant valid RG8 plane avoids GPU readback in opaque mode.
             aux.resize(pvr1::aux_bytes);
             for (size_t i=0; i<aux.size(); i+=2) aux[i]=255;
@@ -359,7 +416,7 @@ public:
         const bool quad=!layers.empty() && layers.front().quad;
         const Focus focus=quad ? layers.front().frameFocus : composite.snapshot(channel->header,source);
         slot.timing={source,qpcNow(),Steady::now(),focus,pvr1::video_config(*channel).dynamic()?0u:1u,quad};
-        auto hr=composite.draw(context.Get(),layers,slot.target.Get(),slot.timing.focus);
+        auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get());
         if (FAILED(hr)) return hr;
         context->Flush();
         pending=index;

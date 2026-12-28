@@ -8,7 +8,7 @@
 | OpenVR 头显、Direct Mode、NVENC | Lab `streaming/driver/` 中的显示、位姿匹配、合成与编码器源文件和测试，见[原生来源](native/README.md) | 独立驱动 `psvrp_pro`，仅加载到本次 SteamVR 会话 |
 | 启动与房间 | Lab `streaming/driver/session.ps1`、`streaming/client/cpp/room.hpp` | Rust 启动独立配置与进程组，头显从 PICO 读取地面原点 |
 | OpenXR、Vulkan 与 MediaCodec | Lab `streaming/client/` 中的原生渲染、解码和投影逻辑，见[头显说明](android/README.md) | 引入全虚拟双眼路径和独立调试探针 |
-| PSP2、PSP3 / VID1、VID2 / AUD1 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原 |
+| PSP2、PSP3、PSP4 / VID1、VID2、VID3、VID4 / AUD1 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原及旋转模式切换 |
 | PVS9 / XRF2 / POS1 / FRM9 | `streaming/host/server.py`、`streaming/host/desk_wire.py`、头显 `StreamProtocol.kt` | Rust 编解码、Kotlin 客户端、人工构造位姿与双眼参考帧 |
 | PICO 虚拟麦克风 | Lab `streaming/host/pico_mic.cpp`，版本 `4288d05f17bc529b4419bcc4d3e290eb2549d9fe` | `native/audio/pico_mic.cpp` 依据录音端点 ID 查找父设备和 KS 引脚，静态链接进 PC 核心 |
 | 音频 | `streaming/audio.py`、`streaming/host/virtual_mic.py`、头显 `AudioWire.kt` | Rust 主机与 Kotlin 头显协议、MMDevice 枚举、WASAPI 采集及播放、头显录放音 |

@@ -34,17 +34,21 @@ private fun Eye.write(dest: FloatArray, at: Int) {
     eyeToHead.write(dest, at + 4)
 }
 
-/** Keep only metadata. The codec owns the compressed picture after queueInputBuffer. */
-internal class FrameMetadata(frame: Frame, private val optics: Optics) {
+/** Retain only metadata and any non-opaque R8 mask after queueInputBuffer. */
+internal class FrameMetadata(frame: Frame, private val optics: Optics, val timingRow: Int = -1) {
     val id = frame.id
     val pose = frame.pose
+    val mask = frame.mask
     private val left = frame.left
     private val right = requireNotNull(frame.right)
     private val uniform = frame.uniform
+    private val openXrRotation = frame.openXrRotation
+    private val opacity = frame.opacity / 256f
+    private val peripheralVrs = frame.peripheralVrs
 
     /** Mirrors cpp/geometry.hpp. Use the returned FRM9 pose and applied XRF2 calibration. */
     fun publish(dest: FloatArray) {
-        require(dest.size == 34)
+        require(dest.size == 37)
         pose.transform.write(dest, 0)
         optics.left.write(dest, 7)
         optics.right.write(dest, 18)
@@ -53,6 +57,9 @@ internal class FrameMetadata(frame: Frame, private val optics: Optics) {
         dest[31] = right.x.toFloat()
         dest[32] = right.y.toFloat()
         dest[33] = if (uniform) 1f else 0f
+        dest[34] = if (openXrRotation) 1f else 0f
+        dest[35] = opacity
+        dest[36] = if (peripheralVrs) 1f else 0f
     }
 }
 
@@ -63,6 +70,8 @@ internal class FrameMetadata(frame: Frame, private val optics: Optics) {
 internal class SurfaceFrames {
     private val frames = TreeMap<Long, FrameMetadata>()
     private var last = Long.MIN_VALUE
+
+    @Synchronized fun pendingCount(): Int = frames.size
 
     @Synchronized fun submit(pts: Long, frame: FrameMetadata) {
         check(pts > last && !frames.containsKey(pts)) { "Duplicate decoder timestamp" }

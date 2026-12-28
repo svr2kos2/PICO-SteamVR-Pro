@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
-/** Only the initial projection exchange may replace the socket. No POS1 has been sent yet. */
+/** Version fallback and the initial projection exchange can retry before the first POS1. */
 internal class Startup(
     private val connection: Connection,
     private val newSocket: () -> Socket = { Socket() },
@@ -27,16 +27,34 @@ internal class Startup(
 
     val socket: Socket get() = active.get() ?: throw Stream.HostStopped()
 
-    private fun connect(retry: Boolean): Stream.Offer {
+    private fun connect(version: Stream.Version, retry: Boolean): Stream.Offer {
         val current = socket
         current.tcpNoDelay = true
         current.connect(connection.address, if (retry) 2_000 else 5_000)
         current.soTimeout = if (retry) 3_000 else 10_000
         input = DataInputStream(current.getInputStream().buffered(64 * 1024))
-        return connection.negotiate(input, current.getOutputStream())
+        return connection.negotiate(input, current.getOutputStream(), version)
     }
 
-    fun negotiate(): Stream.Offer = connect(false).also { original = it }
+    private fun replaceSocket() {
+        val previous = socket
+        val replacement = newSocket()
+        if (!active.compareAndSet(previous, replacement)) {
+            replacement.close()
+            throw Stream.HostStopped()
+        }
+        runCatching { previous.close() }
+    }
+
+    fun negotiate(): Stream.Offer {
+        original = try {
+            connect(Stream.Version.PSP4, retry = false)
+        } catch (_: Connection.NoReply) {
+            replaceSocket()
+            connect(Stream.Version.PSP3, retry = true)
+        }
+        return original
+    }
 
     private fun recoverable(error: IOException) = active.get() != null &&
         (error is EOFException || error is SocketException || error is SocketTimeoutException)
@@ -74,32 +92,30 @@ internal class Startup(
         return decision.getNow(false)
     }
 
-    fun accept(optics: Optics, onRetry: (IOException) -> Unit = {}): Stream {
+    fun accept(optics: Optics, peripheralVrs: Boolean = false, onRetry: (IOException) -> Unit = {}): Stream {
         check(!attempted)
         attempted = true
+        var sentProjection = false
         try {
             interrupted?.let { throw it }
             socket.soTimeout = 15_000
             if (input.available() > 0) checkStop()
-            return original.accept(optics)
+            sentProjection = true
+            return original.accept(optics, peripheralVrs)
         } catch (error: IOException) {
             if (!recoverable(error)) throw error
-            val previous = socket
-            val replacement = newSocket()
-            if (!active.compareAndSet(previous, replacement)) {
-                replacement.close()
-                throw Stream.HostStopped()
-            }
-            runCatching { previous.close() }
+            replaceSocket()
             onRetry(error)
         }
 
-        val next = connect(true)
+        val next = connect(checkNotNull(original.version), retry = true)
         require(next.config == original.config && next.layout == original.layout) {
             "电脑端画面或眼动设置已更改，请重新连接"
         }
         if (input.available() > 0) checkStop()
-        return next.accept(optics)
+        // Older VID4 hosts close on XRV1. If the first projection exchange
+        // failed, retry once with the original XRF2 contract and no VRS.
+        return next.accept(optics, peripheralVrs && !sentProjection)
     }
 
     override fun close() {

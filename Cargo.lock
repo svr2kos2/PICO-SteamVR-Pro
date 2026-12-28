@@ -124,6 +124,9 @@ dependencies = [
 [[package]]
 name = "psvrp-channel"
 version = "0.1.0"
+dependencies = [
+ "psvrp-protocol",
+]
 
 [[package]]
 name = "psvrp-core"

@@ -21,6 +21,8 @@ const RIGHT: usize = TRAILER + 352;
 const FLAGS: usize = TRAILER + 484;
 const REQUEST_IDR: usize = TRAILER + 488;
 const VIDEO: usize = TRAILER + 492;
+// Optional VID4 extension, owned by the POS1 writer under the same seqlock.
+const PREVIOUS_POSE: usize = TRAILER + 524;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -113,6 +115,20 @@ impl<'a> Shared<'a> {
         let seq = self.word(POSE_SEQ);
         let odd = seq.load(Relaxed) | 1;
         seq.store(odd, Release);
+        if self.get(VIDEO + 28) & 8 != 0 {
+            // Give the driver the preceding sample even if two reports arrived
+            // between refreshes. Never carry across a host/session reset.
+            let consecutive = id > 1 && self.wide(16) == id - 1;
+            for i in 0..14 {
+                let src = if i < 12 {
+                    8 + 4 * i
+                } else {
+                    ARRIVAL + 4 * (i - 12)
+                };
+                let data = if consecutive { self.get(src) } else { 0 };
+                self.word(PREVIOUS_POSE + i * 4).store(data, Release);
+            }
+        }
         // Each word is released separately. If a reader observes any new word
         // via acquire, it must also see the odd (or later) generation on recheck.
         for (at, value) in [(8, now), (16, id), (ARRIVAL, arrival)] {
@@ -149,12 +165,18 @@ impl<'a> Shared<'a> {
         start_ms: u64,
         now_ms: u64,
         coded: [u32; 2],
+        legend: bool,
     ) -> Result<Option<Frame>, Error> {
         let tick_ms = self.wide(88);
         if tick_ms < start_ms || tick_ms > now_ms || now_ms - tick_ms > 250 {
             return Ok(None);
         }
         let len = self.get(76) as usize;
+        let check_focus = if legend {
+            psvrp_protocol::legend::valid_focus
+        } else {
+            valid_crop
+        };
         let left = [self.get(184), self.get(188)];
         let right = [self.get(RIGHT), self.get(RIGHT + 4)];
         let focus_flags = self.get(FLAGS);
@@ -162,8 +184,9 @@ impl<'a> Shared<'a> {
         let depth = self.get(TRAILER + 224) & 0xff;
         if [self.get(68), self.get(72)] != coded
             || !(1..=MAX_HEVC).contains(&len)
-            || !valid_crop(left)
-            || !valid_crop(right)
+            || !check_focus(left)
+            || !check_focus(right)
+            || (legend && (focus_flags != 0 || depth != 0 || self.get(200) != 0))
             || focus_flags & !3 != 0
             || focus_ns > i64::MAX as u64
             || (focus_flags & 1 != 0 && focus_ns != 0)
@@ -257,6 +280,7 @@ fn random_access(mut bytes: &[u8]) -> Result<bool, Error> {
 }
 
 pub(super) struct Reader {
+    legend: bool,
     coded: [u32; 2],
     last: u32,
     skip: Option<u32>,
@@ -284,7 +308,35 @@ impl Reader {
         }
         let encode = |n: u32| (n * (inner + 3 * outer) + 16_000) / 32_000 * 8;
         // Supersampling changes the SteamVR target, never the mapping size.
-        if config.coded != [2 * encode(w).min(3840), encode(h).min(3552)] {
+        let expected = if config.legend_plus {
+            if config.render != [5184, 5184]
+                || config.density != [1000, 400]
+                || config.narrow_focus
+                || !config.eye_tracking
+                || !config.openvr_gaze
+                || config.preset != 1
+                || config.fps != 90
+                || config.mbps < 20
+            {
+                return Err(Error::InvalidConfig);
+            }
+            match config.coded {
+                [2176, 3136 | 2176] => config.coded,
+                _ => return Err(Error::InvalidConfig),
+            }
+        } else if config.narrow_focus {
+            if config.render != [7680, 7104]
+                || config.density != [1000, 250]
+                || !config.eye_tracking
+                || !config.openvr_gaze
+            {
+                return Err(Error::InvalidConfig);
+            }
+            [4448, 2056]
+        } else {
+            [2 * encode(w).min(3840), encode(h).min(3552)]
+        };
+        if config.coded != expected {
             return Err(Error::InvalidConfig);
         }
         for (i, v) in [
@@ -295,7 +347,10 @@ impl Reader {
             inner,
             outer,
             config.preset,
-            u32::from(config.eye_tracking) | (u32::from(config.openvr_gaze) << 1),
+            u32::from(config.eye_tracking)
+                | (u32::from(config.openvr_gaze) << 1)
+                | (u32::from(config.narrow_focus) << 2)
+                | (u32::from(config.legend_plus) << 3),
         ]
         .into_iter()
         .enumerate()
@@ -317,6 +372,7 @@ impl Reader {
         mem.word(0).store(u32::from_le_bytes(*b"PVR1"), Release);
         Ok(Self {
             coded: config.coded,
+            legend: config.legend_plus,
             last: 0,
             skip: None,
             start_ms,
@@ -350,7 +406,7 @@ impl Reader {
         let snapshot = if self.skip.take() == Some(seq) {
             Ok(None)
         } else {
-            mem.snapshot(seq, self.start_ms, now(), self.coded)
+            mem.snapshot(seq, self.start_ms, now(), self.coded, self.legend)
         };
         let gap = seq != self.last.wrapping_add(2);
         self.last = seq;
@@ -363,7 +419,12 @@ impl Reader {
             mem.request_idr();
             return Ok(None);
         };
-        frame.keyframe = random_access(&frame.hevc)?;
+        frame.keyframe = if self.legend {
+            psvrp_protocol::legend::pair_is_idr(&frame.hevc)
+                .map_err(|_| Error::InvalidAccessUnit)?
+        } else {
+            random_access(&frame.hevc)?
+        };
         if require_idr && !frame.keyframe {
             mem.request_idr();
             return Ok(None);

@@ -20,6 +20,7 @@ try {
     window.calls = [];
     window.changes = [];
     window.shared = [];
+    window.vrsChanges = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (command, args) => {
         window.calls.push(command);
@@ -31,13 +32,17 @@ try {
         if (!window.testState) throw "核心离线";
         if (command === "start_stream") {
           window.testState.phase = "listening";
-          window.testState.stream = { address: "192.168.1.2", error: null, active_video: null };
+          window.testState.stream = { address: "192.168.1.2", error: null, active_video: null, vrs_supported: false };
         } else if (command === "stop_stream") {
           window.testState.phase = "idle";
           window.testState.stream = null;
           window.testState.peer = null;
         } else if (command === "set_video") {
           window.testState.video = args.settings;
+        } else if (command === "set_peripheral_vrs") {
+          window.vrsChanges.push(args);
+          if (window.rejectVrs) throw "无法保存外围 VRS 设置。";
+          window.testState.peripheral_vrs = args.enabled;
         } else if (command === "set_input_sharing") {
           window.shared.push(args);
           if (window.rejectSharing) throw "无法保存共享设置。";
@@ -63,6 +68,7 @@ try {
   const playback = page.getByRole("switch", { name: "音频输出" });
   const mic = page.getByRole("switch", { name: "音频输入" });
   const sharing = page.getByRole("switch", { name: "共享输入数据" });
+  const vrs = page.getByRole("switch", { name: "外围 VRS" });
   await page.goto(server.resolvedUrls.local[0]);
   await text("尚未连接核心").waitFor();
   await text("核心离线").first().waitFor();
@@ -87,8 +93,8 @@ try {
   await page.evaluate(() => {
     window.restartResult = {
       phase: "listening", peer: null,
-      share_inputs: false, sharing_error: null,
-      video: { scale: 100, foveated: false, quad_views: false, outer: 33, inner: 100, preset: 1, mbps: 100 },
+      share_inputs: false, sharing_error: null, peripheral_vrs: false,
+      video: { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, preset: 1, mbps: 600 },
       stream: { address: "192.168.1.2", error: null, active_video: null, gaze_active: false, hfov_deg: null },
       downlink: true, uplink: false,
       downlink_active: false, uplink_active: false,
@@ -156,76 +162,95 @@ try {
   await text("开启服务").click();
   await text("等待头显连接").waitFor();
   await text("画面").click();
-  await text("3840 × 1776").waitFor();
+  await text("5184 × 5184").waitFor();
+  await text("2160 × 2160").waitFor();
   await text("参考视场 105°").waitFor();
-  const scale = page.getByRole("slider", { name: "渲染比例" });
-  const inner = page.getByRole("slider", { name: "中心采样" });
-  const outer = page.getByRole("slider", { name: "外围采样" });
-  assert.equal(await page.getByRole("switch").count(), 2);
-  await page.getByText(/眼动追踪和 OpenVR 眼动输出常开.*授权/).waitFor();
-  const encoding = page.getByRole("switch", { name: "注视点编码" });
-  const quad = page.getByRole("switch", { name: "OpenXR 四视图" });
-  assert(await quad.isDisabled() && !(await quad.isChecked()));
-  await page.getByText(/请先开启注视点编码/).waitFor();
-  assert(!(await encoding.isChecked()) && await inner.isDisabled());
-  await encoding.click();
-  assert(await inner.isEnabled());
-  assert(await quad.isEnabled() && !(await quad.isChecked()));
-  await quad.click();
-  assert(await quad.isChecked());
-  await page.getByText(/当前用户临时注册 64 位 OpenXR 隐式层/).waitFor();
-  await text("1920 × 888").waitFor();
-  await page.getByText(/有眼动数据时跟随视线/).waitFor();
-  await encoding.click();
-  assert(await quad.isDisabled() && !(await quad.isChecked()));
-  assert.equal(await scale.inputValue(), "50");
-  await text("50%").waitFor();
-  await text("100% = 3840 × 3552 / 眼").waitFor();
-  assert(await inner.isDisabled() && await outer.isDisabled());
-  await scale.fill("100");
-  await text("3840 × 3552").waitFor();
-  await scale.press("ArrowRight");
-  await text("102.5%").waitFor();
-  await text("已达编码上限").waitFor();
-  await text("7680 × 3552").waitFor();
-  await scale.fill("200");
-  await text("7680 × 7104").waitFor();
-  await text("7680 × 3552").waitFor();
-  await scale.fill("62.5");
-  await encoding.click();
-  assert(!(await quad.isChecked()));
-  await inner.fill("90");
-  await inner.press("ArrowRight");
-  await outer.fill("43");
-  await outer.press("ArrowLeft");
-  await text("2608 × 1208").waitFor();
-  await text("均衡").click();
-  await page.locator("#rate").fill("501");
-  assert(await text("保存设置").isDisabled());
-  await page.locator("#rate").fill("155");
+  await text("AADT").waitFor();
+  await text("OpenXR 单层").waitFor();
+  await text("双路 AVC · P1").waitFor();
+  assert.equal(await page.getByRole("switch").count(), 1);
+  assert(!(await vrs.isChecked()));
+  const fallback = page.getByText(/当前头显不支持外围 VRS/);
+  assert.equal(await fallback.count(), 0);
+  assert.equal(await page.getByRole("slider").count(), 1);
+  assert(await text("保存设置").evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
+  const slider = page.getByRole("slider", { name: "码率滑块" });
+  const rate = page.getByRole("spinbutton", { name: "目标码率" });
+  assert.equal(await rate.inputValue(), "600");
+  assert.equal(await slider.inputValue(), "600");
+  for (const invalid of ["19", "1001", "600.5", ""]) {
+    await rate.fill(invalid);
+    assert(await text("保存设置").isDisabled());
+    await text("请输入 20 至 1000 之间的整数。").waitFor();
+  }
+  await text("还原").click();
+  assert.equal(await rate.inputValue(), "600");
+  await slider.fill("20");
+  assert.equal(await rate.inputValue(), "20");
+  assert(await text("保存设置").isEnabled());
+  await slider.fill("1000");
+  assert.equal(await rate.inputValue(), "1000");
+  await slider.press("ArrowLeft");
+  await page.getByText(/每眼目标 499.5 Mbps/).waitFor();
+  await rate.fill("550");
+  assert.equal(await slider.inputValue(), "550");
   await text("刷新状态").click();
   await text("音频").click();
   await text("画面").click();
   await text("保存设置").click();
   await text("画面设置已保存").waitFor();
   assert.deepEqual(await page.evaluate(() => window.testState.video), {
-    scale: 125, foveated: true, quad_views: false, outer: 42, inner: 91, preset: 3, mbps: 155,
+    scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, preset: 1, mbps: 550,
   });
   await page.evaluate(() => {
     const state = window.testState;
     state.phase = "streaming";
     state.peer = "192.168.1.3";
     Object.assign(state.stream, {
-      active_video: structuredClone(state.video), gaze_active: true, hfov_deg: 100,
+      active_video: structuredClone(state.video), gaze_active: true, hfov_deg: 100, vrs_supported: true,
       frames: 90, fps: 90, encode_us: 1250,
     });
   });
   await text("刷新状态").click();
   await text("眼动跟随").waitFor();
-  await text("24.0").waitFor();
-  await quad.click();
+  await text("51.8").waitFor();
+  await text("550 Mbps").waitFor();
+  await rate.fill("625");
   await text("刷新状态").click();
-  assert(await quad.isChecked());
+  await text("更改预览 · 625 Mbps").waitFor();
+  await text("550 Mbps").waitFor();
+  assert.equal(await rate.inputValue(), "625");
+
+  // This switch is live, even with an uncommitted bitrate draft.
+  const beforeVrs = await page.evaluate(() => structuredClone(window.testState));
+  const startVrs = await page.evaluate(() => window.calls.length);
+  await page.evaluate(() => { window.rejectVrs = true; });
+  await vrs.click();
+  await text("无法保存外围 VRS 设置。").waitFor();
+  assert(!(await vrs.isChecked()));
+  await page.evaluate(() => { window.rejectVrs = false; });
+  await vrs.click();
+  assert(await vrs.isChecked());
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.equal(await fallback.count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.testState), { ...beforeVrs, peripheral_vrs: true });
+  await page.evaluate(() => { window.testState.stream.vrs_supported = false; });
+  await text("刷新状态").click();
+  await fallback.waitFor();
+  assert(await vrs.isChecked());
+  await vrs.click();
+  assert(!(await vrs.isChecked()));
+  await page.evaluate(() => { window.testState.stream.vrs_supported = true; });
+  await text("刷新状态").click();
+  await fallback.waitFor({ state: "hidden" });
+  assert.deepEqual(await page.evaluate(() => window.vrsChanges), [
+    { enabled: true }, { enabled: true }, { enabled: false },
+  ]);
+  assert(await page.evaluate(start => window.calls.slice(start)
+    .every(command => command === "status" || command === "set_peripheral_vrs"), startVrs));
+  assert.deepEqual(await page.evaluate(() => window.testState), beforeVrs);
+  assert.equal(await rate.inputValue(), "625");
+  await text("更改预览 · 625 Mbps").waitFor();
 
   await page.evaluate(() => {
     const state = window.testState;
@@ -304,52 +329,31 @@ try {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await text("还原").click();
   await text("画面").click();
-  assert(await quad.isChecked());
-  await text("保存设置").click();
-  await text("下次新会话生效").waitFor();
-  await text("OpenXR 四视图开启").waitFor();
-  assert(await page.evaluate(() => window.testState.video.quad_views && !window.testState.stream.active_video.quad_views));
-  await encoding.click();
-  assert(!(await quad.isChecked()));
-  await text("还原").click();
-  assert(await quad.isChecked() && await encoding.isChecked());
-  await page.setViewportSize({ width: 640, height: 480 });
+  assert.equal(await rate.inputValue(), "625");
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  assert.equal(await page.getByRole("switch").count(), 2);
-  await scale.fill("150");
-  await text("还原").click();
-  assert.equal(await scale.inputValue(), "62.5");
-  await scale.fill("200");
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert(await vrs.evaluate(button => button.getBoundingClientRect().right <= innerWidth));
+  assert(await rate.evaluate(input => input.getBoundingClientRect().right <= innerWidth));
   await text("保存设置").scrollIntoViewIfNeeded();
   assert(await text("保存设置").evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
   await text("保存设置").click();
-  await text("下次新会话生效").waitFor();
+  await text("下次新会话生效 · 625 Mbps").waitFor();
   await page.getByText(/停止串流并重新连接，SteamVR 将自动重启/).waitFor();
-  assert.equal(await page.evaluate(() => window.testState.video.scale), 400);
-  await text("2400 × 2224").waitFor();
+  await text("550 Mbps").waitFor();
+  assert.equal(await page.evaluate(() => window.testState.video.mbps), 625);
+  await rate.fill("750");
+  await text("还原").click();
+  assert.equal(await rate.inputValue(), "625");
   await page.evaluate(() => { window.testState.stream.gaze_active = false; });
   await text("刷新状态").click();
   await text("暂无眼动数据 · 固定中心").waitFor();
   await page.evaluate(() => {
-    const stream = window.testState.stream;
-    stream.active_video.quad_views = true;
-    stream.gaze_active = true;
-  });
-  await text("刷新状态").click();
-  await text("双眼 · 眼动跟随").waitFor();
-  for (const [mode, label] of [["fixed", "四视图 · 固定中心"], ["gaze", "四视图 · 眼动跟随"], ["stereo", "双眼 · 眼动跟随"]]) {
-    await page.evaluate(value => { window.testState.stream.quad_mode = value; }, mode);
-    await text("刷新状态").click();
-    await text(label).waitFor();
-  }
-  await page.evaluate(() => {
-    window.testState.stream.active_video.quad_views = false;
-    window.testState.stream.active_video.foveated = false;
+    window.testState.stream.active_video = structuredClone(window.testState.video);
     window.testState.stream.gaze_active = true;
   });
   await text("刷新状态").click();
-  await text("眼动有效").waitFor();
+  await text("625 Mbps").waitFor();
+  await text("眼动跟随").waitFor();
+  assert.equal(await page.getByText(/下次新会话生效/).count(), 0);
   await text("概览").click();
   await text("停止串流").click();
   await text("串流服务已关闭").waitFor();

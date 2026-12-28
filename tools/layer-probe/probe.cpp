@@ -67,7 +67,7 @@ struct Probe {
         XrSystemGetInfo sys{XR_TYPE_SYSTEM_GET_INFO,nullptr,XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
         XrSystemId system{};
         CHECK(xrGetSystem(xr,&sys,&system));
-        const auto binding=renderer.init(xr,system);
+        const auto binding=renderer.init(xr,system,false);
         XrSessionCreateInfo sc{XR_TYPE_SESSION_CREATE_INFO,&binding,0,system};
         CHECK(xrCreateSession(xr,&sc,&session));
         XrReferenceSpaceCreateInfo space{XR_TYPE_REFERENCE_SPACE_CREATE_INFO,nullptr,XR_REFERENCE_SPACE_TYPE_LOCAL,identity};

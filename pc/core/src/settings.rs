@@ -28,6 +28,10 @@ pub fn persist(value: &impl Serialize, path: &Path) -> io::Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub share_inputs: bool,
+    #[serde(default)]
+    pub openxr_rotation: bool,
+    #[serde(default)]
+    pub peripheral_vrs: bool,
 }
 
 impl Preferences {
@@ -36,7 +40,7 @@ impl Preferences {
             Ok(saved) => saved,
             Err(err) => {
                 if err.kind() != io::ErrorKind::NotFound {
-                    eprintln!("input sharing disabled, cannot load preferences: {err}");
+                    eprintln!("cannot load preferences, using defaults: {err}");
                 }
                 Self::default()
             }
@@ -47,12 +51,14 @@ impl Preferences {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
-    /// Half-percent units relative to a 3840x3552 eye. Retains exact v1
-    /// dimensions, including old 5% steps that now fall on a half percent.
+    /// Retained for IPC and video-v1.json compatibility. VID4 controls
+    /// render size and density as one fixed AADT profile.
     pub scale: u16,
     pub foveated: bool,
     #[serde(default)]
     pub quad_views: bool,
+    #[serde(default)]
+    pub legend_plus: bool,
     pub outer: u16,
     pub inner: u16,
     pub preset: u16,
@@ -62,13 +68,14 @@ pub struct Video {
 impl Default for Video {
     fn default() -> Self {
         Self {
-            scale: 100,
-            foveated: false,
+            scale: 200,
+            foveated: true,
             quad_views: false,
-            outer: 33,
+            legend_plus: true,
+            outer: 40,
             inner: 100,
             preset: 1,
-            mbps: 100,
+            mbps: 600,
         }
     }
 }
@@ -90,41 +97,47 @@ impl Video {
             fields.remove("eye_tracking");
             fields.remove("openvr_gaze");
             fields.remove("quad_rules");
+            fields.remove("narrow_focus");
         }
-        let video: Self = serde_json::from_value(stored)?;
+        let mut video: Self = serde_json::from_value(stored)?;
+        if !video.legend_plus {
+            // Keep the user's total link budget when upgrading older HEVC
+            // profiles. This conversion never writes back on startup.
+            if !(10..=500).contains(&video.mbps) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid legacy bitrate",
+                ));
+            }
+            video = Self {
+                mbps: video.mbps.max(20),
+                ..Self::default()
+            };
+        }
         video.layout()?;
         Ok(video)
     }
+
     pub fn layout(&self) -> io::Result<VideoLayout> {
-        if self.quad_views && !self.foveated {
-            return Err(io::Error::other("开启 Quad Views 需要先开启注视点编码。"));
-        }
-        if !(50..=400).contains(&self.scale)
-            || !self.scale.is_multiple_of(5)
-            || !(75..=100).contains(&self.inner)
-            || !(25..=67).contains(&self.outer)
-            || !matches!(self.preset, 1 | 3 | 5)
-            || !(10..=500).contains(&self.mbps)
-        {
+        let profile = Self {
+            mbps: self.mbps,
+            ..Self::default()
+        };
+        if !(20..=1000).contains(&self.mbps) || *self != profile {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "画面设置超出范围，请重新选择。",
+                "VID4 需要普通双眼、固定 AADT、P1 和 20–1000 Mbps。",
             ));
         }
-        let scaled = |n: u16| ((u32::from(n) * u32::from(self.scale) + 800) / 1600 * 8) as u16;
-        Ok(VideoLayout {
-            render_width: scaled(VideoLayout::NATIVE_WIDTH),
-            render_height: scaled(VideoLayout::NATIVE_HEIGHT),
-            inner: if self.foveated { self.inner * 10 } else { 1000 },
-            outer: if self.foveated {
-                match self.outer {
-                    33 => 333,
-                    67 => 667,
-                    p => p * 10,
-                }
-            } else {
-                1000
-            },
+        // Keep the benchmark canvas fixed for the entire process, including
+        // reconnects. It is not a panel mode or a persisted setting.
+        static SQUARE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("PSVRP_TEST_AADT_SQUARE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        });
+        Ok(if *SQUARE {
+            VideoLayout::AADT_SQUARE
+        } else {
+            VideoLayout::LEGEND_PLUS
         })
     }
 
@@ -135,6 +148,8 @@ impl Video {
         Ok(psvrp_channel::Config {
             eye_tracking: true,
             openvr_gaze: true,
+            narrow_focus: v.narrow_focus,
+            legend_plus: v.legend_plus,
             render: [v.render_width.into(), v.render_height.into()],
             coded: [h.width.into(), h.height.into()],
             density: [v.inner.into(), v.outer.into()],
@@ -149,131 +164,103 @@ impl Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn migrate_retired_controls_and_always_offer_openvr_gaze() -> io::Result<()> {
-        for foveated in [false, true] {
-            let mut stored = serde_json::json!({"foveated":foveated,"scale":115,"inner":87,"outer":42,"preset":3,"mbps":120});
-            assert_eq!(
-                Video::decode(&serde_json::to_vec(&stored)?)?.foveated,
-                foveated
+    fn aadt_is_the_default_and_roundtrips() -> io::Result<()> {
+        let v = Video::default();
+        let layout = v.layout()?;
+        assert!(layout.legend_plus && !layout.narrow_focus);
+        assert_eq!((v.mbps, v.preset), (600, 1));
+        assert_eq!((layout.render_width, layout.render_height), (5184, 5184));
+        assert_eq!((layout.inner, layout.outer), (1000, 400));
+        assert_eq!(Video::decode(&serde_json::to_vec(&v)?)?, v);
+        let expected_height = if std::env::var("PSVRP_TEST_AADT_SQUARE").as_deref() == Ok("1") {
+            2176
+        } else {
+            3136
+        };
+        let hello = layout.hello()?;
+        assert_eq!((hello.width, hello.height), (2176, expected_height));
+        #[cfg(windows)]
+        {
+            let config = v.config()?;
+            assert!(
+                config.legend_plus
+                    && !config.narrow_focus
+                    && config.eye_tracking
+                    && config.openvr_gaze
             );
-            stored["eye_tracking"] = false.into();
-            stored["quad_rules"] = serde_json::json!([{"exe":"Game.exe","mode":"off"}]);
-            stored["quad_views"] = foveated.into();
-            for openvr_gaze in [false, true] {
-                stored["openvr_gaze"] = openvr_gaze.into();
-                let v = Video::decode(&serde_json::to_vec(&stored)?)?;
-                assert_eq!((v.foveated, v.quad_views), (foveated, foveated));
-                assert_eq!(
-                    (v.scale, v.inner, v.outer, v.preset, v.mbps),
-                    (115, 87, 42, 3, 120)
-                );
-                #[cfg(windows)]
-                assert!(v.config()?.eye_tracking && v.config()?.openvr_gaze);
-                let output = serde_json::to_value(v)?;
-                for key in ["eye_tracking", "openvr_gaze", "quad_rules"] {
-                    assert!(output.get(key).is_none());
-                }
-                assert_eq!(serde_json::from_value::<Video>(output)?, v);
-            }
+            assert_eq!(config.render, [5184, 5184]);
+            assert_eq!(config.coded, [2176, u32::from(expected_height)]);
+            assert_eq!(config.density, [1000, 400]);
+            assert_eq!((config.preset, config.mbps, config.fps), (1, 600, 90));
         }
-        assert!(
-            Video {
-                quad_views: true,
-                ..Video::default()
-            }
-            .layout()
-            .is_err()
-        );
         Ok(())
-    }
-    #[test]
-    fn all_panel_steps_match_wire_bounds() {
-        for scale in (50..=400).step_by(5) {
-            for outer in 25..=67 {
-                for inner in 75..=100 {
-                    let v = Video {
-                        scale,
-                        inner,
-                        outer,
-                        foveated: true,
-                        ..Video::default()
-                    };
-                    let layout = v.layout().unwrap();
-                    let h = layout.hello().unwrap();
-                    assert!(h.width.is_multiple_of(16) && h.height.is_multiple_of(8));
-                    assert!(h.width < 2 * layout.render_width && h.height < layout.render_height);
-                    #[cfg(windows)]
-                    assert_eq!(
-                        v.config().unwrap().coded,
-                        [u32::from(h.width), u32::from(h.height)]
-                    );
-                }
-            }
-        }
-        assert_eq!(
-            Video::default().layout().unwrap().hello().unwrap(),
-            psvrp_protocol::Hello::default()
-        );
-        for v in [
-            Video {
-                outer: 80,
-                ..Video::default()
-            },
-            Video {
-                inner: 10,
-                ..Video::default()
-            },
-            Video {
-                scale: 101,
-                ..Video::default()
-            },
-            Video {
-                scale: 405,
-                ..Video::default()
-            },
-            Video {
-                preset: 8,
-                ..Video::default()
-            },
-            Video {
-                mbps: 0,
-                ..Video::default()
-            },
-        ] {
-            assert!(v.layout().is_err());
-        }
     }
 
     #[test]
-    fn native_scale_preserves_legacy_pixel_sizes() {
-        for scale in (50..=200).step_by(5) {
-            let layout = Video {
-                scale,
-                ..Video::default()
-            }
-            .layout()
-            .unwrap();
-            let legacy = |n: u32| ((n * u32::from(scale) + 400) / 800 * 8) as u16;
+    fn migration_keeps_the_total_bitrate_and_retires_all_legacy_layouts() -> io::Result<()> {
+        for (foveated, quad_views) in [(false, false), (true, true), (true, false)] {
+            let mut stored = serde_json::json!({"foveated":foveated,"scale":115,"inner":87,"outer":42,"preset":3,"mbps":120});
             assert_eq!(
-                (layout.render_width, layout.render_height),
-                (legacy(1920), legacy(1776))
+                Video::decode(&serde_json::to_vec(&stored)?)?,
+                Video {
+                    mbps: 120,
+                    ..Video::default()
+                }
             );
-        }
-        for (scale, render) in [
-            (200, (3840, 3552)),
-            (250, (4800, 4440)),
-            (400, (7680, 7104)),
-        ] {
-            let layout = Video {
-                scale,
-                ..Video::default()
+            stored["quad_views"] = quad_views.into();
+            stored["eye_tracking"] = false.into();
+            stored["openvr_gaze"] = false.into();
+            stored["narrow_focus"] = true.into();
+            stored["quad_rules"] = serde_json::json!([{"exe":"Game.exe","mode":"off"}]);
+            for mbps in [10u16, 19, 20, 427, 500] {
+                stored["mbps"] = mbps.into();
+                assert_eq!(
+                    Video::decode(&serde_json::to_vec(&stored)?)?,
+                    Video {
+                        mbps: mbps.max(20),
+                        ..Video::default()
+                    }
+                );
+                // Retired fields are stripped on disk only.
+                assert!(serde_json::from_value::<Video>(stored.clone()).is_err());
             }
-            .layout()
-            .unwrap();
-            let encoded = layout.hello().unwrap();
-            assert_eq!((layout.render_width, layout.render_height), render);
-            assert_eq!((encoded.width, encoded.height), (7680, 3552));
+            for invalid in [0, 501] {
+                stored["mbps"] = invalid.into();
+                assert!(Video::decode(&serde_json::to_vec(&stored)?).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panel_only_allows_bitrate_changes() {
+        let v = Video::default();
+        for mbps in [20, 500, 600, 1000] {
+            assert!(Video { mbps, ..v }.layout().is_ok());
+        }
+        for invalid in [
+            Video {
+                foveated: false,
+                ..v
+            },
+            Video {
+                quad_views: true,
+                ..v
+            },
+            Video { scale: 100, ..v },
+            Video {
+                legend_plus: false,
+                ..v
+            },
+            Video { inner: 99, ..v },
+            Video { outer: 41, ..v },
+            Video { preset: 3, ..v },
+            Video { mbps: 19, ..v },
+            Video { mbps: 1001, ..v },
+        ] {
+            assert!(invalid.layout().is_err());
         }
     }
 }

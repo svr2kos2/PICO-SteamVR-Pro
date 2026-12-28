@@ -48,11 +48,12 @@ class DirectComposite {
     ComPtr<ID3D11PixelShader> ps[3], quadPs[3];
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> cb;
+    ComPtr<ID3D11Buffer> grid,indices;
     StereoProjection projection{};
     pvr1::VideoConfig video=pvr1::default_video;
 
-    // A normal SteamVR color set already supports sampling. Only MSAA or
-    // non-SRV sets require scratch space. Never retain a producer's texture.
+    // Resolve MSAA, make non-SRV inputs sampleable or build a mip chain
+    // for AADT. Never retain a producer's texture.
     struct Scratch {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11ShaderResourceView> srv;
@@ -72,13 +73,14 @@ class DirectComposite {
     }
 
     HRESULT input(ID3D11DeviceContext *ctx, ID3D11Texture2D *source,
-                  D3D11_TEXTURE2D_DESC d, Scratch &temp, ComPtr<ID3D11ShaderResourceView> &srv) {
+                  D3D11_TEXTURE2D_DESC d, Scratch &temp, ComPtr<ID3D11ShaderResourceView> &srv,
+                  bool mip=false) {
         if (d.ArraySize!=1) return E_INVALIDARG;
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format=viewFormat(d.Format);
         view.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
-        view.Texture2D.MipLevels=1;
-        if (d.SampleDesc.Count==1 && (d.BindFlags&D3D11_BIND_SHADER_RESOURCE)) {
+        view.Texture2D.MipLevels=mip ? UINT(-1) : 1;
+        if (!mip && d.SampleDesc.Count==1 && (d.BindFlags&D3D11_BIND_SHADER_RESOURCE)) {
             temp={};
             return device->CreateShaderResourceView(source,&view,&srv);
         }
@@ -96,6 +98,12 @@ class DirectComposite {
             tmp.MipLevels=tmp.ArraySize=tmp.SampleDesc.Count=1;
             tmp.Format=view.Format;
             tmp.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            if (mip) {
+                // SteamVR's shared swap textures have only level zero.
+                tmp.MipLevels=0;
+                tmp.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+                tmp.BindFlags|=D3D11_BIND_RENDER_TARGET;
+            }
             HRESULT hr=device->CreateTexture2D(&tmp,nullptr,&temp.texture);
             if (FAILED(hr)) return hr;
             hr=device->CreateShaderResourceView(temp.texture.Get(),&view,&temp.srv);
@@ -105,6 +113,7 @@ class DirectComposite {
             ctx->ResolveSubresource(temp.texture.Get(),0,source,0,view.Format);
         else
             ctx->CopySubresourceRegion(temp.texture.Get(),0,0,0,0,source,0,nullptr);
+        if (mip) ctx->GenerateMips(temp.srv.Get());
         srv=temp.srv;
         return S_OK;
     }
@@ -112,7 +121,7 @@ class DirectComposite {
 public:
     Focus snapshot(pvr1::Header& header,const Pose& pose) const {
         return video.dynamic() && video.eyeTracking()
-            ? captureFocus(header,pose,projection,GetTickCount()) : Focus{};
+            ? captureFocus(header,pose,projection,GetTickCount(),video.narrow(),video.aadt()) : Focus{};
     }
 
     DirectUV mapping(const DirectLayer &first,const DirectLayer &layer,int eye,
@@ -154,7 +163,7 @@ public:
 
     HRESULT init(ID3D11Device *dev,const StereoProjection &optics,float tanHalf,
                  const pvr1::VideoConfig& config=pvr1::default_video,bool enableQuad=false) {
-        if (!config.valid()) return E_INVALIDARG;
+        if (!config.valid() || ((config.narrow() || config.aadt()) && enableQuad)) return E_INVALIDARG;
         if (!dev || (!optics.measured() && !(tanHalf>0 && std::isfinite(tanHalf)))) return E_INVALIDARG;
         *this=DirectComposite{};
         device=dev;
@@ -194,6 +203,18 @@ public:
                 return detailImage.SampleLevel(linearClamp,(detailRect.xy+px)*detailRect.zw,0).rgb;
             }
             #endif
+            #if AADT
+            cbuffer Mesh : register(b1) { float4 axis[31]; };
+            struct Vertex { float4 pos:SV_Position; float2 uv:TEXCOORD0; float2 t:TEXCOORD1; };
+            Vertex vertex(uint id:SV_VertexID) {
+                float4 x=axis[id%31], y=axis[id/31];
+                Vertex o;
+                o.pos=float4(x.x,y.y,0,1);
+                o.uv=float2(x.z,y.z);
+                o.t=float2(x.w,y.w);
+                return o;
+            }
+            #else
             struct Vertex { float4 pos:SV_Position; float2 uv:TEXCOORD0; };
             Vertex vertex(uint id:SV_VertexID) {
                 Vertex o;
@@ -201,10 +222,26 @@ public:
                 o.uv=o.pos.xy*float2(.5,-.5)+.5;
                 return o;
             }
+            #endif
             float2 texcoord(Map m,float2 q) {
                 return clamp(m.bounds.xy+q*m.bounds.zw,m.limit.xy,m.limit.zw);
             }
-            #if PACKED
+            #if NARROW
+            // Texels per unit eye UV. Solve the symmetric density integral
+            // around the FRM9 centre. Both shoulders fit even at grid limits.
+            float2 sourceUV(float2 packedUV, out float2 footprint) {
+                float2 E=1/encodedTexel, K=float2(7680,7104), L=K/6;
+                float2 halfBand=.5*(E-L)/(K-L), center=origin+.125;
+                float2 u=(packedUV-.5)*E-L*(center-.5);
+                float2 z=abs(u)-K*(halfBand-.015);
+                float2 span=.015*(K+L);
+                float2 slope=sqrt(lerp(K*K,L*L,saturate(z/span)));
+                float2 x=halfBand-.015 + min(z,0)/K + 2*clamp(z,0,span)/(K+slope)
+                         + max(z-span,0)/L;
+                footprint=1/slope;
+                return center+sign(u)*x;
+            }
+            #elif PACKED
             // Invert the client's integrated density. Mirror each axis at the
             // centre of the high-resolution band so both edges share one solve.
             float2 sourceUV(float2 packedUV, out float2 footprint) {
@@ -229,6 +266,16 @@ public:
             float4 pixel(Vertex p):SV_Target {
                 float2 uv=p.uv;
                 float4 color;
+                #if AADT
+                // Interpolate the same 31x31 mesh the receiver uses. Select
+                // mip levels with a smooth centre-to-periphery transition.
+                float2 scale=lerp(1.6,.64,smoothstep(.0625,.1875,abs(p.t-origin)));
+                float2 du=float2(ddx(uv.x),ddy(uv.y));
+                float2 dt=float2(ddx(p.t.x),ddy(p.t.y));
+                float2 stepUV=du/max(dt,1e-8)/(2160*scale);
+                float2 delta=stepUV*map[0].bounds.zw;
+                color=image[0].SampleGrad(linearClamp,texcoord(map[0],uv),float2(delta.x,0),float2(0,delta.y));
+                #else
                 #if FILTER_SOURCE
                 float2 footprint=encodedTexel;
                 #if PACKED
@@ -246,6 +293,7 @@ public:
                 } else
                 #endif
                 color=image[0].SampleLevel(linearClamp,texcoord(map[0],uv),0);
+                #endif
                 #if defined(QUAD_DETAIL) && PACKED
                 float2 offset=uv-origin;
                 float2 border=min(offset,.25-offset);
@@ -283,7 +331,8 @@ public:
             }
         )";
         ComPtr<ID3DBlob> v;
-        HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"vertex","vs_5_0",0,0,&v,nullptr);
+        const D3D_SHADER_MACRO vsDefs[]={{"AADT",video.aadt()?"1":"0"},{nullptr,nullptr}};
+        HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,vsDefs,nullptr,"vertex","vs_5_0",0,0,&v,nullptr);
         if (FAILED(hr)) return hr;
         hr=dev->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs);
         if (FAILED(hr)) return hr;
@@ -298,6 +347,8 @@ public:
             for (int i=0;i<3;++i) {
                 const D3D_SHADER_MACRO defs[]={
                     {"LAYERS",variants[i]},{"PACKED",video.dynamic()?"1":"0"},
+                    {"NARROW",video.narrow()?"1":"0"},
+                    {"AADT",video.aadt()?"1":"0"},
                     {"FILTER_SOURCE",(video.dynamic() || downsample)?"1":"0"},
                     {pass?"QUAD_DETAIL":nullptr,pass?"1":nullptr},{nullptr,nullptr}};
                 ComPtr<ID3DBlob> f;
@@ -308,28 +359,50 @@ public:
             }
         }
         D3D11_SAMPLER_DESC s{};
-        s.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        s.Filter=video.aadt()?D3D11_FILTER_MIN_MAG_MIP_LINEAR:D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        s.MaxLOD=video.aadt()?D3D11_FLOAT32_MAX:0;
         s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
         s.ComparisonFunc=D3D11_COMPARISON_NEVER;
         s.MaxAnisotropy=1;
         hr=dev->CreateSamplerState(&s,&sampler);
         if (FAILED(hr)) return hr;
         D3D11_BUFFER_DESC d{};
+        if (video.aadt()) {
+            static constexpr auto mesh=aadt::triangles();
+            D3D11_SUBRESOURCE_DATA data{mesh.data(),0,0};
+            d.BindFlags=D3D11_BIND_INDEX_BUFFER;
+            d.ByteWidth=sizeof(mesh);
+            if (FAILED(hr=dev->CreateBuffer(&d,&data,&indices))) return hr;
+            d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            d.ByteWidth=sizeof(aadt::Grid);
+            if (FAILED(hr=dev->CreateBuffer(&d,nullptr,&grid))) return hr;
+        }
         d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         d.ByteWidth=quadPs[0]?sizeof(Parameters):offsetof(Parameters,detailRect);
         return dev->CreateBuffer(&d,nullptr,&cb);
     }
 
     HRESULT draw(ID3D11DeviceContext *ctx,const std::vector<DirectLayer> &layers,ID3D11Texture2D *target,
-                 const Focus& focus={}) {
+                 const Focus& focus={},ID3D11Texture2D *right=nullptr) {
         if (!ctx || !target || !cb || layers.empty() || layers.size()>maxLayers) return E_INVALIDARG;
         D3D11_TEXTURE2D_DESC out{};
         target->GetDesc(&out);
         if ((out.Width&1) || out.Format!=DXGI_FORMAT_R8G8B8A8_UNORM ||
             out.SampleDesc.Count!=1 || out.ArraySize!=1) return E_INVALIDARG;
-        ComPtr<ID3D11RenderTargetView> rtv;
-        HRESULT hr=device->CreateRenderTargetView(target,nullptr,&rtv);
+        if ((video.narrow() || video.aadt()) && (out.Width!=video.video_width || out.Height!=video.video_height))
+            return E_INVALIDARG;
+        ComPtr<ID3D11RenderTargetView> rtv[2];
+        HRESULT hr=device->CreateRenderTargetView(target,nullptr,&rtv[0]);
         if (FAILED(hr)) return hr;
+        if (video.aadt()) {
+            if (!right || right==target || !focus.eye[0].validAadt() || !focus.eye[1].validAadt())
+                return E_INVALIDARG;
+            D3D11_TEXTURE2D_DESC other{};
+            right->GetDesc(&other);
+            if (other.Width!=out.Width || other.Height!=out.Height || other.Format!=out.Format ||
+                other.SampleDesc.Count!=1 || other.ArraySize!=1) return E_INVALIDARG;
+            if (FAILED(hr=device->CreateRenderTargetView(right,nullptr,&rtv[1]))) return hr;
+        } else if (right) return E_INVALIDARG;
         const unsigned count=unsigned(layers.size());
         const bool quad=layers.front().quad;
         auto& shader=(quad?quadPs:ps)[std::min(count,3u)-1];
@@ -342,14 +415,14 @@ public:
             p.count=count;
             p.inner=video.inner_permille*.001f;
             p.outer=video.outer_permille*.001f;
-            p.origin[0]=focus.eye[e].x/3840.f;
-            p.origin[1]=focus.eye[e].y/3552.f;
+            p.origin[0]=video.aadt()?aadt::gaze(focus.eye[e].x):focus.eye[e].x/3840.f;
+            p.origin[1]=video.aadt()?aadt::gaze(focus.eye[e].y):focus.eye[e].y/3552.f;
             p.encodedTexel[0]=2.f/out.Width;
             p.encodedTexel[1]=1.f/out.Height;
             for (unsigned i=0;i<count;++i) {
                 const auto &layer=layers[i];
                 auto *src=layer.color[e].Get();
-                if (!src || src==target) return E_INVALIDARG;
+                if (!src || src==target || src==right) return E_INVALIDARG;
                 D3D11_TEXTURE2D_DESC d{};
                 src->GetDesc(&d);
                 auto &m=params[e].layer[i];
@@ -363,7 +436,7 @@ public:
                     views[e][i]=views[0][i];
                     scratch[e][i]={};
                 } else {
-                    hr=input(ctx,src,d,scratch[e][i],views[e][i]);
+                    hr=input(ctx,src,d,scratch[e][i],views[e][i],video.aadt() && i==0);
                     if (FAILED(hr)) return hr;
                 }
             }
@@ -387,7 +460,10 @@ public:
         }
         // The encoder owns this context. Unbind the swap textures and target
         // before the keyed mutex is released and NVENC consumes the output.
-        ctx->OMSetRenderTargets(1,rtv.GetAddressOf(),nullptr);
+        if (video.aadt()) {
+            ctx->IASetIndexBuffer(indices.Get(),DXGI_FORMAT_R16_UINT,0);
+            ctx->VSSetConstantBuffers(1,1,grid.GetAddressOf());
+        } else ctx->OMSetRenderTargets(1,rtv[0].GetAddressOf(),nullptr);
         ctx->OMSetBlendState(nullptr,nullptr,~0u);
         ctx->RSSetState(nullptr);
         ctx->IASetInputLayout(nullptr);
@@ -402,9 +478,18 @@ public:
             ctx->PSSetShaderResources(0,count,srv);
             if(quad) ctx->PSSetShaderResources(16,1,detail[e].GetAddressOf());
             ctx->UpdateSubresource(cb.Get(),0,nullptr,&params[e],0,0);
-            D3D11_VIEWPORT viewport{e*out.Width*.5f,0,out.Width*.5f,float(out.Height),0,1};
-            ctx->RSSetViewports(1,&viewport);
-            ctx->Draw(3,0);
+            if (video.aadt()) {
+                const aadt::Grid mesh(focus.eye[e]);
+                ctx->UpdateSubresource(grid.Get(),0,nullptr,&mesh,0,0);
+                ctx->OMSetRenderTargets(1,rtv[e].GetAddressOf(),nullptr);
+                const D3D11_VIEWPORT viewport{0,0,2160,2160,0,1};
+                ctx->RSSetViewports(1,&viewport);
+                ctx->DrawIndexed(30*30*6,0,0);
+            } else {
+                D3D11_VIEWPORT viewport{e*out.Width*.5f,0,out.Width*.5f,float(out.Height),0,1};
+                ctx->RSSetViewports(1,&viewport);
+                ctx->Draw(3,0);
+            }
         }
         ID3D11ShaderResourceView *nulls[maxLayers]{};
         ctx->PSSetShaderResources(0,count,nulls);

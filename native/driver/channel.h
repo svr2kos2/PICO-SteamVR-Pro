@@ -48,8 +48,8 @@ public:
         if (age) *age = static_cast<float>((n - static_cast<double>(i)) / refresh);
         return i;
     }
-    void until(uint64_t target) const {
-        const double seconds = double(target)/refresh - elapsed();
+    void until(uint64_t target,double advance=0.) const {
+        const double seconds = double(target)/refresh - elapsed() - advance;
         if (seconds <= 0) return;
         LARGE_INTEGER due{};
         due.QuadPart = -1 - static_cast<LONGLONG>(seconds * 1e7);

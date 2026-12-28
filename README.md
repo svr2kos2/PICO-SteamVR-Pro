@@ -2,17 +2,17 @@
 
 为 PICO 头显开发的 Windows 串流主机与 Android 客户端。目标是在原版 SteamVR 上提供视频、头手追踪和双向音频。PC 使用 Rust 与 C++，桌面面板使用 Tauri 2、Svelte 和 TypeScript，头显客户端使用 Kotlin。
 
-**当前为串流开发预览。** 原版 SteamVR 通过独立 OpenVR 驱动、D3D11 和 NVIDIA NVENC 将双眼画面编码为单路 HEVC Atlas。头显使用 MediaCodec 解码、Vulkan 渲染，通过 OpenXR 回传头部位姿和经授权的眼动数据。启用注视点编码后，头显将同一帧直接提交为全视场和高清区两个双眼 Projection 图层。已支持双向音频。手部与控制器输入和 AMD 编码仍待接入。
+**当前为串流开发预览。** 桌面版以普通双眼渲染、眼动 AADT 和双路 H.264 为基础。头显按同一时间戳配对两眼视频，经 Vulkan 逆映射后提交一个 OpenXR 双眼投影层。旋转重投影交给运行时。支持头追、经授权的眼动和双向音频，手部与控制器输入和 AMD 编码仍待接入。
 
 ![桌面控制面板](docs/overview.png)
 
-桌面程序内置 [OpenXR 四视图](tools/quad-views/README.md)，默认关闭。在「画面」开启「注视点编码」和「OpenXR 四视图」，在头显授权眼动后，高清区可跟随视线。使用 SteamVR 作为 OpenXR 运行时，等头显开始串流后从原入口启动游戏的 OpenXR 模式。兼容的 D3D11、D3D12 和 Vulkan 游戏可以直接渲染全视场和高清区，仍编码为一张 Atlas。画面页的当前会话显示实际采用的模式。
+请同时更新桌面程序、核心、驱动和正式头显客户端。可直接从面板启动，无需独立的实验启动器或测试包。
 
 ## 启动桌面程序
 
 保留 `dist` 内的 `PSVRP.exe`、`psvrp-core.exe` 和 `psvrp_pro\` 驱动目录。面板需要 Windows x64 和 WebView2。关闭面板窗口后托盘继续工作。再次打开主程序会显示已有实例的窗口。
 
-1. 电脑需要已初始化的 SteamVR 和支持 NVENC API 13、HEVC 的 NVIDIA 显卡及驱动。先关闭已有 SteamVR。头显安装[调试 APK](android/README.md)。
+1. 电脑需要已初始化的 SteamVR 和支持 NVENC API 13、并发双路 H.264 的 NVIDIA 显卡及驱动。先关闭已有 SteamVR。头显安装[调试 APK](android/README.md)。
 2. 电脑和头显接入同一可信局域网。打开 `PSVRP.exe` 即自动开始监听。「概览」可随时关闭或开启服务。若 Windows 提示联网，仅在可信专用网络允许核心通信。
 3. 在头显打开 PICO SteamVR Pro，点击「发现电脑」或输入电脑 IPv4，使用端口 `9944`。点击「开始串流」。拿到有效双眼视锥和头部位姿后，电脑自动启动独立 SteamVR 会话。
 4. 面板显示「正在串流」后可启动 VR 场景。短时断线后可从同一头显 IP 在 30 秒内重新连接。点击「停止串流」结束该 SteamVR 会话，保留主程序与核心。
@@ -21,9 +21,11 @@
 
 在[音频设置](docs/audio.png)选择设备和麦克风处理模式。**音频输出**默认使用 Windows 的默认播放设备，也可指定设备。连接的头显能听到该设备上所有应用的声音。**音频输入**默认关闭。选择虚拟麦克风后，需在头显连接页允许本次录音，并在 VRChat 等应用里选择同一虚拟麦克风。保存后，关闭的方向立即停止，其他改动在头显下次连接时生效。见[音频说明](docs/streaming.md#音频)。
 
-在[画面设置](docs/video.png)调整单眼渲染比例，查看双眼视频尺寸与平均预估 PPD。[PICO Space Pro](https://www.picoxr.com/cn/products/pico-space-pro/specs) 单眼 3840 × 3552 对应 100%。范围为 25%–200%。串流时自动向 SteamVR 提供眼动输入，均匀编码也能使用。开启注视点编码时，高清区跟随有效视线，未授权或视线无效时固定在中心。编码预设和目标码率可单独调节。保存后需停止串流、重新开启服务并从头显连接，应用自动重启本次 SteamVR。短时重连沿用当前设置。
+「画面」显示 AADT 规格与眼动状态，可调整双眼总目标码率。新安装默认 600 Mbps，升级保留原码率，最低 20 Mbps。修改后需停止串流、重新开启服务并从头显连接。详见[画面设置](docs/streaming.md#画面设置)。
 
-每次串流都会请求眼动，拒绝授权仍可串流。若需与本机应用联动，请在[设置页](docs/settings.png)开启「共享输入数据」。此项默认关闭，切换立即生效。开启后，同一 Windows 会话的应用可通过[共享内存](docs/inputs.md)读取头姿、瞳距和已授权的合并视线。关闭共享仍可使用 SteamVR 眼动、四视图和注视点编码。如需禁用采集，请在头显的系统设置中撤销本应用的眼动权限。
+SteamVR 推荐每眼渲染 5184 × 5184，应用可自行选择实际分辨率。每路 AVC 画布为 2176 × 3136，包含 2160 × 2160 的有效彩色区。两眼均展开至 5184 × 5184。
+
+每次串流都会请求眼动，拒绝授权仍可串流。若需与本机应用联动，请在[设置页](docs/settings.png)开启「共享输入数据」。此项默认关闭，切换立即生效。开启后，同一 Windows 会话的应用可通过[共享内存](docs/inputs.md)读取头姿、瞳距和已授权的合并视线。关闭共享仍可使用 SteamVR 眼动和注视点编码。如需禁用采集，请在头显的系统设置中撤销本应用的眼动权限。
 
 ```powershell
 .\dist\PSVRP.exe          # 打开面板
@@ -62,7 +64,7 @@
 | [pc/panel](pc/panel) | Windows 入口、系统托盘与控制面板，见[音频设置](docs/audio.png) |
 | [pc/channel](pc/channel) 与 [native](native) | PVR1 共享内存、OpenVR 头显驱动、D3D11 合成和 NVENC |
 | [pc/protocol](pc/protocol) 与 [protocol](protocol) | 视频、位姿、双向音频协议以及跨语言合成样本 |
-| [android](android) | 单 APK，局域网连接、头追、HEVC 解码、OpenXR 投影与离线自检 |
+| [android](android) | 单 APK，局域网连接、头追、双路 AVC 解码、OpenXR 投影与离线自检 |
 | [modules](modules) | 可选功能的边界和依赖计划 |
 | [packaging](packaging) | 桌面文件清单、产物更新与只读校验 |
 

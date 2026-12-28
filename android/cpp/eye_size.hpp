@@ -16,6 +16,19 @@ struct Layers {
     Size wide, detail;
 };
 
+// VID3 keeps the same two swapchain sizes as the 132.5% reference.
+inline constexpr Layers narrowPlan{{2592,2400},{1592,1472}};
+
+// VID4 reconstructs a fixed per-eye pixel grid. On the tested B3110,
+// maxImageRect is smaller than the working full-frame projection. This
+// opt-in experiment still obeys swapchain and Vulkan resource limits.
+inline constexpr Layers legendPlan{{5184,5184},{}};
+constexpr bool supportsLegend(const XrSystemGraphicsProperties& xr,Size vk) {
+    return xr.maxLayerCount>=1 && xr.maxSwapchainImageWidth>=legendPlan.wide.width &&
+        xr.maxSwapchainImageHeight>=legendPlan.wide.height && vk.width>=legendPlan.wide.width &&
+        vk.height>=legendPlan.wide.height;
+}
+
 // Supersampling is performed on the PC. Bound both the requested size and
 // the runtime-recommended fallback, independently of HEVC pixel dimensions.
 constexpr Size layerLimit(Size runtime) {
@@ -43,7 +56,12 @@ inline Sizes choose(const XrViewConfigurationView (&eyes)[2],
 
 // VID1 packs a quarter of each axis densely. Derive the local density
 // from the real coded extent after rounding and the transport cap.
-inline Layers layers(Sizes sizes,Size encoded,float inner,float outer,uint32_t maxLayers) {
+inline Layers layers(Sizes sizes,Size encoded,float inner,float outer,uint32_t maxLayers,bool narrowAtlas=false) {
+    if (narrowAtlas) {
+        if (maxLayers<2 || sizes.limit.width<narrowPlan.wide.width || sizes.limit.height<narrowPlan.wide.height)
+            return {sizes.selected,{}};
+        return narrowPlan;
+    }
     if (!(inner>outer && outer>0) || maxLayers<2) return {sizes.selected,{}};
     const float density=.25f*inner+.75f*outer;
     auto aligned=[](float pixels) { return uint32_t(std::ceil(pixels/8))*8; };

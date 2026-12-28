@@ -9,6 +9,27 @@ namespace pvr {
 
 struct PublishedPose : Pose {
     uint64_t publishedQpc = 0, receivedQpc = 0, epoch = 0;
+    uint64_t pulse{};
+};
+
+// POS1 and SteamVR both run near 90 Hz, with independent phases. Catch
+// both samples when they straddle a publication boundary. After one repeat,
+// a two-period step also puts the stream back on schedule.
+struct PosePair {
+    pvr1::Sample older{}, newest{};
+    void observe(const pvr1::Sample& item) noexcept {
+        if (item.pose.id!=newest.pose.id)
+            older=item.pose.id>newest.pose.id ? newest : pvr1::Sample{};
+        newest=item;
+    }
+    bool carry(uint64_t previous,uint64_t now,uint64_t frequency,bool repeated=false) const noexcept {
+        if (!previous || older.pose.id<=previous || newest.pose.id<=older.pose.id) return false;
+        const auto step=older.pose.id-previous;
+        return (step==1 || (repeated && step==2)) && newest.pose.id-older.pose.id==1 &&
+               older.arrival_qpc && older.arrival_qpc<=newest.arrival_qpc &&
+               newest.arrival_qpc<=now && now-newest.arrival_qpc<frequency/refresh &&
+               now-older.arrival_qpc<2*frequency/refresh;
+    }
 };
 
 // SteamVR can submit the first game frame with an older pose than its

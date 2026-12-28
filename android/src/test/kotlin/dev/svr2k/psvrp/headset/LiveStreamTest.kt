@@ -3,7 +3,9 @@ package dev.svr2k.psvrp.headset
 import dev.svr2k.psvrp.headset.protocol.AUX_SIZE
 import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
+import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Stream
+import dev.svr2k.psvrp.headset.protocol.stereoAvcSplit
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -16,6 +18,8 @@ import java.net.SocketException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.DeflaterOutputStream
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -28,7 +32,8 @@ class LiveStreamTest {
     private val frame = fixture("frm9")
     private val request = Connection("192.168.2.2", STREAM_PORT)
     private val output = ByteArrayOutputStream()
-    private val prefix = "PSP3".toByteArray(Charsets.US_ASCII)
+    private val prefix = "PSP4".toByteArray(Charsets.US_ASCII)
+    private val legacy = "PSP3".toByteArray(Charsets.US_ASCII)
     private val quiet = "AUD1".toByteArray() + ByteArray(36)
 
     private fun video(w: Int, h: Int) =
@@ -42,6 +47,21 @@ class LiveStreamTest {
     private val packed = hello + layout(3840, 3552, 1000, 333)
     private fun vid2(legacy: ByteArray, flags: Int) = ByteBuffer.allocate(legacy.size + 4)
         .put(legacy, 0, 36).putInt(24, 0x56494432).putInt(flags).put(quiet).array()
+    private fun vid3() = video(4448, 2056) + ByteBuffer.allocate(16).put("VID3".toByteArray())
+        .putShort(7680).putShort(7104).putShort(1000).putShort(250).putInt(3).array() + quiet
+    private fun vid4(height: Int = 3136) = video(2176, height) + ByteBuffer.allocate(16).put("VID4".toByteArray())
+        .putShort(5184).putShort(5184).putShort(1000).putShort(400).putInt(1).array() + quiet
+    private val avcLeft = byteArrayOf(0, 0, 0, 1, 0x67, 3, 0, 0, 1, 0x65, 5)
+    private val avcRight = byteArrayOf(0, 0, 1, 0x41, 9)
+    private fun stereoPayload(left: ByteArray = avcLeft, right: ByteArray = avcRight) =
+        left + right + ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(left.size).array()
+    private fun stereoFrame(id: Long = 1, payload: ByteArray = stereoPayload()): ByteArray {
+        val oldSize = ByteBuffer.wrap(frame).getInt(28)
+        val header = frame.copyOf(frame.size - oldSize)
+        ByteBuffer.wrap(header).putLong(4, id).putInt(28, payload.size)
+            .putInt(80, 1527).putInt(84, 3652).putInt(88, 2577).putInt(92, 2602).putInt(116, 8)
+        return header + payload
+    }
 
     @Test fun retryUsesTheReplacementAudioSession() {
         fun audio(port: Int) = packed.copyOf().also {
@@ -56,7 +76,8 @@ class LiveStreamTest {
             assertEquals(1, replacement.source.code)
         }
     }
-    private fun negotiate(bytes: ByteArray) = request.negotiate(DataInputStream(bytes.inputStream()), output)
+    private fun negotiate(bytes: ByteArray) =
+        request.negotiate(DataInputStream(bytes.inputStream()), output, Stream.Version.PSP4)
     private fun open(bytes: ByteArray) = negotiate(bytes).accept(Probe.optics)
 
     /** A deterministic socket double, including the wake-up error before our first XRF2 write. */
@@ -74,6 +95,44 @@ class LiveStreamTest {
         override fun setSoTimeout(timeout: Int) = Unit
         override fun getInputStream() = source
         override fun getOutputStream() = sent
+    }
+
+    @Test fun olderCoreFallsBackOnceAndRetainsPsp3OnProjectionRetry() {
+        val rejected = Peer(byteArrayOf())
+        val accepted = Peer(packed)
+        val rotation = frame.copyOf().also { ByteBuffer.wrap(it).putLong(4, 2).putInt(116, 8) }
+        val retry = Peer(packed + eyes + frame + rotation)
+        val peers = ArrayDeque(listOf(rejected, accepted, retry))
+        Startup(request) { peers.removeFirst() }.use {
+            assertEquals(Stream.Version.PSP3, it.negotiate().version)
+            assertTrue(rejected.isClosed)
+            assertArrayEquals(prefix, rejected.sent.toByteArray())
+            assertArrayEquals(legacy, accepted.sent.toByteArray())
+            val stream = it.accept(Probe.optics)
+            assertTrue(accepted.isClosed)
+            assertArrayEquals(legacy + eyes, retry.sent.toByteArray())
+            assertFalse(stream.readFrame().openXrRotation)
+            assertThrows(IllegalArgumentException::class.java) { stream.readFrame() }
+        }
+    }
+
+    @Test fun versionFallbackNeverLoopsOrMasksTruncatedOffersAndStops() {
+        val last = Peer(byteArrayOf())
+        val peers = ArrayDeque(listOf(Peer(byteArrayOf()), last))
+        Startup(request) { peers.removeFirst() }.use {
+            assertThrows(EOFException::class.java) { it.negotiate() }
+            assertArrayEquals(legacy, last.sent.toByteArray())
+        }
+        for (reply in listOf(packed.copyOf(1), packed.copyOf(20), "END1".toByteArray())) {
+            val only = ArrayDeque(listOf(Peer(reply)))
+            Startup(request) { only.removeFirst() }.use {
+                if (reply.size == 4) {
+                    assertThrows(Stream.HostStopped::class.java) { it.negotiate() }
+                } else {
+                    assertThrows(EOFException::class.java) { it.negotiate() }
+                }
+            }
+        }
     }
 
     @Test fun interruptedProjectionRetriesOnceAndReusesTheOriginalOptics() {
@@ -226,6 +285,241 @@ class LiveStreamTest {
         assertArrayEquals(prefix.repeatBytes(4), output.toByteArray())
     }
 
+    @Test fun vid3DistinguishesNarrowAtlasFromSameSizeLegacyVideoAndPreservesRotation() {
+        val reference = video(4448, 2056) + layout(5088, 4704, 1000, 250)
+        for (bytes in listOf(reference, vid2(reference, 1))) {
+            assertFalse(requireNotNull(negotiate(bytes).layout).narrowAtlas)
+        }
+        val rotated = frame.copyOf().also { ByteBuffer.wrap(it).putLong(4, 2).putInt(116, 8) }
+        output.reset()
+        val offer = negotiate(vid3() + eyes + frame + rotated)
+        val layout = requireNotNull(offer.layout)
+        assertTrue(layout.narrowAtlas && layout.foveated && layout.eyeTracking)
+        assertEquals(7680, layout.renderWidth)
+        assertEquals(7104, layout.renderHeight)
+        val stream = offer.accept(Probe.optics)
+        stream.sendPose(Probe.pose)
+        assertArrayEquals(prefix + eyes + Probe.pose.packet(true), output.toByteArray())
+        assertFalse(stream.readFrame().openXrRotation)
+        assertTrue(stream.readFrame().openXrRotation)
+        val flat = frame.copyOf().also { ByteBuffer.wrap(it).putInt(116, 2) }
+        assertThrows(IllegalArgumentException::class.java) { open(vid3() + eyes + flat).readFrame() }
+    }
+
+    @Test fun vid3RequiresPsp4AndExactNegotiatedProfile() {
+        assertThrows(IllegalArgumentException::class.java) {
+            request.negotiate(DataInputStream(vid3().inputStream()), output, Stream.Version.PSP3)
+        }
+        for ((offset, value) in listOf(4 to 4464, 6 to 2048, 28 to 7672, 30 to 7096, 32 to 999, 34 to 251)) {
+            val bad = vid3().also { ByteBuffer.wrap(it).putShort(offset, value.toShort()) }
+            assertThrows(IllegalArgumentException::class.java) { negotiate(bad) }
+        }
+        for (flags in listOf(0, 1, 2, 7, -1)) {
+            val bad = vid3().also { ByteBuffer.wrap(it).putInt(36, flags) }
+            assertThrows(IllegalArgumentException::class.java) { negotiate(bad) }
+        }
+        assertThrows(EOFException::class.java) { negotiate(vid3().copyOf(39)) }
+        assertArrayEquals(legacy + prefix.repeatBytes(12), output.toByteArray())
+    }
+
+    @Test fun vid4RequiresPsp4AndSupportedPerEyeCanvas() {
+        assertThrows(IllegalArgumentException::class.java) {
+            request.negotiate(DataInputStream(vid4().inputStream()), output, Stream.Version.PSP3)
+        }
+        for ((offset, value) in listOf(4 to 4352, 6 to 2160, 6 to 2880, 28 to 5176, 30 to 5168, 32 to 999, 34 to 401)) {
+            val bad = vid4().also { ByteBuffer.wrap(it).putShort(offset, value.toShort()) }
+            assertThrows(IllegalArgumentException::class.java) { negotiate(bad) }
+        }
+        for (flags in listOf(0, 2, 3, -1)) {
+            val bad = vid4().also { ByteBuffer.wrap(it).putInt(36, flags) }
+            assertThrows(IllegalArgumentException::class.java) { negotiate(bad) }
+        }
+        assertThrows(EOFException::class.java) { negotiate(vid4().copyOf(39)) }
+        for (height in listOf(2176, 3136)) {
+            val offer = negotiate(vid4(height))
+            val layout = requireNotNull(offer.layout)
+            assertEquals(height, offer.config.height)
+            assertTrue(layout.legend && layout.foveated && layout.eyeTracking)
+            assertFalse(layout.narrowAtlas)
+        }
+        assertFalse(requireNotNull(negotiate(vid3()).layout).legend)
+    }
+
+    @Test fun vid4OpacityFollowsDecodedTimestampForBothCanvases() {
+        for (height in listOf(2176, 3136)) {
+            val half = stereoFrame().also { ByteBuffer.wrap(it).putInt(96, 128) }
+            val stream = open(vid4(height) + eyes + half + stereoFrame(2))
+            val queue = SurfaceFrames()
+            val optics = requireNotNull(stream.optics)
+            queue.submit(1, FrameMetadata(stream.readFrame(), optics))
+            queue.submit(2, FrameMetadata(stream.readFrame(), optics))
+            val dest = FloatArray(37)
+            queue.latch(1).publish(dest)
+            assertEquals(.5f, dest[35], 0f)
+            queue.latch(2).publish(dest)
+            assertEquals(1f, dest[35], 0f)
+        }
+    }
+
+    @Test fun liveMaskIsSeparateFromMutableRg8AndChangesOnTheCorrectPair() {
+        val rgba = ByteArray(AUX_SIZE) { if (it % 2 == 0) -1 else 41 }
+        fun compressed(): ByteArray {
+            val bytes = ByteArrayOutputStream()
+            DeflaterOutputStream(bytes).use { it.write(rgba) }
+            return bytes.toByteArray()
+        }
+        fun packet(id: Long, plane: ByteArray): ByteArray {
+            val header = stereoFrame(id).copyOf(124)
+            ByteBuffer.wrap(header).putInt(120, plane.size)
+            return header + plane + stereoPayload()
+        }
+        val opaque = compressed()
+        rgba[0] = 16
+        rgba[2 * 960] = 32
+        rgba[AUX_SIZE - 2] = 47
+        val first = compressed()
+        rgba[0] = 22
+        val second = compressed()
+        val corrupted = second.clone().also { it[it.lastIndex] = (it.last() + 1).toByte() }
+        for (height in listOf(2176, 3136)) {
+            val stream = open(vid4(height) + eyes + packet(1, opaque) + packet(2, opaque) +
+                packet(3, first) + packet(4, first) + packet(5, second) + packet(6, opaque) +
+                packet(7, second) + packet(8, corrupted))
+            assertNull(stream.readLiveFrame().mask)
+            assertNull(stream.readLiveFrame().mask)
+            val one = stream.readLiveFrame()
+            val metadata = FrameMetadata(one, requireNotNull(stream.optics))
+            val two = stream.readLiveFrame()
+            val three = stream.readLiveFrame()
+            assertNull(stream.readLiveFrame().mask)
+            assertSame(one.auxiliary, three.auxiliary)
+            assertSame(metadata.mask, two.mask)
+            val mask = requireNotNull(metadata.mask)
+            assertEquals(AUX_SIZE / 2, mask.size)
+            assertEquals(16, mask[0].toInt())
+            assertEquals(32, mask[960].toInt())
+            assertEquals(47, mask.last().toInt())
+            assertEquals(22, requireNotNull(three.mask)[0].toInt())
+            assertEquals(22, requireNotNull(stream.readLiveFrame().mask)[0].toInt())
+            assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame() }
+        }
+    }
+
+    @Test fun vrsFollowsTheSelectedStereoPairAndPreservesAlphaAndRotation() {
+        val on = stereoFrame(2).also { ByteBuffer.wrap(it).putInt(96, 128).putInt(116, 24) }
+        val stream = negotiate(vid4() + eyes + stereoFrame() + on + stereoFrame(3))
+            .accept(Probe.optics, peripheralVrs = true)
+        assertArrayEquals(prefix + "XRV1".toByteArray() + eyes.copyOfRange(4, 92), output.toByteArray())
+        val queue = SurfaceFrames()
+        for (pts in 1L..3L) {
+            queue.submit(pts, FrameMetadata(stream.readLiveFrame(), requireNotNull(stream.optics)))
+        }
+        val native = FloatArray(37)
+        for (pts in 1L..3L) {
+            queue.latch(pts).publish(native)
+            assertEquals(1f, native[34], 0f)
+            assertEquals(if (pts == 2L) .5f else 1f, native[35], 0f)
+            assertEquals(if (pts == 2L) 1f else 0f, native[36], 0f)
+        }
+    }
+
+    @Test fun vrsRequiresAnExplicitOptInAndOnlyPermitsVid4Controls() {
+        fun flagged(flags: Int) = stereoFrame().also { ByteBuffer.wrap(it).putInt(116, flags) }
+        assertThrows(IllegalArgumentException::class.java) { open(vid4() + eyes + flagged(24)).readLiveFrame() }
+        for (flags in listOf(0, 9, 16, 25, 26, 28, 40, -1)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                negotiate(vid4() + eyes + flagged(flags)).accept(Probe.optics, peripheralVrs = true).readLiveFrame()
+            }
+        }
+        output.reset()
+        val bad = frame.copyOf().also { ByteBuffer.wrap(it).putInt(116, 24) }
+        val old = negotiate(vid3() + eyes + bad).accept(Probe.optics, peripheralVrs = true)
+        assertArrayEquals(prefix + eyes, output.toByteArray())
+        assertThrows(IllegalArgumentException::class.java) { old.readLiveFrame() }
+    }
+
+    @Test fun aHostClosingOnXrv1CanRetryWithClassicOptics() {
+        val first = Peer(vid4())
+        val next = Peer(vid4() + eyes + stereoFrame())
+        val peers = ArrayDeque(listOf(first, next))
+        Startup(request) { peers.removeFirst() }.use {
+            it.negotiate()
+            val stream = it.accept(Probe.optics, peripheralVrs = true)
+            assertArrayEquals(prefix + "XRV1".toByteArray() + eyes.copyOfRange(4, 92), first.sent.toByteArray())
+            assertArrayEquals(prefix + eyes, next.sent.toByteArray())
+            assertFalse(stream.readLiveFrame().peripheralVrs)
+        }
+    }
+
+    @Test fun vid4KeepsTheEyeRangesAndDirectFocusCoordinates() {
+        val stream = open(vid4() + eyes + stereoFrame() + stereoFrame(2))
+        stream.sendPose(Probe.pose)
+        assertArrayEquals(prefix + eyes + Probe.pose.packet(true), output.toByteArray())
+        val f = stream.readFrame()
+        assertEquals(avcLeft.size, f.leftBytes)
+        assertEquals(avcRight.size, f.rightBytes)
+        assertArrayEquals(avcLeft, f.video.copyOfRange(0, f.leftBytes))
+        assertArrayEquals(avcRight, f.video.copyOfRange(f.leftBytes, f.leftBytes + f.rightBytes))
+        val native = FloatArray(37)
+        FrameMetadata(f, requireNotNull(stream.optics)).publish(native)
+        assertArrayEquals(floatArrayOf(1527f, 3652f, 2577f, 2602f, 0f, 1f), native.copyOfRange(29, 35), 0f)
+        assertEquals(2L, stream.readFrame().id)
+        for ((offset, value) in listOf(80 to 1502, 84 to 3651, 88 to 3677, 92 to 1440, 116 to 0, 116 to 2, 116 to 9)) {
+            val bad = stereoFrame().also { ByteBuffer.wrap(it).putInt(offset, value) }
+            assertThrows(IllegalArgumentException::class.java) { open(vid4() + eyes + bad).readFrame() }
+        }
+        assertThrows(IllegalArgumentException::class.java) { open(packed + eyes + stereoFrame()).readFrame() }
+        assertThrows(IllegalArgumentException::class.java) { open(vid4() + eyes + frame).readFrame() }
+    }
+
+    @Test fun vid4ValidatesSplitBoundsAndBothAnnexBHeadersBeforeDecode() {
+        val valid = stereoPayload()
+        for (n in listOf(Int.MIN_VALUE, -1, 0, 3, 4, 8, valid.size - 7, valid.size, Int.MAX_VALUE)) {
+            val bad = valid.copyOf()
+            ByteBuffer.wrap(bad).order(ByteOrder.LITTLE_ENDIAN).putInt(bad.size - 4, n)
+            assertThrows(IllegalArgumentException::class.java) { stereoAvcSplit(bad) }
+        }
+        for (bad in listOf(byteArrayOf(), byteArrayOf(0, 0, 1), byteArrayOf(0, 0, 0, 1),
+                byteArrayOf(0, 0, 2, 1, 0x65), byteArrayOf(0, 0, 1, -1, 5), byteArrayOf(0, 0, 1, 0, 5),
+                byteArrayOf(0, 0, 1, 0x67, 0x42), byteArrayOf(0, 0, 0, 1, 0x41))) {
+            assertThrows(IllegalArgumentException::class.java) { stereoAvcSplit(stereoPayload(left = bad)) }
+            assertThrows(IllegalArgumentException::class.java) { stereoAvcSplit(stereoPayload(right = bad)) }
+        }
+        val oversized = stereoFrame().also { ByteBuffer.wrap(it).putInt(28, MAX_VIDEO + 1) }
+        assertThrows(IllegalArgumentException::class.java) { open(vid4() + eyes + oversized).readFrame() }
+        assertThrows(EOFException::class.java) {
+            open(vid4() + eyes + stereoFrame().dropLast(1).toByteArray()).readFrame()
+        }
+    }
+
+    @Test fun stereoOutputsPublishOnceRegardlessOfEyeOrderAndImageDrops() {
+        val stream = open(vid4() + eyes + stereoFrame() + stereoFrame(2) + stereoFrame(3))
+        val frames = SurfaceFrames()
+        val outputs = StereoOutputs(frames, null)
+        val plane = ByteArray(AUX_SIZE)
+        for (pts in listOf(10L, 20L, 30L))
+            outputs.queue(pts, FrameMetadata(stream.readFrame(plane), requireNotNull(stream.optics)))
+        outputs.dequeued(1, 10, 12_000)
+        assertEquals(1, frames.pendingCount()) // Registered before either surface release.
+        assertEquals(0L, outputs.released(1, 10, 13_000, 14_000))
+        outputs.dequeued(0, 10, 15_000)
+        assertEquals(1, frames.pendingCount())
+        assertEquals(1L, outputs.released(0, 10, 16_000, 17_000))
+        assertEquals(1L, frames.latch(10).id)
+        outputs.dequeued(0, 20, 21_000)
+        assertEquals(0L, outputs.released(0, 20, 22_000, 23_000))
+        outputs.dequeued(0, 30, 31_000)
+        outputs.dequeued(1, 30, 33_000) // Right decoder skipped 20.
+        assertEquals(0L, outputs.released(1, 30, 34_000, 35_000))
+        assertEquals(2L, outputs.released(0, 30, 32_000, 36_000))
+        assertEquals(3L, frames.latch(30).id)
+        assertEquals(0, frames.pendingCount())
+        assertThrows(IllegalStateException::class.java) { frames.latch(20) }
+        assertThrows(IllegalStateException::class.java) { outputs.dequeued(1, 30, 38_000) }
+        assertThrows(IllegalStateException::class.java) { outputs.dequeued(0, 40, 40_000) }
+        assertTrue(outputs.stats().contains("decodedLeft=3 decodedRight=2 paired=2"))
+    }
+
     @Test fun xrf2KeepsActualOffsetsWhilePos1ClampsToTheDesktopRange() {
         val local = Probe.optics
         for ((physical, expected) in listOf(
@@ -373,12 +667,37 @@ class LiveStreamTest {
         assertThrows(IllegalArgumentException::class.java) { open(packed + eyes + flat).readFrame() }
     }
 
+    @Test fun rotationChangesFollowTheLatchedImageForPackedAndUniformFrames() {
+        for ((header, base) in listOf(packed to 0, uniform to 2)) {
+            fun packet(id: Long, flags: Int) = frame.copyOf().also {
+                ByteBuffer.wrap(it).putLong(4, id).putInt(116, base or flags)
+            }
+            val stream = open(header + eyes + packet(1, 8) + packet(2, 0) + packet(3, 16))
+            val applied = requireNotNull(stream.optics)
+            val plane = ByteArray(AUX_SIZE)
+            val queue = SurfaceFrames()
+            queue.submit(210, FrameMetadata(stream.readFrame(plane), applied))
+            queue.submit(220, FrameMetadata(stream.readFrame(plane), applied))
+            val native = FloatArray(37)
+            val enabled = queue.latch(210)
+            enabled.publish(native)
+            assertEquals(if (base == 2) 1f else 0f, native[33], 0f)
+            assertEquals(1f, native[34], 0f)
+            queue.latch(220).publish(native)
+            assertEquals(0f, native[34], 0f)
+            enabled.publish(native)
+            assertEquals(1f, native[34], 0f)
+            assertThrows(IllegalArgumentException::class.java) { stream.readFrame(plane) }
+        }
+    }
+
     @Test fun metadataFollowsTheSelectedImageAndAcknowledgedEyeOffsets() {
         val accepted = eyes.copyOf()
         ByteBuffer.wrap(accepted).putFloat(4, -1.15f)
         // Different frame, pose and focus coordinates for the next picture.
         val second = frame.copyOf()
         ByteBuffer.wrap(second).putLong(4, 2).putLong(12, 42).putFloat(32, .125f).putInt(80, 180).putInt(92, 216)
+            .putInt(116, 8)
         val stream = open(packed + accepted + frame + second)
         val applied = requireNotNull(stream.optics)
         val plane = ByteArray(AUX_SIZE)
@@ -390,17 +709,44 @@ class LiveStreamTest {
         queue.submit(220, FrameMetadata(next, applied))
 
         // AcquireLatestImage skipped the first image.
+        assertEquals(2, queue.pendingCount())
         val chosen = queue.latch(220)
+        assertEquals(0, queue.pendingCount())
         assertEquals(2L, chosen.id)
         assertEquals(42L, chosen.pose.id)
-        val native = FloatArray(34)
+        val native = FloatArray(37)
         chosen.publish(native)
         assertEquals(.125f, native[0], 0f)
         assertEquals(-1.15f, native[7], 0f)
         assertEquals(applied, native.copyOfRange(7, 29).headsetOptics())
-        assertArrayEquals(floatArrayOf(180f, 1332f, 1440f, 216f, 0f), native.copyOfRange(29, 34), 0f)
+        assertArrayEquals(floatArrayOf(180f, 1332f, 1440f, 216f, 0f, 1f), native.copyOfRange(29, 35), 0f)
         assertThrows(IllegalStateException::class.java) { queue.latch(210) }
         assertThrows(IllegalStateException::class.java) { queue.latch(220) }
+    }
+
+    @Test fun decodeTimingFollowsPtsAndStopsAtTheCaptureLimits() {
+        val f = open(packed + eyes + frame).readFrame()
+        val file = File.createTempFile("decode-", ".csv")
+        try {
+            DecodeTiming(file).use { timing ->
+                timing.input(f, 1_000, 1) // Never released by the decoder.
+                val row = timing.input(f, 3_000, 4)
+                timing.released(row, 5_000, 6_000, 7_000)
+                assertEquals(-1, timing.input(f, 150_000_001_000L, 8))
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (file.readLines().size < 2 && System.nanoTime() < deadline) Thread.sleep(20)
+                assertEquals(listOf(
+                    "id,pose,pcUs,encodeUs,bytes,received,pts,output,before,after",
+                    "${f.id},${f.pose.sampleNs},${f.totalUs},${f.encodeUs},${f.video.size},3000,4,5000,6000,7000",
+                ), file.readLines())
+            }
+            DecodeTiming(file).use { timing ->
+                repeat(15_000) { assertTrue(timing.input(f, it.toLong(), it.toLong()) >= 0) }
+                assertEquals(-1, timing.input(f, 15_000, 15_000))
+            }
+        } finally {
+            file.delete()
+        }
     }
 
     @Test fun intentionalStopIsDistinctFromTruncatedVideo() {
@@ -418,8 +764,8 @@ class LiveStreamTest {
         ByteBuffer.wrap(packet).putInt(88, 900).putInt(92, 1080)
         val stream = open(packed + eyes + packet)
         val received: Frame = stream.readFrame()
-        val native = FloatArray(34)
+        val native = FloatArray(37)
         FrameMetadata(received, requireNotNull(stream.optics)).publish(native)
-        assertArrayEquals(floatArrayOf(1440f, 1332f, 900f, 1080f, 0f), native.copyOfRange(29, 34), 0f)
+        assertArrayEquals(floatArrayOf(1440f, 1332f, 900f, 1080f, 0f, 0f), native.copyOfRange(29, 35), 0f)
     }
 }

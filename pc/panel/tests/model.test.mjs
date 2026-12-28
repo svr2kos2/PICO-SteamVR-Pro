@@ -90,80 +90,38 @@ test("cannot retain a new device that disappeared while editing", () => {
 });
 
 const video = {
-  scale: 100, foveated: false, quad_views: false,
-  inner: 100, outer: 33, preset: 1, mbps: 100,
+  scale: 200, foveated: true, quad_views: false, legend_plus: true,
+  outer: 40, inner: 100, preset: 1, mbps: 600,
 };
 
-test("render dimensions use each eye, video dimensions include both eyes", () => {
-  assert.deepEqual(picture(video, null), {
-    render: "1920 × 1776", video: "3840 × 1776", ppd: "18.3", measured: false, degrees: 105, capped: false,
+test("AADT reports reference and visible dimensions per eye", () => {
+  assert.deepEqual(picture(null), {
+    render: "5184 × 5184", color: "2160 × 2160", ppd: "49.4", measured: false, degrees: 105,
   });
-  assert.deepEqual(picture({ ...video, foveated: true, scale: 125, inner: 90, outer: 67 }, 100), {
-    render: "2400 × 2224", video: "3488 × 1616", ppd: "24.0", measured: true, degrees: 100, capped: false,
+  assert.deepEqual(picture(100), {
+    render: "5184 × 5184", color: "2160 × 2160", ppd: "51.8", measured: true, degrees: 100,
   });
-  assert.equal(picture({ ...video, foveated: true }).video, "1920 × 888");
-  assert.equal(picture({ ...video, scale: 105, foveated: true, inner: 75, outer: 25 }).video, "1520 × 696");
-  for (const fov of [NaN, 0, -1, 180]) assert(!picture(video, fov).measured);
+  for (const fov of [NaN, 0, -1, 180]) assert(!picture(fov).measured);
 });
 
-test("half-percent scale preserves existing profiles and caps only the encoded dimensions", () => {
-  assert.equal(picture({ ...video, scale: 50 }).render, "960 × 888");
-  assert.equal(picture({ ...video, scale: 200 }).render, "3840 × 3552");
-  assert.deepEqual(picture({ ...video, scale: 400 }, 100), {
-    render: "7680 × 7104", video: "7680 × 3552", capped: true, ppd: "76.8", measured: true, degrees: 100,
-  });
-  const scaled = { ...video, scale: 395, foveated: true, inner: 93, outer: 34 };
-  assert.equal(picture(scaled).video, "7392 × 3424");
-  assert.equal(picture(scaled).capped, false);
-  assert.equal(picture({ ...scaled, outer: 67 }).video, "7680 × 3552");
-  assert.equal(picture({ ...scaled, outer: 67 }).capped, true);
+test("AADT accepts only the dual AVC configuration", () => {
+  assert(validVideo(video));
+  for (const changes of [
+    { scale: 100 }, { outer: 41 }, { inner: 99 }, { preset: 3 }, { quad_views: true },
+    { foveated: false }, { legend_plus: false }, { legend_plus: undefined },
+  ]) assert(!validVideo({ ...video, ...changes }));
 });
 
-test("video constraints and change detection match the core", () => {
-  assert(validVideo({ ...video, scale: 50, mbps: 10 }));
-  assert(validVideo({ ...video, scale: 400, mbps: 500 }));
-  for (let inner = 75; inner <= 100; inner++) {
-    for (let outer = 25; outer <= 67; outer++) {
-      assert(validVideo({ ...video, scale: 205, inner, outer }));
-    }
-  }
-  for (const invalid of [
-    { scale: 45 }, { scale: 101 }, { scale: 405 }, { inner: 74 }, { outer: 24 },
-    { inner: 101 }, { outer: 68 }, { inner: 88.5 }, { outer: 41.5 },
-    { preset: 4 }, { mbps: 9 }, { mbps: 501 }, { mbps: 10.5 }, { mbps: NaN },
-  ]) {
-    assert(!validVideo({ ...video, ...invalid }));
-    assert(videoChanged(video, { ...video, ...invalid }));
-  }
-  assert(videoChanged(video, { ...video, foveated: true }));
+test("only a total integer bitrate in range can be saved", () => {
+  for (const mbps of [20, 21, 500, 501, 599, 600, 999, 1000]) assert(validVideo({ ...video, mbps }));
+  for (const mbps of [19, 1001, NaN, 600.5, Infinity]) assert(!validVideo({ ...video, mbps }));
   assert(!videoChanged(video, { ...video }));
+  assert(videoChanged(video, { ...video, mbps: 599 }));
 });
 
-test("quad views requires foveated encoding without changing the video layout", () => {
-  assert(!validVideo({ ...video, quad_views: true }));
-  const stereo = { ...video, foveated: true };
-  const quad = { ...stereo, quad_views: true };
-  assert(validVideo(quad));
-  assert(videoChanged(stereo, quad));
-  assert.deepEqual(picture(quad), picture(stereo));
-});
-
-test("gaze availability is reported with both encoding layouts", () => {
+test("gaze tracking and centre fallback reflect the live session", () => {
   assert.equal(gazeStatus(null), "未连接头显");
-  const status = (foveated, gaze_active) => gazeStatus({ active_video: { ...video, foveated }, gaze_active });
-  assert.equal(status(false, false), "暂无眼动数据");
-  assert.equal(status(false, true), "眼动有效");
-  assert.equal(status(true, false), "暂无眼动数据 · 固定中心");
-  assert.equal(status(true, true), "眼动跟随");
-});
-
-test("the encoded view mode takes priority over live gaze when quad views is enabled", () => {
-  const active_video = { ...video, foveated: true, quad_views: true };
-  const stream = { active_video, gaze_active: true };
-  assert.equal(gazeStatus(stream), "双眼 · 眼动跟随");
-  assert.equal(gazeStatus({ ...stream, quad_mode: "stereo", gaze_active: false }), "双眼 · 固定中心");
-  assert.equal(gazeStatus({ ...stream, quad_mode: "fixed" }), "四视图 · 固定中心");
-  assert.equal(gazeStatus({ ...stream, quad_mode: "fixed", gaze_active: false }), "四视图 · 固定中心");
-  assert.equal(gazeStatus({ ...stream, quad_mode: "gaze" }), "四视图 · 眼动跟随");
-  assert.equal(gazeStatus({ ...stream, quad_mode: "fixed", active_video: { ...active_video, quad_views: false } }), "眼动跟随");
+  assert.equal(gazeStatus({ active_video: null, gaze_active: true }), "未连接头显");
+  assert.equal(gazeStatus({ active_video: video, gaze_active: true }), "眼动跟随");
+  assert.equal(gazeStatus({ active_video: video, gaze_active: false }), "暂无眼动数据 · 固定中心");
 });

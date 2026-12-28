@@ -28,7 +28,7 @@
   let videoDirty = $derived(!!core && !!videoDraft && videoChanged(core.video, videoDraft));
   let switching = $state(false);
   let streamError = $state("");
-  let sharingError = $state("");
+  let switchErrors = $state({ share_inputs: "", peripheral_vrs: "" });
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
   let restartError = "";
@@ -45,7 +45,8 @@
     if (core && changed(core, value) && saved) clearMessage();
     if (!videoDirty || (videoDraft && !videoChanged(value.video, videoDraft))) videoDraft = null;
     if (core && videoChanged(core.video, value.video)) clearVideoMessage();
-    if (core?.share_inputs !== value.share_inputs) sharingError = "";
+    if (core?.share_inputs !== value.share_inputs) switchErrors.share_inputs = "";
+    if (core?.peripheral_vrs !== value.peripheral_vrs) switchErrors.peripheral_vrs = "";
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
@@ -62,7 +63,11 @@
     // The tray owns the initial launch. Polls only observe the core.
     const reconnect = manual && !core;
     loading = true;
-    if (manual) { clearMessage(); streamError = ""; sharingError = ""; }
+    if (manual) {
+      clearMessage();
+      streamError = "";
+      switchErrors = { share_inputs: "", peripheral_vrs: "" };
+    }
     try {
       if (!isTauri()) throw "请使用桌面面板连接本机串流核心。";
       const value = await invoke<Snapshot>(reconnect ? "restart_core" : "status");
@@ -101,18 +106,19 @@
     }
   }
 
-  async function toggleSharing() {
+  async function togglePreference(key: "share_inputs" | "peripheral_vrs") {
     if (saving || switching || !core) return;
     switching = true;
     ++ticket;
     loading = false;
-    sharingError = "";
+    switchErrors[key] = "";
     try {
       // Keep the last confirmed value until the core has persisted the change.
-      applySnapshot(await invoke<Snapshot>("set_input_sharing", { enabled: !core.share_inputs }));
+      const command = key === "share_inputs" ? "set_input_sharing" : "set_peripheral_vrs";
+      applySnapshot(await invoke<Snapshot>(command, { enabled: !core[key] }));
       stamp();
     } catch (error) {
-      sharingError = typeof error === "string" ? error : "未能确认共享设置，请刷新状态。";
+      switchErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
     } finally {
       switching = false;
     }
@@ -299,9 +305,10 @@
       </div>
       {#if core}
         <VideoSettings
-          video={videoDraft ?? core.video} stream={core.stream}
+          video={videoDraft ?? core.video} {core}
           dirty={videoDirty} busy={saving || switching} saved={videoSaved}
           message={videoMessage} edit={editVideo} save={saveVideo}
+          vrsError={switchErrors.peripheral_vrs} toggleVrs={() => togglePreference("peripheral_vrs")}
         />
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
@@ -319,8 +326,8 @@
       {#if !core}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取设置。"}</div>
       {:else}
-        {#if sharingError || core.sharing_error}
-          <div class="notice" role="alert"><CircleAlert size={17}/>{sharingError || core.sharing_error}</div>
+        {#if switchErrors.share_inputs || core.sharing_error}
+          <div class="notice" role="alert"><CircleAlert size={17}/>{switchErrors.share_inputs || core.sharing_error}</div>
         {/if}
         <div class="settings-card">
           <div class="option">
@@ -329,12 +336,12 @@
               <h3 id="sharing-label">共享输入数据</h3>
               <div id="sharing-note">
                 <p>串流时，允许同一 Windows 登录会话的应用通过本机共享内存读取头部位姿、瞳距和经头显授权的视线方向。</p>
-                <p>更改立即保存并生效。关闭共享不影响 OpenVR 眼动输出、四视图或注视点编码。</p>
+                <p>更改立即保存并生效。关闭共享不影响 OpenVR 眼动输出或注视点编码。</p>
               </div>
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"
               aria-describedby="sharing-note" aria-checked={core.share_inputs}
-              disabled={saving || switching} onclick={toggleSharing}></button>
+              disabled={saving || switching} onclick={() => togglePreference("share_inputs")}></button>
           </div>
         </div>
       {/if}

@@ -94,7 +94,8 @@ public:
         auto& slot=slots[index];
         if (!slot.frame) return;
         auto* bytes=static_cast<const uint8_t*>(slot.mapped);
-        const int red=format==VK_FORMAT_B8G8R8A8_UNORM?2:0;
+        const int red=(format==VK_FORMAT_B8G8R8A8_UNORM || format==VK_FORMAT_B8G8R8A8_SRGB)?2:0;
+        const bool srgb=format==VK_FORMAT_R8G8B8A8_SRGB || format==VK_FORMAT_B8G8R8A8_SRGB;
         for (unsigned eye=0;eye<2;++eye) {
             unsigned rgb[tiles]{},luma=0,peak=0,lit=0,minAlpha=255,centerAlpha=0;
             for (auto& region:rgb) {
@@ -110,11 +111,12 @@ public:
                 luma+=54*r+183*g+19*b;
                 region=((r/pixels)<<16)|((g/pixels)<<8)|(b/pixels);
             }
-            // Linear UNORM, hexadecimal RRGGBB. Coordinate origin is upper left.
+            // Raw stored codes, hexadecimal RRGGBB. Coordinate origin is upper left.
             INFO("EYE_PROBE frame=%zu eye=%c TL=%06X TR=%06X BL=%06X BR=%06X center=%06X "
-                 "meanY=%.2f peak=%u lit=%u/%u layer=%s alphaMin=%u alphaCenter=%u",slot.frame,eye?'R':'L',
+                 "meanY=%.2f peak=%u lit=%u/%u layer=%s alphaMin=%u alphaCenter=%u encoding=%s",slot.frame,eye?'R':'L',
                  rgb[6],rgb[8],rgb[16],rgb[18],rgb[12],
-                 double(luma)/(256*tiles*pixels),peak,lit,tiles*pixels,layer,minAlpha,centerAlpha/pixels);
+                 double(luma)/(256*tiles*pixels),peak,lit,tiles*pixels,layer,minAlpha,centerAlpha/pixels,
+                 srgb?"sRGB":"linear");
         }
         slot.frame=0;
     }

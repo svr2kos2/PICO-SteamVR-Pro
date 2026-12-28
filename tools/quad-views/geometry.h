@@ -19,7 +19,7 @@ struct Geometry {
 
 // Per-eye recommendations. A zero result disables quad views for this session.
 inline constexpr Geometry geometry(const pvr1::VideoConfig& video) noexcept {
-    if (!video.valid() || !video.dynamic()) return {};
+    if (!video.valid() || !video.dynamic() || video.narrow() || video.aadt()) return {};
 
     // Round once to the nearest 8 pixels, with ties going up. Apply the
     // transport cap only when packing the Atlas, preserving supersampling.

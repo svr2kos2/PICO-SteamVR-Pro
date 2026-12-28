@@ -6,3 +6,4 @@ publish = false
 description = "PVR1 packed stereo frame exchange between the host and a native encoder"
 
 [dependencies]
+psvrp-protocol = { path = "../protocol" }
