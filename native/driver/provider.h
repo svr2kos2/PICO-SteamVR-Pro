@@ -2,6 +2,7 @@
 
 #include "direct_display.h"
 #include "hand_input.h"
+#include "psvrp_alignment.h"
 #include <cstdio>
 
 namespace pvr {
@@ -31,13 +32,16 @@ public:
 };
 
 class Headset final : public Device, public IVRDisplayComponent {
+    friend struct HeadsetFixture; // Offline OpenVR tests activate inputs without a graphics device.
 public:
     explicit Headset(std::function<void()> handsTick={}):publishHands(std::move(handsTick)) {}
 private:
     uint32_t index = k_unTrackedDeviceIndexInvalid;
     std::mutex publisher;
+    psvrp::alignment::Writer alignment;
     std::mutex mutex;
     PublishedPose submitted{};
+    uint64_t firstId{};
     uint64_t lastPulse=0, epoch=0;
     unsigned reads{}, publications{}, repeated{}, skipped{}, missedPulse{};
     pvr1::Layout *channel=nullptr;
@@ -56,9 +60,8 @@ private:
     unsigned carried{}, unavailable{}, late{};
     VRInputComponentHandle_t eyeHandle=k_ulInvalidInputComponentHandle;
     VRInputComponentHandle_t proximity=k_ulInvalidInputComponentHandle;
-    bool presentLast=false;
+    std::optional<bool> presentLast;
     bool eyeError=false;
-    bool hands=false;
     HeadsetRoutes routes;
 
     void startEyes(PropertyContainerHandle_t props) {
@@ -113,7 +116,21 @@ private:
 
     void store(const PublishedPose &pose) {
         std::lock_guard lock(mutex);
+        if (pose.epoch!=submitted.epoch) firstId=pose.id;
         submitted=pose;
+    }
+
+    void startInputs(PropertyContainerHandle_t props) {
+        // The HMD profile declares /proximity even without hand tracking.
+        routes.activate(props);
+        startEyes(props);
+        auto* input=VRDriverInput();
+        if (input && input->CreateBooleanComponent(props,"/proximity",&proximity)==VRInputError_None && proximity) {
+            VRProperties()->SetBoolProperty(props,Prop_ContainsProximitySensor_Bool,true);
+        } else {
+            proximity=k_ulInvalidInputComponentHandle;
+            VRDriverLog()->Log("psvrp_pro: HMD /proximity unavailable");
+        }
     }
 
     HRESULT configure(uint32_t id) {
@@ -148,26 +165,17 @@ private:
             if (pvr1::Atomic(channel->applied.tag).load()!=pvr1::xrf1 ||
                 channel->owner!=pid || channel->applied.eyes!=*projection) return E_FAIL;
         }
-        startEyes(props);
-        // The virtual headset is active while its client supplies fresh poses.
-        // A stationary pose alone would put the user's compositor to sleep.
-        auto* input=VRDriverInput();
-        if (input && input->CreateBooleanComponent(props,"/proximity",&proximity)==VRInputError_None && proximity)
-            v->SetBoolProperty(props,Prop_ContainsProximitySensor_Bool,true);
-        else
-            proximity=k_ulInvalidInputComponentHandle;
-        if (hands) routes.activate(props);
+        startInputs(props);
         return S_OK;
     }
 
 public:
-    bool prepare(pvr1::Layout &slot,bool enableHands,const psvrp::routes::Snapshot* layout) {
+    bool prepare(pvr1::Layout &slot,const psvrp::routes::Snapshot* layout) {
         routes.configure(layout);
         const auto request=pvr1::requested_optics(slot);
         if (!request) return false;
         channel=&slot;
         video=pvr1::video_config(slot);
-        hands=enableHands;
         optics=StereoProjection::from(*request);
         return true;
     }
@@ -185,6 +193,7 @@ public:
             return VRInitError_Driver_Failed;
         }
         index=id;
+        if (id==k_unTrackedDeviceIndex_Hmd) alignment.open(true);
         notifiedRender=video.render_width;
         if (video.aadt()) pvr1::Atomic(channel->video_control.capability).store(3,std::memory_order_release);
         LARGE_INTEGER hz{};
@@ -203,12 +212,13 @@ public:
 
     void Deactivate() override {
         std::lock_guard guard(publisher);
+        alignment.close();
         if (index!=k_unTrackedDeviceIndexInvalid && video.aadt())
             pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
         index=k_unTrackedDeviceIndexInvalid;
         eyeHandle=k_ulInvalidInputComponentHandle;
         proximity=k_ulInvalidInputComponentHandle;
-        presentLast=false;
+        presentLast.reset();
         routes.deactivate();
         direct.stop();
         lastPulse=0;
@@ -221,6 +231,11 @@ public:
     void updateRoutes(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample) {
         std::lock_guard guard(publisher);
         routes.update(frame,sample);
+    }
+
+    uint64_t firstActiveId() {
+        std::lock_guard lock(mutex);
+        return fresh(submitted,GetTickCount64()) && !poseCleared(channel->header) ? firstId : 0;
     }
 
     void update(uint64_t scheduled=0) {
@@ -240,20 +255,25 @@ public:
         const auto pulse=(std::max)(direct.refreshTick()+1,scheduled);
         pvr1::Sample previous{};
         auto sample=pvr1::read_pose(*channel,present ? &previous : nullptr);
-        if (video.aadt() && sample) {
+        const auto now=GetTickCount64();
+        const auto old=latest();
+        if (!sample && fresh(old,now) && !poseCleared(channel->header)) return;
+        // RunFrame keeps polling while the compositor is asleep. Publish
+        // presence edges immediately, even inside the last PostPresent pulse.
+        const bool active=sample && pvr1::fresh(*sample,now);
+        const bool transition=active ? (!fresh(old,now) || sample->pose.id<old.id) : old.tick!=0;
+        if (transition) pair={};
+        if (video.aadt() && active) {
             pair.observe(*sample);
             if (previous.pose.id) pair.older=previous;
         }
         if (present) lastPresent=pulse;
-        else if (lastPresent && pulse<=lastPresent+1) return;
-        if (pulse<=lastPulse) return;
-        lastPulse=pulse;
-        const auto now=GetTickCount64();
-        const auto old=latest();
-        if (present && sample && old.tick && pair.carry(old.id,qpcNow(),frequency,lastWasRepeat)) {
+        if (!transition && (pulse<=lastPulse || (!present && lastPresent && pulse<=lastPresent+1))) return;
+        lastPulse=(std::max)(lastPulse,pulse);
+        if (present && active && !transition && pair.carry(old.id,qpcNow(),frequency,lastWasRepeat)) {
             sample=pair.older;
             ++carried;
-        } else if (present && sample && old.tick && sample->pose.id>old.id+1) {
+        } else if (present && active && !transition && sample->pose.id>old.id+1) {
             if (pair.older.pose.id!=old.id+1 && !(lastWasRepeat && pair.older.pose.id==old.id+2)) ++unavailable;
             else ++late;
         }
@@ -267,7 +287,7 @@ public:
             for (int i=0;i<4;++i) p.xyzw[i]=v[i+3]*q;
             p.ipd=v[7];
             p.receivedQpc=sample->arrival_qpc;
-            if (!old.tick || p.id<old.id) ++epoch;
+            if (transition) ++epoch;
             p.epoch=epoch;
             p.pulse=pulse;
             if (video.aadt() && old.tick && old.epoch==p.epoch) {
@@ -283,21 +303,20 @@ public:
             }
             p.publishedQpc=qpcNow();
             direct.history.push(p);
-        } else if (!sample && fresh(old,now)) {
-            // A concurrent publication can invalidate a single seqlock read.
-            return;
         } else if (old.tick) {
             direct.history.clear();
         }
         lastWasRepeat=present && old.tick && old.epoch==p.epoch && old.id==p.id;
         store(p);
         const auto pose=tracked(p);
+        alignment.publish(index,pose,sizeof(pose));
         VRServerDriverHost()->TrackedDevicePoseUpdated(index,pose,sizeof(pose));
         if (proximity && pose.poseIsValid!=presentLast &&
             VRDriverInput()->UpdateBooleanComponent(proximity,pose.poseIsValid,0.)==VRInputError_None)
             presentLast=pose.poseIsValid;
         publishEyes(p,uint32_t(now));
         if (p.tick && !old.tick) VRDriverLog()->Log("psvrp_pro: first valid HMD pose");
+        if (!p.tick && old.tick) VRDriverLog()->Log("psvrp_pro: HMD idle, awaiting fresh tracking");
     }
 
     DriverPose_t GetPose() override { return tracked(latest()); }
@@ -388,13 +407,18 @@ class Provider final : public IServerTrackedDeviceProvider {
         // Raw palm pose and laser offset use separate OpenVR calls. Keep the
         // pair out of the compositor's input sampling phase by publishing on
         // the same pulse as the HMD. RunFrame covers startup and missed pulses.
-        auto stamp=Steady::now();
-        if (present) lastHandPulse=stamp;
-        else if (!visibilityEvent && stamp-lastHandPulse<std::chrono::milliseconds(24)) return;
+        const auto firstId=hmd.firstActiveId();
         const auto now=GetTickCount64();
+        auto stamp=Steady::now();
+        if (!firstId) lastHandPulse={};
+        else if (present) lastHandPulse=stamp;
+        else if (!visibilityEvent && stamp-lastHandPulse<std::chrono::milliseconds(24)) return;
         if (now>=retryAt && !reader->open(handsName)) retryAt=now+250;
         bool busy=false,routeBusy=false;
-        const auto sample=reader->poll(&busy);
+        // The host offsets POS1 and PHN1 ids across reconnects. Clear gestures
+        // even if their producer is still draining the previous connection.
+        auto sample=firstId ? reader->poll(&busy) : std::nullopt;
+        if (sample && sample->pose_id<firstId) sample.reset();
         const auto snapshot=sample && routeReader ? routeReader->poll(routeBusy) : std::nullopt;
         // PRT1 is published immediately before PHN1. Never mix a new gesture
         // with old joints. Keep the last press briefly through a racing write,
@@ -429,7 +453,7 @@ public:
         }
         const bool hands=VRSettings()->GetBool("driver_psvrp_pro","hands") && VRDriverInput();
         if (hands) configureRoutes();
-        if (!hmd.prepare(mapping->slot(),hands,layout ? &*layout : nullptr)) {
+        if (!hmd.prepare(mapping->slot(),layout ? &*layout : nullptr)) {
             VRDriverLog()->Log("psvrp_pro: no valid XRF1 request");
             Cleanup();
             return VRInitError_Driver_Failed;
@@ -478,7 +502,9 @@ public:
         updateHands(false);
     }
     bool ShouldBlockStandbyMode() override { return false; }
-    void EnterStandby() override {}
-    void LeaveStandby() override {}
+    // SteamVR owns the standby timeout. Keep the mapping and registered
+    // devices alive so the next POS1 can wake the runtime through RunFrame.
+    void EnterStandby() override { VRDriverLog()->Log("psvrp_pro: SteamVR entered standby"); }
+    void LeaveStandby() override { VRDriverLog()->Log("psvrp_pro: SteamVR left standby"); }
 };
 } // namespace pvr

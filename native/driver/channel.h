@@ -23,6 +23,17 @@ inline bool fresh(const Pose& pose, uint64_t now) {
     return pose.tick && pose.tick <= now && now - pose.tick <= 250;
 }
 
+// Host.reset() commits an all-zero POS1 before waiting for a new client.
+// read_pose also returns nullopt for a seqlock race. Only a stable zero tick
+// is an explicit disconnect; a torn read still gets the normal 250 ms grace.
+inline bool poseCleared(pvr1::Header& h) noexcept {
+    const auto seq=pvr1::Atomic(h.pose_seq).load(std::memory_order_acquire);
+    return !(seq&1u) &&
+           !pvr1::Atomic(h.pose_words[0]).load(std::memory_order_acquire) &&
+           !pvr1::Atomic(h.pose_words[1]).load(std::memory_order_acquire) &&
+           pvr1::Atomic(h.pose_seq).load(std::memory_order_acquire)==seq;
+}
+
 inline uint64_t qpcNow() {
     LARGE_INTEGER value;
     QueryPerformanceCounter(&value);

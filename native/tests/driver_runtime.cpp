@@ -6,6 +6,18 @@
 #include <fstream>
 #include <string_view>
 
+namespace pvr {
+struct HeadsetFixture {
+    static Headset& activateInputs(vr::ITrackedDeviceServerDriver* device) {
+        auto& hmd=*static_cast<Headset*>(device);
+        hmd.index=vr::k_unTrackedDeviceIndex_Hmd;
+        hmd.startInputs(vr::VRProperties()->TrackedDeviceToPropertyContainer(hmd.index));
+        return hmd;
+    }
+    static PublishedPose current(Headset& hmd) { return hmd.latest(); }
+};
+} // namespace pvr
+
 namespace {
 using namespace vr;
 using pvr::ComPtr;
@@ -31,6 +43,7 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     bool direct=false, transforms=false, xrSets=false;
     bool inputAvailable=true, gazeAdvertised=false, gazeCreated=false;
     bool proximityAdvertised=false, present=false;
+    unsigned proximityReports{};
     VREyeTrackingData_t gaze{};
     unsigned gazeReports{};
     unsigned renderReports{}, lastRender{};
@@ -110,6 +123,7 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     EVRInputError UpdateBooleanComponent(uint64_t handle,bool value,double offset) override {
         require(proximityAdvertised && handle==43 && offset==0.,"proximity update ABI");
         present=value;
+        ++proximityReports;
         return VRInputError_None;
     }
     EVRInputError CreateScalarComponent(uint64_t,const char*,uint64_t*,EVRScalarType,EVRScalarUnits) override { return VRInputError_InvalidParam; }
@@ -191,10 +205,13 @@ struct Mapping {
     void pose(uint32_t id,float x,float yaw=0) {
         auto &h=slot->header;
         pvr1::Pose p{GetTickCount64(),id,{x,1.5f,-.125f,0,yaw,0,std::sqrt(1.f-yaw*yaw),.064f}};
-        pvr1::Atomic(h.pose_seq).store(id*2-1);
+        if (!id) p={};
+        auto seq=pvr1::Atomic(h.pose_seq);
+        const auto odd=seq.load()|1u;
+        seq.store(odd);
         const auto words=std::bit_cast<std::array<uint32_t,12>>(p);
         for (unsigned i=0; i<12; ++i) pvr1::Atomic(h.pose_words[i]).store(words[i]);
-        pvr1::Atomic(h.pose_seq).store(id*2);
+        seq.store(odd+1);
     }
 };
 
@@ -219,6 +236,7 @@ struct HandHost final : Host {
         return true;
     }
     void TrackedDevicePoseUpdated(uint32_t id,const DriverPose_t& poseIn,uint32_t size) override {
+        if (!id) return Host::TrackedDevicePoseUpdated(id,poseIn,size);
         require(id>=1 && id<=2 && size==sizeof(poseIn),"hand pose ABI");
         palms[id-1]=poseIn;
     }
@@ -255,6 +273,7 @@ struct HandHost final : Host {
         return VRInputError_None;
     }
     EVRInputError CreateBooleanComponent(uint64_t owner,const char* name,uint64_t* handle) override {
+        if (owner==20) return Host::CreateBooleanComponent(owner,name,handle);
         const char* paths[]={"/input/psvrp_a/click","/input/psvrp_claim/click",
                              "/input/psvrp_left/click","/input/psvrp_right/click",
                              "/input/psvrp_b/click","/input/psvrp_pad/touch"};
@@ -265,7 +284,8 @@ struct HandHost final : Host {
         }
         throw std::runtime_error("unexpected button");
     }
-    EVRInputError UpdateBooleanComponent(uint64_t handle,bool state,double) override {
+    EVRInputError UpdateBooleanComponent(uint64_t handle,bool state,double offsetSeconds) override {
+        if (handle==43) return Host::UpdateBooleanComponent(handle,state,offsetSeconds);
         require(handle>=1 && handle<=6,"unexpected button handle");
         buttons[handle-1]=state;
         return VRInputError_None;
@@ -398,6 +418,8 @@ void checkHands() {
     sample.count=routeCount;
     pvr::Provider provider(mapping.name.c_str(),hands.name.c_str(),routes.name.c_str());
     require(provider.Init(&host)==VRInitError_None && host.hands[0] && host.hands[1],"hand registration");
+    pvr::HeadsetFixture::activateInputs(host.hmd);
+    mapping.pose(1,0);
     auto& frame=*hands.data;
     frame.signature=psvrp::hands::magic;
     frame.flags=psvrp::hands::head_valid|psvrp::hands::gaze_valid;
@@ -542,6 +564,23 @@ void checkHands() {
     advance();
     require(host.buttons[0],"new pinch after index release");
 
+    // PHN1/PRT1 may still hold a pressed gesture when the host clears POS1.
+    mapping.pose(0,0);
+    provider.RunFrame();
+    require(!host.buttons[0] && !host.buttons[2] && !host.axes[2] && !host.axes[3] && !host.axes[4] &&
+            !host.palms[0].poseIsValid && !host.palms[1].poseIsValid && host.palms[1].deviceIsConnected &&
+            sameMatrix(host.laser,identity) && sameMatrix(host.offset[0],identity),"active input during standby");
+    mapping.pose(uint32_t(frame.pose_id+1),0);
+    provider.RunFrame();
+    require(!host.buttons[0] && !host.buttons[2] && !host.palms[1].poseIsValid,"old gestures on wake");
+    advance();
+    require(!host.buttons[0] && host.buttons[2] && host.palms[1].poseIsValid,"held pinch on wake");
+    index=0;
+    advance();
+    index=1;
+    advance();
+    require(host.buttons[0],"pinch after wake");
+
     // A new route frame may lead PHN1 by one publication.
     frame.tick_ms=GetTickCount64();
     provider.RunFrame();
@@ -633,6 +672,64 @@ void checkNarrowPublication() {
 }
 
 constexpr pvr1::VideoConfig aadtProfile{5184,5184,2176,3136,1000,400,1,11};
+
+void checkStandby(pvr1::VideoConfig profile) {
+    Host host;
+    Mapping mapping(profile);
+    auto& o=mapping.slot->request;
+    o.eyes[0]={-1.2f,1,1.1f,-.9f,-.032f,0,0,0,0,0,1};
+    o.eyes[1]={-1,1.2f,1.1f,-.9f,.032f,0,0,0,0,0,1};
+    pvr1::Atomic(o.tag).store(pvr1::xrf1);
+    auto& h=mapping.slot->header;
+    pvr::Provider provider(mapping.name.c_str());
+    require(provider.Init(&host)==VRInitError_None && host.hmd,"standby registration");
+    auto& device=pvr::HeadsetFixture::activateInputs(host.hmd);
+    provider.RunFrame();
+    require(!provider.ShouldBlockStandbyMode() && host.pose.deviceIsConnected && !host.pose.poseIsValid &&
+            host.proximityAdvertised && host.proximityReports==1 && !host.present,"initial idle HMD");
+    mapping.pose(7,.25f);
+    mapping.gaze(1,0);
+    if (profile.aadt()) device.update(100); // Simulate the last PostPresent before SteamVR pauses.
+    else provider.RunFrame();
+    const auto before=pvr::HeadsetFixture::current(device);
+    require(host.pose.poseIsValid && host.present && host.gaze.bTracked && before.id==7 &&
+            pvr::currentSource(h,before,before,GetTickCount64()),"valid input before standby");
+    pvr1::Atomic(h.pose_seq).fetch_add(1);
+    pvr1::Atomic(h.pose_words[0]).store(0);
+    pvr1::Atomic(h.pose_words[1]).store(0);
+    provider.RunFrame();
+    require(!pvr::poseCleared(h) && host.pose.poseIsValid && host.present,"torn read caused standby");
+    mapping.pose(0,0);
+    require(!pvr::currentSource(h,before,before,GetTickCount64()),"encoded frame crossed host reset");
+    provider.RunFrame();
+    const auto asleep=device.GetPose();
+    require(host.proximityReports==3 && !host.present && !host.pose.poseIsValid && host.pose.deviceIsConnected &&
+            asleep.deviceIsConnected && !asleep.poseIsValid && asleep.result==TrackingResult_Running_OutOfRange &&
+            !host.gaze.bActive && !host.gaze.bValid && !host.gaze.bTracked,"reset retained active HMD input");
+    provider.EnterStandby();
+    provider.RunFrame();
+    mapping.gaze(0,0);
+    mapping.pose(8,.5f);
+    provider.RunFrame(); // No Present or LeaveStandby required to wake.
+    const auto after=pvr::HeadsetFixture::current(device);
+    require(host.hmd==&device && !host.quitRequests && host.proximityReports==4 && host.present &&
+            host.pose.poseIsValid && host.pose.vecPosition[0]==.5 && after.id==8 && !host.gaze.bTracked &&
+            !pvr::currentSource(h,before,after,GetTickCount64()) && pvr::currentSource(h,after,after,GetTickCount64()),
+            "resume required compositor or reused previous image");
+    provider.LeaveStandby();
+    // A silent client can stop supplying poses before the host sees EOF.
+    waitUntil([&] {
+        provider.RunFrame();
+        return !host.present;
+    },"missing tracking timeout");
+    require(GetTickCount64()-after.tick>250 && host.pose.deviceIsConnected &&
+            !host.pose.poseIsValid && host.proximityReports==5,"silent client did not enter standby");
+    mapping.pose(9,.75f);
+    provider.RunFrame();
+    require(host.present && host.pose.vecPosition[0]==.75 && !host.quitRequests,"resume after pose timeout");
+    provider.Cleanup();
+    std::puts("PASS registered HMD standby, seqlock, cleared gaze, dropped old frames and RunFrame wake");
+}
 
 void checkAadtPublication() {
     Mapping mapping(aadtProfile);
@@ -1151,6 +1248,8 @@ int wmain(int argc,wchar_t** argv) {
         require(argc==2 || argc==3,"expected driver DLL and optional GPU test output path");
         checkFactory(argv[1]);
         checkHands();
+        checkStandby(aadtProfile);
+        checkStandby({960,888,720,336,750,250,1,3});
         checkQuadPublication();
         checkNarrowPublication();
         checkAadtPublication();

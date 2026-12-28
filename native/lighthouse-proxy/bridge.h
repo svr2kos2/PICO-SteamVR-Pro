@@ -1,6 +1,9 @@
 #pragma once
 
 #include <openvr_driver.h>
+#include "psvrp_alignment.h"
+#include "correction.h"
+#include "origin.h"
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -26,6 +29,70 @@ class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
     IServerTrackedDeviceProvider* provider=nullptr;
     std::array<std::atomic_flag,k_unMaxTrackedDeviceCount> seen{};
     std::atomic_flag firstHaptic{};
+    psvrp::alignment::Writer alignment;
+    psvrp::alignment::Receiver correction;
+    Origin origin;
+
+    // OpenHouse may send a reference just once, before the agent can
+    // identify its slot. Save only upstream callbacks from this backend.
+    // The synthetic origin calls the real host directly and never enters here.
+    struct Slot {
+        SRWLOCK lock=SRWLOCK_INIT;
+        DriverPose_t raw{};
+        unsigned live=0;
+        bool valid=false,refresh=false,replaying=false,pending=false;
+    } slots[k_unMaxTrackedDeviceCount];
+
+    void forward(uint32_t id,const DriverPose_t& pose,uint32_t size) {
+        DriverPose_t transformed;
+        const bool changed=correction.corrected(id,pose,size,transformed);
+        host->TrackedDevicePoseUpdated(id,changed?transformed:pose,size);
+    }
+    // Enter with the slot locked, leave unlocked. Don't call SteamVR under
+    // a lock. A concurrent or reentrant update during a replay must be the
+    // last pose delivered, including a disconnect or loss of tracking.
+    void flush(uint32_t id,Slot& slot) {
+        if (!slot.live && !slot.replaying && slot.refresh) {
+            slot.refresh=false;
+            if (slot.valid) {
+                slot.replaying=true;
+                do {
+                    slot.pending=slot.refresh=false;
+                    const auto raw=slot.raw;
+                    ReleaseSRWLockExclusive(&slot.lock);
+                    forward(id,raw,sizeof(raw));
+                    AcquireSRWLockExclusive(&slot.lock);
+                } while (slot.pending || (slot.refresh && slot.valid));
+                slot.replaying=false;
+            }
+        }
+        ReleaseSRWLockExclusive(&slot.lock);
+    }
+    void upstream(uint32_t id,const DriverPose_t& pose,uint32_t size) {
+        if (!correction.enabled() || !id || id>=k_unMaxTrackedDeviceCount) {
+            alignment.publish(id,pose,size);
+            return host->TrackedDevicePoseUpdated(id,pose,size);
+        }
+        auto& slot=slots[id];
+        AcquireSRWLockExclusive(&slot.lock);
+        alignment.publish(id,pose,size);
+        slot.valid=size==sizeof(pose) && pose.deviceIsConnected && pose.poseIsValid &&
+                   pose.result==TrackingResult_Running_OK;
+        if (size==sizeof(pose)) slot.raw=pose;
+        if (slot.valid) correction.observe(id,pose);
+        if (slot.replaying && size==sizeof(pose)) {
+            slot.pending=true;
+            ReleaseSRWLockExclusive(&slot.lock);
+            return;
+        }
+        slot.pending=false;
+        ++slot.live;
+        ReleaseSRWLockExclusive(&slot.lock);
+        forward(id,pose,size);
+        AcquireSRWLockExclusive(&slot.lock);
+        --slot.live;
+        flush(id,slot);
+    }
 public:
     EVRInitError init(IVRDriverContext* real,IServerTrackedDeviceProvider* backend) {
         if (!real || !backend || provider) return VRInitError_Driver_Failed;
@@ -34,21 +101,51 @@ public:
         if (!host) return VRInitError_Init_InterfaceNotFound;
         log=query<IVRDriverLog>(real,IVRDriverLog_Version);
         for (auto& flag:seen) flag.clear();
+        for (auto& slot:slots) slot.valid=slot.refresh=false;
         firstHaptic.clear();
+        if (alignment.open(false)) {
+            correction.open();
+            origin.configure(real);
+        }
         const auto result=backend->Init(this);
         if (result==VRInitError_None) provider=backend;
+        else { origin.close(); correction.close(); alignment.close(); }
         return result;
     }
     const char* const* GetInterfaceVersions() {
         return provider ? provider->GetInterfaceVersions() : k_InterfaceVersions;
     }
-    void RunFrame() { if (provider) provider->RunFrame(); }
+    void RunFrame() {
+        if (provider) {
+            // A static reference may never report again. Inspect its latest
+            // genuine observation before acknowledging the command.
+            auto changed=correction.poll(GetTickCount64(),[this](uint32_t id,auto accept) {
+                auto& slot=slots[id];
+                AcquireSRWLockExclusive(&slot.lock);
+                accept(slot.valid ? &slot.raw : nullptr);
+                ReleaseSRWLockExclusive(&slot.lock);
+            });
+            while (changed) {
+                const auto id=static_cast<uint32_t>(std::countr_zero(changed));
+                changed&=changed-1;
+                auto& slot=slots[id];
+                AcquireSRWLockExclusive(&slot.lock);
+                slot.refresh=true;
+                flush(id,slot);
+            }
+            provider->RunFrame();
+            origin.poll(host,log);
+        }
+    }
     bool ShouldBlockStandbyMode() { return provider && provider->ShouldBlockStandbyMode(); }
     void EnterStandby() { if (provider) provider->EnterStandby(); }
     void LeaveStandby() { if (provider) provider->LeaveStandby(); }
     void Cleanup() {
         // Cleanup joins the backend's threads. They may still call the host.
         if (auto* old=std::exchange(provider,nullptr)) old->Cleanup();
+        origin.close();
+        correction.close();
+        alignment.close();
     }
 
     DriverHandle_t GetDriverHandle() override { return context->GetDriverHandle(); }
@@ -72,7 +169,7 @@ public:
         return ok;
     }
     void TrackedDevicePoseUpdated(uint32_t id,const DriverPose_t& pose,uint32_t size) override {
-        host->TrackedDevicePoseUpdated(id,pose,size);
+        upstream(id,pose,size);
         if (log && id<seen.size() && size==sizeof(pose) && pose.poseIsValid && pose.deviceIsConnected &&
             !seen[id].test(std::memory_order_relaxed) && !seen[id].test_and_set(std::memory_order_relaxed)) {
             char line[80];

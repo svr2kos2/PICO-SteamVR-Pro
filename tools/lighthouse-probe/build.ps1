@@ -21,6 +21,12 @@ if (!$ActionsOnly) {
     & cl.exe @flags /Fo"$out\probe.obj" /Fe"$out\lighthouse-probe.exe" "$PSScriptRoot\probe.cpp" /link /INCREMENTAL:NO "$sdk\openvr_api.lib"
     if ($LASTEXITCODE) { throw 'lighthouse-probe build failed' }
     Write-Host "Built $out\lighthouse-probe.exe. Read-only test: --seconds 5"
+    & cl.exe @flags /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Fo"$out\alignment.obj" /Fe"$out\alignment-probe.exe" "$PSScriptRoot\alignment.cpp" /link /INCREMENTAL:NO "$sdk\openvr_api.lib"
+    if ($LASTEXITCODE) { throw 'alignment-probe build failed' }
+    Write-Host "Built $out\alignment-probe.exe. Read-only test: --pid <vrserver PID>"
+    & cl.exe @flags /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Fo"$out\origin.obj" /Fe"$out\origin-probe.exe" "$PSScriptRoot\origin.cpp" /link /INCREMENTAL:NO "$sdk\openvr_api.lib"
+    if ($LASTEXITCODE) { throw 'origin-probe build failed' }
+    Write-Host "Built $out\origin-probe.exe. On-demand virtual reference: --pid <vrserver PID> [--baseline]"
 }
 & cl.exe @flags /Fo"$out\actions.obj" /Fe"$out\knuckles-actions.exe" "$PSScriptRoot\actions.cpp" /link /INCREMENTAL:NO "$sdk\openvr_api.lib"
 if ($LASTEXITCODE) { throw 'knuckles-actions build failed' }

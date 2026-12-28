@@ -12,6 +12,11 @@ struct PublishedPose : Pose {
     uint64_t pulse{};
 };
 
+inline bool currentSource(pvr1::Header& channel,const PublishedPose& source,
+                          const PublishedPose& latest,uint64_t now) noexcept {
+    return source.epoch==latest.epoch && fresh(source,now) && fresh(latest,now) && !poseCleared(channel);
+}
+
 // POS1 and SteamVR both run near 90 Hz, with independent phases. Catch
 // both samples when they straddle a publication boundary. After one repeat,
 // a two-period step also puts the stream back on schedule.

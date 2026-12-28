@@ -5,6 +5,7 @@
 #include <dxgi1_2.h>
 #include <nvEncodeAPI.h>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <thread>
 
@@ -255,6 +256,7 @@ class DirectVideo {
     int active=-1, pending=-1;
     HRESULT failure=S_OK;
     pvr1::Layout *channel=nullptr;
+    std::function<PublishedPose()> readPose;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> context;
     std::vector<uint8_t> aux;
@@ -412,7 +414,11 @@ class DirectVideo {
         packet.copy_qpc=sample.copyQpc;
         packet.submit_qpc=submitQpc;
         packet.encode_us=static_cast<uint32_t>(us);
-        if (pvr1::try_publish(*channel,packet,GetTickCount64(),config,configId)!=pvr1::Result::published)
+        // A disconnect can happen during either encoder wait. Release both
+        // bitstreams normally, but never resume from a discarded reference.
+        if (!accepts(sample.source))
+            pvr1::Atomic(channel->request_idr).store(1,std::memory_order_release);
+        else if (pvr1::try_publish(*channel,packet,GetTickCount64(),config,configId)!=pvr1::Result::published)
             throw E_UNEXPECTED;
         ++frame;
         for (unsigned i=0;i<streams;++i) encoder[i].release();
@@ -439,7 +445,7 @@ class DirectVideo {
             active=std::exchange(pending,-1);
             const auto &s=slots[active].timing;
             try {
-                if (s.start>=cutoff) {
+                if (s.start>=cutoff && accepts(s.source)) {
                     if (!encoder) initializeEncoder();
                     encode(guard,s);
                 }
@@ -460,9 +466,16 @@ public:
     DirectVideo(const DirectVideo&) = delete;
     ~DirectVideo() { stop(); }
 
-    HRESULT start(pvr1::Layout &slot) {
+    PublishedPose latest() const { return readPose(); }
+    bool accepts(const PublishedPose& source) const {
+        const auto recent=latest();
+        return currentSource(channel->header,source,recent,GetTickCount64());
+    }
+
+    HRESULT start(pvr1::Layout &slot,std::function<PublishedPose()> read) {
         if (!pvr1::configured(slot)) return E_INVALIDARG;
         channel=&slot;
+        readPose=std::move(read);
         auto hr=createDevice();
         if (FAILED(hr)) return hr;
         ComPtr<ID3D10Multithread> protection;
@@ -512,6 +525,7 @@ public:
         context.Reset();
         dev.Reset();
         channel=nullptr;
+        readPose={};
     }
 
     ID3D11Device *graphicsDevice() const { return dev.Get(); }

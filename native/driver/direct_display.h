@@ -42,7 +42,6 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     PublishedPose source{};
     DirectPoseOrder poseOrder;
     unsigned regressed=0;
-    std::function<PublishedPose()> latest;
     Handle syncHandle=0;
     ComPtr<IDXGIKeyedMutex> syncKey;
     uint64_t nextTick=0, reportAt=0;
@@ -85,8 +84,7 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     }
     void send(const std::unique_lock<std::mutex>& context) {
         if (rejected || layers.empty()) { ++invalid; return; }
-        auto recent=latest();
-        if (!fresh(recent,GetTickCount64()) || source.epoch!=recent.epoch || !fresh(source, GetTickCount64())) {
+        if (!video.accepts(source)) {
             ++dropped;
             return;
         }
@@ -140,7 +138,7 @@ public:
     HRESULT start(pvr1::Layout &c, const StereoProjection &optics,float tanHalf,
                   vr::PropertyContainerHandle_t props,std::function<PublishedPose()> read) {
         std::lock_guard<std::mutex> guard(mutex);
-        HRESULT hr=video.start(c);
+        HRESULT hr=video.start(c,std::move(read));
         if (FAILED(hr)) return hr;
         auto *dev=video.graphicsDevice();
         ComPtr<IDXGIDevice> dx;
@@ -173,7 +171,6 @@ public:
         regressed=0;
         channel=&c;
         sampleOnPresent.store(config.aadt() && bool(onPulse));
-        latest=std::move(read);
         vr::VRDriverLog()->Log("psvrp_pro: Direct Mode activated");
         return S_OK;
     }
@@ -191,7 +188,6 @@ public:
         history.clear();
         poseOrder={};
         count=matches=raw=invalid=dropped=stacked=regressed=0;
-        latest={};
     }
     void CreateSwapTextureSet(uint32_t pid,const SwapTextureSetDesc_t *in,SwapTextureSet_t *out) override {
         if (!out) return;
@@ -261,7 +257,7 @@ public:
                 // Runtime prediction can rotate the camera independently. Keep
                 // the submitted transform and use the most recent published
                 // sample as its time reference, never an invalid pose ID.
-                source=latest();
+                source=video.latest();
                 if (!poseFromMatrix(matrix,source)) {
                     rejected=true;
                     report("invalid layer pose",E_INVALIDARG);

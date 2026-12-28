@@ -6,6 +6,9 @@ $base=Join-Path (Split-Path -Parent $PSScriptRoot) 'target\native'
 $build=Join-Path $base 'driver-build'
 $out=Join-Path $base 'psvrp_pro'
 $source=Join-Path $PSScriptRoot 'driver'
+$clientSdk=Join-Path $base 'scene-sdk'
+. "$PSScriptRoot\openvr-sdk.ps1"
+Get-OpenVrSdk $clientSdk
 if (!$SdkDirectory) { $SdkDirectory=Join-Path $base 'driver-sdk' }
 $sdk=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SdkDirectory)
 [IO.Directory]::CreateDirectory($sdk) | Out-Null
@@ -38,12 +41,12 @@ foreach ($name in $files.Keys) {
     }
 }
 
-cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DPSVRP_DRIVER_SDK=$sdk"
+cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DPSVRP_DRIVER_SDK=$sdk" "-DPSVRP_OPENVR_SDK=$clientSdk"
 if ($LASTEXITCODE) { throw 'Driver configuration failed.' }
 cmake --build $build --config Release --parallel 4
 if ($LASTEXITCODE) { throw 'Driver compilation failed.' }
 $release=Join-Path $build 'Release'
-foreach ($test in 'test_direct_pose','direct_composite_test','lighthouse_proxy') {
+foreach ($test in 'test_direct_pose','direct_composite_test','lighthouse_proxy','lighthouse_alignment','alignment_session') {
     & (Join-Path $release "$test.exe")
     if ($LASTEXITCODE) { throw "$test failed." }
 }
@@ -98,6 +101,7 @@ foreach ($part in 'bin\win64','resources\settings') {
     [IO.Directory]::CreateDirectory((Join-Path $proxy $part)) | Out-Null
 }
 Copy-Item -LiteralPath "$release\driver_psvrp_lighthouse.dll" -Destination "$proxy\bin\win64" -Force
+Copy-Item -LiteralPath "$release\alignment-agent.exe","$clientSdk\openvr_api.dll","$clientSdk\LICENSE" -Destination $proxy -Force
 Copy-Item -LiteralPath "$PSScriptRoot\lighthouse-proxy\driver.vrdrivermanifest" -Destination $proxy -Force
 Copy-Item -LiteralPath "$PSScriptRoot\lighthouse-proxy\default.vrsettings" -Destination "$proxy\resources\settings" -Force
 Copy-Item -LiteralPath "$sdk\OpenVR-LICENSE.txt" -Destination $proxy -Force
