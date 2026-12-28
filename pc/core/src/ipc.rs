@@ -116,6 +116,17 @@ enum Request {
     SetPrivateSteamvr {
         enabled: bool,
     },
+    SetAlignment {
+        enabled: bool,
+    },
+    AlignmentDetails {
+        target: String,
+    },
+    AlignmentAction {
+        action: crate::alignment::Action,
+        target: Option<String>,
+        name: Option<String>,
+    },
     ImportGesture {
         path: std::path::PathBuf,
     },
@@ -146,6 +157,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         eprintln!("audio endpoint query: {e}");
         Default::default()
     });
+    let mut alignment = None;
     let result = match req {
         Request::Status => Ok(()),
         Request::SetAudio(next) => audio
@@ -156,6 +168,15 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
+        Request::SetAlignment { enabled } => stream.save_alignment(enabled),
+        Request::AlignmentDetails { target } => stream
+            .alignment_snapshot(&target)
+            .map(|a| alignment = Some(a)),
+        Request::AlignmentAction {
+            action,
+            target,
+            name,
+        } => stream.alignment_action(action, target.as_deref(), name.as_deref()),
         Request::ImportGesture { path } => stream.gestures.import(&path),
         Request::RemoveGesture { id } => stream.gestures.remove(&id),
         Request::EnableGesture { id, enabled } => stream.gestures.enable(&id, enabled),
@@ -185,6 +206,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
         "private_steamvr":stream.private_steamvr(),
+        "alignment":alignment.unwrap_or_else(||stream.alignment_status()),
         "share_inputs":stream.share_inputs(),"sharing_error":stream.sharing_error(),
         "downlink":audio.downlink,"uplink":audio.uplink,"device_id":audio.device_id,
         "output_id":audio.output_id,"mic_source":audio.mic_source,

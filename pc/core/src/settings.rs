@@ -32,6 +32,8 @@ pub struct Preferences {
     pub openxr_rotation: bool,
     #[serde(default)]
     pub private_steamvr: bool,
+    #[serde(default)]
+    pub alignment: bool,
 }
 
 impl Preferences {

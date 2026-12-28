@@ -90,6 +90,8 @@ pub(super) fn environment(overrides: &[(&str, &Path)]) -> Vec<u16> {
             // or settings file even when the registry and config are correct.
             !key.eq_ignore_ascii_case("VR_FORCE_TEST_DRIVER")
                 && !key.eq_ignore_ascii_case("VR_SETTINGS_FILE")
+                // Only an explicitly isolated OpenHouse launch may set this.
+                && !key.eq_ignore_ascii_case("PSVRP_OPENHOUSE_ROOM")
                 && !overrides
                     .iter()
                     .any(|(name, _)| key.eq_ignore_ascii_case(name))

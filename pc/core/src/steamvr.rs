@@ -126,6 +126,7 @@ struct Launch {
     bin: PathBuf,
     directory: PathBuf,
     environment: Vec<u16>,
+    alignment: Option<(PathBuf, PathBuf)>,
 }
 
 impl Launch {
@@ -136,7 +137,7 @@ impl Launch {
         quad: bool,
         hands: bool,
         user_paths: Option<&Value>,
-        proxy: Option<&Path>,
+        proxy: Option<(&Path, bool)>,
     ) -> io::Result<Self> {
         // Keep the registry and logs private to this run. SteamVR needs a stable
         // config root for local binding files and per-application selections.
@@ -161,7 +162,7 @@ impl Launch {
             (config, paths)
         };
         let proxy_enabled = user_paths.is_some()
-            && proxy.is_some_and(|dir| {
+            && proxy.is_some_and(|(dir, _)| {
                 lighthouse::prepare(runtime, &config, &mut paths, dir)
                     .inspect_err(|e| eprintln!("Skipping Lighthouse proxy: {e}"))
                     .is_ok()
@@ -174,22 +175,57 @@ impl Launch {
         } else {
             String::new()
         };
-        let environment = process::environment(&[
+        let alignment = proxy
+            .filter(|(_, apply)| *apply && proxy_enabled)
+            .map(|(dir, _)| (dir.to_path_buf(), config.clone()));
+        let room_env = if alignment.is_some() {
+            lighthouse::room_overrides(root, runtime)?
+        } else {
+            Vec::new()
+        };
+        let probe =
+            alignment.is_some() || env::var_os("PSVRP_ALIGNMENT_PROBE").is_some_and(|v| v == "1");
+        let mut overrides: Vec<(&str, &Path)> = vec![
             ("VR_PATHREG_OVERRIDE", &registry),
             ("VR_CONFIG_PATH", &config),
             ("VR_LOG_PATH", &logs),
             ("VR_OVERRIDE", runtime),
+            (
+                "PSVRP_ALIGNMENT_PROBE",
+                Path::new(if probe { "1" } else { "0" }),
+            ),
+            (
+                "PSVRP_ALIGNMENT_APPLY",
+                Path::new(if alignment.is_some() { "1" } else { "0" }),
+            ),
+            (
+                "PSVRP_ALIGNMENT_ORIGIN",
+                Path::new(
+                    if alignment.is_some()
+                        || (probe
+                            && proxy_enabled
+                            && env::var_os("PSVRP_ALIGNMENT_ORIGIN").is_some_and(|v| v == "1"))
+                    {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ),
+            ),
             (
                 "PSVRP_LIGHTHOUSE_SESSION",
                 Path::new(if proxy_enabled { "1" } else { "0" }),
             ),
             ("PSVRP_BOOTSTRAP_ROOM", Path::new(&room)),
             ("PSVRP_QUAD_VIEWS", Path::new(if quad { "1" } else { "0" })),
-        ]);
+        ];
+        overrides.extend(room_env.iter().map(|(key, value)| (*key, value.as_path())));
+        let environment = process::environment(&overrides);
         Ok(Self {
             bin: runtime.join(r"bin\win64"),
             directory,
             environment,
+            alignment,
         })
     }
 
@@ -211,7 +247,7 @@ impl Launch {
             },
             "driver_psvrp_pro": { "enable": true, "hands": hands },
             "dashboard": { "enableDashboard": hands },
-            "power": { "pauseCompositorOnStandby": false }
+            "power": { "pauseCompositorOnStandby": true }
         });
         if hands {
             // The dashboard still draws a ray over empty space at length zero.
@@ -290,6 +326,7 @@ impl Runtime {
         quad: bool,
         sources: Option<&[crate::gestures::Source]>,
         private_steamvr: bool,
+        alignment: bool,
     ) -> io::Result<Self> {
         require_stopped()?;
         let driver = local_path(driver)?;
@@ -307,6 +344,15 @@ impl Runtime {
         ))?;
         let (runtime, paths) = read_registry(&local)?;
         let root = local.join(r"PSVRP-Pro\steamvr");
+        let module = driver.with_file_name(lighthouse::NAME);
+        let diagnostic = env::var_os("PSVRP_LIGHTHOUSE_PROXY").map(PathBuf::from);
+        let proxy = if alignment {
+            (module.join("alignment-agent.exe").is_file()
+                && module.join("openvr_api.dll").is_file())
+            .then_some((module.as_path(), true))
+        } else {
+            diagnostic.as_deref().map(|dir| (dir, false))
+        };
         let prepared = if let Some(layout) = sources {
             inputs::stage(&root, &driver, layout)?
         } else {
@@ -319,9 +365,7 @@ impl Runtime {
             quad,
             sources.is_some(),
             (!private_steamvr).then_some(&paths),
-            env::var_os("PSVRP_LIGHTHOUSE_PROXY")
-                .as_deref()
-                .map(Path::new),
+            proxy,
         )?;
         let job = Job::new()?;
         require_stopped()?;
@@ -344,6 +388,17 @@ impl Runtime {
             launch,
             started: Instant::now(),
             startup_sent: false,
+        })
+    }
+
+    pub fn alignment_source(&self) -> Option<crate::alignment::Source> {
+        let (module, config) = self.launch.alignment.as_ref()?;
+        Some(crate::alignment::Source {
+            module: module.clone(),
+            config: config.clone(),
+            pid: self.server.id,
+            runtime: self.launch.bin.parent()?.parent()?.to_path_buf(),
+            session: self.launch.directory.clone(),
         })
     }
 
@@ -429,12 +484,18 @@ mod tests {
     }
 
     fn with_user_fixture(test: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        // Concurrent tests can receive the same Windows system clock tick.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = local_path(&env::temp_dir())?;
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
-        let root = temp.join(format!("psvrp-user-{}-{unique}", std::process::id()));
+        let root = temp.join(format!(
+            "psvrp-user-{}-{unique}-{index}",
+            std::process::id()
+        ));
         fs::create_dir(&root)?;
         let result = test(&root);
         assert_eq!(root.parent(), Some(temp.as_path()));
@@ -442,15 +503,49 @@ mod tests {
         result
     }
 
-    fn launch_env(launch: &Launch, key: &str) -> String {
+    fn optional_env(launch: &Launch, key: &str) -> Option<String> {
         let block = String::from_utf16_lossy(&launch.environment);
         let mut matches = block
             .split('\0')
             .filter_map(|s| s.split_once('='))
             .filter(|(k, _)| k.eq_ignore_ascii_case(key));
-        let (_, value) = matches.next().unwrap_or_else(|| panic!("missing {key}"));
+        let (_, value) = matches.next()?;
         assert!(matches.next().is_none(), "duplicate {key}");
-        value.to_owned()
+        Some(value.to_owned())
+    }
+
+    fn launch_env(launch: &Launch, key: &str) -> String {
+        optional_env(launch, key).unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn proxy_fixture(runtime: &Path, module: &Path, backend: &[u8]) -> io::Result<()> {
+        let installed = runtime.join(r"drivers\lighthouse\bin\win64\driver_lighthouse.dll");
+        let dll = module.join(r"bin\win64\driver_psvrp_lighthouse.dll");
+        fs::create_dir_all(installed.parent().unwrap())?;
+        fs::create_dir_all(dll.parent().unwrap())?;
+        fs::create_dir_all(module.join(r"resources\settings"))?;
+        fs::write(installed, backend)?;
+        fs::write(dll, b"proxy")?;
+        fs::write(
+            module.join("driver.vrdrivermanifest"),
+            include_bytes!("../../../native/lighthouse-proxy/driver.vrdrivermanifest"),
+        )?;
+        fs::write(
+            module.join(r"resources\settings\default.vrsettings"),
+            include_bytes!("../../../native/lighthouse-proxy/default.vrsettings"),
+        )
+    }
+
+    fn assert_user_room_environment(launch: &Launch) {
+        assert!(optional_env(launch, "PSVRP_OPENHOUSE_ROOM").is_none());
+        for key in [
+            "LH_ROOM_MAP",
+            "LH_HOST_FRAME",
+            "LH_STEAM_DB",
+            "LH_REFERENCE_DB",
+        ] {
+            assert_eq!(optional_env(launch, key), env::var(key).ok());
+        }
     }
 
     #[test]
@@ -463,25 +558,9 @@ mod tests {
             let external = root.join("another-driver");
             let backend = runtime.join(r"drivers\lighthouse\bin\win64\driver_lighthouse.dll");
             let dll = module.join(r"bin\win64\driver_psvrp_lighthouse.dll");
-            for path in [
-                &config,
-                &external,
-                backend.parent().unwrap(),
-                dll.parent().unwrap(),
-            ] {
-                fs::create_dir_all(path)?;
-            }
-            fs::create_dir_all(module.join(r"resources\settings"))?;
-            fs::write(&backend, b"installed")?;
-            fs::write(&dll, b"proxy")?;
-            fs::write(
-                module.join("driver.vrdrivermanifest"),
-                include_bytes!("../../../native/lighthouse-proxy/driver.vrdrivermanifest"),
-            )?;
-            fs::write(
-                module.join(r"resources\settings\default.vrsettings"),
-                include_bytes!("../../../native/lighthouse-proxy/default.vrsettings"),
-            )?;
+            fs::create_dir(&config)?;
+            fs::create_dir(&external)?;
+            proxy_fixture(&runtime, &module, b"installed")?;
             // A stale global registration must never activate this module.
             let registry = json!({"config":[config], "external_drivers":[module,external]});
             let settings = config.join("steamvr.vrsettings");
@@ -493,7 +572,7 @@ mod tests {
                     false,
                     false,
                     (!private).then_some(&registry),
-                    opt_in.then_some(&module),
+                    opt_in.then_some((&module, true)),
                 )?;
                 let paths = load(launch.directory.join("openvrpaths.vrpath"))?;
                 let drivers = if private {
@@ -508,7 +587,14 @@ mod tests {
                     launch_env(&launch, "PSVRP_LIGHTHOUSE_SESSION"),
                     if expected { "1" } else { "0" }
                 );
+                assert_eq!(launch.alignment.is_some(), expected);
+                assert_eq!(
+                    launch_env(&launch, "PSVRP_ALIGNMENT_APPLY"),
+                    if expected { "1" } else { "0" }
+                );
                 assert_eq!(fs::read(&backend)?, b"installed");
+                assert_user_room_environment(&launch);
+                assert!(!root.join("openhouse").exists());
                 Ok(())
             };
             fs::write(&settings, b"{}")?;
@@ -535,6 +621,103 @@ mod tests {
             fs::remove_file(manifest)?;
             fs::remove_file(dll)?;
             check(false, true, false)
+        })
+    }
+
+    #[test]
+    fn only_managed_openhouse_reuses_a_separate_room_and_host_frame() -> io::Result<()> {
+        with_user_fixture(|root| {
+            let config = root.join("个人设置");
+            let runtime = root.join("SteamVR");
+            let driver = root.join(DRIVER);
+            let module = root.join(lighthouse::NAME);
+            let private = root.join("openhouse");
+            let settings = config.join("steamvr.vrsettings");
+            let db = config.join(r"lighthouse\lighthousedb.json");
+            fs::create_dir_all(db.parent().unwrap())?;
+            fs::write(&db, b"user database")?;
+            proxy_fixture(&runtime, &module, b"\0openhouse-version:1.0.5;\0")?;
+            let registry = json!({"config":[config], "external_drivers":[]});
+            let launch = |personal: bool, apply: Option<bool>| {
+                Launch::prepare(
+                    root,
+                    &runtime,
+                    &driver,
+                    false,
+                    false,
+                    personal.then_some(&registry),
+                    apply.map(|enabled| (module.as_path(), enabled)),
+                )
+            };
+            fs::write(&settings, br#"{"driver_lighthouse":{"enable":true}}"#)?;
+            assert_user_room_environment(&launch(true, Some(true))?);
+            fs::write(&settings, b"{}")?;
+            assert_user_room_environment(&launch(true, None)?);
+            assert_user_room_environment(&launch(true, Some(false))?);
+            assert_user_room_environment(&launch(false, Some(true))?);
+            assert!(!private.exists());
+
+            let first = launch(true, Some(true))?;
+            assert!(private.is_dir());
+            assert_eq!(fs::read_dir(&private)?.count(), 0);
+            fs::write(private.join("roommap.json"), b"learned map")?;
+            fs::write(private.join("hostframe.json"), b"pinned frame")?;
+            let next = launch(true, Some(true))?;
+            assert_ne!(first.directory, next.directory);
+            for run in [&first, &next] {
+                assert_eq!(launch_env(run, "PSVRP_OPENHOUSE_ROOM"), "1");
+                assert_eq!(launch_env(run, "LH_HOST_FRAME"), "openhouse");
+                assert_eq!(launch_env(run, "LH_STEAM_DB"), "-");
+                let map = PathBuf::from(launch_env(run, "LH_ROOM_MAP"));
+                assert!(map.as_os_str().is_ascii());
+                assert_eq!(fs::read(&map)?, b"learned map");
+                assert_eq!(
+                    fs::read(map.with_file_name("hostframe.json"))?,
+                    b"pinned frame"
+                );
+                assert_eq!(
+                    PathBuf::from(launch_env(run, "LH_REFERENCE_DB")),
+                    map.with_file_name("lighthousedb.json")
+                );
+                assert_eq!(PathBuf::from(launch_env(run, "VR_CONFIG_PATH")), config);
+                let paths = load(run.directory.join("openvrpaths.vrpath"))?;
+                assert_eq!(paths["config"], registry["config"]);
+                for key in ["APPDATA", "LOCALAPPDATA", "LH_STEAM_CONFIG_DIR"] {
+                    assert_eq!(optional_env(run, key), env::var(key).ok());
+                }
+            }
+            assert_eq!(fs::read(&settings)?, b"{}");
+            assert_eq!(fs::read(&db)?, b"user database");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn openhouse_unicode_path_resolves_to_same_directory_or_fails_safely() -> io::Result<()> {
+        with_user_fixture(|root| {
+            let runtime = root.join("SteamVR");
+            proxy_fixture(
+                &runtime,
+                &root.join(lighthouse::NAME),
+                b"liblh session started",
+            )?;
+            let session = root.join("用户的本地文件夹");
+            let owned = session.join("openhouse");
+            fs::create_dir_all(&owned)?;
+            fs::write(owned.join("roommap.json"), b"private")?;
+            match lighthouse::room_overrides(&session, &runtime) {
+                Ok(vars) => {
+                    let (_, map) = vars.iter().find(|(key, _)| *key == "LH_ROOM_MAP").unwrap();
+                    assert!(map.as_os_str().is_ascii());
+                    assert_eq!(fs::read(map)?, b"private");
+                }
+                Err(error) => {
+                    // Some volumes disable 8.3 names or return a non-ASCII alias.
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                    assert!(error.to_string().contains("ASCII"));
+                }
+            }
+            Ok(())
         })
     }
 

@@ -116,7 +116,7 @@ impl HandWorker {
     }
     pub fn reset(&self) {
         let mut pending = self.pending.0.lock().unwrap();
-        *self.controls.lock().unwrap() = Controls::default();
+        self.controls.lock().unwrap().suspend();
         pending.sample = None;
         pending.reset = true;
         self.pending.1.notify_one();

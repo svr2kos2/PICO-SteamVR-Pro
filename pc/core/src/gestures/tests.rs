@@ -284,6 +284,23 @@ fn control_packets_are_opt_in_edge_triggered_and_coalesced() {
 }
 
 #[test]
+fn wake_preserves_audio_choices_without_replaying_gestures() {
+    let mut c = routing::Controls::default();
+    c.update([None; 5], [false; 6]);
+    c.update([Some(1.), None, Some(0.5), None, Some(1.)], [false; 6]);
+    c.suspend();
+    let toggle = [None, None, None, None, Some(1.)];
+    c.update(toggle, [false; 6]);
+    assert!(c.take().is_none());
+    c.update([None; 5], [false; 6]);
+    c.update(toggle, [false, false, true, false, false, false]);
+    let packet = c.take().unwrap();
+    assert_eq!(packet[4], 0x14);
+    assert_eq!(packet[16..20], 0.6_f32.to_le_bytes());
+    assert_eq!(packet[24..], 0_f32.to_le_bytes());
+}
+
+#[test]
 fn migrate_defaults_without_assigning_custom_actions() {
     let items = decode(json!([
         {"id":"psvrp.swipes","enabled":true,"bindings":{"up":"none","down":"dashboard_open"}},

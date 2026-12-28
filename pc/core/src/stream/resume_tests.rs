@@ -1,0 +1,224 @@
+use super::*;
+
+const OLD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+const NEW: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21));
+const ID: ResumeId = ResumeId([42; 16]);
+const RETAINED: Peer = Peer {
+    ip: OLD,
+    resume: Some(ID),
+};
+
+fn optics() -> Optics {
+    Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]))
+}
+
+// Loopback traffic, with the source address supplied exactly where serve
+// passes it to Pending. No real adapter changes or SteamVR launches.
+fn pair(ip: IpAddr) -> io::Result<(TcpStream, Pending)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    client.set_nodelay(true)?;
+    Ok((client, Pending::new(listener.accept()?.0, ip)?))
+}
+
+fn drive(
+    pending: &mut Pending,
+    previous: Option<Peer>,
+    done: impl Fn(&Pending) -> bool,
+) -> io::Result<Option<Negotiated>> {
+    let audio = audio_live::Control::default();
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let result = pending.advance(
+            Video::default(),
+            previous.map(|p| (p, optics())),
+            &audio,
+            true,
+        )?;
+        if result.is_some() || done(pending) {
+            return Ok(result);
+        }
+        assert!(Instant::now() < end, "stalled at {:?}", pending.step);
+        thread::yield_now();
+    }
+}
+
+fn manual(
+    client: &mut TcpStream,
+    pending: &mut Pending,
+    previous: Option<Peer>,
+) -> io::Result<ResumeId> {
+    client.write_all(b"NEW1")?;
+    assert!(
+        drive(pending, previous, |p| matches!(
+            p.greeting,
+            Greeting::Manual(_)
+        ))?
+        .is_none()
+    );
+    let mut tag = [0; 4];
+    client.read_exact(&mut tag)?;
+    assert_eq!(&tag, b"RSM1");
+    let mut id = [0; 16];
+    client.read_exact(&mut id)?;
+    assert!(id != [0; 16]);
+    Ok(ResumeId(id))
+}
+
+fn complete(
+    client: &mut TcpStream,
+    pending: &mut Pending,
+    previous: Option<Peer>,
+) -> io::Result<Peer> {
+    client.write_all(b"PSPH")?;
+    optics().write(client)?;
+    Pose {
+        id: 1,
+        sample_ns: 900,
+        values: [0., 1.6, 0., 0., 0., 0., 1., 0.064],
+    }
+    .write(client)?;
+    assert!(
+        drive(pending, previous, |p| matches!(p.step, Step::Tracking(..))
+            && p.used == 52)?
+        .is_none()
+    );
+    assert_eq!(
+        psvrp_protocol::VideoLayout::read_offer(client)?,
+        (Video::default().layout()?, true)
+    );
+    let mut offer = [0; 48];
+    client.read_exact(&mut offer)?;
+    assert_eq!(&offer[..4], b"AUD1");
+    assert_eq!(&offer[40..], b"XAS1\0\0\0\x01");
+    assert_eq!(Optics::read(client)?, optics());
+    Gaze::MISSING.write(client)?;
+    let peer = drive(pending, previous, |_| false)?.unwrap().peer;
+    if let Some(id) = peer.resume {
+        assert!(!offer[8..40].windows(16).any(|bytes| bytes == id.0));
+    }
+    Ok(peer)
+}
+
+#[test]
+fn automatic_resume_tracks_a_new_address_only_after_complete_tracking() -> io::Result<()> {
+    let (mut client, mut pending) = pair(OLD)?;
+    let id = manual(&mut client, &mut pending, None)?;
+    let retained = complete(&mut client, &mut pending, None)?;
+    assert_eq!(retained.ip, OLD);
+    assert!(retained.resume == Some(id));
+
+    let (mut client, mut pending) = pair(NEW)?;
+    let deadline = pending.deadline;
+    client.write_all(b"RSM1")?;
+    client.write_all(&id.0[..5])?;
+    assert!(
+        drive(&mut pending, Some(retained), |p| matches!(
+            p.step,
+            Step::ResumeId
+        ) && p.used == 5)?
+        .is_none()
+    );
+    client.write_all(&id.0[5..])?;
+    assert!(
+        drive(&mut pending, Some(retained), |p| matches!(
+            p.greeting,
+            Greeting::Automatic(_)
+        ))?
+        .is_none()
+    );
+    let mut tag = [0; 4];
+    client.read_exact(&mut tag)?;
+    assert_eq!(&tag, b"OKR1");
+    assert_eq!(pending.deadline, deadline);
+    let resumed = complete(&mut client, &mut pending, Some(retained))?;
+    assert_eq!(resumed.ip, NEW);
+    assert!(resumed.resume == Some(id));
+    Ok(())
+}
+
+#[test]
+fn manual_rejoin_rotates_id_and_legacy_rejoin_clears_it() -> io::Result<()> {
+    let (mut client, mut pending) = pair(OLD)?;
+    let id = manual(&mut client, &mut pending, Some(RETAINED))?;
+    assert!(id != ID);
+    let next = complete(&mut client, &mut pending, Some(RETAINED))?;
+    assert!(next.resume == Some(id));
+    let (mut client, mut pending) = pair(OLD)?;
+    let legacy = complete(&mut client, &mut pending, Some(next))?;
+    assert!(legacy.resume.is_none());
+    Ok(())
+}
+
+#[test]
+fn wrong_or_missing_session_and_manual_ip_change_receive_end_before_video() -> io::Result<()> {
+    for (ip, previous, tag, id) in [
+        (OLD, None, b"RSM1", Some(ID)),
+        (OLD, Some(RETAINED), b"RSM1", Some(ResumeId([0; 16]))),
+        (NEW, Some(RETAINED), b"RSM1", Some(ResumeId([1; 16]))),
+        (
+            OLD,
+            Some(Peer {
+                ip: OLD,
+                resume: None,
+            }),
+            b"RSM1",
+            Some(ID),
+        ),
+        (NEW, Some(RETAINED), b"NEW1", None),
+        (NEW, Some(RETAINED), b"PSPH", None),
+    ] {
+        let (mut client, mut pending) = pair(ip)?;
+        client.write_all(tag)?;
+        if let Some(id) = id {
+            client.write_all(&id.0)?;
+        }
+        let err = drive(&mut pending, previous, |_| false).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let mut reply = [0; 4];
+        client.read_exact(&mut reply)?;
+        assert_eq!(&reply, b"END1");
+        assert!(pending.audio.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn abandoned_prefixes_cannot_extend_deadline_or_start_a_new_session() -> io::Result<()> {
+    let (mut client, mut pending) = pair(OLD)?;
+    client.write_all(b"RSM1")?;
+    client.shutdown(Shutdown::Write)?;
+    let err = drive(&mut pending, Some(RETAINED), |_| false)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    let (mut client, mut pending) = pair(OLD)?;
+    let deadline = pending.deadline;
+    manual(&mut client, &mut pending, Some(RETAINED))?;
+    assert_eq!(pending.deadline, deadline);
+    pending.deadline = Instant::now();
+    let err = drive(&mut pending, Some(RETAINED), |_| false)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    let (mut client, mut pending) = pair(NEW)?;
+    client.write_all(b"RSM1")?;
+    client.write_all(&ID.0)?;
+    assert!(
+        drive(&mut pending, Some(RETAINED), |p| matches!(
+            p.greeting,
+            Greeting::Automatic(_)
+        ))?
+        .is_none()
+    );
+    client.write_all(b"PSPH")?;
+    let err = drive(&mut pending, None, |_| false).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let mut reply = [0; 8];
+    client.read_exact(&mut reply)?;
+    assert_eq!(&reply, b"OKR1END1");
+    Ok(())
+}

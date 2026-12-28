@@ -258,6 +258,15 @@ impl Default for Controls {
     }
 }
 impl Controls {
+    // A fresh hand sample must not synthesize a button edge after waking.
+    // Keep the volume and mute toggle in sync with the resuming headset.
+    pub(super) fn suspend(&mut self) {
+        let [_, _, volume, _, mute] = self.values;
+        *self = Self::default();
+        self.values[2] = volume;
+        self.values[4] = mute;
+    }
+
     pub(super) fn update(&mut self, frame: [Option<f32>; 5], steps: [bool; 6]) {
         // Discrete adjustments act on the leading edge only. Simultaneous
         // opposite steps cancel and an active absolute input takes priority.

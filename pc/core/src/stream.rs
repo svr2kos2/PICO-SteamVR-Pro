@@ -1,6 +1,7 @@
 //! A trusted-LAN listener owned by the desktop core. The panel can stop the
 //! listener without exiting the application. Only validated tracking starts VR.
 use crate::{
+    alignment,
     audio::Audio,
     audio_live,
     gestures::{HandWorker, Library, Pipeline},
@@ -10,6 +11,7 @@ use crate::{
 };
 use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
 use psvrp_protocol::{AadtProfile, Codec, Gaze, Hands, Optics, Pose};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use std::{
     io::{self, Read, Write},
@@ -31,10 +33,11 @@ use windows_sys::Win32::{
 };
 
 const PORT: u16 = 9944;
-const RESUME_WAIT: Duration = Duration::from_secs(30);
 const STARTUP: Duration = Duration::from_secs(60);
 const XR_READY: Duration = Duration::from_secs(90);
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PENDING: usize = 8;
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +79,7 @@ pub struct Status {
 
 #[derive(Default)]
 struct Shared {
+    alignment: Arc<alignment::Control>,
     pipeline: Arc<Mutex<Pipeline>>,
     stop: AtomicBool,
     audio: Arc<audio_live::Control>,
@@ -136,7 +140,7 @@ impl Shared {
         caps: Capabilities,
         retained_mode: Option<bool>,
     ) -> bool {
-        // The launch decision is fixed before reporting "connected". A short
+        // The launch decision is fixed before reporting "connected". A
         // reconnect reuses that decision even if the preference has changed.
         let private_steamvr = retained_mode.unwrap_or_else(|| self.preferences().private_steamvr);
         self.update(|s| {
@@ -180,6 +184,9 @@ impl Controller {
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
             worker: None,
             shared: Arc::new(Shared {
+                alignment: Arc::new(alignment::Control::new(
+                    path.with_file_name("anchor-preview-v1.json"),
+                )),
                 preferences: Mutex::new(Preferences::load(
                     &path.with_file_name("settings-v1.json"),
                 )),
@@ -212,6 +219,43 @@ impl Controller {
     }
     pub fn private_steamvr(&self) -> bool {
         self.shared.preferences().private_steamvr
+    }
+    pub fn alignment_status(&self) -> alignment::Status {
+        self.shared
+            .alignment
+            .status(self.shared.preferences().alignment)
+    }
+    pub fn alignment_snapshot(&self, target: &str) -> Result<alignment::Status, String> {
+        self.shared
+            .alignment
+            .snapshot(self.shared.preferences().alignment, Some(target))
+    }
+    pub fn alignment_action(
+        &self,
+        action: alignment::Action,
+        target: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        if self.shared.preferences().alignment && self.running() {
+            self.shared.alignment.action(action, target, name)
+        } else {
+            Err("空间对齐未启用。".into())
+        }
+    }
+    pub fn save_alignment(&mut self, enabled: bool) -> Result<(), String> {
+        if matches!(
+            self.status().phase,
+            "connected" | "streaming" | "reconnecting" | "stopping"
+        ) {
+            return Err("更改空间对齐前请停止串流。".into());
+        }
+        if enabled && self.private_steamvr() {
+            return Err("请先关闭私有 SteamVR 实例。".into());
+        }
+        self.save_preferences(Preferences {
+            alignment: enabled,
+            ..self.shared.preferences()
+        })
     }
     pub fn openxr_rotation(&self) -> bool {
         // VID4 always sends FRM9 bit 3. Ignore previously saved rotation choices.
@@ -317,6 +361,7 @@ impl Controller {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok());
         let shared = Arc::new(Shared {
+            alignment: Arc::clone(&self.shared.alignment),
             pipeline: Arc::clone(&self.gestures.pipeline),
             audio: Arc::clone(&self.shared.audio),
             preferences: Mutex::new(self.shared.preferences()),
@@ -429,6 +474,9 @@ impl Tracking {
 }
 
 enum HeadsetPacket {
+    Catalog(alignment::Inventory),
+    Ack(alignment::Ack),
+    Anchor(alignment::Report),
     Sample(Tracking),
     Hands(Box<Hands>),
     Ready(u32),
@@ -439,6 +487,10 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XAL1" => alignment::Inventory::read(input).map(Self::Catalog),
+            b"XAK1" => alignment::Ack::read(input).map(Self::Ack),
+            b"XRA2" => alignment::Report::read(input).map(Self::Anchor),
+            b"XRA3" => alignment::Report::read_all(input).map(Self::Anchor),
             b"HND1" => Hands::read(&mut packet[..4].chain(input))
                 .map(Box::new)
                 .map(Self::Hands),
@@ -479,12 +531,53 @@ enum LayoutSwitch {
 #[derive(Debug)]
 enum Step {
     Version,
+    ResumeId,
     Projection(Video),
     Tracking(Video, Optics),
 }
 
+// Only the current in-memory runtime and its pending joins hold these bytes.
+// The audio handshake always creates its own independent channel credentials.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResumeId([u8; 16]);
+
+impl ResumeId {
+    fn fresh() -> io::Result<Self> {
+        let mut bytes = [0; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("cannot allocate resume ID"))?;
+        if bytes == [0; 16] {
+            return Err(io::Error::other("empty resume ID"));
+        }
+        Ok(Self(bytes))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Peer {
+    ip: IpAddr,
+    resume: Option<ResumeId>,
+}
+
+enum Greeting {
+    Legacy,
+    Manual(ResumeId),
+    Automatic(ResumeId),
+}
+
+struct Negotiated {
+    peer: Peer,
+    video: Video,
+    optics: Optics,
+    first: Tracking,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Capabilities {
+    anchors: bool,
+    multi: bool,
+    anchor_management: bool,
     hevc: bool,
     vrs: bool,
     dynamic: bool,
@@ -521,6 +614,7 @@ struct Pending {
     audio: Option<audio_live::Offer>,
     caps: Capabilities,
     ip: IpAddr,
+    greeting: Greeting,
     step: Step,
     deadline: Instant,
     data: [u8; 92],
@@ -535,8 +629,9 @@ impl Pending {
             audio: None,
             caps: Capabilities::default(),
             ip,
+            greeting: Greeting::Legacy,
             step: Step::Version,
-            deadline: Instant::now() + Duration::from_secs(3),
+            deadline: Instant::now() + HELLO_TIMEOUT,
             data: [0; 92],
             used: 0,
         })
@@ -545,24 +640,48 @@ impl Pending {
     // A headset may still be waiting on eye permission or XR focus. A clean
     // cancellation is distinguishable from a socket lost during wake-up.
     fn cancel(mut self) {
-        if !matches!(self.step, Step::Version) {
-            let _ = self.socket.write_all(b"END1");
-            let _ = self.socket.shutdown(Shutdown::Write);
+        if !matches!(self.step, Step::Version) || !matches!(self.greeting, Greeting::Legacy) {
+            self.end();
         }
+    }
+
+    fn end(&mut self) {
+        let _ = self.socket.write_all(b"END1");
+        let _ = self.socket.shutdown(Shutdown::Write);
+    }
+
+    // Admission never mutates the retained peer. A candidate becomes the
+    // owner only after its projection and first tracking sample validate.
+    fn admitted_peer(&mut self, retained: Option<Peer>) -> io::Result<Peer> {
+        let (allowed, resume) = match self.greeting {
+            Greeting::Automatic(id) => (retained.and_then(|p| p.resume) == Some(id), Some(id)),
+            Greeting::Manual(id) => (retained.is_none_or(|p| p.ip == self.ip), Some(id)),
+            Greeting::Legacy => (retained.is_none_or(|p| p.ip == self.ip), None),
+        };
+        if !allowed {
+            self.end();
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Peer {
+            ip: self.ip,
+            resume,
+        })
     }
 
     fn advance(
         &mut self,
         video: Video,
-        previous: Option<Optics>,
+        previous: Option<(Peer, Optics)>,
         audio: &audio_live::Control,
-    ) -> io::Result<Option<(Video, Optics, Tracking)>> {
+        use_anchors: bool,
+    ) -> io::Result<Option<Negotiated>> {
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
         loop {
             let length = match self.step {
                 Step::Version => 4,
+                Step::ResumeId => 16,
                 Step::Projection(_) => 92,
                 Step::Tracking(_, _) => 80, // POS1 followed by EYE1, even when gaze is missing.
             };
@@ -576,53 +695,108 @@ impl Pending {
                 continue;
             }
             self.used = 0;
-            let mut input = &self.data[..length];
+            let peer = previous.map(|(p, _)| p);
             match self.step {
+                Step::ResumeId => {
+                    let mut id = [0; 16];
+                    id.copy_from_slice(&self.data[..16]);
+                    self.data[..16].fill(0);
+                    self.greeting = Greeting::Automatic(ResumeId(id));
+                    self.admitted_peer(peer)?;
+                    self.socket.write_all(b"OKR1")?;
+                    self.step = Step::Version;
+                }
                 Step::Version => {
+                    // One optional prefix only. NEW1 and plain PSPx retain
+                    // the original same-IP rule when SteamVR is standing by.
+                    if matches!(self.greeting, Greeting::Legacy) && &self.data[..4] == b"RSM1" {
+                        self.step = Step::ResumeId;
+                        continue;
+                    }
+                    self.admitted_peer(peer)?;
+                    if matches!(self.greeting, Greeting::Legacy) && &self.data[..4] == b"NEW1" {
+                        let id = ResumeId::fresh()?;
+                        let mut reply = [0; 20];
+                        reply[..4].copy_from_slice(b"RSM1");
+                        reply[4..].copy_from_slice(&id.0);
+                        self.socket.write_all(&reply)?;
+                        self.greeting = Greeting::Manual(id);
+                        continue;
+                    }
+                    let input = &self.data[..length];
                     if !matches!(
                         input,
-                        b"PSP4" | b"PSP5" | b"PSP6" | b"PSP7" | b"PSP8" | b"PSP9"
+                        b"PSP4"
+                            | b"PSP5"
+                            | b"PSP6"
+                            | b"PSP7"
+                            | b"PSP8"
+                            | b"PSP9"
+                            | b"PSPA"
+                            | b"PSPB"
+                            | b"PSPC"
+                            | b"PSPD"
+                            | b"PSPE"
+                            | b"PSPF"
+                            | b"PSPG"
+                            | b"PSPH"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "VID4 requires PSP4 through PSP9",
+                            "unsupported VID4 handshake",
                         ));
                     }
-                    self.caps.hevc = matches!(input, b"PSP5" | b"PSP7" | b"PSP9");
-                    self.caps.controls = matches!(input, b"PSP8" | b"PSP9");
+                    self.caps.hevc = matches!(
+                        input,
+                        b"PSP5" | b"PSP7" | b"PSP9" | b"PSPB" | b"PSPD" | b"PSPF" | b"PSPH"
+                    );
+                    let catalog = matches!(input, b"PSPG" | b"PSPH");
+                    let negotiated = catalog || matches!(input, b"PSPE" | b"PSPF");
+                    self.caps.anchor_management = catalog && use_anchors;
+                    self.caps.multi =
+                        self.caps.anchor_management || matches!(input, b"PSPC" | b"PSPD");
+                    self.caps.anchors = self.caps.multi || matches!(input, b"PSPA" | b"PSPB");
+                    self.caps.controls =
+                        negotiated || self.caps.anchors || matches!(input, b"PSP8" | b"PSP9");
                     self.caps.hands = self.caps.controls || matches!(input, b"PSP6" | b"PSP7");
                     // A reconnect must match the encoder still running in the
                     // driver. Never label an active HEVC stream as AVC.
                     if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "HEVC requires PSP5, PSP7 or PSP9",
+                            "HEVC requires PSP5, PSP7, PSP9, PSPB, PSPD, PSPF or PSPH",
                         ));
                     }
                     let video = self.caps.compatible_video(video);
                     video.layout()?.write_offer(&mut self.socket, true)?;
                     self.audio = Some(audio.offer(&mut self.socket)?);
+                    if negotiated {
+                        let mut policy = *b"XAS1\0\0\0\0";
+                        policy[7] = u8::from(self.caps.anchor_management);
+                        self.socket.write_all(&policy)?;
+                    }
                     self.step = Step::Projection(video);
                     self.deadline = Instant::now() + XR_READY;
                 }
                 Step::Projection(v) => {
-                    // Reuse the applied projection across short reconnects,
+                    // Reuse the applied projection for this SteamVR session,
                     // but always negotiate VRS again for the new renderer.
                     let (requested, vrs_supported, dynamic, hands) =
-                        Optics::read_legend_request(&mut input)?;
+                        Optics::read_legend_request(&mut &self.data[..length])?;
                     if hands && !self.caps.hands {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     self.caps.hands = hands;
                     self.caps.vrs = vrs_supported;
                     self.caps.dynamic = dynamic;
-                    let applied = previous.unwrap_or(requested);
+                    let applied = previous.map_or(requested, |(_, optics)| optics);
                     applied.write(&mut self.socket)?;
                     self.step = Step::Tracking(v, applied);
                     self.deadline = Instant::now() + Duration::from_secs(5);
                 }
                 Step::Tracking(v, optics) => {
-                    let sample = Tracking::read(&mut input)?;
+                    let first = Tracking::read(&mut &self.data[..length])?;
+                    let peer = self.admitted_peer(peer)?;
                     self.socket.set_nonblocking(false)?;
                     // A decoder/swapchain rebuild may briefly pause POS1.
                     self.socket.set_read_timeout(Some(if self.caps.dynamic {
@@ -632,7 +806,12 @@ impl Pending {
                     }))?;
                     self.socket
                         .set_write_timeout(Some(Duration::from_secs(2)))?;
-                    return Ok(Some((v, optics, sample)));
+                    return Ok(Some(Negotiated {
+                        peer,
+                        video: v,
+                        optics,
+                        first,
+                    }));
                 }
             }
         }
@@ -641,18 +820,22 @@ impl Pending {
 
 struct Live {
     runtime: Runtime,
+    // Keep read-only base station diagnostics until SteamVR itself exits.
+    station_session: Option<alignment::Session>,
     private_steamvr: bool,
+    anchor_management: bool,
     host: Host,
     optics: Optics,
     video: Video,
     changing: Option<Video>,
-    peer: IpAddr,
+    peer: Peer,
     pose_base: u64,
     hands: Option<HandWorker>,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
+        self.station_session.take();
         self.runtime.shutdown(&self.host);
     }
 }
@@ -660,13 +843,17 @@ impl Drop for Live {
 impl Live {
     fn launch(
         driver: &Path,
-        optics: Optics,
-        peer: IpAddr,
-        first: Tracking,
-        video: Video,
+        negotiated: &Negotiated,
+        caps: Capabilities,
         pipeline: Option<Arc<Mutex<Pipeline>>>,
-        private_steamvr: bool,
+        prefs: Preferences,
     ) -> io::Result<Self> {
+        let Negotiated {
+            peer,
+            video,
+            optics,
+            first,
+        } = *negotiated;
         let mut host = Host::create(MAPPING_NAME, video.config()?)?;
         host.set_optics(optics.0).map_err(io::Error::other)?;
         first.publish(&mut host, first.pose.id)?;
@@ -679,11 +866,14 @@ impl Live {
             driver,
             video.quad_views,
             hands.as_ref().map(|h| h.sources.as_slice()),
-            private_steamvr,
+            prefs.private_steamvr,
+            prefs.alignment && caps.anchor_management,
         )?;
         Ok(Self {
             runtime,
-            private_steamvr,
+            station_session: None,
+            private_steamvr: prefs.private_steamvr,
+            anchor_management: caps.anchor_management,
             host,
             optics,
             video,
@@ -757,12 +947,12 @@ fn serve(
 ) -> io::Result<()> {
     let mut live: Option<Live> = None;
     let mut pending: Vec<Pending> = vec![];
-    let mut deadline = Instant::now();
     let mut resume_caps = Capabilities::default();
     while !shared.stopped() {
         if let Some(run) = &mut live {
-            // Short reconnects use the last confirmed driver profile.
-            if Instant::now() >= deadline || run.runtime.check().is_err() {
+            // A sleeping HMD has no lease. Live owns vrserver until an
+            // explicit stop, runtime exit or a fatal driver failure.
+            if run.runtime.check().is_err() {
                 live = None;
                 pending.drain(..).for_each(Pending::cancel);
                 shared.listening(None);
@@ -785,8 +975,7 @@ fn serve(
         match tcp.accept() {
             Ok((socket, addr)) => {
                 if lan(addr.ip())
-                    && live.as_ref().is_none_or(|l| l.peer == addr.ip())
-                    && pending.len() < 8
+                    && pending.len() < MAX_PENDING
                     && let Ok(p) = Pending::new(socket, addr.ip())
                 {
                     pending.push(p);
@@ -795,15 +984,36 @@ fn serve(
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionAborted
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::NetworkDown
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::TimedOut
                 ) => {}
             Err(e) => return Err(e),
         }
+        if live.as_ref().is_some_and(|l| l.changing.is_some()) {
+            // A driver reconfiguration delays offers, never the deadline.
+            pending.retain(|p| Instant::now() < p.deadline);
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
         let mut ready = None;
         let mut i = 0;
-        while i < pending.len() && live.as_ref().is_none_or(|l| l.changing.is_none()) {
+        while i < pending.len() {
             let video = live.as_ref().map_or_else(|| shared.video(), |l| l.video);
-            match pending[i].advance(video, live.as_ref().map(|l| l.optics), &shared.audio) {
+            let prefs = shared.preferences();
+            match pending[i].advance(
+                video,
+                live.as_ref().map(|l| (l.peer, l.optics)),
+                &shared.audio,
+                live.as_ref()
+                    .map_or(prefs.alignment && !prefs.private_steamvr, |run| {
+                        run.anchor_management
+                    }),
+            ) {
                 Ok(Some(values)) => {
                     ready = Some((pending.swap_remove(i), values));
                     break;
@@ -814,7 +1024,7 @@ fn serve(
                 }
             }
         }
-        let Some((client, (video, optics, first))) = ready else {
+        let Some((client, negotiated)) = ready else {
             thread::sleep(Duration::from_millis(if pending.is_empty() {
                 20
             } else {
@@ -827,16 +1037,16 @@ fn serve(
             client.cancel();
             break;
         }
-        // The device list and dashboard policy are fixed when vrserver starts.
-        // Re-negotiate them if hand permission changed during a short reconnect.
-        if live
-            .as_ref()
-            .is_some_and(|run| run.hands.is_some() != client.caps.hands)
-        {
-            live = None;
-        }
+        // Never tear down the user's running game to add or remove a
+        // driver on wake. Use only capabilities available on both sides.
+        let Negotiated {
+            peer,
+            video,
+            optics,
+            first,
+        } = negotiated;
         let private_steamvr = shared.connected(
-            client.ip,
+            peer.ip,
             video,
             optics,
             client.caps,
@@ -844,18 +1054,25 @@ fn serve(
         );
         let run = match &mut live {
             Some(run) => {
+                if !matches!(client.greeting, Greeting::Automatic(_))
+                    && let Some(worker) = &run.hands
+                {
+                    *worker.controls.lock().unwrap() = Default::default();
+                }
+                run.peer = peer;
                 run.host.reset();
                 run
             }
             None => {
                 match Live::launch(
                     driver,
-                    optics,
-                    client.ip,
-                    first,
-                    video,
+                    &negotiated,
+                    client.caps,
                     client.caps.hands.then(|| Arc::clone(&shared.pipeline)),
-                    private_steamvr,
+                    Preferences {
+                        private_steamvr,
+                        ..shared.preferences()
+                    },
                 ) {
                     Ok(run) => live.insert(run),
                     Err(e) => {
@@ -865,11 +1082,24 @@ fn serve(
                 }
             }
         };
-        shared.update(|s| s.hands_enabled = run.hands.is_some());
-        let sound = shared.audio.start(client.audio, client.ip);
+        shared.update(|s| s.hands_enabled = run.hands.is_some() && client.caps.hands);
+        let sound = shared.audio.start(client.audio, run.peer.ip);
         // Include changes saved during negotiation or a previous legacy connection.
         shared.video_changed.store(true, Release);
+        run.station_session.take();
+        let alignment = shared.preferences().alignment.then(|| {
+            shared.alignment.start(
+                run.runtime.alignment_source(),
+                client.caps.anchor_management,
+            )
+        });
         let result = pump(shared, run, client.socket, first, &tcp, client.caps);
+        // Publish unworn immediately, before waiting on any audio/IPC teardown.
+        run.host.reset();
+        if let Some(session) = alignment {
+            session.disconnect();
+            run.station_session = Some(session);
+        }
         if let Some(worker) = &run.hands {
             worker.reset();
         }
@@ -894,10 +1124,8 @@ fn serve(
             shared.listening(Some(e.to_string()));
             continue;
         }
-        run.host.reset();
         resume_caps = client.caps;
         shared.reconnecting(run.video);
-        deadline = Instant::now() + RESUME_WAIT;
     }
     pending.into_iter().for_each(Pending::cancel);
     Ok(())
@@ -944,9 +1172,35 @@ fn pump(
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
             let mut id = first.pose.id;
+            let mut last_head = first.pose.values;
             let mut for_hands = None;
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Catalog(inventory) => {
+                        if !caps.anchor_management {
+                            break;
+                        }
+                        shared.alignment.inventory(inventory);
+                        continue;
+                    }
+                    HeadsetPacket::Ack(ack) => {
+                        if !caps.anchor_management {
+                            break;
+                        }
+                        shared.alignment.ack(ack);
+                        continue;
+                    }
+                    HeadsetPacket::Anchor(report) => {
+                        if !caps.anchors || caps.multi != report.multi {
+                            break;
+                        }
+                        if caps.anchor_management && shared.preferences().alignment {
+                            shared
+                                .alignment
+                                .report_at(report, [last_head[0], last_head[1], last_head[2]]);
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Hands(hands) => {
                         if !caps.hands {
                             break;
@@ -969,6 +1223,7 @@ fn pump(
                     break;
                 }
                 id = pose.id;
+                last_head = pose.values;
                 for_hands = Some(sample);
                 let mut pending = last.lock().unwrap();
                 // An early/late pair must survive a single pump iteration.
@@ -988,6 +1243,13 @@ fn pump(
             for packet in frames {
                 if shared.stopped() {
                     break;
+                }
+                if caps.anchor_management
+                    && let Some(request) = shared.alignment.take_request()
+                    && let Err(e) = writer.write_all(&request)
+                {
+                    eprintln!("Anchor request failed: {e}");
+                    return;
                 }
                 if let Some(change) = controls.as_ref().and_then(|c| c.lock().unwrap().take())
                     && let Err(e) = writer.write_all(&change)
@@ -1153,11 +1415,17 @@ fn pump(
                     Duration::from_secs(10)
                 };
                 if last_picture.elapsed() > timeout {
-                    return Err(io::Error::other(if ready {
-                        "未收到可发送的画面，请检查 SteamVR 合成器和 NVENC 日志。"
-                    } else {
-                        "SteamVR 未激活 PSVRP 头显驱动，请检查本次会话日志。"
-                    }));
+                    if !ready {
+                        return Err(io::Error::other(
+                            "SteamVR 未激活 PSVRP 头显驱动，请检查本次会话日志。",
+                        ));
+                    }
+                    // The compositor can pause before the headset closes
+                    // its socket. Reconnect to the still-running driver.
+                    shared.update(|s| s.error = Some(
+                        "未收到可发送的画面，请重新连接头显或检查 SteamVR 合成器和 NVENC 日志。".into(),
+                    ));
+                    break;
                 }
                 if ready && let Some(mut frame) = run.host.try_frame().map_err(io::Error::other)? {
                     if frame.focus_flags & 1 != 0 {
@@ -1223,6 +1491,9 @@ fn pump(
         result
     })
 }
+
+#[cfg(test)]
+mod resume_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1308,6 +1579,71 @@ mod tests {
     }
 
     #[test]
+    fn multi_anchor_capability_requires_an_explicit_new_handshake() -> io::Result<()> {
+        for (prefix, hevc, multi) in [
+            (b"PSPA", false, false),
+            (b"PSPB", true, false),
+            (b"PSPC", false, true),
+            (b"PSPD", true, true),
+            (b"PSPE", false, false),
+            (b"PSPF", true, false),
+            (b"PSPG", false, true),
+            (b"PSPH", true, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let mut client = TcpStream::connect(listener.local_addr()?)?;
+            let (socket, addr) = listener.accept()?;
+            let mut pending = Pending::new(socket, addr.ip())?;
+            client.write_all(prefix)?;
+            while matches!(pending.step, Step::Version) {
+                pending.advance(
+                    Video::default(),
+                    None,
+                    &audio_live::Control::default(),
+                    true,
+                )?;
+                thread::yield_now();
+            }
+            let caps = pending.caps;
+            assert!(caps.hands && caps.controls);
+            assert_eq!(caps.anchors, !matches!(prefix, b"PSPE" | b"PSPF"));
+            assert_eq!((caps.hevc, caps.multi), (hevc, multi));
+            assert_eq!(caps.anchor_management, matches!(prefix, b"PSPG" | b"PSPH"));
+            if matches!(prefix, b"PSPE" | b"PSPF" | b"PSPG" | b"PSPH") {
+                let mut offer = [0; 88];
+                client.read_exact(&mut offer)?;
+                assert_eq!(&offer[80..87], b"XAS1\0\0\0");
+                assert_eq!(offer[87], u8::from(caps.anchor_management));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_alignment_skips_anchor_upload_but_keeps_video_and_controls() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (socket, addr) = listener.accept()?;
+        let mut pending = Pending::new(socket, addr.ip())?;
+        client.write_all(b"PSPH")?;
+        while matches!(pending.step, Step::Version) {
+            pending.advance(
+                Video::default(),
+                None,
+                &audio_live::Control::default(),
+                false,
+            )?;
+        }
+        let mut offer = [0; 88];
+        client.read_exact(&mut offer)?;
+        assert_eq!(&offer[80..], b"XAS1\0\0\0\0");
+        let caps = pending.caps;
+        assert!(caps.controls && caps.hevc && caps.hands);
+        assert!(!caps.anchors && !caps.anchor_management && !caps.multi);
+        Ok(())
+    }
+
+    #[test]
     fn psp4_downgrades_a_saved_hevc_choice_before_sending_the_offer() -> io::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let mut client = TcpStream::connect(listener.local_addr()?)?;
@@ -1321,7 +1657,7 @@ mod tests {
         };
         client.write_all(b"PSP4")?;
         while matches!(pending.step, Step::Version) {
-            pending.advance(video, None, &audio_live::Control::default())?;
+            pending.advance(video, None, &audio_live::Control::default(), false)?;
             thread::yield_now();
         }
         let Step::Projection(chosen) = pending.step else {
@@ -1494,10 +1830,22 @@ mod tests {
             let (stream, src) = tcp.accept()?;
             let mut pending = Pending::new(stream, src.ip())?;
             loop {
-                if let Some((chosen, applied, sample)) = pending.advance(
+                if let Some(Negotiated {
+                    video: chosen,
+                    optics: applied,
+                    first: sample,
+                    ..
+                }) = pending.advance(
                     video,
-                    valid_gaze.then_some(optics),
+                    valid_gaze.then_some((
+                        Peer {
+                            ip: src.ip(),
+                            resume: None,
+                        },
+                        optics,
+                    )),
                     &audio_live::Control::default(),
+                    false,
                 )? {
                     assert_eq!(chosen, video);
                     assert!(pending.audio.is_some());
@@ -1585,6 +1933,24 @@ mod tests {
         let server = shared.clone();
         let worker = thread::spawn(move || serve(&server, Path::new(""), tcp, None));
         let mut clients = Vec::new();
+        let mut manual = TcpStream::connect(addr)?;
+        manual.set_read_timeout(Some(Duration::from_secs(2)))?;
+        manual.write_all(b"NEW1")?;
+        let mut preface = [0; 20];
+        manual.read_exact(&mut preface)?;
+        assert_eq!(&preface[..4], b"RSM1");
+        clients.push(manual);
+        // A pending NEW1 has no Live yet. Its ID must not start SteamVR.
+        let mut attempt = TcpStream::connect(addr)?;
+        attempt.set_read_timeout(Some(Duration::from_secs(2)))?;
+        attempt.write_all(&preface)?;
+        let mut tag = [0; 4];
+        attempt.read_exact(&mut tag)?;
+        assert_eq!(&tag, b"END1");
+        let mut fragment = TcpStream::connect(addr)?;
+        fragment.set_read_timeout(Some(Duration::from_secs(2)))?;
+        fragment.write_all(&preface[..8])?;
+        clients.push(fragment);
         for _ in 0..2 {
             let mut s = TcpStream::connect(addr)?;
             s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -1637,7 +2003,12 @@ mod tests {
         let (stream, src) = tcp.accept()?;
         let mut p = Pending::new(stream, src.ip())?;
         loop {
-            match p.advance(Video::default(), None, &audio_live::Control::default()) {
+            match p.advance(
+                Video::default(),
+                None,
+                &audio_live::Control::default(),
+                false,
+            ) {
                 Ok(None) => thread::sleep(Duration::from_millis(1)),
                 Err(e) => {
                     assert_eq!(e.kind(), io::ErrorKind::InvalidData);

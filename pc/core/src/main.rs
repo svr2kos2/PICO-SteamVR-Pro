@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod alignment;
 #[cfg(any(windows, test))]
 mod audio;
 #[cfg(windows)]
