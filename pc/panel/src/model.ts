@@ -15,6 +15,17 @@ export type Audio = {
 
 type Device = { id: string; name: string };
 
+export const codecs = [
+  { value: "avc", name: "AVC", detail: "H.264" },
+  { value: "hevc", name: "HEVC", detail: "H.265" },
+] as const;
+
+export const encoderPresets = [
+  { value: 1, name: "P1", detail: "速度优先" },
+  { value: 3, name: "P3", detail: "均衡" },
+  { value: 5, name: "P5", detail: "质量优先" },
+] as const;
+
 export type Video = {
   // Fixed IPC fields select the VID4 layout. Scale does not describe the per-eye resolution.
   scale: number;
@@ -23,7 +34,8 @@ export type Video = {
   legend_plus: boolean;
   outer: number;
   inner: number;
-  preset: number;
+  codec: typeof codecs[number]["value"];
+  preset: typeof encoderPresets[number]["value"];
   render_size: number;
   mbps: number;
 };
@@ -41,6 +53,7 @@ export type Snapshot = Audio & {
     gaze_active: boolean;
     vrs_supported: boolean;
     dynamic_supported: boolean;
+    hevc_supported: boolean;
     video_error: string | null;
     error: string | null;
     frames: number;
@@ -80,21 +93,28 @@ export function validBitrate(mbps: number): boolean {
 
 export function validVideo(v: Video): boolean {
   return v.legend_plus && v.foveated && !v.quad_views
-    && v.scale === 200 && v.inner === 100 && v.preset === 1
+    && v.scale === 200 && v.inner === 100
+    && codecs.some(codec => codec.value === v.codec)
+    && encoderPresets.some(preset => preset.value === v.preset)
     && qualityLevels.some(level => level.size === v.render_size && level.outer === v.outer)
     && validBitrate(v.mbps);
 }
 
 export function videoChanged(a: Video, b: Video): boolean {
-  return a.render_size !== b.render_size || a.mbps !== b.mbps;
+  return a.render_size !== b.render_size || a.mbps !== b.mbps ||
+    a.codec !== b.codec || a.preset !== b.preset;
 }
 
 export function applyingVideo(core: Snapshot): boolean {
   const stream = core.stream;
   const active = stream?.active_video;
-  return core.phase === "streaming" && !!active && !stream.video_error &&
-    (core.video.mbps !== active.mbps ||
-      (stream.dynamic_supported && core.video.render_size !== active.render_size));
+  if (core.phase !== "streaming" || !active || stream.video_error) return false;
+  const target = core.video;
+  // An AVC fallback or an option deferred to the next session must not
+  // keep the fast status poll running.
+  const codec = stream.hevc_supported ? target.codec : "avc";
+  return target.mbps !== active.mbps || target.preset !== active.preset ||
+    (stream.dynamic_supported && (target.render_size !== active.render_size || codec !== active.codec));
 }
 
 // PPD describes SteamVR's recommended render target. The AADT colour area

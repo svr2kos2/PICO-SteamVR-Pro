@@ -323,16 +323,38 @@ static void gaze() {
 
 static void aadtModel() {
     constexpr pvr1::VideoConfig pair{5184,5184,2176,3136,1000,400,1,11};
-    static_assert(pair.valid() && pair.aadt() && !pair.narrow() && pair.dynamic());
+    static_assert(pair.valid() && pair.aadt() && pair.avc() && !pair.narrow() && pair.dynamic());
     static_assert(pvr1::VideoConfig{5184,5184,2176,2176,1000,400,1,11}.valid());
     static_assert(!pvr1::VideoConfig{5184,5184,2176,2160,1000,400,1,11}.valid());
     static_assert(!pvr1::VideoConfig{5184,5184,4352,3136,1000,400,1,11}.valid());
-    static_assert(!pvr1::VideoConfig{5184,5184,2176,3136,1000,400,3,11}.valid());
-    for (uint32_t flags=0;flags<16;++flags) {
+    for (uint32_t flags=0;flags<64;++flags) {
         auto c=pair;
         c.input_flags=flags;
-        assert(c.valid()==(flags==11));
+        for (uint32_t preset=0;preset<7;++preset) {
+            c.preset=preset;
+            assert(c.valid()==((flags==11 || flags==27) && (preset==1 || preset==3 || preset==5)));
+            if (c.valid()) assert(c.avc()==(flags==11));
+        }
     }
+    pvr1::VideoControl request{};
+    request.render_size=1920;
+    request.mbps=600;
+    request.preset=5;
+    request.codec=1;
+    auto hevc=request.requested(pair);
+    assert(hevc && !hevc->avc() && hevc->preset==5 && hevc->input_flags==27);
+    assert(!request.requested(pvr1::default_video));
+    request.preset=0;
+    assert(!request.requested(pair)); // preset zero requires both extension words zero
+    request.codec=0;
+    request.render_size=3120;
+    auto legacy=request.requested(*hevc);
+    assert(legacy && !legacy->avc() && legacy->preset==5 && legacy->render_width==3120);
+    request.preset=3;
+    auto avc=request.requested(*legacy);
+    assert(avc && avc->avc() && avc->preset==3 && avc->input_flags==11);
+    request.codec=2;
+    assert(!request.requested(pair));
     static_assert(aadt::nodes==31 && std::tuple_size_v<decltype(aadt::triangles())> == 5400);
     static_assert(!pvr1::VideoConfig{2048,2048,1024,1664,1000,600,1,11}.valid());
     // Reference results for both canvas types and all quantized centres.

@@ -74,13 +74,13 @@ impl Frame {
         Ok(())
     }
 
-    fn validate_payload(&self, legend: bool) -> io::Result<()> {
-        if legend {
+    fn validate_payload(&self, profile: Option<AadtProfile>) -> io::Result<()> {
+        if let Some(profile) = profile {
             ensure(
                 self.aux.len() == AUX_BYTES && self.flags == 0,
                 "unexpected VID4 plane or flags",
             )?;
-            super::legend::pair_is_idr(&self.hevc)?;
+            super::legend::pair_is_idr(&self.hevc, profile.codec)?;
             return Ok(());
         }
         ensure(self.aux.len() == AUX_BYTES, "invalid RG8 plane length")?;
@@ -100,7 +100,7 @@ impl Frame {
         self.write_with_rotation(out, false)
     }
 
-    /// Only PSP4 peers can receive bit 3. Set it at send time so changing the
+    /// PSP4 and PSP5 peers accept bit 3. Set it at send time so changing the
     /// renderer does not change the driver frame or require a new keyframe.
     pub fn write_with_rotation(
         &self,
@@ -129,7 +129,7 @@ impl Frame {
         profile: Option<AadtProfile>,
     ) -> io::Result<()> {
         self.validate_metadata(profile)?;
-        self.validate_payload(profile.is_some())?;
+        self.validate_payload(profile)?;
         let compressed = auxiliary(&self.aux)?;
         ensure(compressed.len() <= MAX_AUX, "oversized zlib payload")?;
         let mut h = [0u8; 124];
@@ -243,7 +243,7 @@ impl Frame {
         frame.aux.truncate(AUX_BYTES);
         frame.hevc.resize(video_len, 0);
         input.read_exact(&mut frame.hevc)?;
-        frame.validate_payload(profile.is_some())?;
+        frame.validate_payload(profile)?;
         Ok((frame, vrs))
     }
 }

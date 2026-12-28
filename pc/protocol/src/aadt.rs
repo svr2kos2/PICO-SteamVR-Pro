@@ -3,24 +3,46 @@
 use super::{VideoLayout, ensure};
 use std::io;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    #[default]
+    Avc,
+    Hevc,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AadtProfile(u16);
+pub struct AadtProfile {
+    render: u16,
+    pub codec: Codec,
+}
 
 impl AadtProfile {
     pub const SIZES: [u16; 8] = [1728, 1920, 2208, 2592, 3120, 3480, 4320, 5184];
-    pub const LEGEND_PLUS: Self = Self(5184);
+    pub const LEGEND_PLUS: Self = Self {
+        render: 5184,
+        codec: Codec::Avc,
+    };
 
     pub fn new(render: u16) -> io::Result<Self> {
         ensure(Self::SIZES.contains(&render), "invalid VID4 render size")?;
-        Ok(Self(render))
+        Ok(Self {
+            render,
+            codec: Codec::Avc,
+        })
+    }
+
+    pub const fn with_codec(self, codec: Codec) -> Self {
+        Self { codec, ..self }
     }
 
     pub const fn layout(self, square: bool) -> VideoLayout {
         VideoLayout {
-            render_width: self.0,
-            render_height: self.0,
+            render_width: self.render,
+            render_height: self.render,
+            codec: self.codec,
             inner: 1000,
-            outer: if self.0 < 3000 { 600 } else { 400 },
+            outer: if self.render < 3000 { 600 } else { 400 },
             narrow_focus: false,
             legend_plus: true,
             square_aadt: square,
@@ -28,10 +50,10 @@ impl AadtProfile {
     }
 
     pub fn coded(self, square: bool) -> [u16; 2] {
-        let color = if self.0 < 3000 {
-            self.0 / 2
+        let color = if self.render < 3000 {
+            self.render / 2
         } else {
-            5 * self.0 / 12
+            5 * self.render / 12
         };
         let width = color.next_multiple_of(64);
         let height = if square {
@@ -44,7 +66,7 @@ impl AadtProfile {
     }
 
     pub fn valid_focus(self, eye: [u32; 2]) -> bool {
-        let r = u32::from(self.0);
+        let r = u32::from(self.render);
         // The phase keeps the dense region on whole colour pixels.
         let (step, bias) = if r < 3000 {
             (5, (r / 2) % 5)

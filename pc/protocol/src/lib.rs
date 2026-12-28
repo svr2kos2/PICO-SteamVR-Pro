@@ -5,7 +5,7 @@ pub mod audio;
 mod frame;
 pub mod legend;
 mod video;
-pub use aadt::AadtProfile;
+pub use aadt::{AadtProfile, Codec};
 pub use frame::{AUX_BYTES, Frame, MAX_AUX, MAX_HEVC};
 pub use video::{Gaze, VideoLayout};
 

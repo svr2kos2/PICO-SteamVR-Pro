@@ -397,12 +397,18 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
                 mem.word(offset).store(center, Relaxed);
             }
         };
-        assert!(reader.request_video(mem, 3120, 300).is_err());
+        assert!(reader.request_video(mem, 3120, 300, 1, Codec::Avc).is_err());
         mem.word(VIDEO_CAP).store(1, Release);
-        assert!(reader.request_video(mem, 3120, 19).is_err());
-        assert!(reader.request_video(mem, 3121, 300).is_err());
-        reader.request_video(mem, 3120, 300).unwrap();
-        assert!(reader.request_video(mem, 5184, 200).is_err());
+        assert!(reader.request_video(mem, 3120, 300, 5, Codec::Avc).is_err());
+        assert!(
+            reader
+                .request_video(mem, 3120, 300, 1, Codec::Hevc)
+                .is_err()
+        );
+        assert!(reader.request_video(mem, 3120, 19, 1, Codec::Avc).is_err());
+        assert!(reader.request_video(mem, 3121, 300, 1, Codec::Avc).is_err());
+        reader.request_video(mem, 3120, 300, 1, Codec::Avc).unwrap();
+        assert!(reader.request_video(mem, 5184, 200, 1, Codec::Avc).is_err());
         assert_eq!(
             (
                 mem.get(VIDEO_REQUEST),
@@ -422,12 +428,14 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
         assert_eq!(reader.video_reply(mem), Some(Ok(())));
         assert!(reader.poll(mem, || 106).unwrap().unwrap().keyframe);
         // A bitrate-only receipt keeps the current prediction chain.
-        reader.request_video(mem, 3120, 20).unwrap();
+        reader.request_video(mem, 3120, 20, 1, Codec::Avc).unwrap();
         mem.word(VIDEO_REPLY).store(2, Release);
         assert_eq!(reader.video_reply(mem), Some(Ok(())));
         publish(6, 2, 1550, P);
         assert!(!reader.poll(mem, || 106).unwrap().unwrap().keyframe);
-        reader.request_video(mem, 5184, 1000).unwrap();
+        reader
+            .request_video(mem, 5184, 1000, 1, Codec::Avc)
+            .unwrap();
         mem.word(VIDEO_ERROR).store(0x80004005, Relaxed);
         mem.word(VIDEO_REPLY).store(3, Release);
         assert_eq!(reader.video_reply(mem), Some(Err(0x80004005)));
@@ -441,6 +449,53 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
         for (seq, id, eye, deliver) in [(12, 2, P, false), (14, 0, I, false), (16, 2, I, true)] {
             publish(seq, id, 1550, eye);
             assert_eq!(reader.poll(mem, || 106).unwrap().is_some(), deliver);
+        }
+        // No canvas change. Each encoder restart must still begin with two IDRs.
+        mem.word(VIDEO_CAP).store(3, Release);
+        assert!(
+            reader
+                .request_video(mem, 3120, 300, 2, Codec::Hevc)
+                .is_err()
+        );
+        for (seq, id, codec, preset, predicted, key) in [
+            (18, 4, Codec::Hevc, 1, DELTA, IDR),
+            (22, 5, Codec::Hevc, 5, DELTA, IDR),
+            (26, 6, Codec::Avc, 3, P, I),
+        ] {
+            reader.request_video(mem, 3120, 300, preset, codec).unwrap();
+            assert_eq!(mem.get(VIDEO_PRESET), u32::from(preset));
+            assert_eq!(mem.get(VIDEO_CODEC), u32::from(codec == Codec::Hevc));
+            mem.word(VIDEO_ERROR).store(0, Relaxed);
+            mem.word(VIDEO_REPLY).store(id, Release);
+            assert_eq!(reader.video_reply(mem), Some(Ok(())));
+            publish(seq, id, 1550, predicted);
+            assert!(reader.poll(mem, || 106).unwrap().is_none());
+            publish(seq + 2, id, 1550, key);
+            assert!(reader.poll(mem, || 106).unwrap().unwrap().keyframe);
+        }
+    });
+}
+
+#[test]
+fn vid4_initial_encoder_parameters_match_pvr1() {
+    fixture(|mem, _| {
+        for (aadt_codec, flags) in [(Codec::Avc, 11), (Codec::Hevc, 27)] {
+            for preset in [1, 3, 5] {
+                let config = Config {
+                    legend_plus: true,
+                    eye_tracking: true,
+                    openvr_gaze: true,
+                    render: [5184; 2],
+                    coded: [2176, 3136],
+                    density: [1000, 400],
+                    aadt_codec,
+                    preset,
+                    ..Config::default()
+                };
+                let reader = Reader::new(mem, config, 100).unwrap();
+                assert_eq!(reader.aadt.unwrap().codec, aadt_codec);
+                assert_eq!((mem.get(VIDEO + 24), mem.get(VIDEO + 28)), (preset, flags));
+            }
         }
     });
 }

@@ -36,11 +36,11 @@ class Encoder {
     uint32_t codedW=0, codedH=0;
     NV_ENC_INITIALIZE_PARAMS initial{};
     NV_ENC_CONFIG settings{};
-    static void setRate(NV_ENC_RC_PARAMS& rc,uint32_t fps,uint32_t mbps,bool avc) {
-        rc.averageBitRate = rc.maxBitRate = mbps * (avc ? 500000u : 1000000u);
+    static void setRate(NV_ENC_RC_PARAMS& rc,uint32_t fps,uint32_t mbps,bool paired) {
+        rc.averageBitRate = rc.maxBitRate = mbps * (paired ? 500000u : 1000000u);
         // Capacity in bits. Two AVC budgets sustained the paired decoder on
         // B3110, while three saturated it with dense full-field motion.
-        rc.vbvBufferSize = rc.vbvInitialDelay = (avc ? 2u : 1u) * (rc.averageBitRate / fps);
+        rc.vbvBufferSize = rc.vbvInitialDelay = (paired ? 2u : 1u) * (rc.averageBitRate / fps);
     }
     static void check(NVENCSTATUS status) {
         if (status != NV_ENC_SUCCESS) throw HRESULT(MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x200 + status));
@@ -63,9 +63,10 @@ public:
         if (module) FreeLibrary(module);
     }
     void start(ID3D11Device *device, ID3D11Texture2D *first, ID3D11Texture2D *second,
-               uint32_t fps, uint32_t mbps, uint32_t quality,bool avc) {
-        const GUID presetId = quality == 5 ? NV_ENC_PRESET_P5_GUID :
-                              quality == 3 ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
+               uint32_t fps, uint32_t mbps, const pvr1::VideoConfig& video) {
+        const bool avc=video.avc();
+        const GUID presetId = video.preset == 5 ? NV_ENC_PRESET_P5_GUID :
+                              video.preset == 3 ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
         D3D11_TEXTURE2D_DESC desc{};
         first->GetDesc(&desc);
         codedW = desc.Width; codedH = desc.Height;
@@ -91,11 +92,11 @@ public:
                                               presetId, tune, &preset));
         auto &cfg = preset.presetCfg;
         cfg.profileGUID = avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
-        cfg.gopLength = avc ? aadtGop : fps;
+        cfg.gopLength = video.aadt() ? aadtGop : fps;
         cfg.frameIntervalP = 1;
         auto &rc = cfg.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        setRate(rc,fps,mbps,avc);
+        setRate(rc,fps,mbps,video.aadt());
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = 0;
         rc.zeroReorderDelay = 1;
@@ -104,6 +105,7 @@ public:
             c.repeatSPSPPS = 1;
             c.enableFillerDataInsertion = 0;
             c.chromaFormatIDC = 1;
+            c.inputBitDepth = c.outputBitDepth = NV_ENC_BIT_DEPTH_8;
         };
         auto &params=cfg.encodeCodecConfig;
         if (avc) {
@@ -175,7 +177,7 @@ public:
             registered[i] = reg.registeredResource;
         }
     }
-    void changeAvcRate(uint32_t mbps) {
+    void changePairedRate(uint32_t mbps) {
         NV_ENC_RECONFIGURE_PARAMS params{};
         params.version=NV_ENC_RECONFIGURE_PARAMS_VER;
         params.reInitEncodeParams=initial;
@@ -308,53 +310,55 @@ class DirectVideo {
         return next;
     }
 
-    std::unique_ptr<Encoder[]> makeEncoders(const Slots& targets,uint32_t rate) {
+    std::unique_ptr<Encoder[]> makeEncoders(const Slots& targets,uint32_t rate,
+                                            const pvr1::VideoConfig& layout) {
         auto next=std::make_unique<Encoder[]>(streams);
         for (unsigned i=0;i<streams;++i)
             next[i].start(dev.Get(),targets[0].target[i].Get(),targets[1].target[i].Get(),
-                          channel->header.fps,rate,config.preset,streams==2);
+                          channel->header.fps,rate,layout);
         return next;
     }
 
     void initializeEncoder() {
-        encoder=makeEncoders(slots,mbps);
+        encoder=makeEncoders(slots,mbps,config);
         frame=0;
     }
 
     // Called only by the worker, between complete pairs and after the host
     // consumed the last frame. Never block a keyed-mutex handoff to build
     // the replacement. The old pair remains usable if either new eye fails.
-    void reconfigure(std::unique_lock<std::mutex>& guard,uint32_t render,uint32_t rate) {
-        const auto tier=aadt_profile::profile(render);
-        if (!tier.valid() || rate<20 || rate>1000) throw E_INVALIDARG;
-        if (render!=config.render_width) {
-            const bool square=config.video_height==config.video_width;
-            const pvr1::VideoConfig next{render,render,tier.width,square?tier.width:tier.height,
-                                         1000,tier.outer,1,11};
+    void reconfigure(std::unique_lock<std::mutex>& guard,const pvr1::VideoConfig& next,uint32_t rate) {
+        const bool resize=next.render_width!=config.render_width;
+        if (resize || next.preset!=config.preset || next.avc()!=config.avc()) {
             guard.unlock();
             try {
-                auto targets=makeTargets(next);
-                auto pair=makeEncoders(targets,rate);
+                // On codec/preset changes only the registrations change. These
+                // texture handles stay put while Present draws the next pair.
+                Slots targets;
+                if (resize) targets=makeTargets(next);
+                auto pair=makeEncoders(resize?targets:slots,rate,next);
                 guard.lock();
-                // Present may have drawn another old-size target meanwhile.
-                pending=-1;
                 encoder.swap(pair);
-                slots.swap(targets);
+                if (resize) {
+                    // Only an old-size drawing is incompatible with the next pair.
+                    pending=-1;
+                    slots.swap(targets);
+                    renderSide.store(next.render_width);
+                }
                 frame=0;
                 config=next;
-                renderSide.store(render);
             } catch (...) {
                 guard.lock();
                 throw;
             }
         } else if (rate!=mbps && encoder) {
-            encoder[0].changeAvcRate(rate);
+            encoder[0].changePairedRate(rate);
             try {
-                encoder[1].changeAvcRate(rate);
+                encoder[1].changePairedRate(rate);
             } catch (...) {
                 // Never publish a pair at mismatched rates. If the rollback
                 // itself fails, the normal recovery path recreates both eyes.
-                try { encoder[0].changeAvcRate(mbps); }
+                try { encoder[0].changePairedRate(mbps); }
                 catch (...) { encoder.reset(); }
                 throw;
             }
@@ -369,7 +373,9 @@ class DirectVideo {
         if (!id || id==pvr1::Atomic(ctl.reply_id).load(std::memory_order_relaxed)) return;
         HRESULT hr=S_OK;
         try {
-            reconfigure(guard,ctl.render_size,ctl.mbps);
+            const auto next=ctl.requested(config);
+            if (!next) throw E_INVALIDARG;
+            reconfigure(guard,*next,ctl.mbps);
             configId=id;
         } catch (HRESULT error) { hr=error; }
         catch (...) { hr=E_FAIL; }
@@ -425,13 +431,15 @@ class DirectVideo {
                 ready.wait_for(guard,std::chrono::milliseconds(1));
                 continue;
             }
+            // Do not age out a fresh drawing solely because opening the new
+            // encoder sessions took longer than one display interval.
+            const auto cutoff=Steady::now()-std::chrono::microseconds(1000000/channel->header.fps);
             if (streams==2) handleRequest(guard);
             if (pending<0 || quitting.load()) continue;
             active=std::exchange(pending,-1);
             const auto &s=slots[active].timing;
             try {
-                const auto maxWait=std::chrono::microseconds(1000000/channel->header.fps);
-                if (Steady::now()-s.start <= maxWait) {
+                if (s.start>=cutoff) {
                     if (!encoder) initializeEncoder();
                     encode(guard,s);
                 }

@@ -33,6 +33,7 @@ struct Stream {
     gaze_active: bool,
     vrs_supported: bool,
     dynamic_supported: bool,
+    hevc_supported: bool,
     video_error: Option<String>,
     error: Option<String>,
     frames: u64,
@@ -40,6 +41,13 @@ struct Stream {
     fps: f32,
     encode_us: u32,
     server_pid: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Codec {
+    Avc,
+    Hevc,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -52,6 +60,7 @@ pub struct Video {
     legend_plus: bool,
     outer: u8,
     inner: u8,
+    codec: Codec,
     preset: u8,
     render_size: u16,
     mbps: u16,
@@ -68,7 +77,7 @@ impl Video {
                 (self.render_size, self.outer),
                 (1728 | 1920 | 2208 | 2592, 60) | (3120 | 3480 | 4320 | 5184, 40)
             )
-            && self.preset == 1
+            && matches!(self.preset, 1 | 3 | 5)
             && (20..=1000).contains(&self.mbps)
     }
 }
@@ -333,7 +342,7 @@ mod tests {
     use tokio::{net::windows::named_pipe::ServerOptions, runtime::Builder};
 
     const SAMPLE: &str = concat!(
-        r#"{"ok":true,"status":{"phase":"idle","peer":null,"stream":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"output_id":null,"outputs":[],"mic_source":"UNPROCESSED","audio_error":null,"active_audio":null,"downlink_active":false,"uplink_active":false,"video":{"scale":200,"foveated":true,"quad_views":false,"legend_plus":true,"outer":40,"inner":100,"preset":1,"render_size":5184,"mbps":600}}}"#,
+        r#"{"ok":true,"status":{"phase":"idle","peer":null,"stream":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"output_id":null,"outputs":[],"mic_source":"UNPROCESSED","audio_error":null,"active_audio":null,"downlink_active":false,"uplink_active":false,"video":{"scale":200,"foveated":true,"quad_views":false,"legend_plus":true,"outer":40,"inner":100,"codec":"avc","preset":1,"render_size":5184,"mbps":600}}}"#,
         "\n"
     );
 
@@ -403,12 +412,24 @@ mod tests {
     }
 
     #[test]
-    fn only_aadt_levels_and_bitrates_are_adjustable() {
+    fn validates_aadt_levels_bitrates_and_encoder_options() {
         let status = serde_json::from_str::<Response>(SAMPLE)
             .unwrap()
             .status
             .unwrap();
         let mut video = status.video;
+        for codec in [Codec::Avc, Codec::Hevc] {
+            for preset in [1, 3, 5] {
+                assert!(
+                    Video {
+                        codec,
+                        preset,
+                        ..video
+                    }
+                    .valid()
+                );
+            }
+        }
         for size in [1728, 1920, 2208, 2592, 3120, 3480, 4320, 5184] {
             for outer in [60, 40] {
                 let level = Video {
@@ -437,7 +458,8 @@ mod tests {
             ("outer", 39.into()),
             ("render_size", 4096.into()),
             ("inner", 99.into()),
-            ("preset", 3.into()),
+            ("preset", 2.into()),
+            ("preset", 7.into()),
         ] {
             let mut edited = valid.clone();
             edited[field] = value;
@@ -449,6 +471,8 @@ mod tests {
     fn rejects_legacy_or_inconsistent_settings_before_display() {
         tauri::async_runtime::block_on(async {
             for stale in [
+                SAMPLE.replace("\"codec\":\"avc\",", ""),
+                SAMPLE.replace("\"codec\":\"avc\"", "\"codec\":\"av1\""),
                 SAMPLE.replace("\"render_size\":5184,", ""),
                 SAMPLE.replace("\"render_size\":5184", "\"render_size\":1728"),
                 SAMPLE.replace("\"legend_plus\":true,", ""),
@@ -471,6 +495,8 @@ mod tests {
             .unwrap()
             .video;
         video.mbps = 750;
+        video.codec = Codec::Hevc;
+        video.preset = 5;
         video.render_size = 2592;
         video.outer = 60;
         let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
@@ -478,7 +504,7 @@ mod tests {
             request,
             serde_json::json!({
                 "op":"set_video", "scale":200, "foveated":true, "quad_views":false,
-                "legend_plus":true, "outer":60, "inner":100, "preset":1, "render_size":2592, "mbps":750
+                "legend_plus":true, "outer":60, "inner":100, "codec":"hevc", "preset":5, "render_size":2592, "mbps":750
             })
         );
     }
@@ -492,9 +518,11 @@ mod tests {
             status["stream"] = serde_json::json!({
                 "frames":17,"dropped":1,"fps":90.0,"encode_us":1300,
                 "active_video":status["video"],"hfov_deg":99.5,"gaze_active":true,
-                "vrs_supported":true,"dynamic_supported":true
+                "vrs_supported":true,"dynamic_supported":true,"hevc_supported":false
             });
             status["video"]["mbps"] = 700.into();
+            status["video"]["codec"] = "hevc".into();
+            status["video"]["preset"] = 3.into();
             status["video"]["render_size"] = 2208.into();
             status["video"]["outer"] = 60.into();
             let line = format!("{raw}\n");
@@ -504,7 +532,10 @@ mod tests {
             assert!(stream.gaze_active);
             assert!(stream.vrs_supported);
             assert!(stream.dynamic_supported && stream.video_error.is_none());
+            assert!(!stream.hevc_supported);
             let active = stream.active_video.unwrap();
+            assert_eq!((active.codec, active.preset), (Codec::Avc, 1));
+            assert_eq!((saved.video.codec, saved.video.preset), (Codec::Hevc, 3));
             assert_eq!((active.mbps, active.render_size), (600, 5184));
             assert_eq!((saved.video.mbps, saved.video.render_size), (700, 2208));
             raw["status"]["stream"]["dynamic_supported"] = false.into();

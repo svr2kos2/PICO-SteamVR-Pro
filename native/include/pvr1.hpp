@@ -79,7 +79,7 @@ inline constexpr u32 max_coded_eye_width = 3840, max_coded_eye_height = 3552;
 // producer sees a zero-filled extension. Keep it on the original profile.
 struct VideoConfig {
     u32 render_width, render_height; // single eye
-    u32 video_width, video_height;   // stereo HEVC, or one AVC eye for VID4
+    u32 video_width, video_height;   // stereo HEVC, or one AVC/HEVC eye for VID4
     u32 inner_permille, outer_permille, preset, input_flags;
 
     constexpr bool dynamic() const noexcept { return inner_permille != outer_permille; }
@@ -87,6 +87,7 @@ struct VideoConfig {
     constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
     constexpr bool narrow() const noexcept { return (input_flags & 4u) != 0; }
     constexpr bool aadt() const noexcept { return (input_flags & 8u) != 0; }
+    constexpr bool avc() const noexcept { return aadt() && !(input_flags & 16u); }
     constexpr aadt_profile::Profile tier() const noexcept {
         return aadt() ? aadt_profile::profile(render_width) : aadt_profile::Profile{};
     }
@@ -95,7 +96,7 @@ struct VideoConfig {
         if (preset != 1 && preset != 3 && preset != 5) return false;
         if (aadt()) {
             const auto p=tier();
-            return input_flags == 11 && preset == 1 && render_height == render_width
+            return (input_flags == 11 || input_flags == 27) && render_height == render_width
                 && p.validCanvas(video_width,video_height)
                 && inner_permille == 1000 && outer_permille == p.outer;
         }
@@ -125,10 +126,23 @@ inline constexpr VideoConfig default_video{1920,1776,3840,1776,1000,1000,1,0};
 // VID4 single-flight request, separate from the immutable startup layout.
 // Publish the request/reply IDs last. frame_config_id belongs to frame_seq.
 struct VideoControl {
-    u32 capability;
+    u32 capability; // bit 0: render size and rate, bit 1: preset and codec
     u32 request_id, render_size, mbps;
     u32 reply_id, error;
     u32 frame_config_id;
+    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1. Both zero retain current settings.
+
+    constexpr std::optional<VideoConfig> requested(const VideoConfig& current) const noexcept {
+        const auto tier=aadt_profile::profile(render_size);
+        if (!current.aadt() || !tier.valid() || mbps<20 || mbps>1000 || codec>1) return {};
+        const bool legacy=!preset && !codec;
+        const bool square=current.video_height==current.video_width;
+        const VideoConfig next{render_size,render_size,tier.width,square?tier.width:tier.height,
+                               1000,tier.outer,legacy?current.preset:preset,
+                               legacy?current.input_flags:(codec?27u:11u)};
+        if (!next.valid()) return {};
+        return next;
+    }
 };
 
 struct Layout {
@@ -152,7 +166,7 @@ struct Layout {
     VideoConfig video;
     std::array<u32,14> previous_pose_words;
     VideoControl video_control;
-    byte extensions[4096 - 608];
+    byte extensions[4096 - 616];
     byte aux[aux_bytes];
 };
 
@@ -183,10 +197,11 @@ static_assert(offsetof(Layout, focus_flags) == trailer + 484);
 static_assert(offsetof(Layout, request_idr) == trailer + 488);
 static_assert(offsetof(Layout, video) == trailer + 492 && sizeof(VideoConfig) == 32);
 static_assert(offsetof(Layout, previous_pose_words) == trailer + 524);
-static_assert(offsetof(Layout, video_control) == trailer + 580 && sizeof(VideoControl) == 28);
+static_assert(offsetof(Layout, video_control) == trailer + 580 && sizeof(VideoControl) == 36);
 static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, render_size)==8 &&
               offsetof(VideoControl, mbps)==12 && offsetof(VideoControl, reply_id)==16 &&
-              offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24);
+              offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24 &&
+              offsetof(VideoControl, preset)==28 && offsetof(VideoControl, codec)==32);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
 
 inline const VideoConfig& video_config(const Layout& slot) noexcept {
@@ -293,7 +308,7 @@ struct Picture {
 enum class Result { published, busy, invalid };
 
 // VID4 reuses the payload slot for left AU | right AU | little-endian left size.
-inline bool avc_pair(std::span<const byte> data) noexcept {
+inline bool annex_pair(std::span<const byte> data) noexcept {
     if (data.size()<14 || data.size()>max_hevc) return false;
     u32 left;
     std::memcpy(&left,data.data()+data.size()-4,4);
@@ -316,7 +331,7 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
     if (!writable(slot)) return Result::busy;
     if (video.aadt()) {
         const auto tier=video.tier();
-        if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !avc_pair(frame.hevc)
+        if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !annex_pair(frame.hevc)
             || frame.quad_mode || frame.focus_flags || frame.live_depth) return Result::invalid;
     } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
     if (frame.hevc.empty() || frame.hevc.size() > max_hevc || frame.aux.size() != aux_bytes

@@ -1,7 +1,7 @@
 //! Byte offsets are measured from "PVR1", including the 256-byte header.
 //! See native/include/pvr1.hpp for the independently checked C++ layout.
 use crate::{AUX_BYTES, Config, Error, Frame, MAX_HEVC};
-use psvrp_protocol::AadtProfile;
+use psvrp_protocol::{AadtProfile, Codec, legend};
 use std::sync::atomic::{
     AtomicU32,
     Ordering::{Acquire, Relaxed, Release},
@@ -32,6 +32,8 @@ const VIDEO_MBPS: usize = TRAILER + 592;
 const VIDEO_REPLY: usize = TRAILER + 596;
 const VIDEO_ERROR: usize = TRAILER + 600;
 const FRAME_CONFIG: usize = TRAILER + 604;
+const VIDEO_PRESET: usize = TRAILER + 608;
+const VIDEO_CODEC: usize = TRAILER + 612;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -260,38 +262,16 @@ fn check_pose(id: u64, pose: &[f32; 8]) -> Result<(), Error> {
 
 /// Classify the first VCL NAL. This is a recovery gate, not an HEVC decoder.
 /// Only read the headers up to that slice, never scan the compressed picture.
-fn random_access(mut bytes: &[u8]) -> Result<bool, Error> {
-    let mut sets = 0;
-    loop {
-        let nal = bytes
-            .strip_prefix(&[0, 0, 0, 1])
-            .or_else(|| bytes.strip_prefix(&[0, 0, 1]))
-            .ok_or(Error::InvalidAccessUnit)?;
-        if nal.len() < 3 || nal[0] & 0x80 != 0 || nal[1] & 7 == 0 {
-            return Err(Error::InvalidAccessUnit);
-        }
-        match nal[0] >> 1 {
-            19 | 20 => return Ok(sets == 7),
-            0..=31 => return Ok(false),
-            kind @ 32..=34 => sets |= 1 << (kind - 32),
-            _ => {}
-        }
-        let next = nal
-            .windows(3)
-            .position(|w| w == [0, 0, 1])
-            .ok_or(Error::InvalidAccessUnit)?;
-        if next < 3 {
-            return Err(Error::InvalidAccessUnit);
-        }
-        bytes = &nal[next..];
-    }
+fn random_access(bytes: &[u8]) -> Result<bool, Error> {
+    legend::is_idr(bytes, Codec::Hevc).map_err(|_| Error::InvalidAccessUnit)
 }
 
 pub(super) struct Reader {
     aadt: Option<AadtProfile>,
     coded: [u32; 2],
     config_id: u32,
-    pending: Option<(u32, AadtProfile)>,
+    preset: u32,
+    pending: Option<(u32, AadtProfile, u32)>,
     last: u32,
     skip: Option<u32>,
     start_ms: u64,
@@ -319,7 +299,7 @@ impl Reader {
         let encode = |n: u32| (n * (inner + 3 * outer) + 16_000) / 32_000 * 8;
         let aadt = config
             .legend_plus
-            .then(|| AadtProfile::new(w as u16))
+            .then(|| AadtProfile::new(w as u16).map(|p| p.with_codec(config.aadt_codec)))
             .transpose()
             .map_err(|_| Error::InvalidConfig)?;
         let expected = if let Some(profile) = aadt {
@@ -330,7 +310,6 @@ impl Reader {
                 || config.narrow_focus
                 || !config.eye_tracking
                 || !config.openvr_gaze
-                || config.preset != 1
                 || config.fps != 90
                 || config.mbps < 20
             {
@@ -363,7 +342,8 @@ impl Reader {
             u32::from(config.eye_tracking)
                 | (u32::from(config.openvr_gaze) << 1)
                 | (u32::from(config.narrow_focus) << 2)
-                | (u32::from(config.legend_plus) << 3),
+                | (u32::from(config.legend_plus) << 3)
+                | (u32::from(config.legend_plus && config.aadt_codec == Codec::Hevc) << 4),
         ]
         .into_iter()
         .enumerate()
@@ -387,6 +367,7 @@ impl Reader {
             coded: config.coded,
             aadt,
             config_id: 0,
+            preset: config.preset,
             pending: None,
             last: 0,
             skip: None,
@@ -400,25 +381,35 @@ impl Reader {
         mem: Shared<'_>,
         render: u16,
         mbps: u16,
+        preset: u16,
+        codec: Codec,
     ) -> Result<(), Error> {
-        let profile = AadtProfile::new(render).map_err(|_| Error::InvalidConfig)?;
+        let profile = AadtProfile::new(render)
+            .map_err(|_| Error::InvalidConfig)?
+            .with_codec(codec);
+        let cap = mem.word(VIDEO_CAP).load(Acquire);
         if self.aadt.is_none()
             || !(20..=1000).contains(&mbps)
+            || !matches!(preset, 1 | 3 | 5)
             || self.pending.is_some()
-            || mem.word(VIDEO_CAP).load(Acquire) != 1
+            || cap & 1 == 0
+            || (cap & 2 == 0 && (preset != 1 || codec != Codec::Avc))
         {
             return Err(Error::InvalidConfig);
         }
         let id = mem.get(VIDEO_REQUEST).wrapping_add(1).max(1);
-        self.pending = Some((id, profile));
+        self.pending = Some((id, profile, preset.into()));
         mem.word(VIDEO_RENDER).store(render.into(), Relaxed);
         mem.word(VIDEO_MBPS).store(mbps.into(), Relaxed);
+        mem.word(VIDEO_PRESET).store(preset.into(), Relaxed);
+        mem.word(VIDEO_CODEC)
+            .store(u32::from(codec == Codec::Hevc), Relaxed);
         mem.word(VIDEO_REQUEST).store(id, Release);
         Ok(())
     }
 
     pub(super) fn video_reply(&mut self, mem: Shared<'_>) -> Option<Result<(), u32>> {
-        let (id, profile) = self.pending?;
+        let (id, profile, preset) = self.pending?;
         if mem.word(VIDEO_REPLY).load(Acquire) != id {
             return None;
         }
@@ -428,10 +419,11 @@ impl Reader {
             return Some(Err(error));
         }
         self.config_id = id;
-        if self.aadt != Some(profile) {
+        if self.aadt != Some(profile) || self.preset != preset {
             let square = self.coded[0] == self.coded[1];
             self.coded = profile.coded(square).map(u32::from);
             self.aadt = Some(profile);
+            self.preset = preset;
             self.need_key = true;
         }
         Some(Ok(()))
@@ -467,7 +459,7 @@ impl Reader {
         // Publication of the first new picture can race our reply check.
         // Leave it owned by us until video_reply has installed its geometry.
         let config = mem.get(FRAME_CONFIG);
-        if self.pending.is_some_and(|(id, _)| id == config) {
+        if self.pending.is_some_and(|(id, ..)| id == config) {
             return Ok(None);
         }
         let snapshot = if self.skip.take() == Some(seq) || config != self.config_id {
@@ -486,9 +478,8 @@ impl Reader {
             mem.request_idr();
             return Ok(None);
         };
-        frame.keyframe = if self.aadt.is_some() {
-            psvrp_protocol::legend::pair_is_idr(&frame.hevc)
-                .map_err(|_| Error::InvalidAccessUnit)?
+        frame.keyframe = if let Some(profile) = self.aadt {
+            legend::pair_is_idr(&frame.hevc, profile.codec).map_err(|_| Error::InvalidAccessUnit)?
         } else {
             random_access(&frame.hevc)?
         };

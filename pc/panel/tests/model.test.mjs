@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences, qualityLevels, validVideo, videoChanged,
+  applyingVideo, canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences,
+  qualityLevels, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -91,7 +92,7 @@ test("cannot retain a new device that disappeared while editing", () => {
 
 const video = {
   scale: 200, foveated: true, quad_views: false, legend_plus: true,
-  outer: 40, inner: 100, preset: 1, render_size: 5184, mbps: 600,
+  outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600,
 };
 
 test("AADT reports reference and visible dimensions per eye", () => {
@@ -121,13 +122,38 @@ test("quality steps pair each render target with its AADT colour area and outer 
   }
 });
 
-test("AADT accepts only the dual AVC configuration", () => {
-  assert(validVideo(video));
+test("AADT accepts exactly AVC and HEVC at P1, P3 or P5", () => {
+  for (const codec of ["avc", "hevc"]) {
+    for (const preset of [1, 3, 5]) {
+      const draft = { ...video, codec, preset };
+      assert(validVideo(draft));
+      assert.equal(videoChanged(video, draft), codec !== "avc" || preset !== 1);
+    }
+  }
   for (const changes of [
-    { scale: 100 }, { outer: 41 }, { inner: 99 }, { preset: 3 }, { quad_views: true },
+    { scale: 100 }, { outer: 41 }, { inner: 99 }, { quad_views: true },
+    { codec: undefined }, { codec: "HEVC" }, { codec: "av1" },
+    { preset: 2 }, { preset: 4 }, { preset: 7 }, { preset: "1" },
     { foveated: false }, { legend_plus: false }, { legend_plus: undefined },
     { render_size: 5000 }, { render_size: 5184.1 }, { render_size: undefined },
   ]) assert(!validVideo({ ...video, ...changes }));
+});
+
+test("only pending live changes request fast status updates", () => {
+  const stream = { active_video: video, dynamic_supported: true, hevc_supported: true };
+  const pending = (changes, capabilities = {}) => applyingVideo({
+    phase: "streaming", video: { ...video, ...changes }, stream: { ...stream, ...capabilities },
+  });
+  assert(!pending({}));
+  assert(pending({ codec: "hevc" }));
+  assert(!pending({ codec: "hevc" }, { hevc_supported: false }));
+  assert(pending({ codec: "hevc", preset: 3 }, { hevc_supported: false }));
+  assert(pending({ render_size: 4320 }));
+  assert(!pending({ render_size: 4320, codec: "hevc" }, { dynamic_supported: false }));
+  assert(pending({ preset: 5 }, { dynamic_supported: false }));
+  assert(pending({ mbps: 400 }, { dynamic_supported: false }));
+  assert(!pending({ preset: 5 }, { video_error: "切换失败" }));
+  assert(!pending({ preset: 5 }, { active_video: null }));
 });
 
 test("only a total integer bitrate in range can be saved", () => {

@@ -7,3 +7,4 @@ publish.workspace = true
 [dependencies]
 flate2 = "1"
 ring = "0.17.14"
+serde = { version = "1", features = ["derive"] }

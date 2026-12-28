@@ -156,9 +156,15 @@ impl Host {
     }
 
     /// Submit one VID4 change. Continue draining the old stream while pending.
-    pub fn request_video(&mut self, render: u16, mbps: u16) -> Result<(), Error> {
+    pub fn request_video(
+        &mut self,
+        render: u16,
+        mbps: u16,
+        preset: u16,
+        codec: psvrp_protocol::Codec,
+    ) -> Result<(), Error> {
         self.reader
-            .request_video(self.mapping.shared(), render, mbps)
+            .request_video(self.mapping.shared(), render, mbps, preset, codec)
     }
 
     /// On success the next picture is checked against the new profile.

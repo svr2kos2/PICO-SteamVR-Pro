@@ -34,7 +34,7 @@ try {
           window.testState.phase = "listening";
           window.testState.stream = {
             address: "192.168.1.2", error: null, active_video: null, vrs_supported: false,
-            dynamic_supported: false, video_error: null,
+            dynamic_supported: false, hevc_supported: false, video_error: null,
           };
         } else if (command === "stop_stream") {
           window.testState.phase = "idle";
@@ -48,8 +48,13 @@ try {
           const stream = window.testState.stream;
           if (stream?.active_video && !window.holdVideo) {
             stream.video_error = null;
-            if (stream.dynamic_supported) stream.active_video = structuredClone(args.settings);
-            else stream.active_video.mbps = args.settings.mbps;
+            if (stream.dynamic_supported) {
+              stream.active_video = structuredClone(args.settings);
+              if (!stream.hevc_supported) stream.active_video.codec = "avc";
+            } else {
+              stream.active_video.mbps = args.settings.mbps;
+              stream.active_video.preset = args.settings.preset;
+            }
           }
         } else if (command === "set_input_sharing") {
           window.shared.push(args);
@@ -101,10 +106,10 @@ try {
     window.restartResult = {
       phase: "listening", peer: null,
       share_inputs: false, sharing_error: null,
-      video: { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, preset: 1, render_size: 5184, mbps: 600 },
+      video: { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600 },
       stream: {
         address: "192.168.1.2", error: null, active_video: null, gaze_active: false, hfov_deg: null,
-        dynamic_supported: false, video_error: null,
+        dynamic_supported: false, hevc_supported: false, video_error: null,
       },
       downlink: true, uplink: false,
       downlink_active: false, uplink_active: false,
@@ -175,9 +180,18 @@ try {
   await text("5184 × 5184").waitFor();
   await text("2160 × 2160").waitFor();
   await text("参考视场 105°").waitFor();
-  await text("AADT").waitFor();
-  await text("OpenXR 单层").waitFor();
-  await text("双路 AVC · P1").waitFor();
+  assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|OpenXR|AADT/).count(), 0);
+  const format = page.getByRole("group", { name: "编码格式" });
+  const preset = page.getByRole("group", { name: "编码质量" });
+  const avc = format.getByRole("radio", { name: /AVC.*H\.264/ });
+  const hevc = format.getByRole("radio", { name: /HEVC.*H\.265/ });
+  const p1 = preset.getByRole("radio", { name: /P1.*速度优先/ });
+  const p3 = preset.getByRole("radio", { name: /P3.*均衡/ });
+  const p5 = preset.getByRole("radio", { name: /P5.*质量优先/ });
+  assert.equal(await format.getByRole("radio").count(), 2);
+  assert.equal(await preset.getByRole("radio").count(), 3);
+  assert(await avc.isChecked());
+  assert(await p1.isChecked());
   assert.equal(await page.getByRole("switch").count(), 0);
   await text("自动").waitFor();
   assert.equal(await page.getByRole("slider").count(), 2);
@@ -230,7 +244,7 @@ try {
   assert.equal(await videoWrites(), beforeKeys + 1);
   await text("画面").click();
   assert.deepEqual(await page.evaluate(() => window.testState.video), {
-    scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, preset: 1, render_size: 5184, mbps: 550,
+    scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 550,
   });
   await page.evaluate(() => {
     const state = window.testState;
@@ -238,20 +252,28 @@ try {
     state.peer = "192.168.1.3";
     Object.assign(state.stream, {
       active_video: structuredClone(state.video), gaze_active: true, hfov_deg: 100, vrs_supported: true,
-      dynamic_supported: true, frames: 90, fps: 90, encode_us: 1250,
+      dynamic_supported: true, hevc_supported: true, frames: 90, fps: 90, encode_us: 1250,
     });
   });
   await text("刷新状态").click();
   await text("眼动跟随").waitFor();
   await text("51.8").waitFor();
-  await text("当前会话 · 传奇+ · 550 Mbps").waitFor();
-  await page.getByText(/切换画质可能短暂黑屏/).waitFor();
+  await text("当前会话 · 传奇+ · 550 Mbps · AVC P1").waitFor();
+  await page.getByText(/切换画质档位或编码格式可能短暂黑屏/).waitFor();
 
   // The active snapshot stays authoritative until the encoder confirms a change.
   await page.evaluate(() => { window.holdVideo = true; });
+  await hevc.check();
+  await text("正在应用…").waitFor();
+  await text("当前会话 · 传奇+ · 550 Mbps · AVC P1").waitFor();
+  assert(await hevc.isChecked());
+  await page.evaluate(() => {
+    window.testState.stream.active_video = structuredClone(window.testState.video);
+  });
+  await text("当前会话 · 传奇+ · 550 Mbps · HEVC P1").waitFor({ timeout: 1200 });
   await quality.fill("2");
   await text("正在应用…").waitFor();
-  await text("当前会话 · 传奇+ · 550 Mbps").waitFor();
+  await text("当前会话 · 传奇+ · 550 Mbps · HEVC P1").waitFor();
   await text("5184 × 5184").waitFor();
   const nextVideo = await page.evaluate(() => window.testState.video);
   assert.deepEqual(nextVideo, {
@@ -261,7 +283,7 @@ try {
     window.holdVideo = false;
     window.testState.stream.active_video = structuredClone(window.testState.video);
   });
-  await text("当前会话 · 高清 · 550 Mbps").waitFor({ timeout: 1200 });
+  await text("当前会话 · 高清 · 550 Mbps · HEVC P1").waitFor({ timeout: 1200 });
   await text("2208 × 2208").waitFor();
   await text("1104 × 1104").waitFor();
   await text("22.1").waitFor();
@@ -272,22 +294,34 @@ try {
   await quality.fill("4");
   await page.waitForFunction(() => !!window.releaseVideo);
   await quality.fill("2");
+  await avc.check();
+  await p1.press("ArrowRight");
+  assert(await p3.isChecked());
   await rate.fill("625");
   await page.waitForTimeout(230);
   assert.equal(await videoWrites(), beforeSlow + 1);
   await page.evaluate(() => { window.pauseVideo = false; window.releaseVideo(); });
-  await text("当前会话 · 高清 · 625 Mbps").waitFor();
+  await text("当前会话 · 高清 · 625 Mbps · AVC P3").waitFor();
   assert.equal(await videoWrites(), beforeSlow + 2);
   assert.equal(await rate.inputValue(), "625");
   assert.equal(await quality.inputValue(), "2");
 
-  // Legacy headsets accept live bitrate changes and defer only the tier.
-  await page.evaluate(() => { window.testState.stream.dynamic_supported = false; });
+  // A legacy headset keeps receiving AVC and accepts live bitrate and preset changes.
+  await page.evaluate(() => {
+    window.testState.stream.dynamic_supported = false;
+    window.testState.stream.hevc_supported = false;
+  });
   await text("刷新状态").click();
-  await page.getByText(/画质将在下次新会话生效/).waitFor();
+  await page.getByText(/画质档位与编码格式将在下次新会话生效/).waitFor();
+  await hevc.check();
+  await p5.check();
   await quality.fill("5");
   await rate.fill("575");
-  await text("当前会话 · 高清 · 575 Mbps").waitFor();
+  await text("当前会话 · 高清 · 575 Mbps · AVC P5").waitFor();
+  await page.getByText(/当前头显不支持 HEVC，本次使用 AVC/).waitFor();
+  assert.equal(await page.getByText(/编码格式将在下次新会话生效/).count(), 0);
+  assert.equal(await page.evaluate(() => window.testState.video.codec), "hevc");
+  assert(await hevc.isChecked());
   assert.equal(await quality.inputValue(), "5");
   assert.equal(await text("正在应用…").count(), 0);
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
@@ -308,12 +342,14 @@ try {
   await page.evaluate(() => {
     window.rejectVideo = false;
     window.testState.stream.dynamic_supported = true;
+    window.testState.stream.hevc_supported = true;
     window.pausePoll = true;
   });
   await text("刷新状态").click();
   await page.waitForFunction(() => !!window.releasePoll);
   await rate.fill("625");
-  await text("当前会话 · 超高清+ · 625 Mbps").waitFor();
+  await text("当前会话 · 超高清+ · 625 Mbps · HEVC P5").waitFor();
+  assert.equal(await page.getByText(/当前头显不支持 HEVC/).count(), 0);
   await page.evaluate(() => { window.pausePoll = false; window.releasePoll(); window.releasePoll = null; });
   assert.equal(await page.getByRole("alert").count(), 0);
 
@@ -373,6 +409,7 @@ try {
   const offset = await page.evaluate(() => window.calls.length);
   await text("设置").click();
   await page.getByText(/Windows 登录会话.*共享内存.*授权/).waitFor();
+  assert.equal(await page.getByText(/注视点编码|双眼投影/).count(), 0);
   assert(!(await sharing.isChecked()));
   await page.setViewportSize({ width: 640, height: 480 });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -416,6 +453,9 @@ try {
   assert(await text("VRS 2 × 2").evaluate(label => label.getBoundingClientRect().right <= innerWidth));
   assert(await rate.evaluate(input => input.getBoundingClientRect().right <= innerWidth));
   assert(await quality.evaluate(input => input.getBoundingClientRect().right <= innerWidth));
+  assert(await hevc.isChecked());
+  assert(await p5.isChecked());
+  assert(await p5.evaluate(input => input.getBoundingClientRect().bottom <= innerHeight));
   assert(await text("VRS 2 × 2").evaluate(label => label.getBoundingClientRect().bottom <= innerHeight));
   assert.equal(await quality.inputValue(), "5");
   assert.equal(await page.evaluate(() => window.testState.video.mbps), 625);

@@ -450,12 +450,16 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
     auto& control=slot.video_control;
     const bool square=slot.video.video_width==slot.video.video_height;
     uint32_t request=0,accepted=0,render=slot.video.render_width;
+    uint32_t preset=slot.video.preset,codec=slot.video.avc()?0:1;
     const auto sync=reinterpret_cast<SharedTextureHandle_t>(scene.syncHandle);
-    auto change=[&](uint32_t next,uint32_t rate,bool valid=true) {
+    auto change=[&](uint32_t next,uint32_t rate,uint32_t quality=0,uint32_t format=0,bool valid=true) {
         const auto reports=host.renderReports;
         const bool resize=valid && render!=next;
+        const bool restart=resize || (valid && quality && (quality!=preset || format!=codec));
         control.render_size=next;
         control.mbps=rate;
+        control.preset=quality;
+        control.codec=format;
         pvr1::Atomic(control.request_id).store(++request,std::memory_order_release);
         if (request==1) {
             // The host still owns frame 10. Queue one stale draw as well.
@@ -466,12 +470,40 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
                     pvr1::Atomic(h.frame_seq).load()==2*frames,"changed before ACK");
             pvr1::Atomic(h.ack).store(2*frames);
         }
+        const auto id=++frames;
+        auto draw=[&] {
+            const float x=float(id)/1024;
+            mapping.pose(id,x);
+            waitUntil([&] {
+                provider.RunFrame();
+                return host.pose.poseIsValid && host.pose.vecPosition[0]==x;
+            },"lost tracking during live switch");
+            for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
+            direct.SubmitLayer(scene.layer);
+            mapping.gaze(id,0);
+            direct.Present(sync);
+        };
+        // The second switch changes only the encoder. A draw waiting on
+        // the previous ACK must be carried across, without another Present.
+        if (request==2) {
+            draw();
+            require(pvr1::Atomic(control.reply_id).load()==accepted,"codec changed before ACK");
+            pvr1::Atomic(h.ack).store(2*(id-1));
+        }
         waitUntil([&]{return pvr1::Atomic(control.reply_id).load(std::memory_order_acquire)==request;},
                   "no live video reply");
-        if (valid && control.error) std::fprintf(stderr,"live %u @ %u failed %08x\n",next,rate,control.error);
+        if (valid && control.error) std::fprintf(stderr,"live %u @ %u P%u codec=%u failed %08x\n",
+                                               next,rate,quality,format,control.error);
         require((control.error==0)==valid,"unexpected live video result");
-        if (valid) { accepted=request; render=next; }
-        require(slot.video.render_width==1728 && h.mbps==600,"startup config mutated");
+        if (valid) {
+            accepted=request; render=next;
+            if (quality) { preset=quality; codec=format; }
+        } else {
+            require(control.error==uint32_t(E_INVALIDARG),"expected invalid argument");
+            pvr1::Atomic(slot.request_idr).store(1);
+        }
+        require(slot.video.render_width==1728 && h.mbps==600 && slot.video.preset==1 &&
+                slot.video.input_flags==11,"startup config mutated");
         const auto tier=aadt_profile::profile(render);
         uint32_t w=0,y=0,x0=0,y0=0;
         display.GetRecommendedRenderTargetSize(&w,&y);
@@ -481,19 +513,9 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
         int left=0,top=0;
         display.GetWindowBounds(&left,&top,&w,&y);
         require(w==2*render && y==render,"live display bounds");
-        const auto id=++frames;
-        const float x=float(id)/1024;
-        mapping.pose(id,x);
-        waitUntil([&] {
-            provider.RunFrame();
-            return host.pose.poseIsValid && host.pose.vecPosition[0]==x;
-        },"lost tracking during live switch");
+        if (request!=2) draw();
         require(host.renderReports==reports+unsigned(resize) && host.lastRender==render,
                 "missing or duplicate recommendation");
-        for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
-        direct.SubmitLayer(scene.layer);
-        mapping.gaze(id,0);
-        direct.Present(sync);
         direct.PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no live frame");
         require(h.pose_id==id && control.frame_config_id==accepted && h.width==tier.width &&
@@ -501,23 +523,35 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
         require(h.left.validAadt(tier) && slot.right.validAadt(tier) && h.focus_ns==0x1200000000ULL+id,
                 "live focus mismatch");
         const std::span<const uint8_t> data(slot.hevc,h.length);
-        require(pvr1::avc_pair(data),"broken live pair");
-        if (resize) {
+        require(pvr1::annex_pair(data),"broken live pair");
+        if (restart || !valid) {
             uint32_t size;
             std::memcpy(&size,data.data()+data.size()-4,4);
-            checkKey(data.first(size),true);
-            checkKey(data.subspan(size,data.size()-4-size),true);
+            checkKey(data.first(size),!codec);
+            checkKey(data.subspan(size,data.size()-4-size),!codec);
         }
-        pvr1::Atomic(h.ack).store(2*id);
+        if (request!=1) pvr1::Atomic(h.ack).store(2*id);
     };
     change(1920,227);
+    change(1920,227,1,1); // same size and rate, AVC -> HEVC
+    change(1920,227,3,1);
+    change(1920,227,5,1);
+    change(1920,20,5,1);
+    change(1920,1000);    // older host, preserve HEVC P5
+    change(1920,300,0,1,false);
+    change(1920,300,3,2,false);
+    change(1920,300,2,0,false);
+    change(2208,300);     // older host, new canvas, still HEVC
+    change(2208,300,5,0);
+    change(2208,300,3,0);
+    change(1920,227,1,0);
     change(1920,20);
     change(1920,1000);
-    change(1920,1001,false);
-    change(1936,120,false);
+    change(1920,1001,0,0,false);
+    change(1936,120,0,0,false);
     for (const auto r:aadt_profile::sizes) if (r>1920) change(r,300);
-    change(1728,600);
-    std::printf("PASS live VID4 %s, eight tiers, bitrate, ACK barrier, rollback, unchanged swap sets\n",
+    change(1728,600,3,1);
+    std::printf("PASS live VID4 %s, eight tiers, AVC/HEVC P1/P3/P5, bitrate, ACK barrier, pending draw, rollback, unchanged swap sets\n",
                 square?"square":"tall");
 }
 
@@ -534,8 +568,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     uint32_t w=0,y=0;
     display->GetRecommendedRenderTargetSize(&w,&y);
     const auto& video=pvr1::video_config(slot);
-    require(pvr1::Atomic(slot.video_control.capability).load()==unsigned(video.aadt()),"control capability");
-    const bool testLive=video.aadt() && video.render_width==1728;
+    require(pvr1::Atomic(slot.video_control.capability).load()==(video.aadt()?3u:0u),"control capability");
+    const bool testLive=video.avc() && video.preset==1 && video.render_width==1728;
     const bool expectGaze=video.openVrGaze() && host.inputAvailable;
     require(host.gazeCreated==expectGaze && host.gazeAdvertised==expectGaze,"HMD eye tracking availability");
     require(w==video.render_width && y==video.render_height,"per-eye render target");
@@ -563,7 +597,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     if (video.aadt()) {
         const auto name=output.stem().wstring();
         require(name.ends_with(L"-left"),"invalid AADT output path");
-        rightEye.open(output.parent_path()/(name.substr(0,name.size()-5)+L"-right.h264"),std::ios::binary);
+        rightEye.open(output.parent_path()/(name.substr(0,name.size()-5)+L"-right"+output.extension().wstring()),
+                      std::ios::binary);
         require(rightEye.good(),"cannot create right eye stream");
     }
     const unsigned request=video.aadt()?6:20;
@@ -616,7 +651,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         }
         std::span<const uint8_t> first(slot.hevc,h.length),second;
         if (video.aadt()) {
-            require(pvr1::avc_pair(first),"invalid AVC pair");
+            require(pvr1::annex_pair(first),"invalid AADT pair");
             uint32_t size;
             std::memcpy(&size,slot.hevc+h.length-4,4);
             second=first.subspan(size,h.length-size-4);
@@ -625,8 +660,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
             require(rightEye.good(),"cannot write right eye");
         }
         if (id==1 || id==request || id==h.fps+1) {
-            checkKey(first,video.aadt());
-            if (video.aadt()) checkKey(second,true);
+            checkKey(first,video.avc());
+            if (video.aadt()) checkKey(second,video.avc());
             require(!pvr1::Atomic(slot.request_idr).load(),"unconsumed IDR request");
             for (size_t i=0;i<pvr1::aux_bytes;i+=2)
                 require(slot.aux[i]==255 && slot.aux[i+1]==0,"opaque RG8");
@@ -673,7 +708,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         std::puts("PASS encoded quad modes 1 (fixed), 2 (tracked), 0 (stereo fallback)");
     }
     std::printf("PASS P%u %ux%u, %u tracked frames, separate D3D11 device, %s, %s, RG8, tracking loss\n",
-                video.preset,video.video_width,video.video_height,frames,video.aadt()?"dual AVC":"HEVC",
+                video.preset,video.video_width,video.video_height,frames,
+                video.aadt()?(video.avc()?"dual AVC":"dual HEVC"):"HEVC",
                 video.dynamic()?"gaze + fallback":"uniform IDR 1/20/91");
 }
 } // namespace
@@ -731,6 +767,14 @@ int wmain(int argc,wchar_t** argv) {
                 testProfile(pair,output.parent_path()/tall);
                 pair.video_height=t.width;
                 testProfile(pair,output.parent_path()/square);
+            }
+            for (uint32_t preset:{1u,3u,5u}) {
+                auto pair=aadtProfile;
+                pair.preset=preset;
+                const auto prefix=preset==1?L"legend":L"legend-p"+std::to_wstring(preset);
+                if (preset!=1) testProfile(pair,output.parent_path()/(prefix+L"-left.h264"));
+                pair.input_flags=27;
+                testProfile(pair,output.parent_path()/(prefix+L"-left.h265"));
             }
             testProfile({2560,2368,2240,1040,1000,250,3,3},output.parent_path()/"gaze-p3.h265");
             testProfile({960,888,720,336,750,250,5,1},output.parent_path()/"gaze-p5.h265");

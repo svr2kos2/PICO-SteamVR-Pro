@@ -4,7 +4,7 @@ import java.util.TreeMap
 import kotlin.math.abs
 
 /**
- * One input thread, one drain per AVC codec. Publish metadata on the first
+ * One input thread, one drain per eye. Publish metadata on the first
  * dequeue, before either surface can expose its image. Only native acquisition
  * of matching image timestamps can latch it. No codec calls under this lock.
  */
@@ -28,14 +28,14 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
 
     @Synchronized fun queue(pts: Long, frame: FrameMetadata) {
         check(pts > queued) { "Non-increasing stereo PTS" }
-        check(pending.size < 64) { "AVC output stalled" }
+        check(pending.size < 64) { "Stereo output stalled" }
         queued = pts
         pending[pts] = Pending(frame)
     }
 
     @Synchronized fun dequeued(eye: Int, pts: Long, nowNs: Long) {
-        check(pts > last[eye]) { "Non-increasing AVC output PTS eye=$eye" }
-        val item = checkNotNull(pending[pts]) { "Unknown AVC PTS eye=$eye pts=$pts" }
+        check(pts > last[eye]) { "Non-increasing stereo output PTS eye=$eye" }
+        val item = checkNotNull(pending[pts]) { "Unknown stereo PTS eye=$eye pts=$pts" }
         if (item.output[1 - eye] == 0L) frames.submit(pts, item.frame)
         item.output[eye] = nowNs
         last[eye] = pts

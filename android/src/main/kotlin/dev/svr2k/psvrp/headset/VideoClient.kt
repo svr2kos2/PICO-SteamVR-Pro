@@ -1,6 +1,7 @@
 package dev.svr2k.psvrp.headset
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
@@ -11,6 +12,7 @@ import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Optics
 import dev.svr2k.psvrp.headset.protocol.Pose
 import dev.svr2k.psvrp.headset.protocol.Stream
+import dev.svr2k.psvrp.headset.protocol.VideoCodec
 import dev.svr2k.psvrp.headset.protocol.VideoLayout
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
@@ -62,7 +64,17 @@ internal class VideoClient(
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
     fun negotiate(): Stream.Offer {
-        offer = startup.negotiate()
+        // Advertise dual HEVC only when a regular decoder exists. Actual instance
+        // and resolution limits are checked when the two codecs are configured.
+        val hevc = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+                !codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }
+            }
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Unable to query HEVC support, using PSP4", error)
+            false
+        }
+        offer = startup.negotiate(hevc)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -132,8 +144,11 @@ internal class VideoClient(
         }
     }
 
-    private fun openCodec(config: Config, target: Surface, stereo: Boolean, label: String): MediaCodec {
-        val mime = if (stereo) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+    private fun openCodec(config: Config, target: Surface, codec: VideoCodec, label: String): MediaCodec {
+        val mime = when (codec) {
+            VideoCodec.AVC -> MediaFormat.MIMETYPE_VIDEO_AVC
+            VideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+        }
         val format = MediaFormat.createVideoFormat(mime, config.width, config.height).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
@@ -168,25 +183,27 @@ internal class VideoClient(
     }
 
     /** Own both drains and their PTS map as one decoder generation. */
-    private inner class Decoders(config: Config, targets: Targets, private val timing: DecodeTiming?) : AutoCloseable {
+    private inner class Decoders(config: Config, codec: VideoCodec, targets: Targets,
+                                 private val timing: DecodeTiming?) : AutoCloseable {
         val stereo = if (targets.right != null) StereoOutputs(frames, timing) else null
         val retired = AtomicBoolean()
         val base = decoded
-        private val label = if (stereo != null) "AVC left" else "HEVC"
-        private val left = openCodec(config, targets.left, stereo != null, label)
+        private val label = if (stereo != null) "$codec left" else codec.name
+        private val rightLabel = "$codec right"
+        private val left = openCodec(config, targets.left, codec, label)
         private var right: MediaCodec? = null
         private var drain: Thread? = null
         private var rightDrain: Thread? = null
 
         init {
             try {
-                right = targets.right?.let { openCodec(config, it, true, "AVC right") }
+                right = targets.right?.let { openCodec(config, it, codec, rightLabel) }
                 drain = thread(name = "PVS output") {
                     try { output(left, timing, this@Decoders, 0, label) } catch (error: Exception) { fail(error) }
                 }
-                right?.let { codec ->
+                right?.let { decoder ->
                     rightDrain = thread(name = "PVS output R") {
-                        try { output(codec, timing, this@Decoders, 1, "AVC right") } catch (error: Exception) { fail(error) }
+                        try { output(decoder, timing, this@Decoders, 1, rightLabel) } catch (error: Exception) { fail(error) }
                     }
                 }
             } catch (error: Throwable) {
@@ -198,7 +215,7 @@ internal class VideoClient(
         fun queue(frame: Frame, applied: Optics, receivedNs: Long) {
             val slot = prepare(left, frame.video, 0, frame.leftBytes, label)
             val rightSlot = right?.let {
-                prepare(it, frame.video, frame.leftBytes, frame.rightBytes, "AVC right")
+                prepare(it, frame.video, frame.leftBytes, frame.rightBytes, rightLabel)
             }
             val pts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
             lastPts = pts
@@ -239,15 +256,15 @@ internal class VideoClient(
             writer = thread(name = "PVS pose") {
                 try { sendPoses(stream) } catch (error: Exception) { fail(error) }
             }
-            codecs = Decoders(config, targets, timing)
+            codecs = Decoders(config, requireNotNull(offer.layout).codec, targets, timing)
             val resize: (Config, VideoLayout) -> Unit = { video, layout ->
                 Log.i(TAG, "CFG1 $video $layout")
                 codecs?.close()
                 latestFrame = 0
                 val replacement = replaceTargets(video, layout)
                 if (stopped.get()) throw Stream.HostStopped()
-                codecs = Decoders(video, replacement, timing)
-                Log.i(TAG, "VID4 decoders ready ${layout.renderWidth}")
+                codecs = Decoders(video, layout.codec, replacement, timing)
+                Log.i(TAG, "VID4 decoders ready ${layout.renderWidth} ${layout.codec}")
             }
 
             socket.soTimeout = 65_000 // First frame may require a SteamVR cold start.

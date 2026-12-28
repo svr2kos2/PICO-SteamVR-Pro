@@ -7,6 +7,8 @@ private const val VID2 = 0x56494432
 private const val VID3 = 0x56494433
 private const val VID4 = 0x56494434
 
+internal enum class VideoCodec { AVC, HEVC }
+
 /** VID4 reference grid, one-eye decoder surface and FRM9 focus lattice. */
 internal enum class AadtProfile(val render: Int) {
     SMOOTH(1728), SD(1920), HD(2208), ULTRA(2592),
@@ -29,6 +31,7 @@ internal enum class AadtProfile(val render: Int) {
 internal data class VideoLayout(
     val renderWidth: Int, val renderHeight: Int, val inner: Int, val outer: Int,
     val eyeTracking: Boolean, val narrowAtlas: Boolean = false, val aadt: AadtProfile? = null,
+    val codec: VideoCodec = VideoCodec.HEVC, // VID1–3 carry one side-by-side HEVC stream.
 ) {
     val legend get() = aadt != null
     val foveated get() = outer != 1000
@@ -37,20 +40,22 @@ internal data class VideoLayout(
         fun read(input: DataInputStream, video: Config, peer: Stream.Version): VideoLayout = with(input) {
             val version = readInt()
             require(version in VID1..VID4) { "Expected VID1, VID2, VID3 or VID4" }
+            require(peer != Stream.Version.PSP5 || version == VID4) { "PSP5 requires VID4" }
             val w = readUnsignedShort()
             val h = readUnsignedShort()
             val inner = readUnsignedShort()
             val outer = readUnsignedShort()
             if (version == VID4) {
-                // The PVS9 dimensions here describe one of two AVC decoder surfaces.
+                // PVS9 describes one decoder surface. Only PSP5 advertises dual HEVC.
                 val flags = readInt()
                 val profile = AadtProfile.entries.firstOrNull { it.render == w }
-                require(peer == Stream.Version.PSP4 && flags == 1 &&
+                require(peer != Stream.Version.PSP3 && (flags == 1 || (peer == Stream.Version.PSP5 && flags == 3)) &&
                     profile != null && w == h && inner == 1000 && outer == profile.outer &&
                     video.stereo && profile.validCanvas(video)) {
-                    "Unsupported VID4 stereo AVC layout"
+                    "Unsupported VID4 stereo layout"
                 }
-                return VideoLayout(w, h, inner, outer, eyeTracking = true, aadt = profile)
+                return VideoLayout(w, h, inner, outer, eyeTracking = true, aadt = profile,
+                    codec = if (flags == 3) VideoCodec.HEVC else VideoCodec.AVC)
             }
             if (version == VID3) {
                 // C retains B's panel parameters. The flags select the fixed mapping,

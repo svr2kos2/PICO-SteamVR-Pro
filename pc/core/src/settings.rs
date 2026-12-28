@@ -1,5 +1,5 @@
 //! Persistent panel settings. The worker also applies video changes during streaming.
-use psvrp_protocol::{AadtProfile, VideoLayout};
+use psvrp_protocol::{AadtProfile, Codec, VideoLayout};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -69,6 +69,8 @@ pub struct Video {
     pub render_size: u16,
     pub outer: u16,
     pub inner: u16,
+    #[serde(default)]
+    pub codec: Codec,
     pub preset: u16,
     pub mbps: u16,
 }
@@ -87,6 +89,7 @@ impl Default for Video {
             render_size: default_render_size(),
             outer: 40,
             inner: 100,
+            codec: Codec::Avc,
             preset: 1,
             mbps: 600,
         }
@@ -137,17 +140,24 @@ impl Video {
         static SQUARE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("PSVRP_TEST_AADT_SQUARE").as_deref() == Some(std::ffi::OsStr::new("1"))
         });
-        let layout = AadtProfile::new(self.render_size)?.layout(*SQUARE);
+        let layout = AadtProfile::new(self.render_size)?
+            .with_codec(self.codec)
+            .layout(*SQUARE);
         let expected = Self {
             render_size: self.render_size,
             outer: layout.outer / 10,
             mbps: self.mbps,
+            codec: self.codec,
+            preset: self.preset,
             ..Self::default()
         };
-        if !(20..=1000).contains(&self.mbps) || *self != expected {
+        if !(20..=1000).contains(&self.mbps)
+            || !matches!(self.preset, 1 | 3 | 5)
+            || *self != expected
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "VID4 需要匹配画质档位的 AADT 参数、普通双眼、P1 和 20–1000 Mbps。",
+                "VID4 需要匹配画质档位的 AADT 参数、普通双眼、P1/P3/P5 和 20–1000 Mbps。",
             ));
         }
         Ok(layout)
@@ -162,6 +172,7 @@ impl Video {
             openvr_gaze: true,
             narrow_focus: v.narrow_focus,
             legend_plus: v.legend_plus,
+            aadt_codec: v.codec,
             render: [v.render_width.into(), v.render_height.into()],
             coded: [h.width.into(), h.height.into()],
             density: [v.inner.into(), v.outer.into()],
@@ -254,6 +265,7 @@ mod tests {
         };
         let mut old = serde_json::to_value(expected)?;
         old.as_object_mut().unwrap().remove("render_size");
+        old.as_object_mut().unwrap().remove("codec");
         assert_eq!(Video::decode(&serde_json::to_vec(&old)?)?, expected);
         Ok(())
     }
@@ -297,7 +309,29 @@ mod tests {
     }
 
     #[test]
-    fn panel_only_allows_presets_and_bitrate_changes() {
+    fn all_encoder_choices_roundtrip_without_changing_the_eye_canvas() -> io::Result<()> {
+        for codec in [Codec::Avc, Codec::Hevc] {
+            for preset in [1, 3, 5] {
+                let v = Video {
+                    codec,
+                    preset,
+                    ..Video::default()
+                };
+                assert_eq!(Video::decode(&serde_json::to_vec(&v)?)?, v);
+                assert_eq!(v.layout()?.hello()?, Video::default().layout()?.hello()?);
+                assert_eq!(v.layout()?.codec, codec);
+                #[cfg(windows)]
+                {
+                    let cfg = v.config()?;
+                    assert_eq!((cfg.aadt_codec, cfg.preset), (codec, u32::from(preset)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panel_rejects_unsupported_video_parameters() {
         let v = Video::default();
         for mbps in [20, 500, 600, 1000] {
             assert!(Video { mbps, ..v }.layout().is_ok());
@@ -322,7 +356,8 @@ mod tests {
             },
             Video { inner: 99, ..v },
             Video { outer: 41, ..v },
-            Video { preset: 3, ..v },
+            Video { preset: 2, ..v },
+            Video { preset: 7, ..v },
             Video { mbps: 19, ..v },
             Video { mbps: 1001, ..v },
         ] {

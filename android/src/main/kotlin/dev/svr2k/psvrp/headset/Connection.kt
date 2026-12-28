@@ -37,7 +37,7 @@ internal class Connection(host: String, port: Int) {
         output.flush()
         // Older cores close on unknown requests. Never downgrade on a timeout,
         // an explicit END1, or a malformed or truncated response.
-        if (version == Stream.Version.PSP4) {
+        if (version != Stream.Version.PSP3) {
             input.mark(1)
             val first = try { input.read() } catch (_: SocketException) { -1 }
             if (first < 0) throw NoReply()

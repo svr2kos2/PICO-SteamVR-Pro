@@ -1,8 +1,8 @@
 //! Local SteamVR integration check. With the desktop listener running, pass
-//! an optional new .h264 path for the left eye. The right eye is written
-//! to a sibling file with the .right.h264 extension. A second new path logs
+//! an optional new .h264 or .h265 path for the left eye. The right eye is
+//! written to a sibling file with .right before the extension. A second path logs
 //! AADT centers per frame. A second run within 30s exercises reconnect.
-use psvrp_protocol::{AadtProfile, Frame, Gaze, Optics, Pose, VideoLayout, legend};
+use psvrp_protocol::{AadtProfile, Codec, Frame, Gaze, Optics, Pose, VideoLayout, legend};
 use std::{
     env,
     fs::File,
@@ -77,7 +77,13 @@ fn poses(
     Ok(())
 }
 
-fn verify(frame: &Frame, expected: u64, samples: &[u64], last_ns: u64) -> io::Result<()> {
+fn verify(
+    frame: &Frame,
+    codec: Codec,
+    expected: u64,
+    samples: &[u64],
+    last_ns: u64,
+) -> io::Result<()> {
     if frame.id != expected {
         return Err(invalid(format!(
             "FRM9 sequence: expected {expected}, received {}",
@@ -96,7 +102,7 @@ fn verify(frame: &Frame, expected: u64, samples: &[u64], last_ns: u64) -> io::Re
             samples.len()
         )));
     }
-    if !legend::pair_is_idr(&frame.hevc)? && expected == 1 {
+    if !legend::pair_is_idr(&frame.hevc, codec)? && expected == 1 {
         return Err(invalid("VID4 must begin with a stereo IDR pair"));
     }
     Ok(())
@@ -107,32 +113,17 @@ fn main() -> io::Result<()> {
     let first = args.next();
     let timing = first.as_deref() == Some(std::ffi::OsStr::new("--timing"));
     let output = first.filter(|_| !timing).map(PathBuf::from);
-    if output
-        .as_ref()
-        .and_then(|p| p.extension())
-        .is_some_and(|ext| ext == "h265")
-    {
-        return Err(invalid("VID4 requires an AVC output path (.h264)"));
-    }
     let mut metadata = args
         .next()
         .map(File::create_new)
         .transpose()?
         .map(BufWriter::new);
     let frames = if timing {
-        1620 // 18 seconds at 90 Hz for the timing probe, no AVC dump.
+        1620 // 18 seconds at 90 Hz for the timing probe, no video dump.
     } else if metadata.is_some() {
         480
     } else {
         FRAMES
-    };
-    let mut dump = if let Some(path) = output {
-        Some((
-            BufWriter::new(File::create_new(&path)?),
-            BufWriter::new(File::create_new(path.with_extension("right.h264"))?),
-        ))
-    } else {
-        None
     };
     let start = Instant::now();
     let deadline = start + Duration::from_secs(60);
@@ -141,12 +132,29 @@ fn main() -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(b"PSP4")?;
+    stream.write_all(b"PSP5")?;
     let (layout, eye_tracking) = VideoLayout::read_offer(&mut stream)?;
     if !layout.legend_plus {
-        return Err(invalid("expected a VID4 stereo AVC stream"));
+        return Err(invalid("expected a VID4 stereo stream"));
     }
-    let profile = AadtProfile::new(layout.render_width)?;
+    let profile = AadtProfile::new(layout.render_width)?.with_codec(layout.codec);
+    let mut dump = if let Some(path) = output {
+        let ext = match layout.codec {
+            Codec::Avc => "h264",
+            Codec::Hevc => "h265",
+        };
+        if path.extension().is_some_and(|e| e != ext) {
+            return Err(invalid(format!("negotiated stream requires .{ext}")));
+        }
+        Some((
+            BufWriter::new(File::create_new(&path)?),
+            BufWriter::new(File::create_new(
+                path.with_extension(format!("right.{ext}")),
+            )?),
+        ))
+    } else {
+        None
+    };
     // Consume the audio offer without connecting any audio endpoint.
     let mut audio = [0; 40];
     stream.read_exact(&mut audio)?;
@@ -189,7 +197,13 @@ fn main() -> io::Result<()> {
             let mut gazes = 0;
             for number in 1..=frames {
                 let (frame, _) = Frame::read_aadt(&mut input, profile, false)?;
-                verify(&frame, number, &samples.lock().unwrap(), previous)?;
+                verify(
+                    &frame,
+                    profile.codec,
+                    number,
+                    &samples.lock().unwrap(),
+                    previous,
+                )?;
                 if (frame.flags & 2 == 0) != layout.foveated() {
                     return Err(invalid("wrong FRM9 sampling mode"));
                 }
@@ -226,7 +240,8 @@ fn main() -> io::Result<()> {
                 if number == 1 {
                     first = Some(Instant::now());
                     println!(
-                        "first stereo AVC pair {:.3}s, pose {}, {} bytes",
+                        "first stereo {:?} pair {:.3}s, pose {}, {} bytes",
+                        profile.codec,
                         start.elapsed().as_secs_f64(),
                         frame.pose.id,
                         frame.hevc.len()
@@ -291,15 +306,15 @@ mod tests {
             // Minimal synthetic NAL headers, not a decodable bitstream.
             hevc: [key, key, &(key.len() as u32).to_le_bytes()].concat(),
         };
-        verify(&frame, 1, &times, 0).unwrap();
-        assert!(verify(&frame, 1, &[300, 400], 0).is_err());
-        assert!(verify(&frame, 1, &times, 200).is_err());
-        assert!(verify(&frame, 2, &times, 0).is_err());
+        verify(&frame, Codec::Avc, 1, &times, 0).unwrap();
+        assert!(verify(&frame, Codec::Avc, 1, &[300, 400], 0).is_err());
+        assert!(verify(&frame, Codec::Avc, 1, &times, 200).is_err());
+        assert!(verify(&frame, Codec::Avc, 2, &times, 0).is_err());
         frame.hevc = [key, pred, &(key.len() as u32).to_le_bytes()].concat();
-        assert!(verify(&frame, 1, &times, 0).is_err());
+        assert!(verify(&frame, Codec::Avc, 1, &times, 0).is_err());
         frame.id = 2;
-        verify(&frame, 2, &times, 100).unwrap();
+        verify(&frame, Codec::Avc, 2, &times, 100).unwrap();
         frame.hevc.truncate(6);
-        assert!(verify(&frame, 2, &times, 100).is_err());
+        assert!(verify(&frame, Codec::Avc, 2, &times, 100).is_err());
     }
 }

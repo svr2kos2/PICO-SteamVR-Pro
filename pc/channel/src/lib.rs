@@ -31,6 +31,8 @@ pub struct Config {
     pub openvr_gaze: bool,
     pub narrow_focus: bool,
     pub legend_plus: bool,
+    /// VID4 only. Single-stream legacy profiles always use HEVC.
+    pub aadt_codec: psvrp_protocol::Codec,
 }
 
 impl Default for Config {
@@ -47,6 +49,7 @@ impl Default for Config {
             openvr_gaze: false,
             narrow_focus: false,
             legend_plus: false,
+            aadt_codec: psvrp_protocol::Codec::Avc,
         }
     }
 }

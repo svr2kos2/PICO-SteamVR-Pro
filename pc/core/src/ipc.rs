@@ -293,6 +293,9 @@ mod tests {
         assert_eq!(r["status"]["video"]["legend_plus"], true);
         assert_eq!(r["status"]["video"]["render_size"], 5184);
         assert_eq!(r["status"]["video"]["mbps"], 600);
+        assert_eq!(r["status"]["video"]["codec"], "avc");
+        assert_eq!(r["status"]["video"]["preset"], 1);
+        assert_eq!(r["status"]["stream"]["hevc_supported"], false);
         assert_eq!(r["status"]["video"]["foveated"], true);
         assert_eq!(r["status"]["video"]["quad_views"], false);
         assert!(r["status"]["video"].get("narrow_focus").is_none());
@@ -362,6 +365,23 @@ mod tests {
         assert_eq!(applied["status"]["video"]["render_size"], 2592);
         assert_eq!(applied["status"]["video"]["mbps"], 250);
         assert_eq!(saved().video().render_size, 2592);
+        // Live encoder choices are independent of the tier and total rate.
+        tier["preset"] = 5.into();
+        tier["codec"] = "hevc".into();
+        let encoded = exchange(&name, command(&tier).as_bytes()).await?;
+        assert_eq!(encoded["status"]["video"]["codec"], "hevc");
+        assert_eq!(encoded["status"]["video"]["preset"], 5);
+        assert_eq!(saved().video().codec, psvrp_protocol::Codec::Hevc);
+        for (key, invalid) in [("codec", Value::from("vp9")), ("preset", Value::from(2))] {
+            let mut unsupported = tier.clone();
+            unsupported[key] = invalid;
+            assert_eq!(
+                exchange(&name, command(&unsupported).as_bytes()).await?["ok"],
+                false
+            );
+            assert_eq!(saved().video().preset, 5);
+            assert_eq!(saved().video().codec, psvrp_protocol::Codec::Hevc);
+        }
         tier["render_size"] = 2600.into();
         assert_eq!(
             exchange(&name, command(&tier).as_bytes()).await?["ok"],

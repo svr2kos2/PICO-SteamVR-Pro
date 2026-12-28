@@ -132,8 +132,8 @@
     clearMessage();
   }
 
-  // Preview every input event. Only commit on release, coalescing repeated
-  // keypresses and consecutive edits to both sliders into one IPC request.
+  // Preview slider input until release, then coalesce it with any nearby
+  // encoder edits and repeated keypresses into one IPC request.
   function editVideo(next: Video) {
     window.clearTimeout(videoTimer);
     videoDraft = next;
@@ -147,7 +147,7 @@
 
   async function saveVideo() {
     if (!core || !videoDraft) return;
-    // Serialize writes without disabling the sliders. A previous save may
+    // Serialize writes without disabling the controls. A previous save may
     // still be in flight, even if this edit returns to the original value.
     if (saving || switching) return commitVideo();
     const settings = videoDraft;
@@ -352,7 +352,7 @@
               <h3 id="sharing-label">共享输入数据</h3>
               <div id="sharing-note">
                 <p>串流时，允许同一 Windows 登录会话的应用通过本机共享内存读取头部位姿、瞳距和经头显授权的视线方向。</p>
-                <p>更改立即保存并生效。关闭共享不影响 OpenVR 眼动输出或注视点编码。</p>
+                <p>更改立即保存并生效。关闭共享不影响 OpenVR 眼动输出或正常串流。</p>
               </div>
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"

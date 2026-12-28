@@ -8,7 +8,7 @@ use crate::{
     steamvr::Runtime,
 };
 use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
-use psvrp_protocol::{AadtProfile, Gaze, Optics, Pose};
+use psvrp_protocol::{AadtProfile, Codec, Gaze, Optics, Pose};
 use serde::Serialize;
 use std::{
     io::{self, Read, Write},
@@ -57,6 +57,7 @@ pub struct Status {
     server_pid: Option<u32>,
     active_video: Option<Video>,
     dynamic_supported: bool,
+    hevc_supported: bool,
     video_error: Option<String>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -212,6 +213,7 @@ impl Controller {
             current.active_video = None;
             current.video_error = None;
             current.dynamic_supported = false;
+            current.hevc_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -219,6 +221,7 @@ impl Controller {
         } else if self.shared.stopped() {
             current.phase = "stopping";
             current.dynamic_supported = false;
+            current.hevc_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -390,13 +393,41 @@ enum Step {
     Tracking(Video, Optics),
 }
 
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    hevc: bool,
+    vrs: bool,
+    dynamic: bool,
+}
+
+impl Capabilities {
+    fn compatible_video(self, mut desired: Video) -> Video {
+        if !self.hevc {
+            desired.codec = Codec::Avc;
+        }
+        desired
+    }
+
+    fn live_target(self, active: Video, desired: Video) -> Video {
+        if self.dynamic {
+            self.compatible_video(desired)
+        } else {
+            // Changing the NVENC preset and bitrate never needs a new decoder.
+            Video {
+                mbps: desired.mbps,
+                preset: desired.preset,
+                ..active
+            }
+        }
+    }
+}
+
 /// A client may have to wait for the user to approve gaze tracking. Pending
 /// sockets must not monopolize the listener, prevent discovery or delay stop.
 struct Pending {
     socket: TcpStream,
     audio: Option<audio_live::Offer>,
-    vrs_supported: bool,
-    dynamic_supported: bool,
+    caps: Capabilities,
     ip: IpAddr,
     step: Step,
     deadline: Instant,
@@ -410,8 +441,7 @@ impl Pending {
         Ok(Self {
             socket,
             audio: None,
-            vrs_supported: false,
-            dynamic_supported: false,
+            caps: Capabilities::default(),
             ip,
             step: Step::Version,
             deadline: Instant::now() + Duration::from_secs(3),
@@ -457,12 +487,22 @@ impl Pending {
             let mut input = &self.data[..length];
             match self.step {
                 Step::Version => {
-                    if input != b"PSP4" {
+                    if !matches!(input, b"PSP4" | b"PSP5") {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "VID4 requires PSP4",
+                            "VID4 requires PSP4 or PSP5",
                         ));
                     }
+                    self.caps.hevc = input == b"PSP5";
+                    // A reconnect must match the encoder still running in the
+                    // driver. Never label an active HEVC stream as AVC.
+                    if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HEVC requires PSP5",
+                        ));
+                    }
+                    let video = self.caps.compatible_video(video);
                     video.layout()?.write_offer(&mut self.socket, true)?;
                     self.audio = Some(audio.offer(&mut self.socket)?);
                     self.step = Step::Projection(video);
@@ -473,8 +513,8 @@ impl Pending {
                     // but always negotiate VRS again for the new renderer.
                     let (requested, vrs_supported, dynamic) =
                         Optics::read_legend_request(&mut input)?;
-                    self.vrs_supported = vrs_supported;
-                    self.dynamic_supported = dynamic;
+                    self.caps.vrs = vrs_supported;
+                    self.caps.dynamic = dynamic;
                     let applied = previous.unwrap_or(requested);
                     applied.write(&mut self.socket)?;
                     self.step = Step::Tracking(v, applied);
@@ -484,12 +524,11 @@ impl Pending {
                     let sample = Tracking::read(&mut input)?;
                     self.socket.set_nonblocking(false)?;
                     // A decoder/swapchain rebuild may briefly pause POS1.
-                    self.socket
-                        .set_read_timeout(Some(if self.dynamic_supported {
-                            CHANGE_TIMEOUT
-                        } else {
-                            Duration::from_secs(2)
-                        }))?;
+                    self.socket.set_read_timeout(Some(if self.caps.dynamic {
+                        CHANGE_TIMEOUT
+                    } else {
+                        Duration::from_secs(2)
+                    }))?;
                     self.socket
                         .set_write_timeout(Some(Duration::from_secs(2)))?;
                     return Ok(Some((v, optics, sample)));
@@ -547,39 +586,33 @@ impl Live {
             });
             return false;
         }
-        let resize = self.video.render_size != next.render_size;
+        let reset_decoders =
+            self.video.render_size != next.render_size || self.video.codec != next.codec;
         self.video = next;
-        if !resize {
+        if !reset_decoders {
             shared.update(|s| s.active_video = Some(next));
         }
-        resize
+        reset_decoders
     }
 
-    fn request_change(&mut self, shared: &Shared, dynamic: bool) {
+    fn request_change(&mut self, shared: &Shared, caps: Capabilities) {
         if self.changing.is_some() || !shared.video_changed.swap(false, Acquire) {
             return;
         }
-        let next = video_target(self.video, shared.video(), dynamic);
+        let next = caps.live_target(self.video, shared.video());
         shared.update(|s| s.video_error = None);
         if next == self.video {
             return;
         }
-        if self.host.request_video(next.render_size, next.mbps).is_ok() {
+        if self
+            .host
+            .request_video(next.render_size, next.mbps, next.preset, next.codec)
+            .is_ok()
+        {
             self.changing = Some(next);
         } else {
             shared
                 .update(|s| s.video_error = Some("当前驱动不支持实时调整，请更新桌面版。".into()));
-        }
-    }
-}
-
-fn video_target(active: Video, desired: Video, dynamic: bool) -> Video {
-    if dynamic {
-        desired
-    } else {
-        Video {
-            mbps: desired.mbps,
-            ..active
         }
     }
 }
@@ -602,6 +635,7 @@ fn serve(
     let mut live: Option<Live> = None;
     let mut pending: Vec<Pending> = vec![];
     let mut deadline = Instant::now();
+    let mut resume_caps = Capabilities::default();
     while !shared.stopped() {
         if let Some(run) = &mut live {
             // Short reconnects use the last confirmed driver profile.
@@ -612,6 +646,12 @@ fn serve(
             } else {
                 if run.poll_change(shared) {
                     shared.update(|s| s.active_video = Some(run.video));
+                }
+                // Allow a user to return to AVC or a lower resolution if the
+                // headset could not start both decoders. Never change a layout
+                // after handing out an offer on a pending connection.
+                if pending.is_empty() && run.host.applied_optics().is_some() {
+                    run.request_change(shared, resume_caps);
                 }
                 let _ = run.host.try_frame();
             }
@@ -670,8 +710,9 @@ fn serve(
                 address: s.address,
                 peer: Some(client.ip),
                 rotation_supported: true,
-                vrs_supported: client.vrs_supported,
-                dynamic_supported: client.dynamic_supported,
+                vrs_supported: client.caps.vrs,
+                dynamic_supported: client.caps.dynamic,
+                hevc_supported: client.caps.hevc,
                 hfov_deg: Some(horizontal_fov(optics)),
                 active_video: Some(video),
                 ..Status::default()
@@ -693,20 +734,13 @@ fn serve(
         let sound = shared.audio.start(client.audio, client.ip);
         // Include changes saved during negotiation or a previous legacy connection.
         shared.video_changed.store(true, Release);
-        let result = pump(
-            shared,
-            run,
-            client.socket,
-            first,
-            &tcp,
-            client.vrs_supported,
-            client.dynamic_supported,
-        );
+        let result = pump(shared, run, client.socket, first, &tcp, client.caps);
         shared.update(|s| {
             s.gaze_at = None;
             s.rotation_supported = false;
             s.vrs_supported = false;
             s.dynamic_supported = false;
+            s.hevc_supported = false;
         });
         drop(sound);
         if let Some(writer) = shared.inputs().as_mut() {
@@ -721,6 +755,7 @@ fn serve(
             continue;
         }
         run.host.reset();
+        resume_caps = client.caps;
         shared.update(|s| {
             s.phase = "reconnecting";
             s.active_video = Some(run.video);
@@ -752,8 +787,7 @@ fn pump(
     stream: TcpStream,
     first: Tracking,
     tcp: &TcpListener,
-    vrs_supported: bool,
-    dynamic_supported: bool,
+    caps: Capabilities,
 ) -> io::Result<()> {
     // SAFETY: process-local timing request for the PVR1 polling loop.
     let _resolution = Resolution(unsafe { timeBeginPeriod(1) } == 0);
@@ -770,16 +804,14 @@ fn pump(
     let mut reader = stream.try_clone()?;
     let mut writer = stream.try_clone()?;
     let base = run.pose_base;
-    let mut profile = AadtProfile::new(run.video.render_size)?;
+    let mut profile = AadtProfile::new(run.video.render_size)?.with_codec(run.video.codec);
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
             let mut id = first.pose.id;
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
                     HeadsetPacket::Ready(render) => {
-                        if !dynamic_supported
-                            || last.lock().unwrap().ready.replace(render).is_some()
-                        {
+                        if !caps.dynamic || last.lock().unwrap().ready.replace(render).is_some() {
                             break;
                         }
                         continue;
@@ -815,11 +847,11 @@ fn pump(
                             eprintln!("Video layout send failed: {e}");
                             return;
                         }
-                        profile = next;
+                        profile = next.with_codec(layout.codec);
                         continue;
                     }
                 };
-                if let Err(e) = frame.write_aadt(&mut writer, profile, vrs_supported) {
+                if let Err(e) = frame.write_aadt(&mut writer, profile, caps.vrs) {
                     eprintln!("Video send failed: {e}");
                     return;
                 }
@@ -912,7 +944,7 @@ fn pump(
                         shared.update(|s| s.server_pid = Some(pid));
                     }
                     if can_change {
-                        run.request_change(shared, dynamic_supported);
+                        run.request_change(shared, caps);
                     }
                 }
                 if run.poll_change(shared) {
@@ -1032,16 +1064,69 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn legacy_headsets_apply_only_the_bitrate_until_a_new_session() {
+    fn unsupported_codecs_do_not_block_preset_bitrate_or_supported_resizes() {
         let old = Video::default();
         let next = Video {
             render_size: 1920,
             outer: 60,
             mbps: 80,
+            preset: 5,
+            codec: Codec::Hevc,
             ..old
         };
-        assert_eq!(video_target(old, next, false), Video { mbps: 80, ..old });
-        assert_eq!(video_target(old, next, true), next);
+        let mut caps = Capabilities::default();
+        assert_eq!(
+            caps.live_target(old, next),
+            Video {
+                mbps: 80,
+                preset: 5,
+                ..old
+            }
+        );
+        caps.dynamic = true;
+        assert_eq!(
+            caps.live_target(old, next),
+            Video {
+                codec: Codec::Avc,
+                ..next
+            }
+        );
+        caps.hevc = true;
+        assert_eq!(caps.live_target(old, next), next);
+    }
+
+    #[test]
+    fn psp4_downgrades_a_saved_hevc_choice_before_sending_the_offer() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (socket, addr) = listener.accept()?;
+        let mut pending = Pending::new(socket, addr.ip())?;
+        let video = Video {
+            codec: Codec::Hevc,
+            preset: 5,
+            ..Video::default()
+        };
+        client.write_all(b"PSP4")?;
+        while matches!(pending.step, Step::Version) {
+            pending.advance(video, None, &audio_live::Control::default())?;
+            thread::yield_now();
+        }
+        let Step::Projection(chosen) = pending.step else {
+            panic!("missing video offer")
+        };
+        assert_eq!(
+            chosen,
+            Video {
+                codec: Codec::Avc,
+                ..video
+            }
+        );
+        assert_eq!(
+            psvrp_protocol::VideoLayout::read(&mut client)?,
+            chosen.layout()?
+        );
+        Ok(())
     }
 
     #[test]
@@ -1049,8 +1134,14 @@ mod tests {
         for (i, render_size) in AadtProfile::SIZES.into_iter().enumerate() {
             let (valid_gaze, vrs_supported) = (i & 1 != 0, i & 2 != 0);
             let dynamic_supported = i & 4 != 0;
+            let hevc_supported = i & 2 != 0;
             let video = Video {
                 render_size,
+                codec: if hevc_supported {
+                    Codec::Hevc
+                } else {
+                    Codec::Avc
+                },
                 outer: if render_size < 3000 { 60 } else { 40 },
                 ..Video::default()
             };
@@ -1079,7 +1170,7 @@ mod tests {
             let client = thread::spawn(move || -> io::Result<()> {
                 let mut s = TcpStream::connect(addr)?;
                 s.set_read_timeout(Some(Duration::from_secs(3)))?;
-                s.write_all(b"PSP4")?;
+                s.write_all(if hevc_supported { b"PSP5" } else { b"PSP4" })?;
                 assert_eq!(
                     psvrp_protocol::VideoLayout::read_offer(&mut s)?,
                     (expected_layout, true)
@@ -1126,8 +1217,9 @@ mod tests {
                 )? {
                     assert_eq!(chosen, video);
                     assert!(pending.audio.is_some());
-                    assert_eq!(pending.vrs_supported, vrs_supported);
-                    assert_eq!(pending.dynamic_supported, dynamic_supported);
+                    assert_eq!(pending.caps.vrs, vrs_supported);
+                    assert_eq!(pending.caps.dynamic, dynamic_supported);
+                    assert_eq!(pending.caps.hevc, hevc_supported);
                     assert_eq!(applied, optics);
                     assert_eq!(horizontal_fov(applied), 90.);
                     assert_eq!(sample, Tracking { pose: first, gaze });
@@ -1245,8 +1337,8 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn vid4_requires_psp4() -> io::Result<()> {
-        for version in [b"JUNK", b"PSP2", b"PSP3"] {
+    fn vid4_requires_psp4_or_psp5() -> io::Result<()> {
+        for version in [b"JUNK", b"PSP2", b"PSP3", b"PSP6"] {
             reject_version(version)?;
         }
         Ok(())

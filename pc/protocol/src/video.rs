@@ -1,7 +1,7 @@
 //! The live client requests a description before creating its XR session.
-//! Render dimensions are per eye. PVS9 dimensions cover a single AVC eye
+//! Render dimensions are per eye. PVS9 dimensions cover a single coded eye
 //! for VID4 and both eyes together for the older HEVC layouts.
-use super::{AadtProfile, Hello, bytes, ensure, floats, norm2, packet};
+use super::{AadtProfile, Codec, Hello, bytes, ensure, floats, norm2, packet};
 use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,8 +12,9 @@ pub struct VideoLayout {
     pub outer: u16,
     /// VID3's fixed central packing, distinct from both VID1 and VID2.
     pub narrow_focus: bool,
-    /// VID4, one independent AVC access unit for each eye.
+    /// VID4, one independent access unit for each eye.
     pub legend_plus: bool,
+    pub codec: Codec,
     /// VID4 compact canvas. PVS9 carries its dimensions, the AADT grid is unchanged.
     pub square_aadt: bool,
 }
@@ -33,6 +34,7 @@ impl VideoLayout {
         outer: 250,
         narrow_focus: true,
         legend_plus: false,
+        codec: Codec::Hevc,
         square_aadt: false,
     };
 
@@ -45,7 +47,7 @@ impl VideoLayout {
 
     pub fn hello(self) -> io::Result<Hello> {
         if self.legend_plus || self.square_aadt {
-            let profile = AadtProfile::new(self.render_width)?;
+            let profile = AadtProfile::new(self.render_width)?.with_codec(self.codec);
             ensure(
                 self == profile.layout(self.square_aadt),
                 "invalid VID4 profile",
@@ -57,6 +59,7 @@ impl VideoLayout {
                 ..Hello::default()
             });
         }
+        ensure(self.codec == Codec::Hevc, "legacy layouts require HEVC")?;
         if self.narrow_focus {
             ensure(self == Self::NARROW, "invalid VID3 profile")?;
             return Ok(Hello {
@@ -124,7 +127,9 @@ impl VideoLayout {
             b.extend(x.to_be_bytes());
         }
         if self.legend_plus {
-            b.extend(1u32.to_be_bytes());
+            // EYE1 required. Only PSP5 peers can negotiate dual HEVC.
+            let flags = if self.codec == Codec::Hevc { 3u32 } else { 1 };
+            b.extend(flags.to_be_bytes());
         } else if self.narrow_focus {
             b.extend(3u32.to_be_bytes()); // EYE1 + narrow focus
         } else if separate {
@@ -157,25 +162,25 @@ impl VideoLayout {
             }
         };
         let n = |offset| u16::from_be_bytes(bytes(&b, offset));
-        let layout = Self {
+        let mut layout = Self {
             render_width: n(4),
             render_height: n(6),
             inner: n(8),
             outer: n(10),
             narrow_focus,
             legend_plus: &b[..4] == b"VID4",
+            codec: Codec::Hevc,
             square_aadt: &b[..4] == b"VID4" && hello.height == hello.width,
         };
-        ensure(
-            layout.hello()? == hello,
-            "PVS9 dimensions do not match video offer",
-        )?;
         let eyes = if separate {
             let mut flags = [0; 4];
             input.read_exact(&mut flags)?;
             let flags = u32::from_be_bytes(flags);
             if layout.legend_plus {
-                ensure(flags == 1, "invalid VID4 flags")?;
+                ensure(matches!(flags, 1 | 3), "invalid VID4 flags")?;
+                if flags == 1 {
+                    layout.codec = Codec::Avc;
+                }
             } else if narrow_focus {
                 ensure(flags == 3, "invalid VID3 flags")?;
             } else {
@@ -185,6 +190,10 @@ impl VideoLayout {
         } else {
             layout.foveated()
         };
+        ensure(
+            layout.hello()? == hello,
+            "PVS9 dimensions do not match video offer",
+        )?;
         Ok((layout, eyes))
     }
 }
@@ -246,6 +255,7 @@ mod tests {
             (7680, 7104, 750, 250, 5760, 2664),
         ] {
             let config = VideoLayout {
+                codec: Codec::Hevc,
                 render_width: w,
                 render_height: h,
                 inner: i,
@@ -277,6 +287,7 @@ mod tests {
         ] {
             assert!(
                 VideoLayout {
+                    codec: Codec::Hevc,
                     render_width,
                     render_height,
                     inner,
@@ -295,6 +306,7 @@ mod tests {
         for outer in [333, 1000] {
             for eyes in [false, true] {
                 let layout = VideoLayout {
+                    codec: Codec::Hevc,
                     render_width: 1920,
                     render_height: 1776,
                     inner: 1000,
@@ -366,6 +378,28 @@ mod tests {
                     broken[offset..offset + 2].copy_from_slice(&bad.to_be_bytes());
                     assert!(VideoLayout::read(&mut broken.as_slice()).is_err());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn vid4_codec_changes_only_the_offer_flag_and_keeps_both_canvases() {
+        for square in [false, true] {
+            let avc = AadtProfile::LEGEND_PLUS.layout(square);
+            let hevc = AadtProfile::LEGEND_PLUS
+                .with_codec(Codec::Hevc)
+                .layout(square);
+            let mut offer = Vec::new();
+            avc.write(&mut offer).unwrap();
+            let mut change = Vec::new();
+            hevc.write_change(&mut change).unwrap();
+            assert_eq!(&change[..4], b"CFG1");
+            assert_eq!(&change[4..43], &offer[..39]);
+            assert_eq!((offer[39], change[43]), (1, 3));
+            assert_eq!(VideoLayout::read(&mut &change[4..]).unwrap(), hevc);
+            for invalid in [0, 2, 4, 5, 7, 255] {
+                offer[39] = invalid;
+                assert!(VideoLayout::read(&mut offer.as_slice()).is_err());
             }
         }
     }

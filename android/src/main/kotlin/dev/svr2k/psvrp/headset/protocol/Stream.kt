@@ -133,22 +133,39 @@ private class LivePlane {
     }
 }
 
-/** Require an AVC slice in each eye before touching either decoder, as in pc/protocol/legend.rs. */
-internal fun stereoAvcSplit(video: ByteArray, requireIdr: Boolean = false): Int {
+/** Validate both Annex B access units up to their first slice, matching pc/protocol/legend.rs. */
+internal fun stereoSplit(video: ByteArray, codec: VideoCodec, requireIdr: Boolean = false): Int {
     require(video.size in 14..MAX_VIDEO) { "Invalid VID4 payload length" }
     val end = video.size - 4
     val split = ByteBuffer.wrap(video).order(ByteOrder.LITTLE_ENDIAN).getInt(end)
     require(split in 5..(end - 5)) { "Invalid VID4 left length" }
+    val hevc = codec == VideoCodec.HEVC
+    val header = if (hevc) 2 else 1
     fun checkUnit(start: Int, limit: Int) {
         var prefix = start
         var sets = 0
-        while (prefix + 5 <= limit) {
+        while (prefix + 4 + header <= limit) {
             val one = prefix + if (video[prefix + 2].toInt() == 0) 3 else 2
+            val body = one + 1 + header
             require(video[prefix].toInt() == 0 && video[prefix + 1].toInt() == 0 &&
-                video[one].toInt() == 1 && one + 2 < limit) { "Expected VID4 AVC Annex B" }
+                video[one].toInt() == 1 && body < limit) { "Expected VID4 $codec Annex B" }
             val nal = video[one + 1].toInt()
-            require(nal >= 0) { "Invalid VID4 AVC NAL header" }
-            when (nal and 31) {
+            require(nal >= 0) { "Invalid VID4 $codec NAL header" }
+            if (hevc) {
+                // Single layer, nonzero nuh_temporal_id_plus1.
+                require(nal and 1 == 0 && video[one + 2].toInt() in 1..7) { "Invalid VID4 HEVC header" }
+                when (val kind = nal shr 1) {
+                    in 0..31 -> {
+                        require(!requireIdr || (kind in 19..20 && sets == 7)) {
+                            "Expected VID4 HEVC VPS, SPS, PPS and IDR"
+                        }
+                        return
+                    }
+                    in 32..34 -> sets = sets or (1 shl (kind - 32))
+                    35, 38, 39, 40 -> Unit // AUD, filler, prefix or suffix SEI.
+                    else -> throw IllegalArgumentException("Unsupported VID4 HEVC NAL type")
+                }
+            } else when (nal and 31) {
                 5 -> {
                     require(!requireIdr || sets == 3) { "Expected VID4 SPS and PPS after CFG1" }
                     return
@@ -162,12 +179,12 @@ internal fun stereoAvcSplit(video: ByteArray, requireIdr: Boolean = false): Int 
                 6, 9, 12 -> Unit // SEI, AUD or filler before the picture.
                 else -> throw IllegalArgumentException("Unsupported VID4 AVC NAL type")
             }
-            prefix = one + 2
+            prefix = body
             while (prefix + 3 <= limit && !(video[prefix].toInt() == 0 &&
                     video[prefix + 1].toInt() == 0 && video[prefix + 2].toInt() == 1)) prefix++
-            require(prefix > one + 2) { "Empty VID4 AVC NAL" }
+            require(prefix > body) { "Empty VID4 $codec NAL" }
         }
-        throw IllegalArgumentException("Missing VID4 AVC slice")
+        throw IllegalArgumentException("Missing VID4 $codec slice")
     }
     checkUnit(0, split)
     checkUnit(split, end)
@@ -185,7 +202,7 @@ private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
     config: Config, val optics: Optics?, layout: VideoLayout?,
-    val audio: AudioOffer?, private val rotationSupported: Boolean,
+    val audio: AudioOffer?, private val version: Version?,
     private val vrsSupported: Boolean, private val dynamic: Boolean,
 ) {
     var config = config
@@ -196,7 +213,7 @@ internal class Stream private constructor(
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
-    enum class Version { PSP3, PSP4 }
+    enum class Version { PSP3, PSP4, PSP5 }
 
     class Offer(
         private val input: DataInputStream, private val output: OutputStream,
@@ -213,16 +230,16 @@ internal class Stream private constructor(
 
         /** XR must provide real VIEW transforms. No tracking is sent until after the acknowledgement. */
         fun accept(local: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false): Stream {
-            val vid4 = layout?.legend == true && version == Version.PSP4
+            val vid4 = layout?.legend == true && (version == Version.PSP4 || version == Version.PSP5)
             val advertiseVrs = peripheralVrs && vid4
-            val advertiseDynamic = dynamic && vid4
+            val advertiseDynamic = (dynamic || version == Version.PSP5) && vid4
             val applied = if (config.stereo) {
                 output.write(local.packet(advertiseVrs, advertiseDynamic))
                 output.flush()
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied, layout, audio, version == Version.PSP4,
+            return Stream(input, output, config, applied, layout, audio, version,
                 advertiseVrs, advertiseDynamic)
         }
     }
@@ -255,11 +272,11 @@ internal class Stream private constructor(
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
         val video = Config.read(input)
-        val next = VideoLayout.read(input, video, Version.PSP4)
-        require(next.legend && next.renderWidth != layout?.renderWidth &&
+        val next = VideoLayout.read(input, video, checkNotNull(version))
+        require(next.legend && next != layout &&
             video == config.copy(width = video.width, height = video.height) &&
             (video.width == video.height) == (config.width == config.height)) {
-            "CFG1 must change only the VID4 resolution"
+            "CFG1 must change the VID4 resolution or codec"
         }
         update(video, next)
         config = video
@@ -303,7 +320,7 @@ internal class Stream private constructor(
         val validFlags = when {
             legend -> flags == 8 || (vrsSupported && flags == 24)
             !config.stereo -> flags in 0..1
-            rotationSupported -> flags in 0..15
+            version == Version.PSP4 || version == Version.PSP5 -> flags in 0..15
             else -> flags in 0..7
         }
         require(validFlags) { "Unnegotiated FRM9 controls" }
@@ -317,7 +334,9 @@ internal class Stream private constructor(
         val compressed = ByteArray(size).also(input::readFully)
         if (live == null) inflateAuxiliary(compressed, auxiliary) else live.read(compressed, legend)
         val video = ByteArray(length).also(input::readFully)
-        val leftBytes = if (legend) stereoAvcSplit(video, requireIdr = resized) else {
+        val leftBytes = if (legend) {
+            stereoSplit(video, layout.codec, requireIdr = resized || (version == Version.PSP5 && lastFrame == 0L))
+        } else {
             require(video[0] == 0.toByte() && video[1] == 0.toByte() &&
                 (video[2] == 1.toByte() || (video[2] == 0.toByte() && video[3] == 1.toByte()))) {
                 "Expected Annex B"

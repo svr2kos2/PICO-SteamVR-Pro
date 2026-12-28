@@ -5,7 +5,8 @@ import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
 import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Stream
-import dev.svr2k.psvrp.headset.protocol.stereoAvcSplit
+import dev.svr2k.psvrp.headset.protocol.VideoCodec
+import dev.svr2k.psvrp.headset.protocol.stereoSplit
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -33,6 +34,7 @@ class LiveStreamTest {
     private val request = Connection("192.168.2.2", STREAM_PORT)
     private val output = ByteArrayOutputStream()
     private val prefix = "PSP4".toByteArray(Charsets.US_ASCII)
+    private val psp5 = "PSP5".toByteArray(Charsets.US_ASCII)
     private val legacy = "PSP3".toByteArray(Charsets.US_ASCII)
     private val quiet = "AUD1".toByteArray() + ByteArray(36)
 
@@ -49,14 +51,23 @@ class LiveStreamTest {
         .put(legacy, 0, 36).putInt(24, 0x56494432).putInt(flags).put(quiet).array()
     private fun vid3() = video(4448, 2056) + ByteBuffer.allocate(16).put("VID3".toByteArray())
         .putShort(7680).putShort(7104).putShort(1000).putShort(250).putInt(3).array() + quiet
-    private fun vid4(height: Int = 3136, width: Int = 2176, render: Int = 5184, outer: Int = 400) =
+    private fun vid4(height: Int = 3136, width: Int = 2176, render: Int = 5184, outer: Int = 400, flags: Int = 1) =
         video(width, height) + ByteBuffer.allocate(16).put("VID4".toByteArray())
             .putShort(render.toShort()).putShort(render.toShort()).putShort(1000).putShort(outer.toShort())
-            .putInt(1).array() + quiet
+            .putInt(flags).array() + quiet
     private fun resize(next: ByteArray) = "CFG1".toByteArray() + next.copyOf(40)
     private fun ready(render: Int) = ByteBuffer.allocate(8).put("RDY1".toByteArray()).putInt(render).array()
     private val avcLeft = byteArrayOf(0, 0, 0, 1, 0x67, 3, 0, 0, 1, 0x68, 7, 0, 0, 1, 0x65, 5)
     private val avcRight = byteArrayOf(0, 0, 1, 0x41, 9)
+    // Synthetic HEVC NAL headers. Alternate 3-byte and 4-byte Annex B start codes.
+    private fun hevc(vararg kinds: Int) = ByteArrayOutputStream().apply {
+        for ((i, kind) in kinds.withIndex()) {
+            if (i % 2 == 0) write(0)
+            write(byteArrayOf(0, 0, 1, (kind shl 1).toByte(), 1, 42))
+        }
+    }.toByteArray()
+    private val hevcLeft = hevc(35, 32, 33, 34, 39, 19)
+    private val hevcRight = hevc(32, 33, 34, 20)
     private fun stereoPayload(left: ByteArray = avcLeft, right: ByteArray = avcRight) =
         left + right + ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(left.size).array()
     private fun stereoFrame(id: Long = 1, payload: ByteArray = stereoPayload()): ByteArray {
@@ -82,6 +93,8 @@ class LiveStreamTest {
     }
     private fun negotiate(bytes: ByteArray) =
         request.negotiate(DataInputStream(bytes.inputStream()), output, Stream.Version.PSP4)
+    private fun negotiate5(bytes: ByteArray) =
+        request.negotiate(DataInputStream(bytes.inputStream()), output, Stream.Version.PSP5)
     private fun open(bytes: ByteArray) = negotiate(bytes).accept(Probe.optics)
 
     /** A deterministic socket double, including the wake-up error before our first XRF2 write. */
@@ -99,6 +112,113 @@ class LiveStreamTest {
         override fun setSoTimeout(timeout: Int) = Unit
         override fun getInputStream() = source
         override fun getOutputStream() = sent
+    }
+
+    @Test fun psp5FallbackOnlyOnNoReplyAndPsp4CannotReceiveDualHevc() {
+        val reject5 = Peer(byteArrayOf())
+        val old = Peer(vid4() + eyes + resize(vid4(flags = 3)))
+        val peers = ArrayDeque(listOf(reject5, old))
+        Startup(request) { peers.removeFirst() }.use {
+            assertEquals(Stream.Version.PSP4, it.negotiate(hevc = true).version)
+            assertArrayEquals(psp5, reject5.sent.toByteArray())
+            assertArrayEquals(prefix, old.sent.toByteArray())
+            val stream = it.accept(Probe.optics, dynamic = true)
+            assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame { _, _ -> fail() } }
+        }
+        val fallback = Peer(packed)
+        val all = ArrayDeque(listOf(Peer(byteArrayOf()), Peer(byteArrayOf()), fallback))
+        Startup(request) { all.removeFirst() }.use {
+            assertEquals(Stream.Version.PSP3, it.negotiate(hevc = true).version)
+            assertArrayEquals(legacy, fallback.sent.toByteArray())
+        }
+        for (reply in listOf(vid4().copyOf(1), "END1".toByteArray())) {
+            val only = ArrayDeque(listOf(Peer(reply)))
+            Startup(request) { only.removeFirst() }.use {
+                assertThrows(if (reply.size == 1) EOFException::class.java else Stream.HostStopped::class.java) {
+                    it.negotiate(hevc = true)
+                }
+            }
+        }
+        for (flags in listOf(0, 2, 4, 5, 7, -1)) {
+            assertThrows(IllegalArgumentException::class.java) { negotiate5(vid4(flags = flags)) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { negotiate5(vid3()) }
+    }
+
+    @Test fun psp5KeepsDynamicHandshakeAndCodecOnProjectionRetry() {
+        val first = Peer(vid4(flags = 3))
+        val second = Peer(vid4(flags = 3) + eyes + stereoFrame(1, stereoPayload(hevcLeft, hevcRight)))
+        val peers = ArrayDeque(listOf(first, second))
+        Startup(request) { peers.removeFirst() }.use {
+            val offer = it.negotiate(hevc = true)
+            assertEquals(VideoCodec.HEVC, offer.layout?.codec)
+            val stream = it.accept(Probe.optics, dynamic = true)
+            for (p in listOf(first, second)) {
+                assertArrayEquals(psp5 + "XRD0".toByteArray() + eyes.copyOfRange(4, 92), p.sent.toByteArray())
+            }
+            assertEquals(hevcLeft.size, stream.readLiveFrame().leftBytes)
+        }
+        val changed = ArrayDeque(listOf(Peer(vid4()), Peer(vid4(flags = 3) + eyes)))
+        Startup(request) { changed.removeFirst() }.use {
+            it.negotiate(hevc = true)
+            assertThrows(IllegalArgumentException::class.java) { it.accept(Probe.optics, dynamic = true) }
+        }
+    }
+
+    @Test fun psp5CanSwitchCodecWithoutResizingAndChangeBothAtOnce() {
+        val avcKey = stereoPayload(avcLeft, avcLeft)
+        val hevcKey = stereoPayload(hevcLeft, hevcRight)
+        val predicted = stereoPayload(hevc(1), hevc(0))
+        val small = stereoFrame(5, hevcKey).also {
+            for (offset in 80..92 step 4) ByteBuffer.wrap(it).putInt(offset, 869)
+            ByteBuffer.wrap(it).putInt(116, 24)
+        }
+        val offer = negotiate5(vid4() + eyes + stereoFrame(1, avcKey) +
+            resize(vid4(flags = 3)) + stereoFrame(2, hevcKey) + stereoFrame(3, predicted) +
+            resize(vid4()) + stereoFrame(4, avcKey) +
+            resize(vid4(1408, 896, 1728, 600, flags = 3)) + small)
+        assertEquals(VideoCodec.AVC, offer.layout?.codec)
+        val stream = offer.accept(Probe.optics, peripheralVrs = true, dynamic = true)
+        assertEquals(avcLeft.size, stream.readLiveFrame().leftBytes)
+        val changed = stream.readLiveFrame { config, layout ->
+            assertEquals(2176, config.width)
+            assertEquals(VideoCodec.HEVC, layout.codec)
+        }
+        assertEquals(hevcLeft.size, changed.leftBytes)
+        assertEquals(hevcRight.size, changed.rightBytes)
+        assertEquals(3L, stream.readLiveFrame().id)
+        assertEquals(4L, stream.readLiveFrame { _, layout -> assertEquals(VideoCodec.AVC, layout.codec) }.id)
+        val last = stream.readLiveFrame { config, layout ->
+            assertEquals(896, config.width)
+            assertEquals(VideoCodec.HEVC, layout.codec)
+        }
+        assertTrue(last.peripheralVrs)
+        assertEquals(869, last.left.x)
+        assertArrayEquals(psp5 + "XRD1".toByteArray() + eyes.copyOfRange(4, 92) +
+            ready(5184) + ready(5184) + ready(1728), output.toByteArray())
+    }
+
+    @Test fun hevcRequiresValidVpsSpsPpsAndIdrOnBothEyesWhenDecodersStart() {
+        val key = stereoPayload(hevcLeft, hevcRight)
+        assertEquals(hevcLeft.size, stereoSplit(key, VideoCodec.HEVC, requireIdr = true))
+        assertThrows(IllegalArgumentException::class.java) { stereoSplit(key, VideoCodec.AVC) }
+        for (bad in listOf(avcLeft, hevc(33, 34, 19), hevc(32, 34, 20), hevc(32, 33, 19),
+            hevc(32, 33, 34, 1), hevc(32, 33, 34, 21), hevc(32, 33, 34), hevc(36, 19),
+            hevcLeft.copyOf().also { it[4] = 1 }, hevcRight.copyOf().also { it[5] = 0 },
+            hevcRight.copyOf().also { it[5] = 9 }, hevcRight.copyOf(hevcRight.size - 1))) {
+            for (payload in listOf(stereoPayload(bad, hevcRight), stereoPayload(hevcLeft, bad))) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    stereoSplit(payload, VideoCodec.HEVC, requireIdr = true)
+                }
+            }
+        }
+        val predictive = stereoFrame(1, stereoPayload(hevc(1), hevc(1)))
+        val init = negotiate5(vid4(flags = 3) + eyes + predictive).accept(Probe.optics)
+        assertThrows(IllegalArgumentException::class.java) { init.readLiveFrame() }
+        val switched = negotiate5(vid4() + eyes + stereoFrame(1, stereoPayload(avcLeft, avcLeft)) +
+            resize(vid4(flags = 3)) + stereoFrame(2, stereoPayload(hevcLeft, hevc(33, 34, 20)))).accept(Probe.optics)
+        switched.readLiveFrame()
+        assertThrows(IllegalArgumentException::class.java) { switched.readLiveFrame { _, _ -> } }
     }
 
     @Test fun olderCoreFallsBackOnceAndRetainsPsp3OnProjectionRetry() {
@@ -665,13 +785,13 @@ class LiveStreamTest {
         for (n in listOf(Int.MIN_VALUE, -1, 0, 3, 4, 8, valid.size - 7, valid.size, Int.MAX_VALUE)) {
             val bad = valid.copyOf()
             ByteBuffer.wrap(bad).order(ByteOrder.LITTLE_ENDIAN).putInt(bad.size - 4, n)
-            assertThrows(IllegalArgumentException::class.java) { stereoAvcSplit(bad) }
+            assertThrows(IllegalArgumentException::class.java) { stereoSplit(bad, VideoCodec.AVC) }
         }
         for (bad in listOf(byteArrayOf(), byteArrayOf(0, 0, 1), byteArrayOf(0, 0, 0, 1),
                 byteArrayOf(0, 0, 2, 1, 0x65), byteArrayOf(0, 0, 1, -1, 5), byteArrayOf(0, 0, 1, 0, 5),
                 byteArrayOf(0, 0, 1, 0x67, 0x42), byteArrayOf(0, 0, 0, 1, 0x41))) {
-            assertThrows(IllegalArgumentException::class.java) { stereoAvcSplit(stereoPayload(left = bad)) }
-            assertThrows(IllegalArgumentException::class.java) { stereoAvcSplit(stereoPayload(right = bad)) }
+            assertThrows(IllegalArgumentException::class.java) { stereoSplit(stereoPayload(left = bad), VideoCodec.AVC) }
+            assertThrows(IllegalArgumentException::class.java) { stereoSplit(stereoPayload(right = bad), VideoCodec.AVC) }
         }
         val oversized = stereoFrame().also { ByteBuffer.wrap(it).putInt(28, MAX_VIDEO + 1) }
         assertThrows(IllegalArgumentException::class.java) { open(vid4() + eyes + oversized).readFrame() }

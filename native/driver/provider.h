@@ -158,13 +158,14 @@ public:
         }
         index=id;
         notifiedRender=video.render_width;
-        if (video.aadt()) pvr1::Atomic(channel->video_control.capability).store(1,std::memory_order_release);
+        if (video.aadt()) pvr1::Atomic(channel->video_control.capability).store(3,std::memory_order_release);
         LARGE_INTEGER hz{};
         QueryPerformanceFrequency(&hz);
         frequency=hz.QuadPart;
         char line[208];
         sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, %s %ux%u, %sdensity %u/%u, P%u, %u Mbps)",
-                  video.render_width,video.render_height,video.aadt()?"AADT dual AVC per eye":"HEVC",
+                  video.render_width,video.render_height,
+                  video.aadt()?(video.avc()?"AADT dual AVC per eye":"AADT dual HEVC per eye"):"HEVC",
                   video.video_width,video.video_height,
                   video.narrow() ? "narrow focus 1/6, base " : "",
                   video.inner_permille,video.outer_permille,video.preset,channel->header.mbps);

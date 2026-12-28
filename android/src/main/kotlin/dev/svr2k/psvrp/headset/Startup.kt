@@ -46,14 +46,22 @@ internal class Startup(
         runCatching { previous.close() }
     }
 
-    fun negotiate(): Stream.Offer {
-        original = try {
-            connect(Stream.Version.PSP4, retry = false)
-        } catch (_: Connection.NoReply) {
-            replaceSocket()
-            connect(Stream.Version.PSP3, retry = true)
+    fun negotiate(hevc: Boolean = false): Stream.Offer {
+        val first = if (hevc) Stream.Version.PSP5 else Stream.Version.PSP4
+        var version = first
+        while (true) {
+            try {
+                original = connect(version, retry = version != first)
+                return original
+            } catch (e: Connection.NoReply) {
+                version = when (version) {
+                    Stream.Version.PSP5 -> Stream.Version.PSP4
+                    Stream.Version.PSP4 -> Stream.Version.PSP3
+                    Stream.Version.PSP3 -> throw e
+                }
+                replaceSocket()
+            }
         }
-        return original
     }
 
     private fun recoverable(error: IOException) = active.get() != null &&
@@ -121,8 +129,11 @@ internal class Startup(
         try {
             return initial.accept(optics, peripheralVrs, resize)
         } catch (error: IOException) {
-            if (initial !== original && !resize) throw error
+            val psp5 = original.version == Stream.Version.PSP5
+            if (initial !== original && (!resize || psp5)) throw error
             val next = reconnect(error)
+            // A host answering PSP5 already understands XRD0/XRD1.
+            if (psp5) return next.accept(optics, peripheralVrs, dynamic = true)
             // Older VID4 hosts may only accept XRV1 or even just XRF2.
             // Downgrade strictly before the first POS1, never on a live session.
             if (resize && peripheralVrs) {
