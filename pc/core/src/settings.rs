@@ -30,6 +30,8 @@ pub struct Preferences {
     pub share_inputs: bool,
     #[serde(default)]
     pub openxr_rotation: bool,
+    #[serde(default)]
+    pub private_steamvr: bool,
 }
 
 impl Preferences {

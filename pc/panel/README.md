@@ -32,6 +32,10 @@ Windows 开发预览。托管核心在驱动可用时自动开启串流服务，
 
 ## 设置
 
+「使用私有 SteamVR 实例」默认关闭。PSVRP 沿用个人 SteamVR 设置和输入绑定，在本次启动时跳过 PICO Connect 和 Lab 驱动，保留其他驱动的注册路径。开启后使用独立配置，外部驱动只加载 PSVRP。两种模式都需要在首次连接头显前退出已运行的 SteamVR。[房间与启动模式](../../docs/streaming.md#steamvr-环境)。
+
+开关显示已保存的选择，面板会单独标明本次 SteamVR 使用的环境。切换不会中断串流，下次启动 SteamVR 时生效。短时断线后重连会复用原会话。要立即应用，请先退出游戏，在「概览」点「停止串流」，再点「开启服务」并连接头显。
+
 「共享输入数据」默认关闭。开启后，同一 Windows 会话中的应用可通过[共享内存](../../docs/inputs.md)读取头姿、瞳距以及头显授权后的有效视线、双手关节与捏合强度。切换后自动保存，立即生效。关闭共享会清空快照，不影响 SteamVR 眼动、手追和 AADT 注视点编码。
 
 ## 画面
@@ -83,10 +87,12 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 - 在仓库根目录运行 `pwsh -NoProfile -File .\pc\panel\tests\lifecycle.ps1`，验证单实例、正常退出、强制结束及独立服务隔离。脚本只复制两个可执行文件，不带头显驱动，因此测试中的核心应保持空闲。加 `-Window` 会打开、关闭和重开真实窗口，确认核心进程不变。测试需要关闭现有应用。
 - 在根目录构建调试核心后，可在 `pc/panel` 运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked managed_restart -- --ignored`，检查核心异常退出后只响应手动重试。调试核心检测到已构建的头显驱动时会自动监听，否则保持空闲。
 - 单独诊断时，先运行 `psvrp-core.exe serve`，再在本目录运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked live_status -- --ignored --nocapture`。此测试只读取独立服务的固定管道 `\\.\pipe\PSVRP.Pro.Core.v1`，不会访问应用托管的核心或写入音频偏好。
-- `npm.cmd run test:ui` 使用已安装的 Edge 无界面运行交互测试。测试覆盖启动失败、手动重连、自动监听、服务启停、滑条预览与动态调整、旧头显回退、延迟响应期间连续编辑、手势模块的导入和移除、多目标选择、端口占用、实时追踪状态、无麦克风时独立调整音频输出、选择设备、切换处理模式及拒绝录音后的状态显示。它使用模拟状态，不连接本机核心或使用录音设备。
+- `npm.cmd run test:ui` 使用已安装的 Edge 无界面运行交互测试。测试覆盖启动失败、手动重连、自动监听、服务启停、SteamVR 环境选择与延迟生效、滑条预览与动态调整、旧头显回退、延迟响应期间连续编辑、手势模块的导入和移除、多目标选择、端口占用、实时追踪状态、无麦克风时独立调整音频输出、选择设备、切换处理模式及拒绝录音后的状态显示。它使用模拟状态，不连接本机核心或使用录音设备。
 - 真机验收仍需确认关闭和重开窗口、托盘退出、核心持续串流、音频与手部输入连续性，以及不同显示缩放和显卡负载。
 
-应用通过专属管道 `\\.\pipe\PSVRP.Pro.Core.v1.<核心 PID>` 访问托管核心。每个连接传一个换行结尾的 UTF-8 JSON 请求。客户端核对服务端进程 ID 和所属用户，发送 `status`、`start_stream`、`stop_stream`、`set_video`、`set_input_sharing`、`set_audio` 或手势命令。读取响应最多 512 KiB，单次操作超时 1.8 秒，已写出的命令不会自动重放。音视频帧和追踪数据不经过面板。
+应用通过专属管道 `\\.\pipe\PSVRP.Pro.Core.v1.<核心 PID>` 访问托管核心。每个连接传一个换行结尾的 UTF-8 JSON 请求。客户端核对服务端进程 ID 和所属用户，发送 `status`、`start_stream`、`stop_stream`、`set_private_steamvr`、`set_video`、`set_input_sharing`、`set_audio` 或手势命令。读取响应最多 512 KiB，单次操作超时 1.8 秒，已写出的命令不会自动重放。音视频帧和追踪数据不经过面板。
+
+`set_private_steamvr` 接受布尔参数 `enabled`，返回完整状态。顶层 `private_steamvr` 是已保存的选择，缺失时按 `false` 处理。`stream.private_steamvr` 表示实际使用的模式，SteamVR 尚未启动时为 `null`。面板不会为切换环境发送停止或启动命令。
 
 `set_audio` 传入 `downlink`、`uplink`、`device_id`、`output_id` 与 `mic_source`。`output_id` 为 `null` 时使用系统默认播放设备。`device_id` 是应用可选的虚拟录音设备 ID。`active_audio` 表示当前连接使用的设置，`downlink_active` 和 `uplink_active` 表示实际传输状态，`audio_error` 用于提示传输问题。
 

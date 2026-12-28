@@ -50,6 +50,7 @@ fn main() -> tauri::Result<()> {
             core::set_video,
             core::set_audio,
             core::set_input_sharing,
+            core::set_private_steamvr,
             core::gestures::import_gesture,
             core::gestures::enable_gesture,
             core::gestures::bind_gesture,

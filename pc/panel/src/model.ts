@@ -87,11 +87,13 @@ export type Snapshot = Audio & {
   phase: string;
   peer: string | null;
   video: Video;
+  private_steamvr?: boolean;
   share_inputs: boolean;
   sharing_error: string | null;
   gestures?: Gestures;
   stream?: {
     address: string | null;
+    private_steamvr?: boolean | null;
     active_video: Video | null;
     hfov_deg: number | null;
     gaze_active: boolean;
@@ -115,6 +117,14 @@ export type Snapshot = Audio & {
   downlink_active: boolean;
   uplink_active: boolean;
 };
+
+export function steamVrMode(snapshot: Snapshot | null) {
+  const saved = snapshot?.private_steamvr ?? false;
+  // A session can survive a short disconnect. Only the core knows whether
+  // SteamVR has started and which environment it actually loaded.
+  const active = snapshot?.stream?.private_steamvr ?? null;
+  return { saved, active, pending: active !== null && active !== saved };
+}
 
 export const minMbps = 20;
 export const maxMbps = 1000;

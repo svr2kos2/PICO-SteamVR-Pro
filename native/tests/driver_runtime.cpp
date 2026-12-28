@@ -30,6 +30,7 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     uint64_t adapter{};
     bool direct=false, transforms=false, xrSets=false;
     bool inputAvailable=true, gazeAdvertised=false, gazeCreated=false;
+    bool proximityAdvertised=false, present=false;
     VREyeTrackingData_t gaze{};
     unsigned gazeReports{};
     unsigned renderReports{}, lastRender{};
@@ -71,6 +72,8 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
                 xrSets=*static_cast<bool*>(v[i].pvBuffer);
             if (v[i].prop==Prop_HasDriverDirectModeComponent_Bool)
                 direct=*static_cast<bool*>(v[i].pvBuffer);
+            if (v[i].prop==Prop_ContainsProximitySensor_Bool)
+                proximityAdvertised=*static_cast<bool*>(v[i].pvBuffer);
             if (v[i].prop==Prop_SupportsXrEyeGazeInteraction_Bool) {
                 require(handle==20 && v[i].unTag==k_unBoolPropertyTag &&
                         v[i].unBufferSize==sizeof(bool),"eye support property");
@@ -99,8 +102,16 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
         ++gazeReports;
         return VRInputError_None;
     }
-    EVRInputError CreateBooleanComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
-    EVRInputError UpdateBooleanComponent(uint64_t,bool,double) override { return VRInputError_InvalidParam; }
+    EVRInputError CreateBooleanComponent(uint64_t owner,const char* path,uint64_t* handle) override {
+        require(owner==20 && path && !strcmp(path,"/proximity") && handle,"unexpected HMD button");
+        *handle=43;
+        return VRInputError_None;
+    }
+    EVRInputError UpdateBooleanComponent(uint64_t handle,bool value,double offset) override {
+        require(proximityAdvertised && handle==43 && offset==0.,"proximity update ABI");
+        present=value;
+        return VRInputError_None;
+    }
     EVRInputError CreateScalarComponent(uint64_t,const char*,uint64_t*,EVRScalarType,EVRScalarUnits) override { return VRInputError_InvalidParam; }
     EVRInputError UpdateScalarComponent(uint64_t,float,double) override { return VRInputError_InvalidParam; }
     EVRInputError CreateHapticComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
@@ -1001,6 +1012,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
             provider.RunFrame();
             return host.pose.poseIsValid && host.pose.vecPosition[0]==x;
         },"no matching tracked pose");
+        require(host.present==host.inputAvailable,"proximity should track a fresh pose");
         for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
         if (id==request) pvr1::Atomic(slot.request_idr).store(1);
         const bool inset=quad && id<=2;
@@ -1091,6 +1103,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     Sleep(270);
     provider.RunFrame();
     require(!host.pose.poseIsValid,"stale sample retained");
+    require(!host.present,"presence retained after pose timeout");
     direct->DestroyAllSwapTextureSets(GetCurrentProcessId());
     host.hmd->Deactivate();
     require(!pvr1::Atomic(slot.video_control.capability).load(),"control available after deactivation");

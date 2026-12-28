@@ -3,6 +3,9 @@
   "controller_type": "psvrp_pro_hmd",
   "input_bindingui_mode": "hmd",
   "input_source": {
+    "/proximity": {
+      "type": "button"
+    },
     "/pose/raw": {
       "type": "pose"
     }

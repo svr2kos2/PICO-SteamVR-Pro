@@ -1,13 +1,12 @@
-//! Private SteamVR launch. Only the two processes we start (and their
-//! descendants) inherit these paths. Never register a driver globally.
+//! Only our SteamVR process tree sees the PSVRP driver. Private mode also
+//! isolates settings, bindings and the room from the user’s SteamVR environment.
 
 mod inputs;
 mod process;
 mod quad;
 
 use process::{Child, Job, running};
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -24,11 +23,6 @@ pub fn cleanup_layer(driver: &Path) {
     }
 }
 
-#[derive(Deserialize)]
-struct Paths {
-    runtime: Vec<PathBuf>,
-}
-
 fn local_path(path: &Path) -> io::Result<PathBuf> {
     // Windows canonicalize() returns an extended-length prefix. OpenVR
     // compares ordinary absolute paths in its registry and settings.
@@ -43,9 +37,15 @@ fn local_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn runtime_path(local: &Path) -> io::Result<PathBuf> {
+fn read_json(path: &Path) -> io::Result<Value> {
+    let bytes = fs::read(path)?;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn read_registry(local: &Path) -> io::Result<(PathBuf, Value)> {
     let file = local.join(r"openvr\openvrpaths.vrpath");
-    let bytes = fs::read(&file).map_err(|error| {
+    let paths = read_json(&file).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -54,11 +54,9 @@ fn runtime_path(local: &Path) -> io::Result<PathBuf> {
             ),
         )
     })?;
-    // Deliberately ignore the user's config, log and external driver lists.
-    let Paths { runtime } =
-        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
-    let first = runtime
-        .first()
+    let first = paths["runtime"][0]
+        .as_str()
+        .map(Path::new)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| io::Error::other("SteamVR 运行时路径无效"))?;
     let root = local_path(first)?;
@@ -71,7 +69,54 @@ fn runtime_path(local: &Path) -> io::Result<PathBuf> {
             ));
         }
     }
-    Ok(root)
+    Ok((root, paths))
+}
+
+// Identify drivers by manifest rather than relying on a particular PICO
+// installation folder. A stale registration must not prevent streaming.
+fn competing_driver(path: &Path) -> bool {
+    let manifest = read_json(&path.join("driver.vrdrivermanifest")).unwrap_or(Value::Null);
+    let name = manifest["name"].as_str().unwrap_or_default();
+    // "psvrp" is the Lab controller driver, which also owns a Dashboard laser.
+    ["pico", DRIVER, "psvrp"].iter().any(|id| {
+        name.eq_ignore_ascii_case(id)
+            || path
+                .join(r"bin\win64")
+                .join(format!("driver_{id}.dll"))
+                .is_file()
+    })
+}
+
+fn user_session(user: &Value, driver: &Path, logs: &Path) -> io::Result<(PathBuf, Value)> {
+    let config = user["config"][0]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| {
+            io::Error::other(
+                "找不到用户的 SteamVR 配置目录，请先从 Steam 启动一次 SteamVR，或启用私有实例。",
+            )
+        })?;
+    let mut paths = user.clone();
+    let mut drivers = vec![json!(driver)];
+    if !user["external_drivers"].is_null() {
+        for entry in user["external_drivers"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("SteamVR 外部驱动列表格式无效"))?
+        {
+            let path = entry
+                .as_str()
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| io::Error::other("SteamVR 外部驱动路径无效"))?;
+            if path != driver && !competing_driver(path) {
+                drivers.push(entry.clone());
+            }
+        }
+    }
+    paths["external_drivers"] = Value::Array(drivers);
+    paths["log"] = json!([logs]);
+    Ok((local_path(config)?, paths))
 }
 
 struct Launch {
@@ -87,6 +132,7 @@ impl Launch {
         driver: &Path,
         quad: bool,
         hands: bool,
+        user_paths: Option<&Value>,
     ) -> io::Result<Self> {
         // Keep the registry and logs private to this run. SteamVR needs a stable
         // config root for local binding files and per-application selections.
@@ -97,19 +143,49 @@ impl Launch {
         let directory = root.join(format!("run-{}-{nonce}", std::process::id()));
         fs::create_dir_all(root)?;
         fs::create_dir(&directory)?;
+        let logs = directory.join("logs");
+        let registry = directory.join("openvrpaths.vrpath");
+        fs::create_dir(&logs)?;
+        let (config, paths) = if let Some(user) = user_paths {
+            user_session(user, driver, &logs)?
+        } else {
+            let config = Self::private_config(root, &directory, hands)?;
+            let paths = json!({
+                "jsonid": "vrpathreg", "version": 1, "runtime": [runtime],
+                "external_drivers": [driver], "config": [config], "log": [logs]
+            });
+            (config, paths)
+        };
+        fs::write(&registry, serde_json::to_vec_pretty(&paths)?)?;
+        // Shared configuration does not imply shared physical coordinates.
+        // Keep existing rooms intact and let the HMD describe its own space.
+        let room = if user_paths.is_some() && !Self::has_room(&config) {
+            Self::bootstrap_room(true).to_string()
+        } else {
+            String::new()
+        };
+        let environment = process::environment(&[
+            ("VR_PATHREG_OVERRIDE", &registry),
+            ("VR_CONFIG_PATH", &config),
+            ("VR_LOG_PATH", &logs),
+            ("VR_OVERRIDE", runtime),
+            ("PSVRP_BOOTSTRAP_ROOM", Path::new(&room)),
+            ("PSVRP_QUAD_VIEWS", Path::new(if quad { "1" } else { "0" })),
+        ]);
+        Ok(Self {
+            bin: runtime.join(r"bin\win64"),
+            directory,
+            environment,
+        })
+    }
+
+    fn private_config(root: &Path, directory: &Path, hands: bool) -> io::Result<PathBuf> {
         let config = if hands {
             root.join("input-config")
         } else {
             directory.join("config")
         };
-        let logs = directory.join("logs");
-        let registry = directory.join("openvrpaths.vrpath");
         fs::create_dir_all(&config)?;
-        fs::create_dir(&logs)?;
-        let paths = json!({
-            "jsonid": "vrpathreg", "version": 1, "runtime": [runtime],
-            "external_drivers": [driver], "config": [config], "log": [logs]
-        });
         // Only a headset with an initialized hand tracker can dismiss the
         // dashboard. Never enable it for a legacy or permission-denied session.
         let mut owned = json!({
@@ -130,33 +206,46 @@ impl Launch {
             owned["dashboard"]["laserRayWidthScale"] = json!(0.0);
         }
         let settings = inputs::merge_settings(&config, owned)?;
-        // Match the HMD universe without importing another room's boundaries.
-        // A stationary, nonzero bootstrap area avoids VRMonitor C201/C203.
-        let origin = json!({"translation": [0,0,0], "yaw": 0});
-        let room = json!({
-            "jsonid": "chaperone_info", "version": 5,
-            "universes": [{
-                "universeID": UNIVERSE.to_string(), "standing": origin, "seated": origin,
-                "play_area": [0.01, 0.01], "collision_bounds": []
-            }]
-        });
-        fs::write(&registry, serde_json::to_vec_pretty(&paths)?)?;
         crate::settings::persist(&settings, &config.join("steamvr.vrsettings"))?;
         fs::write(
             config.join("chaperone_info.vrchap"),
-            serde_json::to_vec_pretty(&room)?,
+            serde_json::to_vec_pretty(&Self::bootstrap_room(false))?,
         )?;
-        let environment = process::environment(&[
-            ("VR_PATHREG_OVERRIDE", &registry),
-            ("VR_CONFIG_PATH", &config),
-            ("VR_LOG_PATH", &logs),
-            ("VR_OVERRIDE", runtime),
-            ("PSVRP_QUAD_VIEWS", Path::new(if quad { "1" } else { "0" })),
-        ]);
-        Ok(Self {
-            bin: runtime.join(r"bin\win64"),
-            directory,
-            environment,
+        Ok(config)
+    }
+
+    fn has_room(config: &Path) -> bool {
+        let Ok(room) = read_json(&config.join("chaperone_info.vrchap")) else {
+            return false;
+        };
+        let universe = UNIVERSE.to_string();
+        room["universes"].as_array().is_some_and(|rooms| {
+            rooms.iter().any(|r| {
+                let id = &r["universeID"];
+                id.as_u64() == Some(UNIVERSE) || id.as_str() == Some(&universe)
+            })
+        })
+    }
+
+    fn bootstrap_room(with_perimeter: bool) -> Value {
+        // IVRChaperoneSetup requires a closed perimeter to apply offsets
+        // (e.g. OVR Advanced Settings). These are not measured room bounds.
+        let mut walls = Vec::new();
+        if with_perimeter {
+            let corners = [(-1, -1), (-1, 1), (1, 1), (1, -1), (-1, -1)];
+            for edge in corners.windows(2) {
+                let ((x, z), (u, v)) = (edge[0], edge[1]);
+                walls.push([[x, 0, z], [x, 2, z], [u, 2, v], [u, 0, v]]);
+            }
+        }
+        // A stationary, nonzero bootstrap area avoids VRMonitor C201/C203.
+        let origin = json!({"translation": [0,0,0], "yaw": 0});
+        json!({
+            "jsonid": "chaperone_info", "version": 5,
+            "universes": [{
+                "universeID": UNIVERSE.to_string(), "standing": origin, "seated": origin,
+                "play_area": [0.01, 0.01], "collision_bounds": walls
+            }]
         })
     }
 }
@@ -186,6 +275,7 @@ impl Runtime {
         driver: &Path,
         quad: bool,
         sources: Option<&[crate::gestures::Source]>,
+        private_steamvr: bool,
     ) -> io::Result<Self> {
         require_stopped()?;
         let driver = local_path(driver)?;
@@ -201,14 +291,21 @@ impl Runtime {
         let local = local_path(Path::new(
             &env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("找不到 LOCALAPPDATA"))?,
         ))?;
-        let runtime = runtime_path(&local)?;
+        let (runtime, paths) = read_registry(&local)?;
         let root = local.join(r"PSVRP-Pro\steamvr");
         let prepared = if let Some(layout) = sources {
             inputs::stage(&root, &driver, layout)?
         } else {
             driver.clone()
         };
-        let launch = Launch::prepare(&root, &runtime, &prepared, quad, sources.is_some())?;
+        let launch = Launch::prepare(
+            &root,
+            &runtime,
+            &prepared,
+            quad,
+            sources.is_some(),
+            (!private_steamvr).then_some(&paths),
+        )?;
         let job = Job::new()?;
         require_stopped()?;
         // Own vrserver itself, not a guessed PID discovered by image name.
@@ -314,6 +411,189 @@ mod tests {
         Ok(serde_json::from_slice(&fs::read(file)?)?)
     }
 
+    fn with_user_fixture(test: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        let temp = local_path(&env::temp_dir())?;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let root = temp.join(format!("psvrp-user-{}-{unique}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = test(&root);
+        assert_eq!(root.parent(), Some(temp.as_path()));
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    fn launch_env(launch: &Launch, key: &str) -> String {
+        let block = String::from_utf16_lossy(&launch.environment);
+        let mut matches = block
+            .split('\0')
+            .filter_map(|s| s.split_once('='))
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key));
+        let (_, value) = matches.next().unwrap_or_else(|| panic!("missing {key}"));
+        assert!(matches.next().is_none(), "duplicate {key}");
+        value.to_owned()
+    }
+
+    #[test]
+    fn user_launch_filters_only_competing_drivers_and_preserves_user_files() -> io::Result<()> {
+        with_user_fixture(|root| {
+            let config = root.join("用户 SteamVR 配置");
+            let runtime = root.join("Test Runtime");
+            let bin = runtime.join(r"bin\win64");
+            fs::create_dir_all(&bin)?;
+            for exe in ["vrserver.exe", "vrstartup.exe"] {
+                fs::write(bin.join(exe), [])?;
+            }
+            fs::create_dir(&config)?;
+            let files = [
+                (
+                    "steamvr.vrsettings",
+                    r#"{"steamvr":{"forcedDriver":"other"},"dashboard":{"laserRayWidthScale":0.8}}"#,
+                ),
+                (
+                    "chaperone_info.vrchap",
+                    r#"{"universes":[{"universeID":"42","play_area":[3,4]}]}"#,
+                ),
+                ("my-binding.json", r#"{"name":"user binding"}"#),
+            ];
+            for (name, body) in files {
+                fs::write(config.join(name), body)?;
+            }
+
+            let manifest = |folder: &str, name: &str| -> io::Result<PathBuf> {
+                let path = root.join(folder);
+                fs::create_dir(&path)?;
+                fs::write(
+                    path.join("driver.vrdrivermanifest"),
+                    format!("\u{feff}{{\"name\":\"{name}\"}}"),
+                )?;
+                Ok(path)
+            };
+            let driver = root.join("new-driver");
+            let house = manifest("third-party", "openhouse")?;
+            let tracker = manifest("pico", "pico_tracker")?;
+            let mut external = vec![
+                manifest("Vendor HMD", "PiCo")?,
+                house.clone(),
+                manifest("Lab", "PSVRP")?,
+                driver.clone(),
+                manifest("old install", "psvrp_pro")?,
+                tracker.clone(),
+            ];
+            // A broken or missing manifest can still leave a competing DLL.
+            for id in ["pico", "psvrp", "psvrp_pro"] {
+                let path = root.join(format!("fallback-{id}"));
+                let bin = path.join(r"bin\win64");
+                fs::create_dir_all(&bin)?;
+                fs::write(bin.join(format!("driver_{id}.dll")), [])?;
+                if id == "psvrp" {
+                    fs::write(path.join("driver.vrdrivermanifest"), b"{")?;
+                }
+                external.push(path);
+            }
+            let source = root.join(r"openvr\openvrpaths.vrpath");
+            fs::create_dir(root.join("openvr"))?;
+            let original = json!({
+                "jsonid": "vrpathreg", "version": 1, "runtime": [runtime],
+                "config": [config], "external_drivers": external, "log": [root.join("user logs")],
+                "other": {"preserved": true}
+            });
+            let bytes = format!("\u{feff}{original}\n");
+            fs::write(&source, &bytes)?;
+            let (runtime, registry) = read_registry(root)?;
+            let sessions = root.join("sessions");
+            let launch =
+                Launch::prepare(&sessions, &runtime, &driver, false, true, Some(&registry))?;
+            let staged = launch.directory.join("openvrpaths.vrpath");
+            let logs = launch.directory.join("logs");
+            let mut expected = original.clone();
+            expected["external_drivers"] = json!([driver, house, tracker]);
+            expected["log"] = json!([logs]);
+            assert_eq!(load(staged.clone())?, expected);
+            for (key, value) in [
+                ("VR_CONFIG_PATH", config.as_path()),
+                ("VR_PATHREG_OVERRIDE", &staged),
+                ("VR_LOG_PATH", &logs),
+            ] {
+                assert_eq!(Path::new(&launch_env(&launch, key)), value);
+            }
+            // The unrelated room stays intact. Only the child gets a bootstrap.
+            let room: Value = serde_json::from_str(&launch_env(&launch, "PSVRP_BOOTSTRAP_ROOM"))?;
+            assert_eq!(room["universes"][0]["universeID"], UNIVERSE.to_string());
+            assert_eq!(registry, original);
+            assert_eq!(fs::read(source)?, bytes.as_bytes());
+            for (name, body) in files {
+                assert_eq!(fs::read(config.join(name))?, body.as_bytes());
+            }
+            assert!(!sessions.join("input-config").exists());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn user_launch_bootstraps_only_missing_rooms_without_writing_config() -> io::Result<()> {
+        with_user_fixture(|root| {
+            let config = root.join("config");
+            fs::create_dir(&config)?;
+            let runtime = root.join("runtime");
+            let driver = root.join(DRIVER);
+            let registry = json!({"config": [config]});
+            let prepare = || Launch::prepare(root, &runtime, &driver, false, true, Some(&registry));
+            let empty = prepare()?;
+            let encoded = launch_env(&empty, "PSVRP_BOOTSTRAP_ROOM");
+            assert!(encoded.is_ascii() && encoded.len() < 512); // Headset::configure
+            let room: Value = serde_json::from_str(&encoded)?;
+            assert_eq!(room["universes"][0]["universeID"], UNIVERSE.to_string());
+            let walls = room["universes"][0]["collision_bounds"].as_array().unwrap();
+            assert_eq!(walls.len(), 4);
+            for (i, wall) in walls.iter().enumerate() {
+                let next = &walls[(i + 1) % walls.len()];
+                assert_eq!(wall[3], next[0]);
+                assert_eq!(wall[2], next[1]);
+            }
+            assert_eq!(
+                load(empty.directory.join("openvrpaths.vrpath"))?["external_drivers"],
+                json!([driver])
+            );
+            assert!(fs::read_dir(&config)?.next().is_none());
+            let file = config.join("chaperone_info.vrchap");
+            for id in [json!(UNIVERSE), json!(UNIVERSE.to_string())] {
+                let rooms = json!({"universes": [
+                    {"universeID": "42"}, {"universeID": id, "play_area": [2, 3]}
+                ]});
+                let original = format!("\u{feff}{rooms}\n");
+                fs::write(&file, &original)?;
+                assert_eq!(launch_env(&prepare()?, "PSVRP_BOOTSTRAP_ROOM"), "");
+                assert_eq!(fs::read(&file)?, original.as_bytes());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn user_launch_requires_an_existing_config_directory() -> io::Result<()> {
+        with_user_fixture(|root| {
+            let missing = root.join("missing");
+            let file = root.join("file");
+            fs::write(&file, [])?;
+            for registry in [
+                json!({}),
+                json!({"config": []}),
+                json!({"config": ["relative"]}),
+                json!({"config": [file]}),
+                json!({"config": [missing]}),
+            ] {
+                let launch = Launch::prepare(root, root, root, false, true, Some(&registry));
+                assert!(launch.is_err(), "accepted invalid config: {registry}");
+            }
+            assert!(!missing.exists());
+            assert!(!root.join("input-config").exists());
+            Ok(())
+        })
+    }
+
     #[test]
     fn private_settings_do_not_import_the_user_registry() -> io::Result<()> {
         let temp = env::temp_dir();
@@ -326,8 +606,8 @@ mod tests {
         let runtime = root.join("Test Runtime");
         let driver = root.join("驱动").join(DRIVER);
         let original = env::var_os("VR_PATHREG_OVERRIDE");
-        let launch = Launch::prepare(&root, &runtime, &driver, false, false)?;
-        let other = Launch::prepare(&root, &runtime, &driver, true, true)?;
+        let launch = Launch::prepare(&root, &runtime, &driver, false, false, None)?;
+        let other = Launch::prepare(&root, &runtime, &driver, true, true, None)?;
         for (block, expected) in [(&launch.environment, "0"), (&other.environment, "1")] {
             let env = String::from_utf16_lossy(block);
             assert!(
@@ -376,7 +656,7 @@ mod tests {
             serde_json::to_vec(&changed)?,
         )?;
         fs::write(config.join("test-binding.json"), b"{}")?;
-        let next = Launch::prepare(&root, &runtime, &driver, false, true)?;
+        let next = Launch::prepare(&root, &runtime, &driver, false, true, None)?;
         let paths = load(next.directory.join("openvrpaths.vrpath"))?;
         assert_eq!(paths["config"], json!([config]));
         let retained = load(config.join("steamvr.vrsettings"))?;

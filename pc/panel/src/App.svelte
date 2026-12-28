@@ -2,11 +2,11 @@
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
-    ArrowRight, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
+    ArrowRight, Box, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
     Hand, Mic, Monitor, PanelBottom, RefreshCw, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
-    applyingVideo, canApply, changed, direction, phases, preferences,
+    applyingVideo, canApply, changed, direction, phases, preferences, steamVrMode,
     validVideo, videoChanged, type Audio, type GestureChange, type Snapshot, type Video,
   } from "./model";
   import AudioSettings from "./AudioSettings.svelte";
@@ -28,7 +28,9 @@
   let videoTimer: number | undefined;
   let switching = $state(false);
   let streamError = $state("");
-  let sharingError = $state("");
+  const settingCommands = { share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr" };
+  let settingErrors = $state({ share_inputs: "", private_steamvr: "" });
+  const steamVr = $derived(steamVrMode(core));
   let gestureError = $state("");
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
@@ -45,7 +47,8 @@
     const sync = reset || !dirty;
     if (core && changed(core, value) && saved) clearMessage();
     if (core && videoChanged(core.video, value.video)) videoError = "";
-    if (core?.share_inputs !== value.share_inputs) sharingError = "";
+    if (core?.share_inputs !== value.share_inputs) settingErrors.share_inputs = "";
+    if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
@@ -65,7 +68,7 @@
     if (manual) {
       clearMessage();
       streamError = "";
-      sharingError = "";
+      settingErrors = { share_inputs: "", private_steamvr: "" };
       gestureError = "";
     }
     try {
@@ -108,18 +111,18 @@
     }
   }
 
-  async function toggleSharing() {
+  async function toggleSetting(key: keyof typeof settingCommands) {
     if (saving || switching || !core) return;
     switching = true;
     ++ticket;
     loading = false;
-    sharingError = "";
+    settingErrors[key] = "";
     try {
       // Keep the last confirmed value until the core has persisted the change.
-      applySnapshot(await invoke<Snapshot>("set_input_sharing", { enabled: !core.share_inputs }));
+      applySnapshot(await invoke<Snapshot>(settingCommands[key], { enabled: !core[key] }));
       stamp();
     } catch (error) {
-      sharingError = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
+      settingErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
     } finally {
       switching = false;
     }
@@ -393,23 +396,54 @@
       {#if !core}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取设置。"}</div>
       {:else}
-        {#if sharingError || core.sharing_error}
-          <div class="notice" role="alert"><CircleAlert size={17}/>{sharingError || core.sharing_error}</div>
-        {/if}
+        <div class="settings-card">
+          <div class="option">
+            <span class="tile"><Box size={23}/></span>
+            <div>
+              <h3 id="steamvr-label">使用私有 SteamVR 实例</h3>
+              <div id="steamvr-note">
+                <p>默认沿用你的 SteamVR 设置、输入绑定和其他驱动。本次启动会跳过 PICO Connect 驱动。开启私有实例后使用独立设置，外部驱动只加载 PSVRP。</p>
+                <p role="status">
+                  {#if steamVr.active === null}
+                    下次启动将使用{steamVr.saved ? "私有实例" : "个人环境"}。连接头显前，请先退出 SteamVR。
+                  {:else}
+                    本次使用{steamVr.active ? "私有实例" : "个人环境"}。
+                    {#if steamVr.pending}
+                      下次启动 SteamVR 时将切换到{steamVr.saved ? "私有实例" : "个人环境"}。
+                    {:else}
+                      更改在下次启动 SteamVR 时生效，不会中断串流。
+                    {/if}
+                  {/if}
+                </p>
+              </div>
+            </div>
+            <button class="switch" role="switch" aria-labelledby="steamvr-label"
+              aria-describedby="steamvr-note" aria-checked={steamVr.saved}
+              disabled={saving || switching} onclick={() => toggleSetting("private_steamvr")}></button>
+          </div>
+          {#if settingErrors.private_steamvr}
+            <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.private_steamvr}</div>
+          {:else if steamVr.pending}
+            <div class="notice" role="status"><CircleAlert size={17}/>退出游戏后，在概览页停止串流，再开启服务并重新连接头显。</div>
+          {/if}
+        </div>
         <div class="settings-card">
           <div class="option">
             <span class="tile"><Share2 size={23}/></span>
             <div>
               <h3 id="sharing-label">共享输入数据</h3>
               <div id="sharing-note">
-                <p>串流时，允许同一 Windows 登录会话的应用通过本机共享内存读取头部位姿、瞳距和经头显授权的视线方向、双手关节与捏合强度。</p>
+                <p>串流时，同一 Windows 登录会话的应用可通过共享内存读取头部位姿、瞳距和经头显授权的视线方向、双手关节与捏合强度。</p>
                 <p>更改立即保存并生效。关闭共享不影响 SteamVR 手追、眼动或串流。</p>
               </div>
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"
               aria-describedby="sharing-note" aria-checked={core.share_inputs}
-              disabled={saving || switching} onclick={toggleSharing}></button>
+              disabled={saving || switching} onclick={() => toggleSetting("share_inputs")}></button>
           </div>
+          {#if settingErrors.share_inputs || core.sharing_error}
+            <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.share_inputs || core.sharing_error}</div>
+          {/if}
         </div>
       {/if}
     </section>

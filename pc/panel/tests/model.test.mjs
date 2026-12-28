@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   applyingVideo, canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences,
-  qualityLevels, validVideo, videoChanged,
+  qualityLevels, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -24,6 +24,18 @@ const base = {
 test("an unavailable core cannot receive settings", () => {
   assert.equal(direction(null, "uplink"), "状态未知");
   assert.equal(canApply(null, preferences(base)), false);
+});
+
+test("SteamVR defaults to the user's environment without guessing the running mode", () => {
+  for (const status of [null, base, { ...base, stream: {} }]) {
+    assert.deepEqual(steamVrMode(status), { saved: false, active: null, pending: false });
+  }
+  for (const saved of [true, false]) {
+    for (const [active, pending] of [[null, false], [saved, false], [!saved, true]]) {
+      const status = { ...base, private_steamvr: saved, stream: { private_steamvr: active } };
+      assert.deepEqual(steamVrMode(status), { saved, active, pending });
+    }
+  }
 });
 
 test("changing playback does not require a microphone", () => {

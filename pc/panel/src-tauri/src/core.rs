@@ -15,6 +15,8 @@ pub struct Status {
     peer: Option<String>,
     stream: Option<Stream>,
     video: Video,
+    #[serde(default)]
+    private_steamvr: bool,
     share_inputs: bool,
     sharing_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,6 +34,7 @@ pub struct Status {
 #[derive(Debug, Serialize, Deserialize)]
 struct Stream {
     address: Option<String>,
+    private_steamvr: Option<bool>,
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -117,6 +120,9 @@ enum Request {
     SetAudio(Audio),
     SetVideo(Video),
     SetInputSharing {
+        enabled: bool,
+    },
+    SetPrivateSteamvr {
         enabled: bool,
     },
     ImportGesture {
@@ -342,6 +348,14 @@ pub async fn set_input_sharing(
 }
 
 #[tauri::command]
+pub async fn set_private_steamvr(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetPrivateSteamvr { enabled }).await
+}
+
+#[tauri::command]
 pub async fn set_audio(
     core: tauri::State<'_, crate::lifecycle::Core>,
     settings: Audio,
@@ -396,6 +410,7 @@ mod tests {
     fn active_routes_do_not_overwrite_saved_audio() {
         let mut value = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
         let status = &mut value["status"];
+        status["private_steamvr"] = false.into();
         status["outputs"] = serde_json::json!([{"id":"speakers","name":"Speakers"}]);
         status["active_audio"] = serde_json::json!({
             "downlink":true, "uplink":true, "device_id":"virtual-1",
@@ -437,6 +452,39 @@ mod tests {
         assert!(after.share_inputs);
         assert_eq!(after.sharing_error.as_deref(), Some("无法发布共享数据"));
         assert_eq!(after.video, before.video);
+    }
+
+    #[test]
+    fn steamvr_preference_is_independent_of_the_active_session() {
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        status["stream"] = serde_json::json!({
+            "frames":0,"dropped":0,"fps":0.0,"encode_us":0,"gaze_active":false,
+            "vrs_supported":false,"dynamic_supported":false,"hevc_supported":false
+        });
+        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(!legacy.private_steamvr);
+        assert_eq!(legacy.stream.unwrap().private_steamvr, None);
+
+        for enabled in [true, false] {
+            assert_eq!(
+                serde_json::to_value(Request::SetPrivateSteamvr { enabled }).unwrap(),
+                serde_json::json!({"op":"set_private_steamvr","enabled":enabled})
+            );
+            status["private_steamvr"] = enabled.into();
+            for active in [None, Some(true), Some(false)] {
+                status["stream"]["private_steamvr"] = serde_json::json!(active);
+                let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+                assert_eq!(parsed.private_steamvr, enabled);
+                assert_eq!(parsed.stream.as_ref().unwrap().private_steamvr, active);
+                let result = serde_json::to_value(parsed).unwrap();
+                assert_eq!(result["private_steamvr"], enabled);
+                assert_eq!(
+                    result["stream"]["private_steamvr"],
+                    serde_json::json!(active)
+                );
+            }
+        }
     }
 
     #[test]

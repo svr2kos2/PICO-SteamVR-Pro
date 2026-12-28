@@ -86,9 +86,13 @@ pub(super) fn running() -> io::Result<Vec<(u32, String)>> {
 pub(super) fn environment(overrides: &[(&str, &Path)]) -> Vec<u16> {
     let mut variables: Vec<_> = std::env::vars_os()
         .filter(|(key, _)| {
-            !overrides
-                .iter()
-                .any(|(name, _)| key.eq_ignore_ascii_case(name))
+            // A parent test harness can otherwise force a different driver
+            // or settings file even when the registry and config are correct.
+            !key.eq_ignore_ascii_case("VR_FORCE_TEST_DRIVER")
+                && !key.eq_ignore_ascii_case("VR_SETTINGS_FILE")
+                && !overrides
+                    .iter()
+                    .any(|(name, _)| key.eq_ignore_ascii_case(name))
         })
         .collect();
     for &(key, path) in overrides {

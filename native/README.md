@@ -77,7 +77,11 @@ PRT1 的位姿和 PHN1 使用同一追踪空间。SteamVR 会把 `UpdatePoseComp
 
 其余按钮、轴及换算后的位姿交给 SteamVR，由绑定决定用途。默认绑定通过 `LockMousePosition` 和右手 `joystick` 控制滚动，合成器根据悬停面板选择 `scroll_discrete` 或 `scroll_smooth`。驱动不会向 Windows 桌面发送鼠标事件。
 
-仅在手追会话启动前，核心把 PSVRP 专用配置中的 `dashboard.laserRayWidthScale` 设为 0。单独把 `laserLength` 调到最小，指向空白时仍可能出现光束。保留用户的光标大小、透明度和激光长度。
+个人环境沿用 SteamVR 的激光设置。仅在私有实例的手追会话启动前，核心把专用配置中的 `dashboard.laserRayWidthScale` 设为 0。单独把 `laserLength` 调到最小，指向空白时仍可能出现光束。
+
+在用户配置中找不到 PSVRP 的 `0x50565231` 空间时，驱动通过 `Prop_DriverProvidedChaperoneJson_String` 提供临时初始空间。它声明原地站立的活动范围，附带供 `IVRChaperoneSetup` 使用的闭合占位轮廓。此时 SteamVR 能应用偏移，无法把偏移保存到其他头显的房间记录中。
+
+驱动把有效的串流位姿视为虚拟头显在用，通过 `/proximity` 报告状态。位姿失效时清除该状态，不改动用户的全局待机策略。此值不代表真实佩戴传感器的读数。
 
 `native/build-driver.ps1` 的模拟主机使用独立映射检查设备角色、左右手骨骼坐标、运动范围、五类组件、帧号同步和失联释放。测试还会快速移动和旋转右掌，用实际提交的掌心与光标偏移重建射线，核对起点及朝向。`native/test.ps1` 另检查捏合拖动、光标锁定、手势冲突与追踪中断。两项测试均不会打开真实 SteamVR。
 

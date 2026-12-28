@@ -137,6 +137,12 @@ pub(super) fn stage(root: &Path, driver: &Path, sources: &[Source]) -> io::Resul
         fs::create_dir_all(to.parent().unwrap())?;
         fs::copy(driver.join(file), to)?;
     }
+    // The staged driver only exists for sessions with tracked hands. Supply
+    // its defaults here, never in the user's steamvr.vrsettings.
+    let settings = dest.join("resources/settings");
+    let mut defaults = load(&settings, "default.vrsettings")?;
+    defaults["driver_psvrp_pro"]["hands"] = json!(true);
+    write(&settings, "default.vrsettings", &defaults)?;
     profiles(
         &driver.join("resources/input"),
         &dest.join("resources"),
@@ -181,7 +187,10 @@ mod tests {
         profiles(&source, &out, &sources)?;
         let dir = out.join("input");
         let hmd = load(&dir, "hmd_profile.json")?;
-        assert_eq!(hmd["input_source"], json!({"/pose/raw":{"type":"pose"}}));
+        assert_eq!(
+            hmd["input_source"],
+            json!({"/pose/raw":{"type":"pose"}, "/proximity":{"type":"button"}})
+        );
         assert!(hmd["input_source"].get("/input/psvrp_pinch").is_none());
         assert_eq!(
             load(&dir, "laser.json")?["bindings"]["/actions/lasermouse"]["sources"],

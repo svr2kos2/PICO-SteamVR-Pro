@@ -20,6 +20,7 @@ try {
     window.calls = [];
     window.changes = [];
     window.shared = [];
+    window.steamVrChanges = [];
     window.videoChanges = [];
     window.gestureChanges = [];
     window.__TAURI_INTERNALS__ = {
@@ -107,6 +108,12 @@ try {
           if (window.rejectSharing) throw "无法保存共享设置。";
           window.testState.share_inputs = args.enabled;
           window.testState.sharing_error = null;
+        } else if (command === "set_private_steamvr") {
+          window.steamVrChanges.push(args);
+          if (window.rejectMode) throw "无法保存 SteamVR 启动设置。";
+          if (window.pauseMode) await new Promise(resolve => { window.releaseMode = resolve; });
+          // Keep the currently running SteamVR instance intact.
+          window.testState.private_steamvr = args.enabled;
         } else if (command === "set_audio") {
           if (window.rejectAudio) throw "保存音频设置失败。";
           window.changes.push(args.settings);
@@ -127,6 +134,7 @@ try {
   const playback = page.getByRole("switch", { name: "音频输出" });
   const mic = page.getByRole("switch", { name: "音频输入" });
   const sharing = page.getByRole("switch", { name: "共享输入数据" });
+  const privateMode = page.getByRole("switch", { name: "使用私有 SteamVR 实例" });
   await page.goto(server.resolvedUrls.local[0]);
   await text("尚未连接核心").waitFor();
   await text("核心离线").first().waitFor();
@@ -145,6 +153,7 @@ try {
   await text("设置").click();
   assert(await failure.isVisible());
   assert.equal(await sharing.count(), 0);
+  assert.equal(await privateMode.count(), 0);
   await text("输入").click();
   assert(await failure.isVisible());
   assert.equal(await text("导入模块").count(), 0);
@@ -492,6 +501,7 @@ try {
   assert.deepEqual(await page.evaluate(() => window.testState), before);
   assert(await page.evaluate(start => window.calls.slice(start)
     .every(command => command === "status" || command === "set_input_sharing"), offset));
+  await checkSteamVrMode(page, text, privateMode, sharing);
   await checkGestures(page, text);
   await text("音频").click();
   assert(await playback.isChecked());
@@ -537,6 +547,75 @@ try {
 } finally {
   await browser?.close();
   server.httpServer.close();
+}
+
+async function checkSteamVrMode(page, text, toggle, sharing) {
+  const start = await page.evaluate(() => window.calls.length);
+  const pending = page.getByText(/在概览页停止串流，再开启服务并重新连接头显/);
+  assert(!(await toggle.isChecked()));
+  assert(await page.getByText(/默认沿用.*SteamVR 设置、输入绑定和其他驱动.*跳过 PICO Connect 驱动.*外部驱动只加载 PSVRP/).isVisible());
+  assert(await page.getByText(/下次启动将使用个人环境/).isVisible());
+  assert.equal(await pending.count(), 0);
+
+  await page.evaluate(() => {
+    window.testState.stream.private_steamvr = false;
+    window.rejectMode = true;
+  });
+  await text("刷新状态").click();
+  await page.getByText(/本次使用个人环境/).waitFor();
+  await toggle.click();
+  await text("无法保存 SteamVR 启动设置。").waitFor();
+  assert(!(await toggle.isChecked()));
+  assert.equal(await pending.count(), 0);
+
+  const before = await page.evaluate(() => {
+    window.rejectMode = false;
+    window.pauseMode = true;
+    return structuredClone(window.testState);
+  });
+  await toggle.click();
+  await page.waitForFunction(() => !!window.releaseMode);
+  assert(await toggle.isDisabled());
+  assert(!(await toggle.isChecked()));
+  assert(await sharing.isDisabled());
+  await page.evaluate(() => { window.pauseMode = false; window.releaseMode(); });
+  await pending.waitFor();
+  assert(await toggle.isChecked());
+  assert(await page.getByText(/本次使用个人环境.*下次启动 SteamVR 时将切换到私有实例/).isVisible());
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.testState), { ...before, private_steamvr: true });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert(await toggle.evaluate(b => b.getBoundingClientRect().right <= innerWidth));
+  assert(await pending.evaluate(n => n.getBoundingClientRect().bottom <= innerHeight));
+
+  // A short disconnect keeps the current SteamVR session, so the preference
+  // must not be treated as active until the core reports that it is.
+  await page.evaluate(() => { window.testState.phase = "reconnecting"; });
+  await text("刷新状态").click();
+  assert(await pending.isVisible());
+  await page.evaluate(() => {
+    window.testState.phase = "listening";
+    window.testState.stream.private_steamvr = null;
+  });
+  await text("刷新状态").click();
+  await page.getByText(/下次启动将使用私有实例/).waitFor();
+  assert.equal(await pending.count(), 0);
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    window.testState.stream.private_steamvr = true;
+  });
+  await text("刷新状态").click();
+  await page.getByText(/本次使用私有实例/).waitFor();
+  assert.equal(await pending.count(), 0);
+  await toggle.click();
+  assert(!(await toggle.isChecked()));
+  assert(await page.getByText(/本次使用私有实例.*下次启动 SteamVR 时将切换到个人环境/).isVisible());
+  assert(await pending.isVisible());
+  assert.deepEqual(await page.evaluate(() => window.steamVrChanges), [
+    { enabled: true }, { enabled: true }, { enabled: false },
+  ]);
+  assert(await page.evaluate(offset => window.calls.slice(offset)
+    .every(command => command === "status" || command === "set_private_steamvr"), start));
 }
 
 async function checkGestures(page, text) {

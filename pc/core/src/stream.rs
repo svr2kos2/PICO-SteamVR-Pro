@@ -56,6 +56,7 @@ pub struct Status {
     fps: f32,
     encode_us: u32,
     server_pid: Option<u32>,
+    private_steamvr: Option<bool>,
     active_video: Option<Video>,
     dynamic_supported: bool,
     hevc_supported: bool,
@@ -79,6 +80,7 @@ struct Shared {
     stop: AtomicBool,
     audio: Arc<audio_live::Control>,
     snapshot: Mutex<Status>,
+    preferences: Mutex<Preferences>,
     video: Mutex<Video>,
     video_changed: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
@@ -108,6 +110,9 @@ impl Shared {
     fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
     }
+    fn preferences(&self) -> Preferences {
+        *self.preferences.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn video(&self) -> Video {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -122,13 +127,50 @@ impl Shared {
             }
         });
     }
+
+    fn connected(
+        &self,
+        peer: IpAddr,
+        video: Video,
+        optics: Optics,
+        caps: Capabilities,
+        retained_mode: Option<bool>,
+    ) -> bool {
+        // The launch decision is fixed before reporting "connected". A short
+        // reconnect reuses that decision even if the preference has changed.
+        let private_steamvr = retained_mode.unwrap_or_else(|| self.preferences().private_steamvr);
+        self.update(|s| {
+            *s = Status {
+                phase: "connected",
+                address: s.address,
+                peer: Some(peer),
+                rotation_supported: true,
+                vrs_supported: caps.vrs,
+                dynamic_supported: caps.dynamic,
+                hevc_supported: caps.hevc,
+                hfov_deg: Some(horizontal_fov(optics)),
+                private_steamvr: Some(private_steamvr),
+                active_video: Some(video),
+                ..Status::default()
+            };
+        });
+        private_steamvr
+    }
+
+    fn reconnecting(&self, video: Video) {
+        self.update(|s| {
+            s.phase = "reconnecting";
+            s.active_video = Some(video);
+            s.quad_mode = QuadMode::Stereo;
+            s.fps = 0.;
+        });
+    }
 }
 
 pub struct Controller {
     pub gestures: Library,
     worker: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
-    preferences: Preferences,
     path: PathBuf,
 }
 
@@ -137,8 +179,12 @@ impl Controller {
         let mut this = Self {
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
             worker: None,
-            shared: Arc::new(Shared::default()),
-            preferences: Preferences::load(&path.with_file_name("settings-v1.json")),
+            shared: Arc::new(Shared {
+                preferences: Mutex::new(Preferences::load(
+                    &path.with_file_name("settings-v1.json"),
+                )),
+                ..Shared::default()
+            }),
             path,
         };
         this.audio().configure(audio);
@@ -162,7 +208,10 @@ impl Controller {
         self.shared.video()
     }
     pub fn share_inputs(&self) -> bool {
-        self.preferences.share_inputs
+        self.shared.preferences().share_inputs
+    }
+    pub fn private_steamvr(&self) -> bool {
+        self.shared.preferences().private_steamvr
     }
     pub fn openxr_rotation(&self) -> bool {
         // VID4 always sends FRM9 bit 3. Ignore previously saved rotation choices.
@@ -178,13 +227,23 @@ impl Controller {
     fn save_preferences(&mut self, next: Preferences) -> Result<(), String> {
         settings::persist(&next, &self.path.with_file_name("settings-v1.json"))
             .map_err(|_| "无法保存设置，请检查配置目录。".to_string())?;
-        self.preferences = next;
+        *self
+            .shared
+            .preferences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
+    }
+    pub fn save_private_steamvr(&mut self, enabled: bool) -> Result<(), String> {
+        self.save_preferences(Preferences {
+            private_steamvr: enabled,
+            ..self.shared.preferences()
+        })
     }
     pub fn save_sharing(&mut self, enabled: bool) -> Result<(), String> {
         self.save_preferences(Preferences {
             share_inputs: enabled,
-            ..self.preferences
+            ..self.shared.preferences()
         })?;
         self.shared.set_sharing(enabled && self.running());
         Ok(())
@@ -221,6 +280,7 @@ impl Controller {
                 "idle"
             };
             current.peer = None;
+            current.private_steamvr = None;
             current.active_video = None;
             current.video_error = None;
             current.dynamic_supported = false;
@@ -259,6 +319,7 @@ impl Controller {
         let shared = Arc::new(Shared {
             pipeline: Arc::clone(&self.gestures.pipeline),
             audio: Arc::clone(&self.shared.audio),
+            preferences: Mutex::new(self.shared.preferences()),
             video: Mutex::new(self.video()),
             ..Default::default()
         });
@@ -580,6 +641,7 @@ impl Pending {
 
 struct Live {
     runtime: Runtime,
+    private_steamvr: bool,
     host: Host,
     optics: Optics,
     video: Video,
@@ -597,6 +659,7 @@ impl Live {
         first: Tracking,
         video: Video,
         pipeline: Option<Arc<Mutex<Pipeline>>>,
+        private_steamvr: bool,
     ) -> io::Result<Self> {
         let mut host = Host::create(MAPPING_NAME, video.config()?)?;
         host.set_optics(optics.0).map_err(io::Error::other)?;
@@ -610,9 +673,11 @@ impl Live {
             driver,
             video.quad_views,
             hands.as_ref().map(|h| h.sources.as_slice()),
+            private_steamvr,
         )?;
         Ok(Self {
             runtime,
+            private_steamvr,
             host,
             optics,
             video,
@@ -756,20 +821,6 @@ fn serve(
             client.cancel();
             break;
         }
-        shared.update(|s| {
-            *s = Status {
-                phase: "connected",
-                address: s.address,
-                peer: Some(client.ip),
-                rotation_supported: true,
-                vrs_supported: client.caps.vrs,
-                dynamic_supported: client.caps.dynamic,
-                hevc_supported: client.caps.hevc,
-                hfov_deg: Some(horizontal_fov(optics)),
-                active_video: Some(video),
-                ..Status::default()
-            };
-        });
         // The device list and dashboard policy are fixed when vrserver starts.
         // Re-negotiate them if hand permission changed during a short reconnect.
         if live
@@ -778,6 +829,13 @@ fn serve(
         {
             live = None;
         }
+        let private_steamvr = shared.connected(
+            client.ip,
+            video,
+            optics,
+            client.caps,
+            live.as_ref().map(|run| run.private_steamvr),
+        );
         let run = match &mut live {
             Some(run) => {
                 run.host.reset();
@@ -791,6 +849,7 @@ fn serve(
                     first,
                     video,
                     client.caps.hands.then(|| Arc::clone(&shared.pipeline)),
+                    private_steamvr,
                 ) {
                     Ok(run) => live.insert(run),
                     Err(e) => {
@@ -831,12 +890,7 @@ fn serve(
         }
         run.host.reset();
         resume_caps = client.caps;
-        shared.update(|s| {
-            s.phase = "reconnecting";
-            s.active_video = Some(run.video);
-            s.quad_mode = QuadMode::Stereo;
-            s.fps = 0.;
-        });
+        shared.reconnecting(run.video);
         deadline = Instant::now() + RESUME_WAIT;
     }
     pending.into_iter().for_each(Pending::cancel);
@@ -1167,6 +1221,40 @@ fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_steamvr_changes_only_on_a_new_runtime() {
+        let shared = Shared::default();
+        let video = Video::default();
+        let connect = |retained| {
+            shared.connected(
+                Ipv4Addr::LOCALHOST.into(),
+                video,
+                Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.])),
+                Capabilities::default(),
+                retained,
+            )
+        };
+        let active = || shared.snapshot.lock().unwrap().private_steamvr;
+        shared.listening(None);
+        for mode in [false, true] {
+            assert_eq!(active(), None);
+            let launched = connect(None);
+            assert_eq!(launched, mode);
+            assert_eq!(active(), Some(mode));
+            shared.preferences.lock().unwrap().private_steamvr = !mode;
+            shared.update(|s| s.phase = "streaming");
+            assert_eq!(active(), Some(mode));
+            shared.reconnecting(video);
+            assert_eq!(active(), Some(mode));
+            assert_eq!(connect(Some(launched)), mode);
+            assert_eq!(active(), Some(mode));
+            shared.listening(None);
+        }
+        assert!(!connect(None));
+        shared.listening(Some("launch failed".into()));
+        assert_eq!(active(), None);
+    }
 
     #[test]
     fn only_local_addresses_and_exact_discovery_datagrams() -> io::Result<()> {

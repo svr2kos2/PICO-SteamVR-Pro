@@ -113,6 +113,9 @@ enum Request {
     SetInputSharing {
         enabled: bool,
     },
+    SetPrivateSteamvr {
+        enabled: bool,
+    },
     ImportGesture {
         path: std::path::PathBuf,
     },
@@ -152,6 +155,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
+        Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
         Request::ImportGesture { path } => stream.gestures.import(&path),
         Request::RemoveGesture { id } => stream.gestures.remove(&id),
         Request::EnableGesture { id, enabled } => stream.gestures.enable(&id, enabled),
@@ -180,6 +184,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         "stream":active,"video":stream.video(),
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
+        "private_steamvr":stream.private_steamvr(),
         "share_inputs":stream.share_inputs(),"sharing_error":stream.sharing_error(),
         "downlink":audio.downlink,"uplink":audio.uplink,"device_id":audio.device_id,
         "output_id":audio.output_id,"mic_source":audio.mic_source,
@@ -333,6 +338,11 @@ mod tests {
         assert!(r["status"]["stream"].get("code").is_none());
         assert_eq!(r["status"]["share_inputs"], false);
         assert_eq!(r["status"]["openxr_rotation"], true);
+        assert_eq!(r["status"]["private_steamvr"], false);
+        assert_eq!(
+            r["status"]["stream"].get("private_steamvr"),
+            Some(&Value::Null)
+        );
         assert_eq!(r["status"]["stream"]["rotation_supported"], false);
         assert!(r["status"].get("peripheral_vrs").is_none());
         assert_eq!(r["status"]["stream"]["vrs_supported"], false);
@@ -341,6 +351,18 @@ mod tests {
             |enabled: bool| format!("{{\"op\":\"set_openxr_rotation\",\"enabled\":{enabled}}}\n");
         let sharing =
             |enabled: bool| format!("{{\"op\":\"set_input_sharing\",\"enabled\":{enabled}}}\n");
+        let private =
+            |enabled: bool| format!("{{\"op\":\"set_private_steamvr\",\"enabled\":{enabled}}}\n");
+        for invalid in [
+            r#"{"op":"set_private_steamvr"}"#,
+            r#"{"op":"set_private_steamvr","enabled":1}"#,
+            r#"{"op":"set_private_steamvr","enabled":true,"restart":true}"#,
+        ] {
+            assert_eq!(
+                exchange(&name, format!("{invalid}\n").as_bytes()).await?["ok"],
+                false
+            );
+        }
         for enabled in [false, true] {
             let retired = format!("{{\"op\":\"set_peripheral_vrs\",\"enabled\":{enabled}}}\n");
             assert_eq!(exchange(&name, retired.as_bytes()).await?["ok"], false);
@@ -352,6 +374,17 @@ mod tests {
         assert!(enabled["status"]["sharing_error"].is_null());
         let saved = || Controller::new(dir.join("video-v1.json"), false, Audio::default());
         assert!(saved().share_inputs());
+        let selected = exchange(&name, private(true).as_bytes()).await?;
+        assert_eq!(selected["ok"], true);
+        assert_eq!(selected["status"]["private_steamvr"], true);
+        assert_eq!(
+            selected["status"]["stream"].get("private_steamvr"),
+            Some(&Value::Null)
+        );
+        assert_eq!(selected["status"]["phase"], "idle");
+        assert_eq!(selected["status"]["share_inputs"], true);
+        assert_eq!(selected["status"]["video"], enabled["status"]["video"]);
+        assert!(saved().private_steamvr());
         let denied = exchange(&name, rotation(false).as_bytes()).await?;
         assert_eq!(denied["ok"], false);
         let changed = exchange(&name, rotation(true).as_bytes()).await?;
@@ -426,6 +459,11 @@ mod tests {
         let disabled = exchange(&name, sharing(false).as_bytes()).await?;
         assert_eq!(disabled["status"]["share_inputs"], false);
         assert_eq!(disabled["status"]["openxr_rotation"], true);
+        assert_eq!(disabled["status"]["private_steamvr"], true);
+        assert!(saved().private_steamvr());
+        let user = exchange(&name, private(false).as_bytes()).await?;
+        assert_eq!(user["status"]["private_steamvr"], false);
+        assert!(!saved().private_steamvr());
         assert!(!saved().share_inputs());
         assert!(saved().openxr_rotation());
         assert_eq!(saved().video().mbps, 250);
@@ -437,6 +475,7 @@ mod tests {
             std::fs::write(&prefs, &old)?;
             let mut controller = saved();
             assert!(controller.share_inputs());
+            assert!(!controller.private_steamvr());
             assert_eq!(std::fs::read_to_string(&prefs)?, old);
             controller.save_sharing(false).unwrap();
             let stored: Value = serde_json::from_slice(&std::fs::read(&prefs)?)?;
@@ -445,6 +484,7 @@ mod tests {
         }
         std::fs::write(&prefs, br#"{"share_inputs":true}"#)?;
         assert!(saved().share_inputs());
+        assert!(!saved().private_steamvr());
         assert!(saved().openxr_rotation());
         std::fs::write(&prefs, br#"{"share_inputs":true,"openxr_rotation":false}"#)?;
         assert!(saved().openxr_rotation());
@@ -453,6 +493,14 @@ mod tests {
         assert!(!saved().share_inputs());
         std::fs::remove_file(&prefs)?;
         std::fs::create_dir(&prefs)?;
+        assert_eq!(
+            exchange(&name, private(true).as_bytes()).await?["ok"],
+            false
+        );
+        assert_eq!(
+            exchange(&name, b"{\"op\":\"status\"}\n").await?["status"]["private_steamvr"],
+            false
+        );
         let failed = exchange(&name, sharing(true).as_bytes()).await?;
         assert_eq!(failed["ok"], false);
         assert_eq!(

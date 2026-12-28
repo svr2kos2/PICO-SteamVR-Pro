@@ -55,6 +55,8 @@ private:
     uint64_t frequency{};
     unsigned carried{}, unavailable{}, late{};
     VRInputComponentHandle_t eyeHandle=k_ulInvalidInputComponentHandle;
+    VRInputComponentHandle_t proximity=k_ulInvalidInputComponentHandle;
+    bool presentLast=false;
     bool eyeError=false;
     bool hands=false;
     HeadsetRoutes routes;
@@ -120,6 +122,12 @@ private:
         v->SetStringProperty(props,Prop_ManufacturerName_String,"PSVRP");
         v->SetStringProperty(props,Prop_ModelNumber_String,"PSVRP Pro HMD");
         v->SetStringProperty(props,Prop_SerialNumber_String,serial);
+        // Only bootstrap a new PSVRP universe. Never attach another HMD's
+        // standing transform to poses expressed in the PICO floor space.
+        char room[512]{};
+        const auto size=GetEnvironmentVariableA("PSVRP_BOOTSTRAP_ROOM",room,sizeof(room));
+        if (size && size<sizeof(room))
+            v->SetStringProperty(props,Prop_DriverProvidedChaperoneJson_String,room);
         v->SetUint64Property(props,Prop_CurrentUniverseId_Uint64,0x50565231);
         v->SetFloatProperty(props,Prop_DisplayFrequency_Float,float(refresh));
         v->SetFloatProperty(props,Prop_SecondsFromVsyncToPhotons_Float,.05f);
@@ -141,6 +149,13 @@ private:
                 channel->owner!=pid || channel->applied.eyes!=*projection) return E_FAIL;
         }
         startEyes(props);
+        // The virtual headset is active while its client supplies fresh poses.
+        // A stationary pose alone would put the user's compositor to sleep.
+        auto* input=VRDriverInput();
+        if (input && input->CreateBooleanComponent(props,"/proximity",&proximity)==VRInputError_None && proximity)
+            v->SetBoolProperty(props,Prop_ContainsProximitySensor_Bool,true);
+        else
+            proximity=k_ulInvalidInputComponentHandle;
         if (hands) routes.activate(props);
         return S_OK;
     }
@@ -192,6 +207,8 @@ public:
             pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
         index=k_unTrackedDeviceIndexInvalid;
         eyeHandle=k_ulInvalidInputComponentHandle;
+        proximity=k_ulInvalidInputComponentHandle;
+        presentLast=false;
         routes.deactivate();
         direct.stop();
         lastPulse=0;
@@ -276,6 +293,9 @@ public:
         store(p);
         const auto pose=tracked(p);
         VRServerDriverHost()->TrackedDevicePoseUpdated(index,pose,sizeof(pose));
+        if (proximity && pose.poseIsValid!=presentLast &&
+            VRDriverInput()->UpdateBooleanComponent(proximity,pose.poseIsValid,0.)==VRInputError_None)
+            presentLast=pose.poseIsValid;
         publishEyes(p,uint32_t(now));
         if (p.tick && !old.tick) VRDriverLog()->Log("psvrp_pro: first valid HMD pose");
     }
