@@ -34,7 +34,7 @@ public:
     void release();
     enum class Pick { Empty, Waiting, Ready, RetryReady, RetryEmpty };
     Pick pick(Receiver& callback,pacing::Pick& timing,int64_t cutoffNs);
-    uint32_t draw(const XrView* views, XrCompositionLayerProjectionView (&projection)[2][2]);
+    uint32_t draw(const XrView* views, XrCompositionLayerProjectionView (&projection)[2][2],VideoMix mix);
     void disableDetail();
     void close(XrSession session=XR_NULL_HANDLE);
 };

@@ -3,12 +3,43 @@
 #include "../../../cpp/eye_size.hpp"
 #include "../../../cpp/pacing.hpp"
 #include "../../../cpp/stereo_pairs.hpp"
+#include "../../../cpp/hand_sample.hpp"
 #include <cassert>
 #include <cstring>
 #include <limits>
 #include <memory>
 
 namespace {
+void handSamples() {
+    constexpr auto flags=XR_SPACE_LOCATION_POSITION_VALID_BIT|XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
+    for (auto& j:joints) {
+        j.locationFlags=flags;
+        j.pose={{0,0,0,.999f},{.1f,1.5f,-.25f}};
+    }
+    HandSample frame;
+    joints[10].pose.position.x=.11f;
+    frame.set(0,joints,NAN);
+    assert(frame.mask[0]==0x3ffffff && frame.mask[1]==0);
+    assert(frame.data[0]==1 && frame.data[1]==.1f && frame.data[2]==1.5f && frame.data[3]==-.25f);
+    assert(std::abs(frame.data[7]-1)<1e-6f);
+    joints[10].pose.position.x=.20f;
+    frame.set(1,joints,.8f);
+    assert(frame.mask[1]==0x3ffffff && frame.data[HandSample::stride]==.8f);
+    HandSample partial;
+    partial.set(0,joints,NAN);
+    assert(partial.data[0]==0);
+    joints[0].locationFlags=XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    joints[1].locationFlags=XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    joints[2].pose.position.y=NAN;
+    joints[3].pose.orientation.w=0;
+    joints[4].pose.orientation.z=INFINITY;
+    joints[5].pose.position.x=100;
+    partial.set(1,joints,.999f);
+    assert(partial.mask[1]==(0x3ffffff&~63));
+    for (int i=0;i<1+6*7;++i) assert(partial.data[HandSample::stride+i]==0);
+}
+
 constexpr bool pacingPolicy() {
     using namespace pacing;
     constexpr int64_t second=1000000000;
@@ -203,6 +234,14 @@ void legendProjection(const aadt_profile::Profile& profile) {
         assert(p.packing.x==m.focus[eye].x && p.packing.y==m.focus[eye].y);
         assert(p.packing.z==profile.width && p.packing.w==profile.height);
         assert(p.settings.z==m.opacity);
+        auto display=p;
+        VideoMix{}.apply(display);
+        assert(display.settings.x==1 && display.settings.y==eye && display.settings.z==m.opacity);
+        VideoMix{.25f,.4f}.apply(display);
+        assert(display.settings.x==.4f && display.settings.y==eye && display.settings.z==.75f*m.opacity);
+        display=p;
+        VideoMix{1.f,0.f}.apply(display);
+        assert(display.settings.x==0 && display.settings.z==0 && p.settings.z==m.opacity);
         auto square=legend;
         square.height=square.width;
         const auto trial=project(m,view,eye,square,codedCrop).sampling;
@@ -508,6 +547,7 @@ void allPanelProfiles() {
 }
 
 int main() {
+    handSamples();
     focusGrid();
     narrowFocusGrid();
     latePose();

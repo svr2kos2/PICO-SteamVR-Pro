@@ -1,5 +1,7 @@
 #include "renderer.hpp"
 #include "gaze.hpp"
+#include "hands.hpp"
+#include "passthrough.hpp"
 #include <android/native_window_jni.h>
 #include <cmath>
 #include <cstdio>
@@ -9,8 +11,8 @@ namespace {
 struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
-    jmethodID open,openStereo,resize,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,xrFocus;
-    jfloatArray meta,sample;
+    jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
+    jfloatArray meta,sample,joints;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
     Bridge(JNIEnv* e,jobject a):env(e),activity(a) {
@@ -23,19 +25,22 @@ struct Bridge final : Receiver {
         open=method("openDecoder","(Landroid/view/Surface;)V");
         openStereo=method("onStereoSurfaces","(Landroid/view/Surface;Landroid/view/Surface;)V");
         resize=method("nextVideo","()[I");
+        mix=method("nextMix","()[F");
         stop=method("closeDecoder","()V");
         fetch=method("latch","(J[F)[B");
-        input=method("tracking","(JJ[F)Z");
-        optics=method("optics","([FZ)V");
+        input=method("tracking","(JJ[FII[F)Z");
+        optics=method("optics","([FZZ)V");
         closed=method("stopping","()Z");
         decoding=method("decoding90Hz","()Z");
         future=method("futureFrame","()Z");
         queued=method("pendingImages","()I");
         first=method("firstFrame","()V");
         eyePermission=method("eyePermission","()Z");
+        handPermission=method("handPermission","()Z");
         xrFocus=method("xrFocus","(Z)V");
         meta=env->NewFloatArray(metaCount);
         sample=env->NewFloatArray(11);
+        joints=env->NewFloatArray(2*HandSample::stride);
         check();
     }
 
@@ -59,6 +64,16 @@ struct Bridge final : Receiver {
         bool value=env->CallBooleanMethod(activity,closed);
         check();
         return value;
+    }
+    void nextMix(VideoMix& current) {
+        auto pair=static_cast<jfloatArray>(env->CallObjectMethod(activity,mix));
+        check();
+        if (!pair) return;
+        float n[2];
+        env->GetFloatArrayRegion(pair,0,2,n);
+        env->DeleteLocalRef(pair);
+        check();
+        current={n[0],n[1]};
     }
     bool nextVideo(VideoLayout& video) {
         auto dims=static_cast<jintArray>(env->CallObjectMethod(activity,resize));
@@ -105,7 +120,12 @@ struct Bridge final : Receiver {
         check();
         return allowed;
     }
-    bool publish(int64_t time,const XrPosef& pose,int64_t sensorNs,XrQuaternionf gaze) {
+    bool handsAllowed() {
+        bool allowed=env->CallBooleanMethod(activity,handPermission);
+        check();
+        return allowed;
+    }
+    bool publish(int64_t time,const XrPosef& pose,int64_t sensorNs,XrQuaternionf gaze,const HandSample* hands) {
         const auto p=pose.position;
         const auto q=pose.orientation;
         float norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
@@ -115,11 +135,16 @@ struct Bridge final : Receiver {
         float values[]={p.x,p.y,p.z,q.x*k,q.y*k,q.z*k,q.w*k,gaze.x,gaze.y,gaze.z,gaze.w};
         env->SetFloatArrayRegion(sample,0,11,values);
         check();
-        bool validEye=env->CallBooleanMethod(activity,input,jlong(time),jlong(sensorNs),sample);
+        if (hands && (hands->mask[0] || hands->mask[1])) {
+            env->SetFloatArrayRegion(joints,0,hands->data.size(),hands->data.data());
+            check();
+        }
+        bool validEye=env->CallBooleanMethod(activity,input,jlong(time),jlong(sensorNs),sample,
+            hands?hands->mask[0]:0,hands?hands->mask[1]:0,hands?joints:nullptr);
         check();
         return validEye;
     }
-    void publishOptics(const XrView (&views)[2],bool peripheralVrs) {
+    void publishOptics(const XrView (&views)[2],bool peripheralVrs,bool handsReady) {
         float values[22];
         for (int i=0;i<2;i++) {
             auto f=views[i].fov;
@@ -133,7 +158,7 @@ struct Bridge final : Receiver {
         check();
         env->SetFloatArrayRegion(data,0,22,values);
         check();
-        env->CallVoidMethod(activity,optics,data,jboolean(peripheralVrs));
+        env->CallVoidMethod(activity,optics,data,jboolean(peripheralVrs),jboolean(handsReady));
         env->DeleteLocalRef(data);
         check();
     }
@@ -156,21 +181,52 @@ struct Client {
     XrSpace world{},head{};
     Renderer renderer;
     Gaze gaze;
+    Hands hands;
+    Passthrough passthrough;
+    VideoMix mix;
+    bool controls=false,alphaBlend=false;
+    XrEnvironmentBlendMode passthroughBlend{};
+    int handSamples[2]{};
     int gazeSamples=0,gazeTimed=0;
     PFN_xrConvertTimespecTimeToTimeKHR xrTime{};
     PFN_xrConvertTimeToTimespecTimeKHR monotonic{};
     XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    bool running=false,focused=false,refresh=false,localFloor=false;
+    bool running=false,focused=false,refresh=false,localFloor=false,handsReady=false;
     Client(JNIEnv* env,jobject activity):bridge(env,activity) {}
     ~Client() {
+        passthrough.close();
         bridge.close();
+        hands.close();
         gaze.close();
         if (head) xrDestroySpace(head);
         if (world) xrDestroySpace(world);
         renderer.close(session);
         if (xr) xrDestroyInstance(xr);
     }
-    void init(bool probe,bool allowGaze,const VideoLayout& video) {
+    void attachInputs() {
+        // OpenXR permits one successful attachment per session. A rejected
+        // optional hand profile must not take the working gaze binding down.
+        auto attach=[&]() {
+            XrActionSet sets[2]{};
+            uint32_t n=0;
+            if (gaze.actionSet()) sets[n++]=gaze.actionSet();
+            if (hands.actionSet()) sets[n++]=hands.actionSet();
+            XrSessionActionSetsAttachInfo info{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO,nullptr,n,sets};
+            return !n || XR_SUCCEEDED(xrAttachSessionActionSets(session,&info));
+        };
+        bool attached=attach();
+        if (!attached && hands.actionSet()) {
+            WARN("XR pinch binding unavailable, using fingertip distance");
+            hands.dropActions();
+            attached=attach();
+        }
+        if (!attached) {
+            WARN("XR gaze binding unavailable, using centered focus");
+            gaze.close();
+        } else if (gaze.actionSet()) gaze.createSpace(session);
+    }
+    void init(bool probe,bool allowGaze,bool allowHands,const VideoLayout& video,bool allowControls) {
+        controls=allowControls && video.legend;
         JavaVM* vm=nullptr;
         bridge.env->GetJavaVM(&vm);
         XrLoaderInitInfoAndroidKHR loader{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
@@ -184,10 +240,18 @@ struct Client {
             XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,
             XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME
         };
-        bool gazeExtension=false;
+        bool gazeExtension=false,handExtension=false,interaction=false,passExtension=false;
         for (const auto& ext:list) {
+            if (controls && !strcmp(ext.extensionName,XR_FB_PASSTHROUGH_EXTENSION_NAME))
+                passExtension=true;
+            if (controls && !strcmp(ext.extensionName,XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME))
+                alphaBlend=true;
             if (allowGaze && !strcmp(ext.extensionName,XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME))
                 gazeExtension=true;
+            if (allowHands && !strcmp(ext.extensionName,XR_EXT_HAND_TRACKING_EXTENSION_NAME))
+                handExtension=true;
+            if (allowHands && !strcmp(ext.extensionName,XR_EXT_HAND_INTERACTION_EXTENSION_NAME))
+                interaction=true;
             if (!strcmp(ext.extensionName,XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) {
                 extensions.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME);
                 localFloor=true;
@@ -198,6 +262,10 @@ struct Client {
             }
         }
         if (gazeExtension) extensions.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+        if (handExtension) extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        if (handExtension && interaction) extensions.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+        if (passExtension) extensions.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+        if (passExtension && alphaBlend) extensions.push_back(XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO,&android};
         strcpy(ci.applicationInfo.applicationName,"PICO SteamVR Pro");
@@ -205,13 +273,19 @@ struct Client {
         ci.enabledExtensionCount=extensions.size();
         ci.enabledExtensionNames=extensions.data();
         XrResult result=xrCreateInstance(&ci,&xr);
-        if (XR_FAILED(result) && gazeExtension) {
-            WARN("XR rejected gaze extension result=%d, retrying without eye input",result);
-            gazeExtension=false;
+        auto retry=[&](bool& enabled,const char* name) {
+            if (XR_SUCCEEDED(result) || !enabled) return;
+            WARN("XR rejected extension list result=%d, retrying without %s",result,name);
+            enabled=false;
             --ci.enabledExtensionCount;
             xr=XR_NULL_HANDLE;
             result=xrCreateInstance(&ci,&xr);
-        }
+        };
+        if (passExtension) retry(alphaBlend,"explicit alpha blend");
+        retry(passExtension,"passthrough");
+        if (handExtension) retry(interaction,"pinch");
+        retry(handExtension,"hands");
+        retry(gazeExtension,"gaze");
         CHECK(result);
         xrTime=XR_PROC(xr,xrConvertTimespecTimeToTimeKHR);
         monotonic=XR_PROC(xr,xrConvertTimeToTimespecTimeKHR);
@@ -223,6 +297,10 @@ struct Client {
         CHECK(xrEnumerateEnvironmentBlendModes(xr,system,stereo,n,&n,modes.data()));
         blend=modes.front();
         for (auto m:modes) if (m==XR_ENVIRONMENT_BLEND_MODE_OPAQUE) blend=m;
+        passthroughBlend=blend;
+        for (auto m:modes) if (m==XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) passthroughBlend=m;
+        passthrough.allow(passExtension);
+        if (controls) INFO("XR CTL1 passthrough=%d blend=%d explicitAlpha=%d",passExtension,passthroughBlend,alphaBlend);
         auto binding=renderer.init(xr,system,video.legend);
         XrSessionCreateInfo si{XR_TYPE_SESSION_CREATE_INFO,&binding};
         si.systemId=system;
@@ -231,9 +309,11 @@ struct Client {
         CHECK(xrCreateReferenceSpace(session,&space,&world));
         space.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
         CHECK(xrCreateReferenceSpace(session,&space,&head));
-        if (gazeExtension && bridge.eyeAllowed()) gaze.init(xr,system,session);
+        if (gazeExtension && bridge.eyeAllowed()) gaze.init(xr,system);
+        if (handExtension && bridge.handsAllowed()) hands.init(xr,system,session,interaction);
+        attachInputs();
         renderer.setup(xr,system,session,bridge,video,3000,probe);
-        INFO("XR ready LOCAL stereo %dx%d blend=%d gaze=%d",video.width,video.height,blend,gaze.active());
+        INFO("XR ready LOCAL stereo %dx%d blend=%d gaze=%d hands=%d",video.width,video.height,blend,gaze.active(),hands.active());
     }
     // Take only the vertical origin from PICO. Keep LOCAL's heading and X/Z,
     // and use the identical space for every sent pose and every rendered view.
@@ -280,6 +360,7 @@ struct Client {
                 CHECK(xrBeginSession(session,&begin));
                 running=true;
             } else if (state==XR_SESSION_STATE_STOPPING && running) {
+                passthrough.close();
                 CHECK(xrEndSession(session));
                 running=false;
                 // B3110 may transition STOPPING -> IDLE during startup. Once video
@@ -323,11 +404,31 @@ struct Client {
             return xrLocateSpace(head,world,t,&sample)==XR_SUCCESS && valid(sample.locationFlags);
         };
         if (get(time+predictionMs*1000000LL) || (predictionMs && get(time))) {
+            const bool eyes=focused && gaze.active() && bridge.eyeAllowed();
+            const bool trackHands=focused && handsReady && bridge.handsAllowed();
+            XrActiveActionSet sets[2]{};
+            XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO,nullptr,0,sets};
+            if (eyes) sets[sync.countActiveActionSets++]={gaze.actionSet(),XR_NULL_PATH};
+            if (trackHands && hands.actionSet()) sets[sync.countActiveActionSets++]={hands.actionSet(),XR_NULL_PATH};
+            const auto result=sync.countActiveActionSets?xrSyncActions(session,&sync):XR_SUCCESS;
+            bool synced=result==XR_SUCCESS;
+            if (XR_FAILED(result) && sync.countActiveActionSets==2) {
+                sync.countActiveActionSets=1;
+                synced=xrSyncActions(session,&sync)==XR_SUCCESS;
+            }
             Gaze::Sample eye{};
-            if (focused && gaze.active() && bridge.eyeAllowed()) eye=gaze.sample(session,world,display,time);
+            if (eyes && synced) eye=gaze.sample(session,world,display,time);
+            // Locate unpredicted joints at the monotonic POS1 sample time in
+            // the same floor-adjusted space. Publish zero masks on lost focus.
+            HandSample sampleHands;
+            if (trackHands && result!=XR_SESSION_NOT_FOCUSED && result!=XR_SESSION_LOSS_PENDING) {
+                sampleHands=hands.sample(session,world,time,result==XR_SUCCESS);
+                for (int i=0;i<2;++i) if (sampleHands.mask[i]) ++handSamples[i];
+            }
             const auto measured=sensorNs(eye.measured);
             if (measured) ++gazeTimed;
-            if (bridge.publish(now.tv_sec*1000000000LL+now.tv_nsec,sample.pose,measured,eye.direction))
+            if (bridge.publish(now.tv_sec*1000000000LL+now.tv_nsec,sample.pose,measured,eye.direction,
+                               handsReady?&sampleHands:nullptr))
                 ++gazeSamples;
         }
     }
@@ -358,6 +459,13 @@ struct Client {
         bool pending=false,opticsSent=false,displayed=false;
         while (!bridge.stopping() && events(videoCount>0)) {
             if (!running) { usleep(5000); continue; }
+            if (controls) {
+                bridge.nextMix(mix);
+                const bool prior=passthrough.active();
+                const auto status=passthrough.update(xr,session,world,focused && mix.passthrough>0);
+                if (XR_FAILED(status)) WARN("XR passthrough unavailable result=%d, continuing video",int(status));
+                if (passthrough.active()!=prior) INFO("XR passthrough active=%d",passthrough.active());
+            }
             VideoLayout replacement{};
             if (legend && bridge.nextVideo(replacement)) {
                 renderer.setup(xr,system,session,bridge,replacement,3000,probe);
@@ -389,6 +497,9 @@ struct Client {
             end.environmentBlendMode=blend;
             end.displayTime=fs.predictedDisplayTime;
             XrCompositionLayerProjectionView projections[2][2]{};
+            XrCompositionLayerAlphaBlendFB alpha{XR_TYPE_COMPOSITION_LAYER_ALPHA_BLEND_FB};
+            alpha.srcFactorColor=alpha.srcFactorAlpha=XR_BLEND_FACTOR_ONE_FB;
+            alpha.dstFactorColor=alpha.dstFactorAlpha=XR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA_FB;
             XrCompositionLayerProjection layers[2]{
                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION,nullptr,
                  legend?XrCompositionLayerFlags(XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT):0,
@@ -397,6 +508,7 @@ struct Client {
                  XR_NULL_HANDLE,2,projections[1]}
             };
             const XrCompositionLayerBaseHeader* headers[]{
+                passthrough.header(),
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layers[0]),
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layers[1])
             };
@@ -406,7 +518,8 @@ struct Client {
                     XrView eyes[2]{{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
                     if (locate(head,fs.predictedDisplayTime,eyes)) {
                         selectFloor(fs.predictedDisplayTime);
-                        bridge.publishOptics(eyes,legend && renderer.peripheralVrsSupported());
+                        handsReady=hands.active() && bridge.handsAllowed();
+                        bridge.publishOptics(eyes,legend && renderer.peripheralVrsSupported(),handsReady);
                         opticsSent=true;
                     }
                 }
@@ -428,8 +541,16 @@ struct Client {
                     if (!hasSource) renderer.acquire(profile);
                     XrView views[2]{{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
                     if (locate(world,fs.predictedDisplayTime,views)) {
-                        end.layerCount=renderer.draw(views,projections);
-                        end.layers=headers;
+                        auto drawMix=mix;
+                        if (!passthrough.active()) drawMix.passthrough=0;
+                        end.layerCount=renderer.draw(views,projections,drawMix);
+                        end.layers=headers+1;
+                        if (passthrough.active() && end.layerCount) {
+                            if (alphaBlend) layers[0].next=&alpha;
+                            end.environmentBlendMode=passthroughBlend;
+                            end.layers=headers;
+                            ++end.layerCount;
+                        }
                     }
                     renderer.release();
                 }
@@ -441,6 +562,12 @@ struct Client {
             }
             const int64_t drawn=trace?nowNs():0;
             auto result=xrEndFrame(session,&end);
+            if (end.layers==headers && XR_FAILED(result) &&
+                result!=XR_ERROR_SESSION_LOST && result!=XR_ERROR_INSTANCE_LOST) {
+                WARN("XR rejected passthrough result=%d, continuing video",int(result));
+                passthrough.disable();
+                continue;
+            }
             if (legend && !displayed && end.layerCount) {
                 const auto& l=projections[0][0].subImage;
                 const auto& r=projections[0][1].subImage;
@@ -478,7 +605,7 @@ struct Client {
             }
             if (end.layerCount) {
                 displayed=true;
-                if (end.layerCount==2) ++dualCount;
+                if (end.layerCount==2 && !passthrough.active()) ++dualCount;
                 if (++videoCount==1) {
                     firstVideo=submitted;
                     bridge.env->CallVoidMethod(bridge.activity,bridge.first);
@@ -488,8 +615,9 @@ struct Client {
                 pending=false;
             }
             if (!last || submitted-last>=2000000000) {
-                INFO("XR submitted=%d fresh=%d reuse=%d periodNs=%lld gazeValid=%d gazeTimed=%d dual=%d",
-                    videoCount,freshCount,videoCount-freshCount,(long long)fs.predictedDisplayPeriod,gazeSamples,gazeTimed,dualCount);
+                INFO("XR submitted=%d fresh=%d reuse=%d periodNs=%lld gazeValid=%d gazeTimed=%d dual=%d handL=%d handR=%d",
+                    videoCount,freshCount,videoCount-freshCount,(long long)fs.predictedDisplayPeriod,gazeSamples,gazeTimed,
+                    dualCount,handSamples[0],handSamples[1]);
                 last=submitted;
             }
         }
@@ -500,13 +628,14 @@ struct Client {
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_svr2k_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,jint predictionMs,jboolean probe,
-        jboolean gaze,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,jboolean narrowAtlas,
-        jboolean legend,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers) {
+        jboolean gaze,jboolean hands,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,jboolean narrowAtlas,
+        jboolean legend,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers,
+        jboolean controls) {
     try {
         Client client(env,activity);
         const VideoLayout video{width,height,renderWidth,renderHeight,inner*.001f,outer*.001f,
                                 narrowAtlas==JNI_TRUE,legend==JNI_TRUE};
-        client.init(probe,gaze,video);
+        client.init(probe,gaze,hands,video,controls);
         std::unique_ptr<FILE,decltype(&std::fclose)> trace(nullptr,&std::fclose);
         const auto normal=pacing::defaultMode(video.narrowAtlas || video.legend,fps);
         auto trial=pacing::Trial::None;

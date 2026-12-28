@@ -23,7 +23,7 @@ void waitUntil(Predicate ready, const char* what) {
     }
 }
 
-struct Host final : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInput,
+struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInput,
                     IVRDriverLog, IVRSettings, IVRDriverManager, IVRResources {
     ITrackedDeviceServerDriver *hmd{};
     DriverPose_t pose{};
@@ -182,6 +182,397 @@ struct Mapping {
         pvr1::Atomic(h.pose_seq).store(id*2);
     }
 };
+
+struct HandHost final : Host {
+    pvr::HandController *hands[2]{};
+    DriverPose_t palms[2]{};
+    unsigned ranges[2][2]{};
+    bool buttons[6]{};
+    float axes[5]{};
+    bool roles[2]{};
+    HmdMatrix34_t laser{},offset[3]{};
+
+    bool GetBool(const char* section,const char* key,EVRSettingsError*) override {
+        return !strcmp(section,"driver_psvrp_pro") && !strcmp(key,"hands");
+    }
+    bool TrackedDeviceAdded(const char* serial,ETrackedDeviceClass type,ITrackedDeviceServerDriver* dev) override {
+        if (type==TrackedDeviceClass_HMD) return Host::TrackedDeviceAdded(serial,type,dev);
+        const int side=hands[0]?1:0;
+        require(hmd && type==TrackedDeviceClass_Controller && dev && !hands[side],"unexpected hand device");
+        require(!strcmp(serial,side?"PSVRP-PRO-RIGHT-1":"PSVRP-PRO-LEFT-1"),"hand serial");
+        hands[side]=static_cast<pvr::HandController*>(dev);
+        return true;
+    }
+    void TrackedDevicePoseUpdated(uint32_t id,const DriverPose_t& poseIn,uint32_t size) override {
+        require(id>=1 && id<=2 && size==sizeof(poseIn),"hand pose ABI");
+        palms[id-1]=poseIn;
+    }
+    ETrackedPropertyError WritePropertyBatch(uint64_t h,PropertyWrite_t* v,uint32_t n) override {
+        for (uint32_t i=0;i<n;++i) {
+            if (v[i].prop==Prop_ControllerRoleHint_Int32) {
+                require(h==21 || h==22,"hand property owner");
+                roles[h-21]=*static_cast<int32_t*>(v[i].pvBuffer)==
+                    (h==21?TrackedControllerRole_LeftHand:TrackedControllerRole_RightHand);
+            }
+        }
+        return Host::WritePropertyBatch(h,v,n);
+    }
+    EVRInputError CreateSkeletonComponent(uint64_t owner,const char* name,const char* path,const char* base,
+            EVRSkeletalTrackingLevel level,const VRBoneTransform_t*,uint32_t,uint64_t* handle) override {
+        const bool left=owner==21;
+        require((left || owner==22) && !strcmp(name,left?"/input/skeleton/left":"/input/skeleton/right") &&
+            !strcmp(path,left?"/skeleton/hand/left":"/skeleton/hand/right") && !strcmp(base,"/pose/raw") &&
+            level==VRSkeletalTracking_Full,"hand component ABI");
+        *handle=owner;
+        return VRInputError_None;
+    }
+    EVRInputError UpdateSkeletonComponent(uint64_t handle,EVRSkeletalMotionRange range,
+            const VRBoneTransform_t* b,uint32_t n) override {
+        require((handle==21 || handle==22) && (range==VRSkeletalMotionRange_WithController ||
+            range==VRSkeletalMotionRange_WithoutController) && n==31,"hand skeleton range");
+        ++ranges[handle-21][range];
+        const auto approx=[](float x,float y) { return std::abs(x-y)<1.e-5f; };
+        // Test joints point along -Z. Index distal bone moves along local
+        // +/-X, while the auxiliary bone remains relative to the palm.
+        require(b[0].orientation.w==1 && b[0].position.v[3]==1 && approx(b[1].position.v[2],-.01f) &&
+            approx(b[9].position.v[0],handle==21?.01f:-.01f) && approx(b[27].position.v[2],-.09f),
+            "OpenXR to OpenVR hand basis");
+        return VRInputError_None;
+    }
+    EVRInputError CreateBooleanComponent(uint64_t owner,const char* name,uint64_t* handle) override {
+        const char* paths[]={"/input/psvrp_a/click","/input/psvrp_claim/click",
+                             "/input/psvrp_left/click","/input/psvrp_right/click",
+                             "/input/psvrp_b/click","/input/psvrp_pad/touch"};
+        const uint64_t devices[]={22,22,21,22,22,22};
+        for (unsigned i=0;i<6;++i) if (!strcmp(name,paths[i]) && owner==devices[i]) {
+            *handle=i+1;
+            return VRInputError_None;
+        }
+        throw std::runtime_error("unexpected button");
+    }
+    EVRInputError UpdateBooleanComponent(uint64_t handle,bool state,double) override {
+        require(handle>=1 && handle<=6,"unexpected button handle");
+        buttons[handle-1]=state;
+        return VRInputError_None;
+    }
+    EVRInputError CreateScalarComponent(uint64_t owner,const char* path,uint64_t* handle,EVRScalarType type,
+                                       EVRScalarUnits units) override {
+        require(type==VRScalarType_Absolute && units==(owner==21 ? VRScalarUnits_NormalizedOneSided :
+                VRScalarUnits_NormalizedTwoSided),"axis ABI");
+        const char* paths[]={"/input/psvrp_pad/x","/input/psvrp_pad/y","/input/psvrp_t/value",
+                             "/input/psvrp_stick/x","/input/psvrp_stick/y"};
+        const uint64_t devices[]={22,22,21,22,22};
+        for (unsigned i=0;i<5;++i) if (!strcmp(path,paths[i]) && owner==devices[i]) {
+            *handle=61+i;
+            return VRInputError_None;
+        }
+        throw std::runtime_error("unexpected axis path");
+    }
+    EVRInputError UpdateScalarComponent(uint64_t handle,float value,double) override {
+        require(handle>=61 && handle<=65 && std::abs(value)<=1.f,"axis handle or value");
+        axes[handle-61]=value;
+        return VRInputError_None;
+    }
+    EVRInputError CreatePoseComponent(uint64_t owner,const char* path,uint64_t* handle) override {
+        if (owner==22 && !strcmp(path,"/pose/psvrp_gaze")) *handle=57;
+        else if (owner>=20 && owner<=22 && !strcmp(path,"/pose/psvrp_target")) *handle=58+(owner-20);
+        else throw std::runtime_error("unexpected pose path");
+        return VRInputError_None;
+    }
+    EVRInputError UpdatePoseComponent(uint64_t handle,const HmdMatrix34_t* mat,double) override {
+        require(handle>=57 && handle<=60,"pose owner");
+        (handle==57 ? laser : offset[handle-58])=*mat;
+        return VRInputError_None;
+    }
+};
+
+template<class T>
+struct InputMapping {
+    std::wstring name;
+    HANDLE handle{};
+    T* data{};
+    explicit InputMapping(std::wstring prefix) : name(prefix+std::to_wstring(GetCurrentProcessId())) {
+        handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(T),name.c_str());
+        require(handle && GetLastError()!=ERROR_ALREADY_EXISTS,"test input mapping");
+        auto* p=MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(T));
+        require(p!=nullptr,"test input view");
+        data=::new(p) T{};
+        data->version=1;
+        data->size=sizeof(T);
+    }
+    ~InputMapping() {
+        UnmapViewOfFile(data);
+        CloseHandle(handle);
+    }
+};
+
+bool sameMatrix(const HmdMatrix34_t& actual,const HmdMatrix34_t& expected) {
+    for (int i=0;i<3;++i) for (int j=0;j<4;++j)
+        if (!(std::abs(actual.m[i][j]-expected.m[i][j])<1.e-5f)) return false;
+    return true;
+}
+
+// Independently reconstruct the compositor's device * component transform.
+// Check all columns, including roll, and the ray's origin in tracking space.
+void checkLaser(const HandHost& host,const psvrp::hands::Snapshot& frame) {
+    const auto& palm=host.palms[1];
+    const auto& raw=frame.hands[1].joints[0];
+    const auto [w,x,y,z]=palm.qRotation;
+    require(palm.poseIsValid && palm.vecPosition[0]==raw.x && palm.vecPosition[1]==raw.y &&
+            palm.vecPosition[2]==raw.z && std::abs(w-raw.qw)<1.e-5 && std::abs(x-raw.qx)<1.e-5 &&
+            std::abs(y-raw.qy)<1.e-5 && std::abs(z-raw.qz)<1.e-5,"laser changed the raw palm");
+    const double r[3][3]={{1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y)},
+                          {2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)},
+                          {2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)}};
+    HmdMatrix34_t world{};
+    for (int i=0;i<3;++i) for (int j=0;j<4;++j) {
+        double value=j==3 ? palm.vecPosition[i] : 0;
+        for (int k=0;k<3;++k) value+=r[i][k]*host.laser.m[k][j];
+        world.m[i][j]=float(value);
+    }
+    // Head at (1,2,3), +90 degrees around Y. Looking (.6,0,-.8) in head
+    // coordinates must therefore yield (-.8,0,-.6) regardless of the palm.
+    require(sameMatrix(world,{{{.6f,0,.8f,1},{0,1,0,2},{-.8f,0,.6f,3}}}),"right laser origin or direction");
+}
+
+void checkHands() {
+    HandHost host;
+    Mapping mapping({});
+    auto& o=mapping.slot->request;
+    o.eyes[0]={-1.2f,1,1.1f,-.9f,-.032f,0,0,0,0,0,1};
+    o.eyes[1]={-1,1.2f,1.1f,-.9f,.032f,0,0,0,0,0,1};
+    pvr1::Atomic(o.tag).store(pvr1::xrf1);
+    namespace r=psvrp::routes;
+    InputMapping<r::Snapshot> routes(L"Local\\PSVRP_Routes_Test_");
+    InputMapping<psvrp::hands::Snapshot> hands(L"Local\\PSVRP_Hands_Test_");
+    auto& sample=*routes.data;
+    sample.signature=r::magic;
+    constexpr uint32_t routeCount=10;
+    sample.count=routeCount;
+    sample.slots[0]={"psvrp_a",r::Right,r::Button,r::Index,1,{1}};
+    sample.slots[1]={"psvrp_b",r::Right,r::Button,r::Lock,1,{0}};
+    sample.slots[2]={"psvrp_left",r::Left,r::Button,0,1,{1}};
+    sample.slots[3]={"psvrp_right",r::Right,r::Button,0,1,{0}};
+    sample.slots[4]={"psvrp_t",r::Left,r::Trigger,0,1,{.7f}};
+    sample.slots[5]={"psvrp_stick",r::Right,r::Joystick,0,1,{.1f,-.8f}};
+    sample.slots[6]={"psvrp_pad",r::Right,r::Trackpad,0,1,{.2f,.5f,1}};
+    sample.slots[7]={"psvrp_target",r::Right,r::Pose,0,1,{.1f,0,.2f,0,1,0,0}};
+    sample.slots[8]={"psvrp_target",r::Left,r::Pose,0,1,{.1f,0,.2f,0,1,0,0}};
+    sample.slots[9]={"psvrp_target",r::Hmd,r::Pose,0,1,{4,4,2,.5f,.5f,-.5f,.5f}};
+    require(sample.validLayout() && sample.capture()==r::Index,"valid PRT1 declarations");
+    auto malformed=sample;
+    malformed.slots[0].path[6]='/';
+    require(!malformed.validLayout() && !malformed.matches(sample),"unsafe route name");
+    malformed.slots[0]=sample.slots[1];
+    require(!malformed.validLayout(),"duplicate route");
+    malformed.slots[0]=sample.slots[0];
+    malformed.slots[0].device=r::Left;
+    require(!malformed.validLayout(),"custom hand capture");
+    malformed.slots[0].device=r::Hmd;
+    require(!malformed.validLayout(),"HMD capture");
+    r::Reader reader;
+    bool busy=false;
+    require(reader.open(routes.name.c_str()),"PRT1 mapping");
+    const auto layout=reader.poll(busy);
+    require(layout && layout->matches(sample),"PRT1 declaration read");
+    sample.sequence=1;
+    require(!reader.poll(busy) && busy,"overlapping route update");
+    sample.sequence=2;
+    sample.count=r::capacity+1;
+    require(!reader.poll(busy) && !busy,"route count");
+    sample.count=routeCount;
+    pvr::Provider provider(mapping.name.c_str(),hands.name.c_str(),routes.name.c_str());
+    require(provider.Init(&host)==VRInitError_None && host.hands[0] && host.hands[1],"hand registration");
+    auto& frame=*hands.data;
+    frame.signature=psvrp::hands::magic;
+    frame.flags=psvrp::hands::head_valid|psvrp::hands::gaze_valid;
+    frame.gaze_in_head[0]=.6f;
+    frame.gaze_in_head[2]=-.8f;
+    frame.gaze_ns=1;
+    frame.pid=GetCurrentProcessId();
+    frame.position[0]=1;
+    frame.position[1]=2;
+    frame.position[2]=3;
+    constexpr float half=.70710678f;
+    frame.rotation[1]=frame.rotation[3]=half;
+    frame.sample_ns=1;
+    frame.pose_id=sample.pose_id=1;
+    for (int i=0;i<2;++i) {
+        auto& hand=frame.hands[i];
+        hand.valid=0x03ffffff;
+        // A quarter turn about Z leaves the mock finger chain along -Z.
+        for (int j=0;j<26;++j) hand.joints[j]={i?.3f:-.3f,1.2f,-.01f*j,0,0,i?half:0.f,i?half:1.f};
+        require(host.hands[i]->Activate(i+1)==VRInitError_None && host.roles[i],"hand role");
+    }
+    frame.tick_ms=GetTickCount64();
+    provider.RunFrame();
+    provider.RunFrame();
+    for (int i=0;i<2;++i)
+        require(host.palms[i].poseIsValid && host.hands[i]->GetPose().vecPosition[0]==frame.hands[i].joints[0].x &&
+                host.ranges[i][0]==1 && host.ranges[i][1]==1,"palm and both skeletal ranges");
+    require(host.buttons[2] && !host.buttons[3] && host.axes[2]==.7f && host.axes[3]==.1f && host.axes[4]==-.8f,
+            "button, trigger and stick");
+    constexpr HmdMatrix34_t identity={{{1,0,0,0},{0,1,0,0},{0,0,1,0}}};
+    require(sameMatrix(host.offset[1],{{{-1,0,0,.4f},{0,1,0,-1.2f},{0,0,-1,.2f}}}) &&
+            sameMatrix(host.offset[2],{{{0,1,0,-1.2f},{1,0,0,.2f},{0,0,-1,.2f}}}),
+            "absolute target relative to each palm");
+    sample.slots[7].active=0;
+    provider.RunFrame();
+    require(sameMatrix(host.offset[2],identity),"inactive pose on valid device");
+    sample.slots[7].active=1;
+    sample.slots[7].values[4]=0;
+    provider.RunFrame();
+    require(sameMatrix(host.offset[2],identity),"invalid absolute rotation");
+    sample.slots[7].values[4]=1;
+
+    // No HMD commands are needed for the right laser. A held request on the
+    // very first sample must not click, even with a valid ray.
+    checkLaser(host,frame);
+    require(!host.buttons[0] && host.buttons[1] && !host.buttons[4] && host.buttons[5] &&
+            host.axes[0]==.2f && host.axes[1]==.5f,"initial laser ownership and pad");
+
+    pvr::HeadsetRoutes headset;
+    headset.configure(&*layout);
+    headset.activate(20);
+    headset.update(&frame,&sample);
+    // Inverse(+90Y) * target leaves a +90X turn and a (1,2,3) offset.
+    require(sameMatrix(host.offset[0],{{{1,0,0,1},{0,0,-1,2},{0,1,0,3}}}),"absolute target relative to HMD");
+    ++sample.pose_id;
+    headset.update(&frame,&sample);
+    require(sameMatrix(host.offset[0],identity),"HMD origin from another sample");
+    --sample.pose_id;
+    frame.rotation[1]=frame.rotation[3]=0;
+    headset.update(&frame,&sample);
+    require(sameMatrix(host.offset[0],identity),"invalid HMD rotation");
+    frame.rotation[1]=frame.rotation[3]=half;
+    headset.update(&frame,&sample);
+    headset.deactivate();
+    require(sameMatrix(host.offset[0],identity) && host.buttons[1],"headset reset affected right laser");
+
+    auto advance=[&] {
+        sample.pose_id=++frame.pose_id;
+        frame.gaze_ns=frame.sample_ns+=12'000'000;
+        frame.tick_ms=GetTickCount64();
+        provider.RunFrame();
+    };
+    auto& index=sample.slots[0].values[0];
+    auto& middle=sample.slots[1].values[0];
+    index=0;
+    advance();
+    index=1;
+    advance();
+    require(host.buttons[0] && !host.buttons[4],"right pinch did not click");
+    middle=1;
+    advance();
+    require(host.buttons[0] && !host.buttons[4],"lock stole a click");
+    // Losing gaze on the same hand sample releases the click. Neither
+    // request can restart until an open hand is seen after recovery.
+    frame.flags=psvrp::hands::head_valid;
+    provider.RunFrame();
+    require(!host.buttons[0] && !host.buttons[1] && !host.buttons[4] && sameMatrix(host.laser,identity),
+            "gaze expiry left a captured laser");
+    frame.flags|=psvrp::hands::gaze_valid;
+    index=0;
+    advance();
+    require(!host.buttons[4],"lock started on gaze recovery");
+    middle=0;
+    advance();
+    middle=1;
+    advance();
+    require(!host.buttons[0] && host.buttons[4],"lock did not start");
+    // Rotate the whole right hand by +/-90 degrees around X and move it
+    // across the room in successive samples. Move the eyes while locked.
+    frame.gaze_in_head[0]=-.6f;
+    for (int i=0;i<12;++i) {
+        const float sign=(i&1) ? -1.f : 1.f;
+        for (int j=0;j<26;++j)
+            frame.hands[1].joints[j]={sign*.9f,.75f+sign*.01f*j,-.2f*i,sign*half,0,0,half};
+        advance();
+        checkLaser(host,frame);
+        require(host.buttons[4] && !host.buttons[0],"moving palm lost the lock");
+    }
+    sample.slots[6].active=0;
+    advance();
+    require(!host.buttons[5] && host.axes[0]==0 && host.axes[1]==0,"inactive pad");
+    const auto goodHand=frame.hands[1];
+    frame.hands[1].valid=0;
+    advance();
+    require(!host.palms[1].poseIsValid && !host.buttons[1] && !host.buttons[4] &&
+            sameMatrix(host.laser,identity),"tracking loss failed to release the right laser");
+    frame.hands[1]=goodHand;
+    frame.gaze_in_head[0]=.6f;
+    advance();
+    checkLaser(host,frame);
+    require(!host.buttons[4],"held gesture recaptured after hand loss");
+    middle=0;
+    advance();
+    index=1;
+    advance();
+    require(host.buttons[0],"pinch after hand recovery");
+
+    auto lastAim=host.laser;
+    frame.hands[1].valid=0;
+    advance();
+    require(!host.buttons[0] && sameMatrix(host.laser,lastAim) && host.palms[1].poseIsValid,
+            "lost hand did not release click at its last aim");
+    provider.RunFrame();
+    require(!host.buttons[0] && !host.palms[1].poseIsValid && sameMatrix(host.laser,identity),
+            "lost hand was not invalidated after release");
+    frame.hands[1]=goodHand;
+    advance();
+    require(!host.buttons[0],"held index recaptured after hand loss");
+    index=0;
+    advance();
+    index=1;
+    advance();
+    require(host.buttons[0],"new pinch after index release");
+
+    // A new route frame may lead PHN1 by one publication.
+    frame.tick_ms=GetTickCount64();
+    provider.RunFrame();
+    ++sample.pose_id;
+    sample.slots[2].values[0]=0;
+    sample.slots[3].values[0]=1;
+    provider.RunFrame();
+    require(host.buttons[0] && host.buttons[2] && !host.buttons[3],"mismatched gesture or premature release");
+    checkLaser(host,frame);
+    ++frame.pose_id;
+    frame.hands[0].valid&=~(1u<<17);
+    frame.hands[1].joints[4]={};
+    frame.tick_ms=GetTickCount64();
+    provider.RunFrame();
+    require(!host.palms[0].poseIsValid && !host.palms[1].poseIsValid && !host.buttons[2] && host.buttons[3],
+            "invalid hand or quaternion reused a stale skeleton");
+    require(!host.buttons[0] && sameMatrix(host.laser,identity) &&
+            sameMatrix(host.offset[1],identity) && sameMatrix(host.offset[2],identity),
+            "held offsets on untracked hands");
+    sample.slots[4].values[0]=-1;
+    sample.slots[5].values[0]=std::bit_cast<float>(0x7fc00000u);
+    provider.RunFrame();
+    require(!host.axes[2] && !host.axes[3] && !host.axes[4],"malformed axes");
+    sample.slots[3].path[6]='x';
+    provider.RunFrame();
+    require(!host.buttons[3],"route layout changed under registered component");
+    sample.slots[3].path[6]='r';
+    frame.tick_ms=GetTickCount64()-30;
+    provider.RunFrame();
+    require(host.buttons[3],"active button");
+    ++sample.pose_id;
+    provider.RunFrame();
+    require(!host.buttons[3],"held button after persistent mismatch");
+    ++frame.pose_id;
+    provider.RunFrame();
+    require(host.buttons[3],"recovered input");
+    frame.tick_ms=GetTickCount64()-160;
+    provider.RunFrame();
+    require(!host.buttons[3],"held button after tracking expiry");
+    frame.tick_ms=GetTickCount64();
+    provider.RunFrame();
+    require(host.buttons[3],"button before deactivation");
+    provider.Cleanup();
+    require(!host.buttons[3],"button after deactivation");
+    std::puts("PASS hand roles, skeletons, Dashboard laser, PRT1 components, synchronization and release");
+}
 
 void checkQuadPublication() {
     Mapping mapping({960,888,720,336,750,250,1,1});
@@ -735,6 +1126,7 @@ int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==2 || argc==3,"expected driver DLL and optional GPU test output path");
         checkFactory(argv[1]);
+        checkHands();
         checkQuadPublication();
         checkNarrowPublication();
         checkAadtPublication();

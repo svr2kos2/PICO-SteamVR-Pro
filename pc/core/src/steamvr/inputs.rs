@@ -1,0 +1,253 @@
+//! Build profiles in a PSVRP-owned directory. The installed driver, SteamVR
+//! installation and the user's regular OpenVR configuration stay untouched.
+use crate::gestures::Source;
+use serde_json::{Value, json};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub(super) fn merge_settings(config: &Path, owned: Value) -> io::Result<Value> {
+    let mut settings: Value = match fs::read(config.join("steamvr.vrsettings")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    let invalid = || io::Error::other("PSVRP 专用 SteamVR 设置格式无效");
+    let sections = settings.as_object_mut().ok_or_else(invalid)?;
+    for (section, values) in owned.as_object().unwrap() {
+        let keys = sections
+            .entry(section)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(invalid)?;
+        keys.extend(values.as_object().unwrap().clone());
+    }
+    Ok(settings)
+}
+
+fn load(dir: &Path, name: &str) -> io::Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(dir.join(name))?)?)
+}
+fn write(dir: &Path, name: &str, value: &Value) -> io::Result<()> {
+    fs::write(dir.join(name), serde_json::to_vec_pretty(value)?)
+}
+
+fn profiles(from: &Path, resources: &Path, sources: &[Source]) -> io::Result<()> {
+    let input = resources.join("input");
+    fs::create_dir_all(&input)?;
+    let mut labels = json!({"psvrp_pro_hmd":"PSVRP HMD","psvrp_pro_left":"PSVRP Left","psvrp_pro_right":"PSVRP Right","/pose/psvrp_gaze":"Gaze","/input/psvrp_claim":"Gaze pointer"});
+    for (device, (side, bindings)) in [
+        ("hmd", "hmd_menu.json"),
+        ("left", "menu.json"),
+        ("right", "laser.json"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("{side}_profile.json");
+        let mut profile = load(from, &name)?;
+        let actions = if device == 0 {
+            let mut empty = load(from, "menu.json")?;
+            empty["controller_type"] = profile["controller_type"].clone();
+            empty["bindings"] = json!({});
+            profile["default_bindings"]
+                .as_array_mut()
+                .ok_or_else(|| io::Error::other("missing default_bindings"))?
+                .push(json!({"app_key":"openvr.component.vrcompositor","binding_url":bindings}));
+            empty
+        } else {
+            load(from, bindings)?
+        };
+        let map = profile["input_source"]
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other("missing input_source"))?;
+        map.retain(|path, _| !path.starts_with("/input/psvrp_") || path == "/input/psvrp_claim");
+        for (n, source) in sources
+            .iter()
+            .filter(|s| s.component.device == device as u32)
+            .enumerate()
+        {
+            let c = &source.component;
+            let prefix = if c.kind == 5 { "pose" } else { "input" };
+            let path = format!("/{prefix}/{}", c.name);
+            let mut info = match c.kind {
+                1 => json!({"type":"button","click":true}),
+                2 => json!({"type":"trigger","value":true}),
+                3 => json!({"type":"joystick"}),
+                4 => json!({"type":"trackpad","touch":true}),
+                5 => json!({"type":"pose"}),
+                _ => return Err(io::Error::other("unknown SteamVR input kind")),
+            };
+            info["order"] = json!(n + 1);
+            info["binding_image_point"] = json!([25 + 50 * (n % 2), 10 + 7 * ((n / 2) % 12)]);
+            map.insert(path.clone(), info);
+            labels[path] = json!(source.label);
+        }
+        // Filter each app's shipped bindings against this device. Never bind
+        // a missing stick, or a different module routed to the same hand.
+        let mut apps = vec![(bindings.to_owned(), actions)];
+        if device != 0 {
+            let app = format!("{side}_vrchat.json");
+            apps.push((app.clone(), load(from, &app)?));
+        }
+        for (file, mut app) in apps {
+            for group in app["bindings"]
+                .as_object_mut()
+                .ok_or_else(|| io::Error::other("missing SteamVR bindings"))?
+                .values_mut()
+            {
+                if let Some(list) = group.get_mut("sources").and_then(Value::as_array_mut) {
+                    list.retain(|s| {
+                        s["path"]
+                            .as_str()
+                            .and_then(|p| p.rfind("/input/").map(|i| &p[i..]))
+                            .is_some_and(|p| map.contains_key(p))
+                    });
+                }
+            }
+            write(&input, &file, &app)?;
+        }
+        write(&input, &name, &profile)?;
+    }
+    let locale = resources.join("localization");
+    fs::create_dir_all(&locale)?;
+    let dicts: Vec<_> = ["en_US", "zh_CN"]
+        .into_iter()
+        .map(|lang| {
+            let mut d = labels.clone();
+            d["language_tag"] = json!(lang);
+            d
+        })
+        .collect();
+    write(&locale, "localization.json", &json!(dicts))
+}
+
+pub(super) fn stage(root: &Path, driver: &Path, sources: &[Source]) -> io::Result<PathBuf> {
+    let dest = root.join("drivers").join(super::DRIVER);
+    for file in [
+        "driver.vrdrivermanifest",
+        "bin/win64/driver_psvrp_pro.dll",
+        "resources/settings/default.vrsettings",
+        "resources/rendermodels/psvrp_pro_hidden/hidden.mtl",
+        "resources/rendermodels/psvrp_pro_hidden/hidden.png",
+        "resources/rendermodels/psvrp_pro_hidden/psvrp_pro_hidden.obj",
+    ] {
+        let to = dest.join(file);
+        fs::create_dir_all(to.parent().unwrap())?;
+        fs::copy(driver.join(file), to)?;
+    }
+    profiles(
+        &driver.join("resources/input"),
+        &dest.join("resources"),
+        sources,
+    )?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psvrp_channel::input::Component;
+    #[test]
+    fn templates_filter_missing_actions_and_do_not_auto_bind_imports() -> io::Result<()> {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/driver/resources/input");
+        let out = std::env::temp_dir().join(format!(
+            "psvrp-profiles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sources = [
+            (2, 3, "psvrp_move"),
+            (2, 4, "psvrp_pad"),
+            (1, 1, "psvrp_swipe_up"),
+            (2, 5, "psvrp_example"),
+            (2, 3, "psvrp_stick"),
+            (1, 2, "psvrp_axis"),
+        ]
+        .map(|(device, kind, name)| Source {
+            component: Component {
+                device,
+                kind,
+                name: name.into(),
+                flags: 0,
+            },
+            label: format!("示例 {name}"),
+        });
+        profiles(&source, &out, &sources)?;
+        let dir = out.join("input");
+        let hmd = load(&dir, "hmd_profile.json")?;
+        assert_eq!(hmd["input_source"], json!({"/pose/raw":{"type":"pose"}}));
+        assert!(hmd["input_source"].get("/input/psvrp_pinch").is_none());
+        assert_eq!(
+            load(&dir, "laser.json")?["bindings"]["/actions/lasermouse"]["sources"],
+            json!([])
+        );
+        let left = load(&dir, "menu.json")?;
+        let sys = left["bindings"]["/actions/system"]["sources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sys.len(), 1);
+        assert_eq!(sys[0]["path"], "/user/hand/left/input/psvrp_swipe_up");
+        let right = load(&dir, "right_profile.json")?;
+        assert_eq!(right["input_source"]["/pose/psvrp_example"]["type"], "pose");
+        assert_eq!(
+            right["input_source"]["/input/psvrp_stick"]["type"],
+            "joystick"
+        );
+        assert_eq!(load(&dir, "hmd_menu.json")?["bindings"], json!({}));
+        assert_eq!(right["input_source"]["/input/psvrp_pad"]["touch"], true);
+        let stick = &right["input_source"]["/input/psvrp_move"];
+        assert_eq!(stick["type"], "joystick");
+        assert!(stick.get("touch").is_none());
+        assert_eq!(right["input_source"]["/pose/psvrp_gaze"]["type"], "pose");
+        let laser = load(&dir, "laser.json")?;
+        assert_eq!(laser["controller_type"], "psvrp_pro_right");
+        assert_eq!(
+            laser["bindings"]["/actions/lasermouse"]["poses"][0]["path"],
+            "/user/hand/right/pose/psvrp_gaze"
+        );
+        for mode in ["smooth", "discrete"] {
+            assert_eq!(
+                laser["bindings"][format!("/actions/scroll_{mode}")]["sources"][0]["path"],
+                "/user/hand/right/input/psvrp_move"
+            );
+            let scroll = &laser["bindings"][format!("/actions/scroll_{mode}")]["sources"][0];
+            assert_eq!(scroll["parameters"], json!({"scroll_mode":mode}));
+        }
+        let game = load(&dir, "right_vrchat.json")?;
+        let movement = &game["bindings"]["/actions/global"]["sources"][0];
+        assert_eq!(movement["path"], "/user/hand/right/input/psvrp_move");
+        assert_eq!(movement["mode"], "joystick");
+        assert_eq!(
+            movement["inputs"]["position"]["output"],
+            "/actions/global/in/move"
+        );
+        assert!(!laser.to_string().contains("/user/head/"));
+        let labels = load(&out, "localization/localization.json")?;
+        assert_eq!(labels[1]["/pose/psvrp_example"], "示例 psvrp_example");
+        profiles(&source, &out, &[])?;
+        let game = load(&dir, "right_vrchat.json")?;
+        let global = &game["bindings"]["/actions/global"];
+        assert_eq!(global["sources"], json!([]));
+        assert_eq!(
+            global["skeleton"][0]["output"],
+            "/actions/global/in/skeletonrighthand"
+        );
+        let laser = load(&dir, "laser.json")?;
+        assert_eq!(
+            laser["bindings"]["/actions/scroll_smooth"]["sources"],
+            json!([])
+        );
+        assert!(
+            load(&dir, "right_profile.json")?["input_source"]
+                .get("/pose/psvrp_example")
+                .is_none()
+        );
+        fs::remove_dir_all(out)
+    }
+}

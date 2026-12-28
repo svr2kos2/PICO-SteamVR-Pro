@@ -1,0 +1,44 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "psvrp_pro_right",
+  "input_bindingui_mode": "controller_handed",
+  "input_source": {
+    "/pose/raw": {
+      "type": "pose"
+    },
+    "/input/skeleton/right": {
+      "type": "skeleton",
+      "side": "right",
+      "skeleton": "/skeleton/hand/right"
+    },
+    "/pose/psvrp_gaze": {
+      "type": "pose"
+    },
+    "/input/psvrp_pinch": {
+      "type": "button"
+    },
+    "/input/psvrp_claim": {
+      "type": "button"
+    },
+    "/input/psvrp_scroll_lock": {
+      "type": "button"
+    },
+    "/input/psvrp_strength": {
+      "type": "trigger",
+      "value": true
+    },
+    "/input/psvrp_move": {
+      "type": "joystick"
+    }
+  },
+  "default_bindings": [
+    {
+      "app_key": "openvr.component.vrcompositor",
+      "binding_url": "laser.json"
+    },
+    {
+      "app_key": "steam.app.438100",
+      "binding_url": "right_vrchat.json"
+    }
+  ]
+}

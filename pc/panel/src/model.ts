@@ -15,6 +15,49 @@ export type Audio = {
 
 type Device = { id: string; name: string };
 
+export const gestureKinds = {
+  button: "按键",
+  trigger: "扳机",
+  joystick: "摇杆",
+  trackpad: "触控板",
+  pose: "位姿",
+} as const;
+export type GesturePort = {
+  id: string;
+  name: string;
+  kind: keyof typeof gestureKinds;
+};
+export type GestureOutput = GesturePort & {
+  targets: string[];
+  active: boolean;
+  value: number;
+};
+export type Destination = {
+  id: string;
+  name: string;
+  kinds: GesturePort["kind"][];
+};
+export type GestureModule = {
+  id: string;
+  name: string;
+  builtin: boolean;
+  enabled: boolean;
+  error: string | null;
+  inputs: GesturePort[];
+  outputs: GestureOutput[];
+};
+export type Gestures = {
+  modules: GestureModule[];
+  destinations: Destination[];
+  restart_required: boolean;
+  error: string | null;
+};
+export type GestureChange =
+  | { command: "import_gesture" | "reset_gestures"; args?: never }
+  | { command: "enable_gesture"; args: { id: string; enabled: boolean } }
+  | { command: "remove_gesture"; args: { id: string } }
+  | { command: "bind_gesture"; args: { id: string; output: string; targets: string[] } };
+
 export const codecs = [
   { value: "avc", name: "AVC", detail: "H.264" },
   { value: "hevc", name: "HEVC", detail: "H.265" },
@@ -46,11 +89,14 @@ export type Snapshot = Audio & {
   video: Video;
   share_inputs: boolean;
   sharing_error: string | null;
+  gestures?: Gestures;
   stream?: {
     address: string | null;
     active_video: Video | null;
     hfov_deg: number | null;
     gaze_active: boolean;
+    hands_enabled: boolean;
+    hands_active: [boolean, boolean];
     vrs_supported: boolean;
     dynamic_supported: boolean;
     hevc_supported: boolean;

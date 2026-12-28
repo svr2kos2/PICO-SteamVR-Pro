@@ -5,6 +5,8 @@ mod audio_live;
 #[cfg(windows)]
 mod endpoints;
 #[cfg(windows)]
+mod gestures;
+#[cfg(windows)]
 mod ipc;
 mod probe;
 #[cfg(all(windows, target_arch = "x86_64"))]

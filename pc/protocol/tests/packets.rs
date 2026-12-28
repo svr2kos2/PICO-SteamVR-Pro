@@ -40,11 +40,13 @@ fn vrs_and_dynamic_layout_are_independent_vid4_request_options() -> io::Result<(
         (b"XRV1", true, false),
         (b"XRD0", false, true),
         (b"XRD1", true, true),
+        (b"XRH0", false, true),
+        (b"XRH1", true, true),
     ] {
         request[..4].copy_from_slice(magic);
         assert_eq!(
             Optics::read_legend_request(&mut Fragmented(&request))?,
-            (eyes, vrs, dynamic)
+            (eyes, vrs, dynamic, magic.starts_with(b"XRH"))
         );
     }
     assert!(Optics::read(&mut request.as_slice()).is_err());

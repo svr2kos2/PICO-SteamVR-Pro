@@ -1,0 +1,31 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "psvrp_pro_left",
+  "input_bindingui_mode": "controller_handed",
+  "input_source": {
+    "/pose/raw": {
+      "type": "pose"
+    },
+    "/input/skeleton/left": {
+      "type": "skeleton",
+      "side": "left",
+      "skeleton": "/skeleton/hand/left"
+    },
+    "/input/psvrp_swipe_down": {
+      "type": "button"
+    },
+    "/input/psvrp_swipe_up": {
+      "type": "button"
+    }
+  },
+  "default_bindings": [
+    {
+      "app_key": "openvr.component.vrcompositor",
+      "binding_url": "menu.json"
+    },
+    {
+      "app_key": "steam.app.438100",
+      "binding_url": "left_vrchat.json"
+    }
+  ]
+}

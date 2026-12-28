@@ -40,16 +40,16 @@ internal data class VideoLayout(
         fun read(input: DataInputStream, video: Config, peer: Stream.Version): VideoLayout = with(input) {
             val version = readInt()
             require(version in VID1..VID4) { "Expected VID1, VID2, VID3 or VID4" }
-            require(peer != Stream.Version.PSP5 || version == VID4) { "PSP5 requires VID4" }
+            require(!peer.requiresVid4 || version == VID4) { "$peer requires VID4" }
             val w = readUnsignedShort()
             val h = readUnsignedShort()
             val inner = readUnsignedShort()
             val outer = readUnsignedShort()
             if (version == VID4) {
-                // PVS9 describes one decoder surface. Only PSP5 advertises dual HEVC.
+                // PVS9 describes one decoder surface. PSP5, PSP7 and PSP9 advertise dual HEVC.
                 val flags = readInt()
                 val profile = AadtProfile.entries.firstOrNull { it.render == w }
-                require(peer != Stream.Version.PSP3 && (flags == 1 || (peer == Stream.Version.PSP5 && flags == 3)) &&
+                require(peer != Stream.Version.PSP3 && (flags == 1 || (peer.dualHevc && flags == 3)) &&
                     profile != null && w == h && inner == 1000 && outer == profile.outer &&
                     video.stereo && profile.validCanvas(video)) {
                     "Unsupported VID4 stereo layout"

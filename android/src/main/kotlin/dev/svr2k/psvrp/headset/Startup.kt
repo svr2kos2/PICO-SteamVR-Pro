@@ -46,8 +46,15 @@ internal class Startup(
         runCatching { previous.close() }
     }
 
-    fun negotiate(hevc: Boolean = false): Stream.Offer {
-        val first = if (hevc) Stream.Version.PSP5 else Stream.Version.PSP4
+    fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false): Stream.Offer {
+        val first = when {
+            controls && hevc -> Stream.Version.PSP9
+            controls -> Stream.Version.PSP8
+            hands && hevc -> Stream.Version.PSP7
+            hands -> Stream.Version.PSP6
+            hevc -> Stream.Version.PSP5
+            else -> Stream.Version.PSP4
+        }
         var version = first
         while (true) {
             try {
@@ -55,6 +62,10 @@ internal class Startup(
                 return original
             } catch (e: Connection.NoReply) {
                 version = when (version) {
+                    Stream.Version.PSP9 -> Stream.Version.PSP7
+                    Stream.Version.PSP8 -> Stream.Version.PSP6
+                    Stream.Version.PSP7 -> Stream.Version.PSP5
+                    Stream.Version.PSP6 -> Stream.Version.PSP4
                     Stream.Version.PSP5 -> Stream.Version.PSP4
                     Stream.Version.PSP4 -> Stream.Version.PSP3
                     Stream.Version.PSP3 -> throw e
@@ -101,6 +112,7 @@ internal class Startup(
     }
 
     fun accept(optics: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false,
+               handsReady: Boolean = false,
                onRetry: (IOException) -> Unit = {}): Stream {
         check(!attempted)
         attempted = true
@@ -127,13 +139,13 @@ internal class Startup(
             reconnect(error)
         }
         try {
-            return initial.accept(optics, peripheralVrs, resize)
+            return initial.accept(optics, peripheralVrs, resize, handsReady)
         } catch (error: IOException) {
-            val psp5 = original.version == Stream.Version.PSP5
-            if (initial !== original && (!resize || psp5)) throw error
+            val modern = original.version?.requiresVid4 == true
+            if (initial !== original && (!resize || modern)) throw error
             val next = reconnect(error)
-            // A host answering PSP5 already understands XRD0/XRD1.
-            if (psp5) return next.accept(optics, peripheralVrs, dynamic = true)
+            // A host answering PSP5 or newer already understands XRD0/XRD1.
+            if (modern) return next.accept(optics, peripheralVrs, dynamic = true, handsReady = handsReady)
             // Older VID4 hosts may only accept XRV1 or even just XRF2.
             // Downgrade strictly before the first POS1, never on a live session.
             if (resize && peripheralVrs) {

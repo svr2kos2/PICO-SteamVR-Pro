@@ -1,6 +1,7 @@
 #pragma once
 
 #include "direct_display.h"
+#include "hand_input.h"
 #include <cstdio>
 
 namespace pvr {
@@ -30,6 +31,9 @@ public:
 };
 
 class Headset final : public Device, public IVRDisplayComponent {
+public:
+    explicit Headset(std::function<void()> handsTick={}):publishHands(std::move(handsTick)) {}
+private:
     uint32_t index = k_unTrackedDeviceIndexInvalid;
     std::mutex publisher;
     std::mutex mutex;
@@ -40,7 +44,11 @@ class Headset final : public Device, public IVRDisplayComponent {
     StereoProjection optics;
     pvr1::VideoConfig video=pvr1::default_video;
     uint32_t notifiedRender=0;
-    DirectDisplay direct{[this](uint64_t pulse) { update(pulse); }};
+    const std::function<void()> publishHands;
+    DirectDisplay direct{[this](uint64_t pulse) {
+        update(pulse);
+        if (publishHands) publishHands();
+    }};
     uint64_t lastPresent{};
     bool lastWasRepeat{};
     PosePair pair;
@@ -48,6 +56,8 @@ class Headset final : public Device, public IVRDisplayComponent {
     unsigned carried{}, unavailable{}, late{};
     VRInputComponentHandle_t eyeHandle=k_ulInvalidInputComponentHandle;
     bool eyeError=false;
+    bool hands=false;
+    HeadsetRoutes routes;
 
     void startEyes(PropertyContainerHandle_t props) {
         eyeHandle=k_ulInvalidInputComponentHandle;
@@ -131,15 +141,18 @@ class Headset final : public Device, public IVRDisplayComponent {
                 channel->owner!=pid || channel->applied.eyes!=*projection) return E_FAIL;
         }
         startEyes(props);
+        if (hands) routes.activate(props);
         return S_OK;
     }
 
 public:
-    bool prepare(pvr1::Layout &slot) {
+    bool prepare(pvr1::Layout &slot,bool enableHands,const psvrp::routes::Snapshot* layout) {
+        routes.configure(layout);
         const auto request=pvr1::requested_optics(slot);
         if (!request) return false;
         channel=&slot;
         video=pvr1::video_config(slot);
+        hands=enableHands;
         optics=StereoProjection::from(*request);
         return true;
     }
@@ -179,12 +192,18 @@ public:
             pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
         index=k_unTrackedDeviceIndexInvalid;
         eyeHandle=k_ulInvalidInputComponentHandle;
+        routes.deactivate();
         direct.stop();
         lastPulse=0;
         lastPresent=0;
         lastWasRepeat=false;
         pair={};
         store({});
+    }
+
+    void updateRoutes(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample) {
+        std::lock_guard guard(publisher);
+        routes.update(frame,sample);
     }
 
     void update(uint64_t scheduled=0) {
@@ -297,11 +316,86 @@ public:
 };
 
 class Provider final : public IServerTrackedDeviceProvider {
-    const wchar_t *name;
+    const wchar_t *name,*handsName,*routesName;
     std::unique_ptr<pvr1::ProducerMapping> mapping;
-    Headset hmd;
+    using Steady=std::chrono::steady_clock;
+    std::mutex handPublisher;
+    Steady::time_point lastHandPulse{};
+    Headset hmd{[this]{ updateHands(true); }};
+    std::optional<psvrp::hands::Reader> reader;
+    HandController left{true},right{false};
+    std::optional<psvrp::routes::Reader> routeReader;
+    std::optional<psvrp::routes::Snapshot> layout;
+    uint64_t retryAt=0,lastTick=0;
+
+    void configureRoutes() {
+        routeReader.emplace();
+        if (routeReader->open(routesName)) {
+            for (int i=0;i<8;++i) {
+                bool busy=false;
+                layout=routeReader->poll(busy);
+                if (!busy) break;
+                Sleep(1);
+            }
+        }
+        if (!layout || !layout->validLayout()) {
+            VRDriverLog()->Log("psvrp_pro: PRT1 unavailable or invalid, keeping skeletons only");
+            layout.reset();
+            routeReader.reset();
+        }
+        left.configure(layout ? &*layout : nullptr);
+        right.configure(layout ? &*layout : nullptr);
+    }
+
+    bool pollVisibility() {
+        bool visibilityEvent=false;
+        VREvent_t event{};
+        auto* host=VRServerDriverHost();
+        for (int i=0;i<128 && host->PollNextEvent(&event,sizeof(event));++i) {
+            if (event.eventType==VREvent_DashboardActivated || event.eventType==VREvent_DashboardDeactivated) {
+                const bool visible=event.eventType==VREvent_DashboardActivated;
+                right.visibilityChanged(visible);
+                visibilityEvent=true;
+                VRDriverLog()->Log(visible?"psvrp_pro: Dashboard activated":"psvrp_pro: Dashboard deactivated");
+            }
+        }
+        return visibilityEvent;
+    }
+    void updateHands(bool present) {
+        std::lock_guard guard(handPublisher);
+        if (!reader) return;
+        const bool visibilityEvent=!present && pollVisibility();
+        // Raw palm pose and laser offset use separate OpenVR calls. Keep the
+        // pair out of the compositor's input sampling phase by publishing on
+        // the same pulse as the HMD. RunFrame covers startup and missed pulses.
+        auto stamp=Steady::now();
+        if (present) lastHandPulse=stamp;
+        else if (!visibilityEvent && stamp-lastHandPulse<std::chrono::milliseconds(24)) return;
+        const auto now=GetTickCount64();
+        if (now>=retryAt && !reader->open(handsName)) retryAt=now+250;
+        bool busy=false,routeBusy=false;
+        const auto sample=reader->poll(&busy);
+        const auto snapshot=sample && routeReader ? routeReader->poll(routeBusy) : std::nullopt;
+        // PRT1 is published immediately before PHN1. Never mix a new gesture
+        // with old joints. Keep the last press briefly through a racing write,
+        // but never through a cleared stream or a Dashboard close.
+        const bool mismatch=sample && snapshot && snapshot->pose_id &&
+                            snapshot->pose_id!=sample->pose_id;
+        const bool race=busy || routeBusy || mismatch;
+        if (race && !visibilityEvent && lastTick && now-lastTick<=16) return;
+        const auto* frame=sample ? &*sample : nullptr;
+        const auto* values=snapshot && snapshot->pose_id && !mismatch && snapshot->matches(*layout)
+                           ? &*snapshot : nullptr;
+        lastTick=frame && !race ? frame->tick_ms : 0;
+        left.update(frame,values,now);
+        right.update(frame,values,now);
+        hmd.updateRoutes(frame,values);
+    }
 public:
-    explicit Provider(const wchar_t *mappingName=pvr1::mapping_name) : name(mappingName) {}
+    explicit Provider(const wchar_t *mappingName=pvr1::mapping_name,
+                      const wchar_t *handMapping=psvrp::hands::driver_name,
+                      const wchar_t *routeMapping=psvrp::routes::name)
+        : name(mappingName),handsName(handMapping),routesName(routeMapping) {}
 
     EVRInitError Init(IVRDriverContext *ctx) override {
         if (!ctx) return VRInitError_Init_InterfaceNotFound;
@@ -313,7 +407,9 @@ public:
             VR_CLEANUP_SERVER_DRIVER_CONTEXT();
             return VRInitError_Init_HmdNotFound;
         }
-        if (!hmd.prepare(mapping->slot())) {
+        const bool hands=VRSettings()->GetBool("driver_psvrp_pro","hands") && VRDriverInput();
+        if (hands) configureRoutes();
+        if (!hmd.prepare(mapping->slot(),hands,layout ? &*layout : nullptr)) {
             VRDriverLog()->Log("psvrp_pro: no valid XRF1 request");
             Cleanup();
             return VRInitError_Driver_Failed;
@@ -322,16 +418,38 @@ public:
             Cleanup();
             return VRInitError_Driver_Failed;
         }
+        if (hands) {
+            { std::lock_guard guard(handPublisher); reader.emplace(); }
+            auto* host=VRServerDriverHost();
+            if (!host->TrackedDeviceAdded("PSVRP-PRO-LEFT-1",TrackedDeviceClass_Controller,&left))
+                VRDriverLog()->Log("psvrp_pro: left hand registration failed");
+            if (!host->TrackedDeviceAdded("PSVRP-PRO-RIGHT-1",TrackedDeviceClass_Controller,&right))
+                VRDriverLog()->Log("psvrp_pro: right hand registration failed");
+        }
         return VRInitError_None;
     }
 
     void Cleanup() override {
+        {
+            std::lock_guard guard(handPublisher);
+            reader.reset();
+            lastHandPulse={};
+        }
+        left.Deactivate();
+        right.Deactivate();
+        retryAt=lastTick=0;
         hmd.Deactivate();
+        layout.reset();
+        routeReader.reset();
         mapping.reset();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
     const char *const *GetInterfaceVersions() override { return k_InterfaceVersions; }
-    void RunFrame() override { if (mapping) hmd.update(); }
+    void RunFrame() override {
+        if (!mapping) return;
+        hmd.update();
+        updateHands(false);
+    }
     bool ShouldBlockStandbyMode() override { return false; }
     void EnterStandby() override {}
     void LeaveStandby() override {}

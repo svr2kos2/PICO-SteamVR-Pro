@@ -11,6 +11,7 @@ internal const val END1 = 0x454e4431
 private const val PVS9 = 0x50565339
 private const val FRM9 = 0x46524d39
 private const val CFG1 = 0x43464731
+private const val CTL1 = 0x43544c31
 private const val RDY1 = 0x52445931
 internal const val MAX_VIDEO = 8 * 1024 * 1024
 private const val MAX_COMPRESSED = 4 * 1024 * 1024
@@ -203,7 +204,7 @@ internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
     config: Config, val optics: Optics?, layout: VideoLayout?,
     val audio: AudioOffer?, private val version: Version?,
-    private val vrsSupported: Boolean, private val dynamic: Boolean,
+    private val vrsSupported: Boolean, private val dynamic: Boolean, private val handsEnabled: Boolean,
 ) {
     var config = config
         private set
@@ -213,7 +214,12 @@ internal class Stream private constructor(
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
-    enum class Version { PSP3, PSP4, PSP5 }
+    enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false, val controls: Boolean = false) {
+        PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
+        PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true);
+
+        val requiresVid4 get() = dualHevc || hands
+    }
 
     class Offer(
         private val input: DataInputStream, private val output: OutputStream,
@@ -229,18 +235,20 @@ internal class Stream private constructor(
         }
 
         /** XR must provide real VIEW transforms. No tracking is sent until after the acknowledgement. */
-        fun accept(local: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false): Stream {
-            val vid4 = layout?.legend == true && (version == Version.PSP4 || version == Version.PSP5)
+        fun accept(local: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false,
+                   handsReady: Boolean = false): Stream {
+            val vid4 = layout?.legend == true && version != null && version != Version.PSP3
             val advertiseVrs = peripheralVrs && vid4
-            val advertiseDynamic = (dynamic || version == Version.PSP5) && vid4
+            val advertiseDynamic = (dynamic || version?.requiresVid4 == true) && vid4
+            val advertiseHands = handsReady && version?.hands == true && advertiseDynamic
             val applied = if (config.stereo) {
-                output.write(local.packet(advertiseVrs, advertiseDynamic))
+                output.write(local.packet(advertiseVrs, advertiseDynamic, advertiseHands))
                 output.flush()
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
             return Stream(input, output, config, applied, layout, audio, version,
-                advertiseVrs, advertiseDynamic)
+                advertiseVrs, advertiseDynamic, advertiseHands)
         }
     }
 
@@ -253,10 +261,17 @@ internal class Stream private constructor(
         }
     }
 
-    @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null) {
+    private var lastHandsActive: Boolean? = null
+
+    @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
-        output.write(pose.packet(eyeTracking, gaze))
+        // Preserve the exact first POS1+EYE1 handshake. Decide whether to send a release
+        // here, after dropping superseded XR samples, and never interleave RDY1.
+        val sample = hands?.takeIf { lastPose != 0L && handsEnabled &&
+            (it.active || lastHandsActive != false) }
+        output.write(pose.packet(eyeTracking, gaze, sample))
         output.flush()
+        if (sample != null) lastHandsActive = sample.active
         lastPose = pose.id
     }
 
@@ -266,8 +281,8 @@ internal class Stream private constructor(
         readFrame(auxiliaryBuffer, null)
 
     /** The live client reads only mask, never the reusable auxiliary bytes. */
-    fun readLiveFrame(resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
-        readFrame(livePlane.scratch, livePlane, resize)
+    fun readLiveFrame(controls: ((Controls) -> Unit)? = null, resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
+        readFrame(livePlane.scratch, livePlane, resize, controls)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
@@ -288,12 +303,18 @@ internal class Stream private constructor(
     }
 
     private fun readFrame(auxiliary: ByteArray, live: LivePlane?,
-                          update: ((Config, VideoLayout) -> Unit)? = null): Frame = with(input) {
+                          update: ((Config, VideoLayout) -> Unit)? = null,
+                          controls: ((Controls) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
-        while (type == CFG1) {
-            resize(update)
-            resized = true
+        while (type == CFG1 || type == CTL1) {
+            if (type == CTL1) {
+                require(version?.controls == true && controls != null) { "Unnegotiated CTL1" }
+                controls(Controls.read(input))
+            } else {
+                resize(update)
+                resized = true
+            }
             type = readInt()
         }
         val layout = this@Stream.layout
@@ -335,7 +356,7 @@ internal class Stream private constructor(
         if (live == null) inflateAuxiliary(compressed, auxiliary) else live.read(compressed, legend)
         val video = ByteArray(length).also(input::readFully)
         val leftBytes = if (legend) {
-            stereoSplit(video, layout.codec, requireIdr = resized || (version == Version.PSP5 && lastFrame == 0L))
+            stereoSplit(video, layout.codec, requireIdr = resized || (version?.requiresVid4 == true && lastFrame == 0L))
         } else {
             require(video[0] == 0.toByte() && video[1] == 0.toByte() &&
                 (video[2] == 1.toByte() || (video[2] == 0.toByte() && video[3] == 1.toByte()))) {

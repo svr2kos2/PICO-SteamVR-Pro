@@ -21,6 +21,7 @@ try {
     window.changes = [];
     window.shared = [];
     window.videoChanges = [];
+    window.gestureChanges = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (command, args) => {
         window.calls.push(command);
@@ -56,6 +57,51 @@ try {
               stream.active_video.preset = args.settings.preset;
             }
           }
+        } else if (command.endsWith("_gesture") || command === "reset_gestures") {
+          window.gestureChanges.push({ command, args });
+          const gestures = window.testState.gestures;
+          const { modules } = gestures;
+          const selected = modules.find(module => module.id === args?.id);
+          if (command === "import_gesture") {
+            if (args?.path) throw "不接受网页指定的文件路径。";
+            if (window.cancelPicker) return null;
+            if (window.badFile) throw "无效的手势模块。";
+            const inputs = [
+              { id: "click", name: "开关", kind: "button" },
+              { id: "stick", name: "摇杆输入", kind: "joystick" },
+              { id: "pad", name: "触控输入", kind: "trackpad" },
+            ];
+            modules.push({
+              id: "example.scroll", name: "手掌滚动", builtin: false, enabled: false, error: null,
+              inputs,
+              outputs: [
+                { id: "rate", name: "滚动速度", kind: "joystick" },
+                { id: "press", name: "单击", kind: "button" },
+                { id: "point", name: "手掌朝向", kind: "pose" },
+                { id: "touch", name: "触摸位置", kind: "trackpad" },
+              ].map(port => ({ ...port, targets: [], active: false, value: 0 })),
+            });
+            for (const input of inputs) gestures.destinations.push({
+              id: "module:example.scroll:" + input.id, name: "手掌滚动 · " + input.name, kinds: [input.kind],
+            });
+          } else if (command === "enable_gesture") {
+            selected.enabled = args.enabled;
+          } else if (command === "bind_gesture") {
+            if (window.rejectBinding) throw "无法保存手势绑定。";
+            selected.outputs.find(o => o.id === args.output).targets = args.targets;
+            gestures.restart_required = true;
+          } else if (command === "remove_gesture") {
+            if (!selected || selected.builtin) throw "无法移除模块。";
+            modules.splice(modules.indexOf(selected), 1);
+            gestures.destinations = gestures.destinations.filter(d => !d.id.startsWith("module:" + args.id + ":"));
+          } else if (command === "reset_gestures") {
+            const imports = modules.filter(module => !module.builtin);
+            for (const module of imports) {
+              module.enabled = false;
+              for (const output of module.outputs) output.targets = [];
+            }
+            window.testState.gestures.modules = [...structuredClone(window.defaults), ...imports];
+          } else throw "未知手势命令。";
         } else if (command === "set_input_sharing") {
           window.shared.push(args);
           if (window.rejectSharing) throw "无法保存共享设置。";
@@ -99,6 +145,9 @@ try {
   await text("设置").click();
   assert(await failure.isVisible());
   assert.equal(await sharing.count(), 0);
+  await text("输入").click();
+  assert(await failure.isVisible());
+  assert.equal(await text("导入模块").count(), 0);
   await text("音频").click();
   assert(await playback.isDisabled());
   assert(await failure.isVisible());
@@ -252,6 +301,7 @@ try {
     state.peer = "192.168.1.3";
     Object.assign(state.stream, {
       active_video: structuredClone(state.video), gaze_active: true, hfov_deg: 100, vrs_supported: true,
+      hands_enabled: true, hands_active: [true, false],
       dynamic_supported: true, hevc_supported: true, frames: 90, fps: 90, encode_us: 1250,
     });
   });
@@ -408,7 +458,8 @@ try {
   const before = await page.evaluate(() => structuredClone(window.testState));
   const offset = await page.evaluate(() => window.calls.length);
   await text("设置").click();
-  await page.getByText(/Windows 登录会话.*共享内存.*授权/).waitFor();
+  await page.getByText(/Windows 登录会话.*共享内存.*授权.*双手关节与捏合强度/).waitFor();
+  assert.equal(await text("手势模块").count(), 0);
   assert.equal(await page.getByText(/注视点编码|双眼投影/).count(), 0);
   assert(!(await sharing.isChecked()));
   await page.setViewportSize({ width: 640, height: 480 });
@@ -441,6 +492,7 @@ try {
   assert.deepEqual(await page.evaluate(() => window.testState), before);
   assert(await page.evaluate(start => window.calls.slice(start)
     .every(command => command === "status" || command === "set_input_sharing"), offset));
+  await checkGestures(page, text);
   await text("音频").click();
   assert(await playback.isChecked());
   assert.equal(await output.inputValue(), "speaker-1");
@@ -485,4 +537,215 @@ try {
 } finally {
   await browser?.close();
   server.httpServer.close();
+}
+
+async function checkGestures(page, text) {
+  await text("输入").click();
+  await text("当前核心不支持手势模块，请更新桌面程序。").waitFor();
+  await page.evaluate(() => {
+    const output = (id, name, kind, device) => ({ id, name, kind, targets: ["steamvr." + device], active: false, value: 0 });
+    const builtin = (id, name, outputs) => ({ id, name, outputs, inputs: [], builtin: true, enabled: true, error: null });
+    window.defaults = [
+      builtin("psvrp.swipes", "双指滑动", [
+        output("down", "左手双指下滑", "button", "left"), output("up", "左手双指上滑", "button", "left"),
+      ]),
+      builtin("psvrp.middle", "中指捏合", [
+        output("pinch", "右手中指捏合", "button", "right"), output("movement", "右手掌摇杆", "joystick", "right"),
+      ]),
+      builtin("psvrp.index", "食指捏合", [
+        output("pinch", "右手食指捏合", "button", "right"), output("strength", "右手食指力度", "trigger", "right"),
+      ]),
+    ];
+    const steam = (id, name) => ({ id: "steamvr." + id, name: "SteamVR · " + name,
+      kinds: ["button", "trigger", "joystick", "trackpad", "pose"] });
+    window.testState.gestures = {
+      modules: structuredClone(window.defaults), error: null, restart_required: false,
+      destinations: [
+        steam("hmd", "头显"), steam("left", "左手"), steam("right", "右手"),
+        { id: "psvrp.passthrough_toggle", name: "PSVRP · 切换全屏透视", kinds: ["button"] },
+        { id: "psvrp.passthrough_opacity", name: "PSVRP · 透视不透明度", kinds: ["trigger"] },
+        { id: "psvrp.volume", name: "PSVRP · 串流音量", kinds: ["trigger"] },
+        { id: "psvrp.brightness", name: "PSVRP · 串流亮度", kinds: ["trigger"] },
+        { id: "psvrp.mic_mute", name: "PSVRP · 切换麦克风静音", kinds: ["button"] },
+      ],
+    };
+  });
+  await text("导入模块").waitFor({ timeout: 1500 });
+  assert(await text("左手已追踪").isVisible());
+  assert(await text("右手未追踪").isVisible());
+  assert(await text("眼动已就绪").isVisible());
+  const toggle = name => page.getByRole("switch", { name: "启用" + name });
+  const route = name => page.getByRole("button", { name: name + " 的目标" });
+  const down = route("双指滑动 · 左手双指下滑");
+  const rate = route("手掌滚动 · 滚动速度");
+  const dialog = page.getByRole("dialog");
+  const target = name => dialog.getByRole("checkbox", { name });
+  const apply = dialog.getByRole("button", { name: "应用" });
+  assert.equal(await down.innerText(), "SteamVR · 左手");
+  const rightHandDefaults = ["食指捏合 · 右手食指捏合", "食指捏合 · 右手食指力度",
+    "中指捏合 · 右手中指捏合", "中指捏合 · 右手掌摇杆"];
+  for (const name of rightHandDefaults) assert.equal(await route(name).innerText(), "SteamVR · 右手");
+  assert(await page.getByText(/默认由虚拟右手控制光标/).isVisible());
+  assert(await page.getByText(/Dashboard 锁定光标并连续滚动，在 VRChat 控制移动（Move）/).isVisible());
+  assert(await page.getByText(/下移或前伸为前推，上移或后收为后拉，左右同向，松手回中/).isVisible());
+  assert.equal(await page.getByRole("button", { name: /移除/ }).count(), 0);
+  await page.evaluate(() => {
+    window.testState.stream.hands_active = [false, true];
+    window.testState.gestures.modules[1].outputs[0].active = true;
+  });
+  await text("左手未追踪").waitFor({ timeout: 1500 });
+  assert(await text("右手已追踪").isVisible());
+  assert(await text("已触发").isVisible());
+  await toggle("食指捏合").click();
+  assert(!(await toggle("食指捏合").isChecked()));
+  await toggle("食指捏合").click();
+  await down.click();
+  assert(await target("SteamVR · 左手").isChecked());
+  assert.equal(await target("PSVRP · 串流音量").count(), 0);
+  assert(await apply.isDisabled());
+  await text("清空").click();
+  await page.keyboard.press("Escape");
+  assert.equal(await down.innerText(), "SteamVR · 左手");
+  assert.equal(await page.evaluate(() => window.gestureChanges.length), 2);
+  await down.click();
+  await text("清空").click();
+  await page.evaluate(() => { window.rejectBinding = true; });
+  await apply.click();
+  await dialog.getByText("无法保存手势绑定。").waitFor();
+  assert.equal(await page.evaluate(() => window.testState.gestures.modules[0].outputs[0].targets[0]), "steamvr.left");
+  await page.evaluate(() => { window.rejectBinding = false; });
+  await apply.click();
+  await page.getByText(/SteamVR 输入设备的配置已更改/).waitFor();
+  assert.equal(await down.innerText(), "未绑定");
+  await page.evaluate(() => { window.cancelPicker = true; });
+  await text("导入模块").click();
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.equal(await toggle("手掌滚动").count(), 0);
+  await page.evaluate(() => { window.cancelPicker = false; window.badFile = true; });
+  await text("导入模块").click();
+  await text("无效的手势模块。").waitFor();
+  await page.evaluate(() => { window.badFile = false; });
+  await text("导入模块").click();
+  assert(!(await toggle("手掌滚动").isChecked()));
+  assert.equal(await rate.innerText(), "未绑定");
+
+  // All selected destinations must survive polling and be saved in one request.
+  await down.click();
+  await target("SteamVR · 左手").check();
+  await target("PSVRP · 切换全屏透视").check();
+  await target("手掌滚动 · 开关").check();
+  const offset = await page.evaluate(() => window.calls.length);
+  await page.waitForFunction(start => window.calls.slice(start).includes("status"), offset);
+  assert.equal(await dialog.getByRole("checkbox", { checked: true }).count(), 3);
+  await apply.click();
+  await text("双指滑动 · 左手双指下滑").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)),
+    { command: "bind_gesture", args: { id: "psvrp.swipes", output: "down",
+      targets: ["steamvr.left", "psvrp.passthrough_toggle", "module:example.scroll:click"] } });
+  await route("双指滑动 · 左手双指上滑").click();
+  assert(await target("手掌滚动 · 开关").isDisabled());
+  assert(await target("PSVRP · 切换全屏透视").isEnabled());
+  await text("取消").click();
+  await route("手掌滚动 · 单击").click();
+  assert.equal(await target("手掌滚动 · 开关").count(), 0);
+  await text("取消").click();
+  await route("食指捏合 · 右手食指力度").click();
+  assert.equal(await target("PSVRP · 切换全屏透视").count(), 0);
+  await target("PSVRP · 串流音量").check();
+  await apply.click();
+  const scrollHint = page.getByText(/中指捏合和右手掌摇杆都发往右手/);
+  assert.equal(await scrollHint.count(), 0);
+  await route("中指捏合 · 右手中指捏合").click();
+  assert(await scrollHint.isVisible());
+  assert.match(await scrollHint.innerText(), /自然方向连续滚动.*默认绑定 VRChat 的 Move.*SteamVR Input/);
+  await text("取消").click();
+  await route("中指捏合 · 右手掌摇杆").click();
+  assert(await text("中指捏合 · 右手掌摇杆 · 摇杆").isVisible());
+  assert(await target("手掌滚动 · 摇杆输入").isEnabled());
+  assert.equal(await target("手掌滚动 · 触控输入").count(), 0);
+  // The right hand owns the gaze cursor, but routing to the HMD is still allowed.
+  await target("SteamVR · 右手").uncheck();
+  await target("SteamVR · 头显").check();
+  assert(await scrollHint.isVisible());
+  await apply.click();
+  assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)),
+    { command: "bind_gesture", args: { id: "psvrp.middle", output: "movement", targets: ["steamvr.hmd"] } });
+  assert.equal(await route("中指捏合 · 右手掌摇杆").innerText(), "SteamVR · 头显");
+  assert.equal(await scrollHint.count(), 0);
+  assert(await text("输出 · 触控板").isVisible());
+  for (const control of [route("手掌滚动 · 手掌朝向"), route("手掌滚动 · 触摸位置"), rate]) {
+    await control.click();
+    assert.equal(await scrollHint.count(), 0);
+    assert.equal(await dialog.getByRole("checkbox").count(), 3);
+    await target("SteamVR · 左手").check();
+    await apply.click();
+  }
+  await toggle("手掌滚动").click();
+  assert(await toggle("手掌滚动").isChecked());
+  await page.evaluate(() => {
+    Object.assign(window.testState.gestures.modules.at(-1).outputs[0], { active: true, value: -0.36 });
+  });
+  await text("-0.36").waitFor({ timeout: 1500 });
+  await page.evaluate(() => { window.testState.gestures.modules.at(-1).error = "模块执行已暂停。"; });
+  await text("模块执行已暂停。").waitFor();
+  assert.equal(await text("-0.36").count(), 0);
+  for (const width of [640, 685, 686, 805, 806, 850, 851, 950, 951, 1024]) {
+    await page.setViewportSize({ width, height: 480 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "input width " + width);
+    assert(await down.evaluate(element => element.getBoundingClientRect().right <= innerWidth));
+  }
+  await page.setViewportSize({ width: 640, height: 480 });
+  await down.click();
+  assert(await apply.evaluate(e => e.getBoundingClientRect().bottom <= innerHeight));
+  assert(await target("手掌滚动 · 开关").isEnabled());
+  await text("取消").click();
+  await text("恢复默认").click();
+  await text("确认恢复").click();
+  assert.equal(await down.innerText(), "SteamVR · 左手");
+  for (const name of rightHandDefaults) assert.equal(await route(name).innerText(), "SteamVR · 右手");
+  assert.equal(await rate.innerText(), "未绑定");
+  assert(!(await toggle("手掌滚动").isChecked()));
+  await page.getByRole("button", { name: "移除手掌滚动" }).click();
+  await text("取消").click();
+  assert.equal(await rate.count(), 1);
+  await page.getByRole("button", { name: "移除手掌滚动" }).click();
+  await text("确认移除").click();
+  assert.equal(await rate.count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.testState.gestures.modules), await page.evaluate(() => window.defaults));
+
+  // At both limits, existing routes remain editable. Switching to a different
+  // device in a single operation must not require two SteamVR restarts.
+  await page.evaluate(() => {
+    const g = window.testState.gestures;
+    window.beforeLimits = structuredClone(g);
+    const inputs = Array.from({ length: 12 }, (_, i) => ({ id: "p" + i, name: "端口 " + i, kind: "button" }));
+    const ports = inputs.map(p => ({ id: "module:demo.0:" + p.id, name: p.name, kinds: [p.kind] }));
+    g.destinations.push(...ports);
+    g.modules[0].outputs[0].targets.push(...ports.slice(0, 11).map(p => p.id));
+    // Six built-in destinations plus 30 outputs on all three SteamVR devices.
+    for (let i = 0; i < 3; i++) {
+      g.modules.push({
+        id: "demo." + i, name: "演示 " + i, inputs: i === 0 ? inputs : [],
+        enabled: true, builtin: false, error: null,
+        outputs: Array.from({ length: 10 }, (_, j) => ({
+          id: "o" + j, name: "按键 " + j, kind: "button", active: false, value: 0,
+          targets: ["steamvr.left", "steamvr.right", "steamvr.hmd"],
+        })),
+      });
+    }
+  });
+  await text("演示 0").waitFor();
+  await down.click();
+  assert(await target("SteamVR · 头显").isDisabled());
+  assert(await target("PSVRP · 切换全屏透视").isDisabled());
+  await target("端口 11").waitFor();
+  await target("端口 10").uncheck();
+  assert(await target("PSVRP · 切换全屏透视").isEnabled());
+  assert(await target("SteamVR · 头显").isDisabled());
+  await target("SteamVR · 左手").uncheck();
+  await target("SteamVR · 头显").check();
+  assert(await apply.isEnabled());
+  await text("取消").click();
+  await page.evaluate(() => { window.testState.gestures = window.beforeLimits; });
+  await text("演示 0").waitFor({ state: "hidden" });
 }

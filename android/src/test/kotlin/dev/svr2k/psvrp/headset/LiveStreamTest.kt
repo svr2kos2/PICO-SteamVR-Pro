@@ -1,8 +1,10 @@
 package dev.svr2k.psvrp.headset
 
 import dev.svr2k.psvrp.headset.protocol.AUX_SIZE
+import dev.svr2k.psvrp.headset.protocol.Controls
 import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
+import dev.svr2k.psvrp.headset.protocol.Hands
 import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Stream
 import dev.svr2k.psvrp.headset.protocol.VideoCodec
@@ -112,6 +114,189 @@ class LiveStreamTest {
         override fun setSoTimeout(timeout: Int) = Unit
         override fun getInputStream() = source
         override fun getOutputStream() = sent
+    }
+
+    private fun ctl(mask: Int, pass: Float = 1f, alpha: Float = .4f, volume: Float = .25f,
+                    brightness: Float = .8f, mute: Float = 0f) =
+        ByteBuffer.allocate(28).put("CTL1".toByteArray()).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(mask).putFloat(pass).putFloat(alpha).putFloat(volume).putFloat(brightness)
+            .putFloat(mute).array()
+
+    @Test fun sessionControlsWorkBeforeResizeWithOrWithoutHandPermission() {
+        for (dual in listOf(false, true)) for (hands in listOf(false, true)) {
+            val idr = if (dual) stereoPayload(hevcLeft, hevcRight) else stereoPayload(avcLeft, avcLeft)
+            val small = stereoFrame(2, idr).also {
+                ByteBuffer.wrap(it).putInt(80, 504).putInt(84, 1224).putInt(88, 859).putInt(92, 869)
+            }
+            val flags = if (dual) 3 else 1
+            val peer = Peer(vid4(flags = flags) + eyes + ctl(31) + stereoFrame(1, idr) +
+                ctl(16, mute = 1f) + resize(vid4(1408, 896, 1728, 600, flags)) + ctl(1, pass = 0f) + small)
+            Startup(request) { peer }.use { startup ->
+                val version = if (dual) "PSP9" else "PSP8"
+                val offer = startup.negotiate(hevc = dual, hands = true, controls = true)
+                assertEquals(version, offer.version?.name)
+                val stream = startup.accept(Probe.optics, peripheralVrs = dual, handsReady = hands)
+                val tag = (if (hands) "XRH" else "XRD") + if (dual) "1" else "0"
+                assertEquals(version + tag, String(peer.sent.toByteArray().copyOf(8)))
+                val changes = mutableListOf<Controls>()
+                val update: (Controls) -> Unit = { changes.add(it) }
+                assertEquals(1L, stream.readLiveFrame(update).id)
+                assertEquals(listOf(Controls(true, .4f, .25f, .8f, false)), changes)
+                val next = stream.readLiveFrame(update) { _, layout ->
+                    assertEquals(1728, layout.renderWidth)
+                    assertEquals(Controls(null, null, null, null, true), changes.last())
+                }
+                assertEquals(2L, next.id)
+                assertEquals(Controls(false, null, null, null, null), changes.last())
+                assertEquals(3, changes.size)
+                assertArrayEquals(ready(1728), peer.sent.toByteArray().takeLast(8).toByteArray())
+            }
+        }
+    }
+
+    @Test fun controlFallbackRetainsHandsButForbidsUnnegotiatedCommands() {
+        for (dual in listOf(false, true)) {
+            val rejected = Peer(byteArrayOf())
+            val old = Peer(vid4() + eyes + ctl(1) + stereoFrame())
+            val peers = ArrayDeque(listOf(rejected, old))
+            Startup(request) { peers.removeFirst() }.use { startup ->
+                val reply = startup.negotiate(hevc = dual, hands = true, controls = true)
+                assertEquals(if (dual) "PSP9" else "PSP8", String(rejected.sent.toByteArray()))
+                val expected = if (dual) "PSP7" else "PSP6"
+                assertEquals(expected, reply.version?.name)
+                val stream = startup.accept(Probe.optics, handsReady = true)
+                assertEquals(expected + "XRH0", String(old.sent.toByteArray().copyOf(8)))
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame({ fail() }) }
+            }
+            val truncated = Peer("PVS".toByteArray())
+            Startup(request) { truncated }.use {
+                assertThrows(EOFException::class.java) { it.negotiate(hevc = dual, hands = true, controls = true) }
+                assertEquals(1, truncated.connections)
+            }
+        }
+    }
+
+    @Test fun malformedControlsNeverReachTheirTargets() {
+        fun stream(packet: ByteArray) = request.negotiate(
+            DataInputStream((vid4() + eyes + packet).inputStream()), output, Stream.Version.PSP8).accept(Probe.optics)
+        for (bad in listOf(ctl(0), ctl(32), ctl(1, pass = .5f), ctl(2, alpha = Float.NaN),
+            ctl(4, volume = 1.1f), ctl(8, brightness = -1f), ctl(31, mute = .99f))) {
+            assertThrows(IllegalArgumentException::class.java) { stream(bad).readLiveFrame({ fail() }) }
+        }
+        assertThrows(EOFException::class.java) { stream(ctl(31).copyOf(27)).readLiveFrame({ fail() }) }
+        assertThrows(IllegalArgumentException::class.java) { stream(ctl(1)).readLiveFrame() }
+    }
+
+    @Test fun visualControlsMergeChangesWithoutResettingAnUnrelatedSettingOrAnotherSession() {
+        val mix = VideoMix()
+        fun update(visible: Boolean? = null, opacity: Float? = null, brightness: Float? = null) =
+            mix.apply(Controls(visible, opacity, .5f, brightness, false))
+        assertNull(mix.take())
+        update()
+        assertNull(mix.take())
+        update(brightness = .5f)
+        assertArrayEquals(floatArrayOf(0f, .5f), mix.take(), 0f)
+        update(opacity = .25f)
+        assertArrayEquals(floatArrayOf(.25f, .5f), mix.take(), 0f)
+        update(false)
+        update(opacity = .7f)
+        assertArrayEquals(floatArrayOf(0f, .5f), mix.take(), 0f)
+        update(true)
+        assertArrayEquals(floatArrayOf(.7f, .5f), mix.take(), 0f)
+        assertNull(mix.take())
+        val clean = VideoMix()
+        clean.apply(Controls(true, null, null, null, null))
+        assertArrayEquals(floatArrayOf(1f, 1f), clean.take(), 0f)
+    }
+
+    @Test fun handsFollowMatchingPoseAfterHandshakeAndClearOnceWhenTrackingIsLost() {
+        for (dual in listOf(false, true)) {
+            val peer = Peer(vid4(flags = if (dual) 3 else 1) + eyes)
+            Startup(request) { peer }.use { startup ->
+                val offer = startup.negotiate(hevc = dual, hands = true)
+                val version = if (dual) "PSP7" else "PSP6"
+                assertEquals(version, offer.version?.name)
+                val stream = startup.accept(Probe.optics, peripheralVrs = dual, handsReady = true)
+                val raw = FloatArray(366)
+                raw[0] = .75f
+                raw[1 + 7 * 5] = -.25f
+                raw[1 + 7 * 5 + 6] = 1f
+                raw[1 + 7 * 10 + 6] = 1f
+                raw[183 + 1 + 7 * 25 + 6] = 1f
+                val sample = Hands.snapshot(1056, 1 shl 25, raw)
+                val inactive = Hands.snapshot(0, 0, raw)
+                val expected = raw.copyOf()
+                raw.fill(Float.NaN) // Reused JNI values cannot alter a queued sample.
+                val first = Probe.pose
+                val active = first.copy(id = 3, sampleNs = first.sampleNs + 80)
+                val lost = active.copy(id = 5, sampleNs = first.sampleNs + 160)
+                val idle = lost.copy(id = 6, sampleNs = first.sampleNs + 240)
+                stream.sendPose(first, hands = sample)
+                stream.sendPose(active, hands = sample)
+                stream.sendPose(lost, hands = inactive)
+                stream.sendPose(idle, hands = inactive)
+                val wire = ByteBuffer.wrap(peer.sent.toByteArray())
+                fun take(n: Int) = ByteArray(n).also { wire.get(it) }
+                assertArrayEquals((version + if (dual) "XRH1" else "XRH0").toByteArray(), take(8))
+                assertArrayEquals(Probe.optics.packet().copyOfRange(4, 92), take(88))
+                assertArrayEquals(first.packet(true), take(80))
+                assertArrayEquals(active.packet(true), take(80))
+                assertEquals("HND1", String(take(4)))
+                assertEquals(active.id, wire.long)
+                assertEquals(active.sampleNs, wire.long)
+                for (side in 0..1) {
+                    assertEquals(if (side == 0) 1056 else 1 shl 25, wire.int)
+                    for (i in 0 until 183) assertEquals(expected[side * 183 + i], wire.float, 0f)
+                }
+                assertArrayEquals(lost.packet(true), take(80))
+                assertEquals("HND1", String(take(4)))
+                assertEquals(lost.id, wire.long)
+                assertEquals(lost.sampleNs, wire.long)
+                assertArrayEquals(ByteArray(1472), take(1472))
+                assertArrayEquals(idle.packet(true), take(80))
+                assertFalse(wire.hasRemaining())
+            }
+        }
+    }
+
+    @Test fun noHandTrafficWithoutTrackersOrAfterLegacyFallback() {
+        for (dual in listOf(false, true)) for (fallback in listOf(false, true)) {
+            val host = Peer(vid4() + eyes)
+            val rejected = Peer(byteArrayOf())
+            val peers = ArrayDeque(if (fallback) listOf(rejected, host) else listOf(host))
+            Startup(request) { peers.removeFirst() }.use { startup ->
+                val offer = startup.negotiate(hevc = dual, hands = true)
+                val modern = if (dual) "PSP7" else "PSP6"
+                if (fallback) assertEquals(modern, String(rejected.sent.toByteArray()))
+                val expected = if (!fallback) modern else if (dual) "PSP5" else "PSP4"
+                assertEquals(expected, offer.version?.name)
+                // Even if a caller reports ready after fallback, stay on XRD.
+                val stream = startup.accept(Probe.optics, dynamic = true, handsReady = fallback)
+                val next = Probe.pose.copy(id = 2)
+                stream.sendPose(Probe.pose)
+                stream.sendPose(next, hands = Hands.snapshot(0, 0, FloatArray(366)))
+                assertArrayEquals((expected + "XRD0").toByteArray() + Probe.optics.packet().copyOfRange(4, 92) +
+                    Probe.pose.packet(true) + next.packet(true), host.sent.toByteArray())
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            request.negotiate(DataInputStream(vid4(flags = 3).inputStream()), output, Stream.Version.PSP6)
+        }
+    }
+
+    @Test fun handProjectionRetryPreservesCapabilityAndCodecChange() {
+        val interrupted = Peer(vid4())
+        val replacement = Peer(vid4() + eyes + resize(vid4(flags = 3)) +
+            stereoFrame(payload = stereoPayload(hevcLeft, hevcRight)))
+        val peers = ArrayDeque(listOf(interrupted, replacement))
+        Startup(request) { peers.removeFirst() }.use { startup ->
+            startup.negotiate(hevc = true, hands = true)
+            val stream = startup.accept(Probe.optics, handsReady = true)
+            assertEquals("PSP7XRH0", String(interrupted.sent.toByteArray().copyOf(8)))
+            assertArrayEquals(interrupted.sent.toByteArray(), replacement.sent.toByteArray())
+            stream.readLiveFrame { _, layout -> assertEquals(VideoCodec.HEVC, layout.codec) }
+            assertArrayEquals(interrupted.sent.toByteArray() + ready(5184), replacement.sent.toByteArray())
+        }
     }
 
     @Test fun psp5FallbackOnlyOnNoReplyAndPsp4CannotReceiveDualHevc() {

@@ -1068,7 +1068,7 @@ void Renderer::disableDetail() {
     state->dual=false;
 }
 
-uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&projection)[2][2]) {
+uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&projection)[2][2],VideoMix mix) {
     auto& s=*state;
     auto& f=s.flights[s.next++%2];
     f.reading=s.current;
@@ -1147,6 +1147,7 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
             p.fov=layer?detail[i]:eyes[i].fov;
             p.subImage={surface.swap,{{0,0},{int(size.width),int(size.height)}},i};
             auto data=eyes[i].sampling;
+            if (s.video.legend) mix.apply(data);
             if (layer) {
                 data.fov={tanf(p.fov.angleLeft),tanf(p.fov.angleRight),tanf(p.fov.angleUp),tanf(p.fov.angleDown)};
                 data.settings.x=-1.f;

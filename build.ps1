@@ -26,6 +26,7 @@ try {
         cargo build --locked -p psvrp-core
         cargo build --locked -p psvrp-protocol --example check_psa1
         cargo test --locked --workspace
+        & "$PSScriptRoot\modules\gestures\test.ps1"
         & "$PSScriptRoot\native\test.ps1"
     }
     if ($CoreOnly) { return }

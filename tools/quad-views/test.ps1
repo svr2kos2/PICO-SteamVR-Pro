@@ -160,7 +160,7 @@ try{
         }
         $app=[Diagnostics.ProcessStartInfo]::new("$root/probe.exe")
         $app.Environment['VR_PATHREG_OVERRIDE']=$registry
-        $app.Environment['VR_CONFIG_PATH']="$run/config"
+        $app.Environment['VR_CONFIG_PATH']=(Get-Content $registry -Raw|ConvertFrom-Json).config[0]
         $app.Environment['VR_LOG_PATH']="$run/logs"
         $app.Environment['VR_OVERRIDE']=$runtime
         if($TextureApi){

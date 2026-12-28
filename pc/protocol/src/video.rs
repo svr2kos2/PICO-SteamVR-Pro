@@ -90,7 +90,7 @@ impl VideoLayout {
     pub fn write(self, out: &mut impl Write) -> io::Result<()> {
         self.write_offer(out, self.foveated())
     }
-    /// Only between complete FRM9 packets on an XRD0/XRD1 connection.
+    /// Only between complete FRM9 packets on an XRD0/1 or XRH0/1 connection.
     /// No new AUD1 offer or projection exchange accompanies a layout change.
     pub fn write_change(self, out: &mut impl Write) -> io::Result<()> {
         ensure(self.legend_plus, "CFG1 requires VID4")?;
@@ -127,7 +127,7 @@ impl VideoLayout {
             b.extend(x.to_be_bytes());
         }
         if self.legend_plus {
-            // EYE1 required. Only PSP5 peers can negotiate dual HEVC.
+            // EYE1 required. PSP5 and PSP7 peers can negotiate dual HEVC.
             let flags = if self.codec == Codec::Hevc { 3u32 } else { 1 };
             b.extend(flags.to_be_bytes());
         } else if self.narrow_focus {

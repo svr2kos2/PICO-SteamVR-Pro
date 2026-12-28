@@ -22,6 +22,18 @@ class AudioTest {
 
     private fun parse(bytes: ByteArray) = AudioOffer.read(DataInputStream(bytes.inputStream()))
 
+    @Test fun muteSurvivesFocusChangesAndUnmuteDoesNotGrantFocus() {
+        val live = MicGate(resumed = true, focused = true)
+        assertTrue(live.open)
+        val muted = live.copy(muted = true)
+        assertFalse(muted.open)
+        assertFalse(muted.copy(focused = false).copy(focused = true).open)
+        assertFalse(muted.copy(resumed = false, muted = false).open)
+        assertFalse(muted.copy(focused = false, muted = false).open)
+        assertFalse(MicGate().open)
+        assertTrue(muted.copy(muted = false).open)
+    }
+
     @Test fun microphoneConsentIsOneTimeAndBoundToTheTarget() {
         val host = "192.168.1.2"
         assertFalse(MicConsent.consume(host, 9944, null))

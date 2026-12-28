@@ -7,8 +7,9 @@
 | PVR1 / XRF1 | `streaming/driver/channel.h`、`streaming/host/sources.py`、`streaming/host/optics.py` | C++20 生产端、Rust 读取端、私有映射与模拟设备测试 |
 | OpenVR 头显、Direct Mode、NVENC | Lab `streaming/driver/` 中的显示、位姿匹配、合成与编码器源文件和测试，见[原生来源](native/README.md) | 独立驱动 `psvrp_pro`，仅加载到本次 SteamVR 会话 |
 | 启动与房间 | Lab `streaming/driver/session.ps1`、`streaming/client/cpp/room.hpp` | Rust 启动独立配置与进程组，头显从 PICO 读取地面原点 |
+| 手追、骨骼和 Dashboard | Lab `streaming/client/`、`streaming/driver/{hand_sample.h,stream_hand.h,stream_*.json}`、`driver/{hand_models.ps1,native_laser.h}`、`streaming/desktop_input.py`、`hand_geometry.py`、`swipe.py`、`native_laser.py` | OpenXR 双手采集、HND1 与 PHN1、Rust/Wasm 手势模块、PRT1 动态设备组件和 SteamVR 默认绑定。运行不依赖 Lab 或 Python |
 | OpenXR、Vulkan 与 MediaCodec | Lab `streaming/client/` 中的原生渲染、解码和投影逻辑，见[头显说明](android/README.md) | 引入全虚拟双眼路径和独立调试探针 |
-| PSP2、PSP3、PSP4 / VID1、VID2、VID3、VID4 / AUD1 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原及旋转模式切换 |
+| PSP2 至 PSP9 / CTL1 / VID1、VID2、VID3、VID4 / AUD1 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原及旋转模式切换 |
 | PVS9 / XRF2 / POS1 / FRM9 | `streaming/host/server.py`、`streaming/host/desk_wire.py`、头显 `StreamProtocol.kt` | Rust 编解码、Kotlin 客户端、人工构造位姿与双眼参考帧 |
 | PICO 虚拟麦克风 | Lab `streaming/host/pico_mic.cpp`，版本 `4288d05f17bc529b4419bcc4d3e290eb2549d9fe` | `native/audio/pico_mic.cpp` 依据录音端点 ID 查找父设备和 KS 引脚，静态链接进 PC 核心 |
 | 音频 | `streaming/audio.py`、`streaming/host/virtual_mic.py`、头显 `AudioWire.kt` | Rust 主机与 Kotlin 头显协议、MMDevice 枚举、WASAPI 采集及播放、头显录放音 |
@@ -24,3 +25,6 @@
 - 仅 `native/build-scene.ps1 -Vrs` 使用 [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi/tree/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e) 的头文件和 x64 静态库。脚本按文件验证 SHA-256，复制许可至测试目录。该场景不随预览包分发。
 - HMD 眼动输入使用 Valve [OpenVR 驱动接口](https://github.com/ValveSoftware/openvr/blob/v2.18.4/headers/openvr_driver.h#L3992-L3995)。组件路径与头部局部坐标约定参考 [Pimax Eye Tracker 的接口说明](https://github.com/mbucchia/Pimax-EyeTracker-SteamVR/blob/b87178af9c1f78447d51483945077bed52df6505/README.md#L23-L99)。由 PSVRP 自有 HMD 直接上报，不加载额外驱动。
 - 当前未为整个项目指定开源许可证。发布前需确认原始源码授权、审核原生和 Android 传递依赖、补全第三方声明、确认发布签名和可再分发范围。
+
+
+手势模块由 [wasmi](https://github.com/wasmi-labs/wasmi) 在 PC 核心中执行，具体版本见根目录 `Cargo.lock`。预装模块和示例使用项目内的 [Rust SDK](modules/gestures/sdk.rs)，构建时需要 `wasm32-unknown-unknown` 目标。

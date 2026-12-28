@@ -7,6 +7,9 @@ internal const val XRF2 = 0x58524632
 private const val XRV1 = 0x58525631
 private const val XRD0 = 0x58524430
 private const val XRD1 = 0x58524431
+private const val XRH0 = 0x58524830
+private const val XRH1 = 0x58524831
+private const val HND1 = 0x484e4431
 private const val POS1 = 0x504f5331
 private const val MIN_POSE_IPD = .045f
 private const val MAX_POSE_IPD = .085f
@@ -53,7 +56,7 @@ internal data class Eye(
 
 private fun DataInputStream.readEye() = Eye(readFloat(), readFloat(), readFloat(), readFloat(), readTransform())
 
-/** XRD0/1 advertise live resizing without/with VRS. All requests use the same XRF2 reply. */
+/** XRD0/1 advertise live resizing without/with VRS. XRH0/1 add hand input. All use the same XRF2 reply. */
 internal data class Optics(val left: Eye, val right: Eye) {
     init {
         val separation = right.eyeToHead.x.toDouble() - left.eyeToHead.x
@@ -64,8 +67,9 @@ internal data class Optics(val left: Eye, val right: Eye) {
     val poseIpd: Float
         get() = (right.eyeToHead.x - left.eyeToHead.x).coerceIn(MIN_POSE_IPD, MAX_POSE_IPD)
 
-    fun packet(peripheralVrs: Boolean = false, dynamic: Boolean = false): ByteArray {
+    fun packet(peripheralVrs: Boolean = false, dynamic: Boolean = false, hands: Boolean = false): ByteArray {
         val type = when {
+            hands -> if (peripheralVrs) XRH1 else XRH0
             dynamic -> if (peripheralVrs) XRD1 else XRD0
             peripheralVrs -> XRV1
             else -> XRF2
@@ -114,6 +118,39 @@ internal class Gaze private constructor(
     }
 }
 
+/** Left then right, each with pinch strength followed by 26 OpenXR xyz/xyzw joints.
+ * JNI reuses its buffer. Snapshot the active data before the next xrWaitFrame. */
+internal class Hands private constructor(
+    private val left: Int, private val right: Int, private val data: FloatArray?,
+) {
+    val active get() = data != null
+
+    fun append(buffer: ByteBuffer, pose: Pose) {
+        buffer.putInt(HND1).putLong(pose.id).putLong(pose.sampleNs)
+        for (side in 0..1) {
+            val mask = if (side == 0) left else right
+            buffer.putInt(mask)
+            if (mask == 0) {
+                buffer.put(emptyHand)
+            } else {
+                val values = checkNotNull(data)
+                val start = side * FLOATS
+                for (i in start until start + FLOATS) buffer.putFloat(values[i])
+            }
+        }
+    }
+
+    companion object {
+        private const val FLOATS = 1 + 26 * 7
+        const val BYTES = 20 + 2 * (4 + FLOATS * 4)
+        private val emptyHand = ByteArray(FLOATS * 4)
+        private val inactive = Hands(0, 0, null)
+
+        fun snapshot(left: Int, right: Int, values: FloatArray): Hands =
+            if (left == 0 && right == 0) inactive else Hands(left, right, values.copyOf())
+    }
+}
+
 internal data class Pose(
     val id: Long, val sampleNs: Long, val transform: Transform, val ipd: Float,
 ) {
@@ -122,12 +159,14 @@ internal data class Pose(
         require(id >= 0 && sampleNs >= 0 && ipd in MIN_POSE_IPD..MAX_POSE_IPD) { "Invalid pose" }
     }
 
-    fun packet(includeGaze: Boolean = false, gaze: Gaze? = null): ByteArray {
+    fun packet(includeGaze: Boolean = false, gaze: Gaze? = null, hands: Hands? = null): ByteArray {
         require(id > 0 && sampleNs > 0) { "Missing POS1 sample" }
-        val buffer = ByteBuffer.allocate(if (includeGaze) 80 else 52).putInt(POS1).putLong(id).putLong(sampleNs)
+        val size = (if (includeGaze) 80 else 52) + (if (hands != null) Hands.BYTES else 0)
+        val buffer = ByteBuffer.allocate(size).putInt(POS1).putLong(id).putLong(sampleNs)
         transform.put(buffer)
         buffer.putFloat(ipd)
         if (includeGaze) Gaze.append(buffer, gaze)
+        hands?.append(buffer, this)
         return buffer.array()
     }
 }

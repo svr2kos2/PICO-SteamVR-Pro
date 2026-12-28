@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">PICO SteamVR Pro</string>
     <string name="title">连接电脑</string>
-    <string name="explain">仅在可信局域网使用，请核对电脑 IP。串流会发送头姿和双眼视锥。\n每次连接都会请求眼动。授权后，电脑自动向 SteamVR 提供视线。拒绝授权仍可串流。\n在电脑「设置」中开启「共享输入数据」后，其他本机应用也可通过共享内存读取头姿、瞳距和有效视线。</string>
+    <string name="explain">仅在可信局域网使用，请核对电脑 IP。串流会发送头姿和双眼视锥。\n眼动和手部追踪分别授权。授权后，电脑会向 SteamVR 提供视线、双手关节与捏合强度。拒绝授权仍可串流。\n在电脑「设置」中开启「共享输入数据」后，其他本机应用也可读取头姿、瞳距及已授权的追踪数据。</string>
     <string name="pc_address">电脑 IPv4 地址</string>
     <string name="port">端口</string>
     <string name="probe_port" translatable="false">9944</string>

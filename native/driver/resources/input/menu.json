@@ -1,0 +1,35 @@
+{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "openvr.component.vrcompositor",
+  "bindings": {
+    "/actions/system": {
+      "sources": [
+        {
+          "mode": "button",
+          "path": "/user/hand/left/input/psvrp_swipe_down",
+          "inputs": {
+            "click": {
+              "output": "/actions/system/in/opendashboard"
+            }
+          }
+        },
+        {
+          "mode": "button",
+          "path": "/user/hand/left/input/psvrp_swipe_up",
+          "inputs": {
+            "click": {
+              "output": "/actions/system/in/closedashboard"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "category": "steamvr_input",
+  "controller_type": "psvrp_pro_left",
+  "description": "",
+  "name": "PSVRP - Dashboard gestures",
+  "options": {},
+  "simulated_actions": []
+}

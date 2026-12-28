@@ -20,12 +20,16 @@ private const val AUDIO_TAG = "PVS-Audio"
 private const val PLAY = 1
 private const val RECORD = 2
 
+internal data class MicGate(val resumed: Boolean = false, val focused: Boolean = false, val muted: Boolean = false) {
+    val open get() = resumed && focused && !muted
+}
+
 /** One per video connection. Never reuse a recorder, audio key or PCM queue across sessions. */
 internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoCloseable {
     var permittedSource: MicSource? = null
     private val lock = Object()
-    private var resumed = false
-    private var focused = false
+    private var gate = MicGate()
+    @Volatile var volume = 1f
     private var recordingAllowed = false
     private var recorder: AudioRecord? = null
     private var closed = false
@@ -47,15 +51,15 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
         }
     }
 
-    fun setResumed(value: Boolean) = synchronized(lock) { focusChanged(value, focused) }
-    fun setFocused(value: Boolean) = synchronized(lock) { focusChanged(resumed, value) }
+    fun setResumed(value: Boolean) = synchronized(lock) { changeGate(gate.copy(resumed = value)) }
+    fun setFocused(value: Boolean) = synchronized(lock) { changeGate(gate.copy(focused = value)) }
+    fun setMuted(value: Boolean) = synchronized(lock) { changeGate(gate.copy(muted = value)) }
 
-    // PSA1 fixes packet sizes at handshake. A change of focus requires a new
+    // PSA1 fixes packet sizes at handshake. A change in recording state requires a new
     // handshake for the remaining directions, never a silent live recorder.
-    private fun focusChanged(active: Boolean, xr: Boolean) {
-        val changed = (resumed && focused) != (active && xr)
-        resumed = active
-        focused = xr
+    private fun changeGate(next: MicGate) {
+        val changed = gate.open != next.open
+        gate = next
         if (changed && recordingAllowed && failed.get() and RECORD == 0) disconnect()
     }
 
@@ -80,10 +84,10 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
                     val available = wanted and failed.get().inv()
                     // Send the initial refusal even when no directions were approved.
                     if (closed || (available == 0 && wanted != 0)) return
-                    while (!closed && available == RECORD && !(resumed && focused)) lock.wait()
+                    while (!closed && available == RECORD && !gate.open) lock.wait()
                     if (closed) return
                     link = socket
-                    if (resumed && focused) available else available and PLAY
+                    if (gate.open) available else available and PLAY
                 }
                 try {
                     socket.tcpNoDelay = true
@@ -97,8 +101,8 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
                             if (link === socket) {
                                 link = null
                                 // A temporarily unfocused session can negotiate again on focus.
-                                if (!recordingAllowed || failed.get() and RECORD != 0 || resumed && focused) return
-                                while (!closed && !(resumed && focused)) lock.wait()
+                                if (!recordingAllowed || failed.get() and RECORD != 0 || gate.open) return
+                                while (!closed && !gate.open) lock.wait()
                             }
                         }
                     } else {
@@ -137,7 +141,7 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
             }
         }
         val player = if (wire.mode.downlinkBytes == 0) null else worker("PVS speakers", PLAY) {
-            play(queue, ::active)
+            play(queue, ::active) { volume }
         }
         val sender = worker("PVS mic", RECORD) {
             val stats = Blocks("sent")
@@ -185,7 +189,7 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
         val mic = microphone(source)
         try {
             synchronized(lock) {
-                if (!active() || !focused || !resumed || closed) return
+                if (!active() || !recordingAllowed || !gate.open || closed) return
                 recorder = mic
                 mic.startRecording()
                 check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING)
@@ -211,13 +215,19 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
     }
 }
 
-private fun play(queue: ArrayBlockingQueue<ByteArray>, active: () -> Boolean) {
+private fun play(queue: ArrayBlockingQueue<ByteArray>, active: () -> Boolean, gain: () -> Float) {
     val track = speaker()
     val stats = Blocks("played")
     try {
+        var applied = 1f // New AudioTrack default. Never change system or other apps' volume.
         track.play()
         while (active()) {
             val block = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+            val requested = gain()
+            if (requested != applied) {
+                if (track.setVolume(requested) != AudioTrack.SUCCESS) Log.w(AUDIO_TAG, "Volume change rejected")
+                applied = requested
+            }
             var offset = 0
             while (active() && offset < block.size) {
                 // A suspended route must not keep this track alive after a disconnect.

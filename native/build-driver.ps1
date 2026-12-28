@@ -56,9 +56,38 @@ if ($TestGpu) {
 if ($LASTEXITCODE) { throw 'Driver runtime test failed.' }
 $bin=Join-Path $out 'bin\win64'
 $settings=Join-Path $out 'resources\settings'
-foreach ($dir in $bin,$settings) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
+$profiles=Join-Path $out 'resources\input'
+$model=Join-Path $out 'resources\rendermodels\psvrp_pro_hidden'
+foreach ($dir in $bin,$settings,$profiles,$model) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
 Copy-Item -LiteralPath (Join-Path $source 'driver.vrdrivermanifest') -Destination $out -Force
 Copy-Item -LiteralPath (Join-Path $source 'resources\settings\default.vrsettings') -Destination $settings -Force
+foreach ($name in 'hmd_profile','laser','left_profile','menu','right_profile','left_vrchat','right_vrchat') {
+    $file=Join-Path $source "resources\input\$name.json"
+    Get-Content -LiteralPath $file -Raw | ConvertFrom-Json | Out-Null
+    Copy-Item -LiteralPath $file -Destination $profiles -Force
+}
+# No plastic controller at the palm. SteamVR requires a loadable model, so
+# provide a zero-area triangle with distinct UVs and a transparent pixel.
+[IO.File]::WriteAllText("$model\psvrp_pro_hidden.obj",@'
+mtllib hidden.mtl
+o hidden
+v 0 0 0
+v 0 0 0
+v 0 0 0
+vt 0 0
+vt 1 0
+vt 0 1
+vn 0 0 1
+usemtl hidden
+f 1/1/1 2/2/1 3/3/1
+'@)
+[IO.File]::WriteAllText("$model\hidden.mtl",@'
+newmtl hidden
+Kd 0 0 0
+d 0
+map_Kd hidden.png
+'@)
+[IO.File]::WriteAllBytes("$model\hidden.png",[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII='))
 Copy-Item -LiteralPath (Join-Path $sdk 'OpenVR-LICENSE.txt') -Destination $out -Force
 $header=[IO.File]::ReadAllText((Join-Path $sdk 'nvEncodeAPI.h'))
 [IO.File]::WriteAllText((Join-Path $out 'NVENC-header-LICENSE.txt'), $header.Substring(0,$header.IndexOf('*/')+2)+[char]10)

@@ -20,4 +20,7 @@ tar.exe -xf $archive -C $out $headers
 $exe = Join-Path $out 'projection-tests.exe'
 & $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "-I$android/../native/include" "$PSScriptRoot\detail_fov.cpp" -o $exe
 & $exe
-Write-Host 'Passed OpenXR projection geometry and layer sizing tests.'
+$pass = Join-Path $out 'passthrough-tests.exe'
+& $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "$PSScriptRoot\passthrough.cpp" -o $pass
+& $pass
+Write-Host 'Passed OpenXR hand samples, projection geometry, passthrough and layer sizing tests.'

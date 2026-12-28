@@ -20,17 +20,20 @@ import java.util.concurrent.CompletableFuture
 import kotlin.concurrent.thread
 
 private const val EYE_PERMISSION = "com.picovr.permission.EYE_TRACKING"
+private const val HAND_PERMISSION = "com.picovr.permission.HAND_TRACKING"
 private const val REQUEST_EYE = 1
 private const val REQUEST_MIC = 2
+private const val REQUEST_HAND = 3
 
 /** Owns one OpenXR session. The launcher never acquires an XR instance. */
 @Suppress("unused") // Private methods below are also called from the native OpenXR worker.
 class StreamActivity : Activity() {
-    private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, width: Int, height: Int,
+    private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, hands: Boolean, width: Int, height: Int,
                                 renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean,
                                 fps: Int, timingPath: String?, comparePairs: Boolean, compareThreshold: Boolean,
-                                compareLayers: Int)
+                                compareLayers: Int, controls: Boolean)
     private val eyeDecision = CompletableFuture<Boolean>()
+    private val handDecision = CompletableFuture<Boolean>()
     private val micDecision = CompletableFuture<Boolean>()
     private lateinit var connection: Connection
     @Volatile private var client: VideoClient? = null
@@ -67,6 +70,7 @@ class StreamActivity : Activity() {
         val debug = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         val probe = debug && intent.getBooleanExtra("probe", false)
         val forceCenter = debug && intent.getBooleanExtra("noEyePrompt", false)
+        val skipHands = debug && intent.getBooleanExtra("noHandPrompt", false)
         val allowMic = MicConsent.consume(connection.address.address.hostAddress.orEmpty(),
             connection.address.port, intent.getStringExtra("micConsent")) && !probe && state == null
         val synthetic = if (probe) createMicProbe() else null
@@ -80,6 +84,8 @@ class StreamActivity : Activity() {
                 val layout = requireNotNull(offer.layout)
                 val gaze = layout.eyeTracking && !forceCenter &&
                     allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
+                val hands = offer.version?.hands == true && !skipHands &&
+                    allow(video, HAND_PERMISSION, REQUEST_HAND, handDecision)
                 val audio = requireNotNull(offer.audio)
                 if (audio.microphone && allowMic &&
                     allow(video, Manifest.permission.RECORD_AUDIO, REQUEST_MIC, micDecision)) {
@@ -88,6 +94,7 @@ class StreamActivity : Activity() {
                 if (closed) return@thread
                 if (layout.eyeTracking && probe && forceCenter) sweep = createFocusSweep()
                 Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
+                Log.i(TAG, "Hand input enabled=$hands")
                 System.loadLibrary("psvrp_headset")
                 // Only an explicitly armed, one-session debug comparison. No timing
                 // collection or profile changes on ordinary launches or reconnect.
@@ -102,9 +109,9 @@ class StreamActivity : Activity() {
                     File(filesDir, "pick.csv").absolutePath
                 } else null
                 deadline = System.nanoTime() + 100_000_000_000L
-                render(prediction, probe, gaze, offer.config.width, offer.config.height,
+                render(prediction, probe, gaze, hands, offer.config.width, offer.config.height,
                     layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend,
-                    offer.config.fps, timing, pairs, threshold, layers)
+                    offer.config.fps, timing, pairs, threshold, layers, offer.version?.controls == true)
             } catch (_: Stream.HostStopped) {
                 Log.i(TAG, "Session cancelled by PC")
             } catch (error: LinkageError) {
@@ -113,6 +120,7 @@ class StreamActivity : Activity() {
                 failure = error
             } finally {
                 eyeDecision.complete(false)
+                handDecision.complete(false)
                 micDecision.complete(false)
                 closeDecoder()
                 val problem = failure
@@ -136,6 +144,7 @@ class StreamActivity : Activity() {
     }
 
     private fun eyePermission() = checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    private fun handPermission() = checkSelfPermission(HAND_PERMISSION) == PackageManager.PERMISSION_GRANTED
 
     private fun allow(video: VideoClient, permission: String, code: Int, decision: CompletableFuture<Boolean>): Boolean {
         if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return true
@@ -157,6 +166,9 @@ class StreamActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, results)
         if (requestCode == REQUEST_EYE) {
             eyeDecision.complete(!closed && permissions.firstOrNull() == EYE_PERMISSION &&
+                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        } else if (requestCode == REQUEST_HAND) {
+            handDecision.complete(!closed && permissions.firstOrNull() == HAND_PERMISSION &&
                 results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         } else if (requestCode == REQUEST_MIC) {
             micDecision.complete(!closed && permissions.firstOrNull() == Manifest.permission.RECORD_AUDIO &&
@@ -192,11 +204,12 @@ class StreamActivity : Activity() {
     }
 
     private fun nextVideo(): IntArray? = client?.nextVideo()
+    private fun nextMix(): FloatArray? = client?.mix?.take()
 
-    private fun optics(values: FloatArray, peripheralVrs: Boolean) =
-        checkNotNull(client).onOptics(values, peripheralVrs)
-    private fun tracking(ns: Long, sensorNs: Long, values: FloatArray): Boolean =
-        checkNotNull(client).onPose(ns, sensorNs, values, sweep)
+    private fun optics(values: FloatArray, peripheralVrs: Boolean, handsReady: Boolean) =
+        checkNotNull(client).onOptics(values, peripheralVrs, handsReady)
+    private fun tracking(ns: Long, sensorNs: Long, values: FloatArray, left: Int, right: Int, hands: FloatArray?): Boolean =
+        checkNotNull(client).onPose(ns, sensorNs, values, sweep, left, right, hands)
     private fun decoding90Hz() = client?.decoding90Hz() == true
     private fun futureFrame() = client?.hasFutureFrame(currentFrame) == true
     private fun pendingImages() = client?.frames?.pendingCount() ?: 0
@@ -236,6 +249,7 @@ class StreamActivity : Activity() {
     override fun onDestroy() {
         closed = true
         eyeDecision.complete(false)
+        handDecision.complete(false)
         micDecision.complete(false)
         client?.stop()
         super.onDestroy()

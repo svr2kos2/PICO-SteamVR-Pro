@@ -57,6 +57,17 @@ struct Push {
 };
 static_assert(sizeof(Push)==96 && offsetof(Push,optics)==32 && offsetof(Push,settings)==80);
 
+// Local presentation controls are evaluated per draw, including repeated
+// frames. They never mutate the decoder's latched FRM9 metadata.
+struct VideoMix {
+    float passthrough=0.f;
+    float brightness=1.f;
+    void apply(Push& vid4) const {
+        vid4.settings.x=brightness;
+        vid4.settings.z*=1.f-passthrough;
+    }
+};
+
 // Sampling and the pose reported to the compositor must describe the same rays.
 // Both the wide and the detail layer use this pose, even on a repeated frame.
 struct ProjectedEye {

@@ -50,6 +50,11 @@ fn main() -> tauri::Result<()> {
             core::set_video,
             core::set_audio,
             core::set_input_sharing,
+            core::gestures::import_gesture,
+            core::gestures::enable_gesture,
+            core::gestures::bind_gesture,
+            core::gestures::remove_gesture,
+            core::gestures::reset_gestures,
             core::restart_core
         ])
         .setup(|app| {

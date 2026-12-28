@@ -3,18 +3,19 @@
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowRight, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
-    Mic, Monitor, PanelBottom, RefreshCw, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
+    Hand, Mic, Monitor, PanelBottom, RefreshCw, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
     applyingVideo, canApply, changed, direction, phases, preferences,
-    validVideo, videoChanged, type Audio, type Snapshot, type Video,
+    validVideo, videoChanged, type Audio, type GestureChange, type Snapshot, type Video,
   } from "./model";
   import AudioSettings from "./AudioSettings.svelte";
   import Headset from "./Headset.svelte";
+  import InputSettings from "./InputSettings.svelte";
   import VideoSettings from "./VideoSettings.svelte";
   import mark from "../app-icon.svg";
 
-  let page = $state<"overview" | "audio" | "video" | "settings">("overview");
+  let page = $state<"overview" | "audio" | "video" | "input" | "settings">("overview");
   let core = $state.raw<Snapshot | null>(null);
   let audio = $state<Audio>({
     downlink: false, uplink: false, device_id: null, output_id: null, mic_source: "UNPROCESSED",
@@ -28,6 +29,7 @@
   let switching = $state(false);
   let streamError = $state("");
   let sharingError = $state("");
+  let gestureError = $state("");
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
   let restartError = "";
@@ -64,6 +66,7 @@
       clearMessage();
       streamError = "";
       sharingError = "";
+      gestureError = "";
     }
     try {
       if (!isTauri()) throw "请使用桌面面板连接本机串流核心。";
@@ -117,6 +120,28 @@
       stamp();
     } catch (error) {
       sharingError = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function editGesture({ command, args }: GestureChange) {
+    if (saving || switching || !core?.gestures) return false;
+    switching = true;
+    ++ticket;
+    loading = false;
+    gestureError = "";
+    try {
+      // Cancelling the native file picker leaves the confirmed state intact.
+      const updated = await invoke<Snapshot | null>(command, args);
+      if (updated) {
+        applySnapshot(updated);
+        stamp();
+      }
+      return !!updated;
+    } catch (error) {
+      gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
+      return false;
     } finally {
       switching = false;
     }
@@ -216,6 +241,15 @@
       document.removeEventListener("visibilitychange", visible);
     };
   });
+
+  // Read the core's short-lived gesture indicators only on the active tab.
+  $effect(() => {
+    if (page !== "input" || core?.phase !== "streaming") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 300);
+    return () => window.clearInterval(timer);
+  });
 </script>
 
 <header>
@@ -235,6 +269,9 @@
       <button aria-current={page === "audio" ? "page" : undefined} onclick={() => page = "audio"}>
         <SlidersHorizontal size={17} />音频
         {#if dirty}<span class="pending" aria-label="有未保存的音频设置"></span>{/if}
+      </button>
+      <button aria-current={page === "input" ? "page" : undefined} onclick={() => page = "input"}>
+        <Hand size={17} />输入
       </button>
       <button aria-current={page === "settings" ? "page" : undefined} onclick={() => page = "settings"}>
         <Settings size={17} />设置
@@ -330,6 +367,20 @@
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
       {/if}
     </section>
+  {:else if page === "input"}
+    <section class="settings input" aria-labelledby="input-title">
+      <div class="section-title">
+        <h1 id="input-title">输入设置</h1>
+        <button class="link" disabled={saving || switching} onclick={() => refresh(true)}>
+          <RefreshCw size={16} />{core ? "刷新状态" : "重新连接"}
+        </button>
+      </div>
+      {#if core}
+        <InputSettings {core} error={gestureError} busy={saving || switching} edit={editGesture} />
+      {:else}
+        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取输入设置。"}</div>
+      {/if}
+    </section>
   {:else if page === "settings"}
     <section class="settings" aria-labelledby="settings-title">
       <div class="section-title">
@@ -351,8 +402,8 @@
             <div>
               <h3 id="sharing-label">共享输入数据</h3>
               <div id="sharing-note">
-                <p>串流时，允许同一 Windows 登录会话的应用通过本机共享内存读取头部位姿、瞳距和经头显授权的视线方向。</p>
-                <p>更改立即保存并生效。关闭共享不影响 OpenVR 眼动输出或正常串流。</p>
+                <p>串流时，允许同一 Windows 登录会话的应用通过本机共享内存读取头部位姿、瞳距和经头显授权的视线方向、双手关节与捏合强度。</p>
+                <p>更改立即保存并生效。关闭共享不影响 SteamVR 手追、眼动或串流。</p>
               </div>
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"

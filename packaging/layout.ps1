@@ -5,6 +5,13 @@ $previewFiles = [ordered]@{
 }
 $previewDirs = @('psvrp_pro','psvrp_pro\bin','psvrp_pro\bin\win64','psvrp_pro\resources','psvrp_pro\resources\settings')
 $previewDirs += 'psvrp_pro\openxr'
+$previewDirs += 'psvrp_pro\resources\input','psvrp_pro\resources\rendermodels','psvrp_pro\resources\rendermodels\psvrp_pro_hidden'
+foreach ($name in 'hmd_profile','laser','left_profile','menu','right_profile','left_vrchat','right_vrchat') {
+    $previewFiles["psvrp_pro\resources\input\$name.json"]="target\native\psvrp_pro\resources\input\$name.json"
+}
+foreach ($name in 'psvrp_pro_hidden.obj','hidden.mtl','hidden.png') {
+    $previewFiles["psvrp_pro\resources\rendermodels\psvrp_pro_hidden\$name"]="target\native\psvrp_pro\resources\rendermodels\psvrp_pro_hidden\$name"
+}
 foreach ($name in 'psvrp_quad.dll','psvrp_quad.json') {
     $previewFiles["psvrp_pro\openxr\$name"]="target\native\psvrp_pro\openxr\$name"
 }

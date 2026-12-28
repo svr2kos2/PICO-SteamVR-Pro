@@ -1,5 +1,6 @@
 {
     "driver_psvrp_pro": {
-        "enable": true
+        "enable": true,
+        "hands": false
     }
 }

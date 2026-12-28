@@ -10,6 +10,8 @@ try {
     if ($LASTEXITCODE) { throw "Native compilation failed ($LASTEXITCODE)" }
     & (Join-Path $build 'Release\reference-scene.exe')
     if ($LASTEXITCODE) { throw "Synthetic scene test failed ($LASTEXITCODE)" }
+    & (Join-Path $build 'Release\dashboard-test.exe')
+    if ($LASTEXITCODE) { throw "Dashboard gesture test failed ($LASTEXITCODE)" }
     cargo test --locked -p psvrp-channel
     if ($LASTEXITCODE) { throw "Rust channel tests failed ($LASTEXITCODE)" }
     cargo run --locked -p psvrp-channel --example check_pvr1 -- (Join-Path $build 'Release\pvr1-probe.exe')

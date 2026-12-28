@@ -12,7 +12,7 @@ layout(push_constant) uniform Params {
     vec4 optics;     // accepted signed tangents L R U D
     vec4 packing;    // reference-grid origin and actual encoded eye dimensions
     vec4 crop;       // normalized decoder crop
-    vec4 settings;   // path, eye index, inner (VID4 opacity), outer (VID4 has RG8 mask)
+    vec4 settings;   // path (VID4 brightness), eye index, inner (VID4 opacity), outer (VID4 has RG8 mask)
 };
 
 // The PC maps a packed texel back to a full-resolution ray. Here we need
@@ -74,7 +74,7 @@ void main() {
             vec2 mask=vec2(pixel.x,side+clamp(pixel.y*(rows/side),.5,rows-.5));
             alpha*=clamp(texture(video,crop.xy+(mask/packing.zw)*crop.zw).r,0.,1.);
         }
-        color=vec4(linear*alpha,alpha);
+        color=vec4(linear*(alpha*settings.x),alpha);
         return;
     }
     bool detail=settings.x<0.;

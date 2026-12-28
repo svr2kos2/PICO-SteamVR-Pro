@@ -3,12 +3,13 @@
 use crate::{
     audio::Audio,
     audio_live,
+    gestures::{HandWorker, Library, Pipeline},
     session::{Outcome, Output, Session},
     settings::{self, Preferences, Video},
     steamvr::Runtime,
 };
 use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
-use psvrp_protocol::{AadtProfile, Codec, Gaze, Optics, Pose};
+use psvrp_protocol::{AadtProfile, Codec, Gaze, Hands, Optics, Pose};
 use serde::Serialize;
 use std::{
     io::{self, Read, Write},
@@ -61,6 +62,10 @@ pub struct Status {
     video_error: Option<String>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
+    hands_enabled: bool,
+    hands_active: [bool; 2],
+    #[serde(skip)]
+    hand_at: [Option<Instant>; 2],
     rotation_supported: bool,
     vrs_supported: bool,
     quad_mode: QuadMode,
@@ -70,6 +75,7 @@ pub struct Status {
 
 #[derive(Default)]
 struct Shared {
+    pipeline: Arc<Mutex<Pipeline>>,
     stop: AtomicBool,
     audio: Arc<audio_live::Control>,
     snapshot: Mutex<Status>,
@@ -119,6 +125,7 @@ impl Shared {
 }
 
 pub struct Controller {
+    pub gestures: Library,
     worker: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
     preferences: Preferences,
@@ -128,6 +135,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
+            gestures: Library::load(path.with_file_name("gestures-v1.json")),
             worker: None,
             shared: Arc::new(Shared::default()),
             preferences: Preferences::load(&path.with_file_name("settings-v1.json")),
@@ -200,6 +208,9 @@ impl Controller {
         current.gaze_active = current
             .gaze_at
             .is_some_and(|t| t.elapsed() <= Duration::from_millis(90));
+        current.hands_active = current
+            .hand_at
+            .map(|at| at.is_some_and(|t| t.elapsed() <= Duration::from_millis(150)));
         if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
             if !matches!(current.phase, "" | "idle" | "error") {
                 current.error = Some("串流服务意外结束，请重新启动。".into());
@@ -226,6 +237,10 @@ impl Controller {
             current.rotation_supported = false;
             current.vrs_supported = false;
         }
+        if !matches!(current.phase, "connected" | "streaming") {
+            current.hands_enabled = false;
+            current.hands_active = [false; 2];
+        }
         current
     }
 
@@ -242,6 +257,7 @@ impl Controller {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok());
         let shared = Arc::new(Shared {
+            pipeline: Arc::clone(&self.gestures.pipeline),
             audio: Arc::clone(&self.shared.audio),
             video: Mutex::new(self.video()),
             ..Default::default()
@@ -353,6 +369,7 @@ impl Tracking {
 
 enum HeadsetPacket {
     Sample(Tracking),
+    Hands(Box<Hands>),
     Ready(u32),
 }
 
@@ -361,6 +378,9 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"HND1" => Hands::read(&mut packet[..4].chain(input))
+                .map(Box::new)
+                .map(Self::Hands),
             b"RDY1" => {
                 let mut render = [0; 4];
                 input.read_exact(&mut render)?;
@@ -378,7 +398,16 @@ impl HeadsetPacket {
 #[derive(Default)]
 struct Incoming {
     samples: [Option<Tracking>; 2],
+    // A TCP read may split right after EYE1. Keep a copy of the matching
+    // pose for HND1 even if the video pump already consumed that POS1.
+    hands: Option<(Tracking, Box<Hands>)>,
     ready: Option<u32>,
+}
+
+fn match_hands(pending: &mut Option<Tracking>, hands: &Hands) -> Option<Tracking> {
+    pending.take().filter(|s| {
+        s.pose.id == hands.pose_id && s.pose.sample_ns.abs_diff(hands.sample_ns) <= 150_000_000
+    })
 }
 
 enum LayoutSwitch {
@@ -398,6 +427,8 @@ struct Capabilities {
     hevc: bool,
     vrs: bool,
     dynamic: bool,
+    hands: bool,
+    controls: bool,
 }
 
 impl Capabilities {
@@ -487,19 +518,24 @@ impl Pending {
             let mut input = &self.data[..length];
             match self.step {
                 Step::Version => {
-                    if !matches!(input, b"PSP4" | b"PSP5") {
+                    if !matches!(
+                        input,
+                        b"PSP4" | b"PSP5" | b"PSP6" | b"PSP7" | b"PSP8" | b"PSP9"
+                    ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "VID4 requires PSP4 or PSP5",
+                            "VID4 requires PSP4 through PSP9",
                         ));
                     }
-                    self.caps.hevc = input == b"PSP5";
+                    self.caps.hevc = matches!(input, b"PSP5" | b"PSP7" | b"PSP9");
+                    self.caps.controls = matches!(input, b"PSP8" | b"PSP9");
+                    self.caps.hands = self.caps.controls || matches!(input, b"PSP6" | b"PSP7");
                     // A reconnect must match the encoder still running in the
                     // driver. Never label an active HEVC stream as AVC.
                     if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "HEVC requires PSP5",
+                            "HEVC requires PSP5, PSP7 or PSP9",
                         ));
                     }
                     let video = self.caps.compatible_video(video);
@@ -511,8 +547,12 @@ impl Pending {
                 Step::Projection(v) => {
                     // Reuse the applied projection across short reconnects,
                     // but always negotiate VRS again for the new renderer.
-                    let (requested, vrs_supported, dynamic) =
+                    let (requested, vrs_supported, dynamic, hands) =
                         Optics::read_legend_request(&mut input)?;
+                    if hands && !self.caps.hands {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    self.caps.hands = hands;
                     self.caps.vrs = vrs_supported;
                     self.caps.dynamic = dynamic;
                     let applied = previous.unwrap_or(requested);
@@ -546,6 +586,7 @@ struct Live {
     changing: Option<Video>,
     peer: IpAddr,
     pose_base: u64,
+    hands: Option<HandWorker>,
 }
 
 impl Live {
@@ -555,11 +596,21 @@ impl Live {
         peer: IpAddr,
         first: Tracking,
         video: Video,
+        pipeline: Option<Arc<Mutex<Pipeline>>>,
     ) -> io::Result<Self> {
         let mut host = Host::create(MAPPING_NAME, video.config()?)?;
         host.set_optics(optics.0).map_err(io::Error::other)?;
         first.publish(&mut host, first.pose.id)?;
-        let runtime = Runtime::launch(driver, video.quad_views)?;
+        let hands = pipeline.and_then(|pipeline| {
+            HandWorker::start(pipeline)
+                .inspect_err(|err| eprintln!("Hand tracking unavailable: {err}"))
+                .ok()
+        });
+        let runtime = Runtime::launch(
+            driver,
+            video.quad_views,
+            hands.as_ref().map(|h| h.sources.as_slice()),
+        )?;
         Ok(Self {
             runtime,
             host,
@@ -568,6 +619,7 @@ impl Live {
             changing: None,
             peer,
             pose_base: 0,
+            hands,
         })
     }
 
@@ -718,25 +770,48 @@ fn serve(
                 ..Status::default()
             };
         });
+        // The device list and dashboard policy are fixed when vrserver starts.
+        // Re-negotiate them if hand permission changed during a short reconnect.
+        if live
+            .as_ref()
+            .is_some_and(|run| run.hands.is_some() != client.caps.hands)
+        {
+            live = None;
+        }
         let run = match &mut live {
             Some(run) => {
                 run.host.reset();
                 run
             }
-            None => match Live::launch(driver, optics, client.ip, first, video) {
-                Ok(run) => live.insert(run),
-                Err(e) => {
-                    shared.listening(Some(e.to_string()));
-                    continue;
+            None => {
+                match Live::launch(
+                    driver,
+                    optics,
+                    client.ip,
+                    first,
+                    video,
+                    client.caps.hands.then(|| Arc::clone(&shared.pipeline)),
+                ) {
+                    Ok(run) => live.insert(run),
+                    Err(e) => {
+                        shared.listening(Some(e.to_string()));
+                        continue;
+                    }
                 }
-            },
+            }
         };
+        shared.update(|s| s.hands_enabled = run.hands.is_some());
         let sound = shared.audio.start(client.audio, client.ip);
         // Include changes saved during negotiation or a previous legacy connection.
         shared.video_changed.store(true, Release);
         let result = pump(shared, run, client.socket, first, &tcp, client.caps);
+        if let Some(worker) = &run.hands {
+            worker.reset();
+        }
         shared.update(|s| {
             s.gaze_at = None;
+            s.hand_at = [None; 2];
+            s.hands_enabled = false;
             s.rotation_supported = false;
             s.vrs_supported = false;
             s.dynamic_supported = false;
@@ -799,6 +874,7 @@ fn pump(
     let (mut session, frames) = Session::new();
     let last = Mutex::new(Incoming {
         samples: [None, Some(first)],
+        hands: None,
         ready: None,
     });
     let mut reader = stream.try_clone()?;
@@ -808,8 +884,18 @@ fn pump(
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
             let mut id = first.pose.id;
+            let mut for_hands = None;
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Hands(hands) => {
+                        if !caps.hands {
+                            break;
+                        }
+                        if let Some(sample) = match_hands(&mut for_hands, &hands) {
+                            last.lock().unwrap().hands = Some((sample, hands));
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Ready(render) => {
                         if !caps.dynamic || last.lock().unwrap().ready.replace(render).is_some() {
                             break;
@@ -823,6 +909,7 @@ fn pump(
                     break;
                 }
                 id = pose.id;
+                for_hands = Some(sample);
                 let mut pending = last.lock().unwrap();
                 // An early/late pair must survive a single pump iteration.
                 // Keep this bounded even when the socket resumes after a stall.
@@ -830,12 +917,23 @@ fn pump(
                 pending.samples[1] = Some(sample);
             }
         });
+        let controls = run
+            .hands
+            .as_ref()
+            .filter(|_| caps.controls)
+            .map(|h| h.controls.clone());
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
             for packet in frames {
                 if shared.stopped() {
                     break;
+                }
+                if let Some(change) = controls.as_ref().and_then(|c| c.lock().unwrap().take())
+                    && let Err(e) = writer.write_all(&change)
+                {
+                    eprintln!("Headset control send failed: {e}");
+                    return;
                 }
                 let frame = match packet {
                     Output::Frame(frame) => frame,
@@ -887,6 +985,7 @@ fn pump(
             while !shared.stopped() && !rx.is_finished() && !tx.is_finished() {
                 let Incoming {
                     samples,
+                    hands,
                     ready: ack,
                 } = std::mem::take(&mut *last.lock().unwrap());
                 if let Some(render) = ack {
@@ -922,6 +1021,25 @@ fn pump(
                     }
                     shared.update(|s| s.gaze_at = (sample.gaze.sample_ns != 0).then(Instant::now));
                     run.pose_base = id;
+                }
+                if let Some((mut tracking, mut hands)) = hands {
+                    let id = hands
+                        .pose_id
+                        .checked_add(base)
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    tracking.pose.id = id;
+                    hands.pose_id = id;
+                    if let Some(writer) = shared.inputs().as_mut() {
+                        writer.publish_hands(&hands, &tracking.pose, &tracking.gaze);
+                    }
+                    shared.update(|s| {
+                        s.hand_at = hands
+                            .hands
+                            .map(|hand| (hand.valid == 0x03ff_ffff).then(Instant::now));
+                    });
+                    if let Some(worker) = &run.hands {
+                        worker.submit(hands, tracking.pose, tracking.gaze);
+                    }
                 }
                 if check.is_none_or(|when: Instant| when.elapsed() >= Duration::from_millis(100)) {
                     run.runtime.check()?;
@@ -1130,11 +1248,74 @@ mod tests {
     }
 
     #[test]
+    fn hands_require_the_preceding_pose_and_expire_across_duplicates() -> io::Result<()> {
+        let tracking = Tracking {
+            pose: Pose {
+                id: 8,
+                sample_ns: 500_000_000,
+                values: [0., 1.6, 0., 0., 0., 0., 1., 0.064],
+            },
+            gaze: Gaze::MISSING,
+        };
+        let hands = Hands {
+            pose_id: 8,
+            sample_ns: 490_000_000,
+            ..Hands::default()
+        };
+        let mut input = Vec::new();
+        tracking.pose.write(&mut input)?;
+        tracking.gaze.write(&mut input)?;
+        hands.write(&mut input)?;
+        input.extend_from_slice(b"RDY1");
+        input.extend_from_slice(&1728_u32.to_be_bytes());
+        let mut wire = input.as_slice();
+        let HeadsetPacket::Sample(sample) = HeadsetPacket::read(&mut wire)? else {
+            panic!()
+        };
+        let HeadsetPacket::Hands(packet) = HeadsetPacket::read(&mut wire)? else {
+            panic!()
+        };
+        assert_eq!(*packet, hands);
+        let mut last = Some(sample);
+        assert_eq!(match_hands(&mut last, &packet), Some(tracking));
+        assert!(match_hands(&mut last, &packet).is_none());
+        assert!(
+            match_hands(
+                &mut Some(sample),
+                &Hands {
+                    pose_id: 7,
+                    ..hands
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            match_hands(
+                &mut Some(sample),
+                &Hands {
+                    sample_ns: 1,
+                    ..hands
+                }
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            HeadsetPacket::read(&mut wire)?,
+            HeadsetPacket::Ready(1728)
+        ));
+        assert!(wire.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn direct_negotiation_and_tracking() -> io::Result<()> {
         for (i, render_size) in AadtProfile::SIZES.into_iter().enumerate() {
             let (valid_gaze, vrs_supported) = (i & 1 != 0, i & 2 != 0);
             let dynamic_supported = i & 4 != 0;
             let hevc_supported = i & 2 != 0;
+            let hand_protocol = i & 1 != 0;
+            let controls = hand_protocol && dynamic_supported;
+            let hands_ready = hand_protocol && dynamic_supported;
             let video = Video {
                 render_size,
                 codec: if hevc_supported {
@@ -1170,7 +1351,14 @@ mod tests {
             let client = thread::spawn(move || -> io::Result<()> {
                 let mut s = TcpStream::connect(addr)?;
                 s.set_read_timeout(Some(Duration::from_secs(3)))?;
-                s.write_all(if hevc_supported { b"PSP5" } else { b"PSP4" })?;
+                s.write_all(match (hand_protocol, hevc_supported) {
+                    (false, false) => b"PSP4",
+                    (false, true) => b"PSP5",
+                    (true, false) if controls => b"PSP8",
+                    (true, true) if controls => b"PSP9",
+                    (true, false) => b"PSP6",
+                    (true, true) => b"PSP7",
+                })?;
                 assert_eq!(
                     psvrp_protocol::VideoLayout::read_offer(&mut s)?,
                     (expected_layout, true)
@@ -1184,6 +1372,8 @@ mod tests {
                 request[..4].copy_from_slice(match (dynamic_supported, vrs_supported) {
                     (false, false) => b"XRF2",
                     (false, true) => b"XRV1",
+                    (true, false) if hands_ready => b"XRH0",
+                    (true, true) if hands_ready => b"XRH1",
                     (true, false) => b"XRD0",
                     (true, true) => b"XRD1",
                 });
@@ -1220,6 +1410,8 @@ mod tests {
                     assert_eq!(pending.caps.vrs, vrs_supported);
                     assert_eq!(pending.caps.dynamic, dynamic_supported);
                     assert_eq!(pending.caps.hevc, hevc_supported);
+                    assert_eq!(pending.caps.hands, hands_ready);
+                    assert_eq!(pending.caps.controls, controls);
                     assert_eq!(applied, optics);
                     assert_eq!(horizontal_fov(applied), 90.);
                     assert_eq!(sample, Tracking { pose: first, gaze });
@@ -1279,7 +1471,7 @@ mod tests {
             Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]))
                 .write(&mut request)?;
             request[..4].copy_from_slice(tag);
-            let (_, capable, _) = Optics::read_legend_request(&mut request.as_slice())?;
+            let (_, capable, _, _) = Optics::read_legend_request(&mut request.as_slice())?;
             let mut next = Vec::new();
             frame.write_aadt(&mut next, profile, capable)?;
             assert_eq!(next[119], flags);
@@ -1338,7 +1530,7 @@ mod tests {
     }
     #[test]
     fn vid4_requires_psp4_or_psp5() -> io::Result<()> {
-        for version in [b"JUNK", b"PSP2", b"PSP3", b"PSP6"] {
+        for version in [b"JUNK", b"PSP2", b"PSP3", b"PSPX"] {
             reject_version(version)?;
         }
         Ok(())

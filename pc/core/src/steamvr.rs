@@ -1,6 +1,7 @@
 //! Private SteamVR launch. Only the two processes we start (and their
 //! descendants) inherit these paths. Never register a driver globally.
 
+mod inputs;
 mod process;
 mod quad;
 
@@ -80,8 +81,15 @@ struct Launch {
 }
 
 impl Launch {
-    fn prepare(root: &Path, runtime: &Path, driver: &Path, quad: bool) -> io::Result<Self> {
-        // Reuse neither existing config nor logs, even after an unclean exit.
+    fn prepare(
+        root: &Path,
+        runtime: &Path,
+        driver: &Path,
+        quad: bool,
+        hands: bool,
+    ) -> io::Result<Self> {
+        // Keep the registry and logs private to this run. SteamVR needs a stable
+        // config root for local binding files and per-application selections.
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -89,28 +97,39 @@ impl Launch {
         let directory = root.join(format!("run-{}-{nonce}", std::process::id()));
         fs::create_dir_all(root)?;
         fs::create_dir(&directory)?;
-        let config = directory.join("config");
+        let config = if hands {
+            root.join("input-config")
+        } else {
+            directory.join("config")
+        };
         let logs = directory.join("logs");
         let registry = directory.join("openvrpaths.vrpath");
-        fs::create_dir(&config)?;
+        fs::create_dir_all(&config)?;
         fs::create_dir(&logs)?;
         let paths = json!({
             "jsonid": "vrpathreg", "version": 1, "runtime": [runtime],
             "external_drivers": [driver], "config": [config], "log": [logs]
         });
-        // This HMD-only session has no system button to dismiss a dashboard
-        // opened at startup. Restrict the change to our private settings.
-        let settings = json!({
+        // Only a headset with an initialized hand tracker can dismiss the
+        // dashboard. Never enable it for a legacy or permission-denied session.
+        let mut owned = json!({
             "steamvr": {
                 "forcedDriver": DRIVER, "activateMultipleDrivers": false,
                 "motionSmoothing": false, "enableHomeApp": false, "ipd": 0.064,
                 "supersampleManualOverride": true, "supersampleScale": 1.0,
                 "startDashboardFromAppLaunch": false, "startOverlayAppsFromDashboard": false
             },
-            "driver_psvrp_pro": { "enable": true },
-            "dashboard": { "enableDashboard": false },
+            "driver_psvrp_pro": { "enable": true, "hands": hands },
+            "dashboard": { "enableDashboard": hands },
             "power": { "pauseCompositorOnStandby": false }
         });
+        if hands {
+            // The dashboard still draws a ray over empty space at length zero.
+            // Set its width before vrcompositor starts. Keep the intersection
+            // cursor and the user's length, opacity and scale preferences.
+            owned["dashboard"]["laserRayWidthScale"] = json!(0.0);
+        }
+        let settings = inputs::merge_settings(&config, owned)?;
         // Match the HMD universe without importing another room's boundaries.
         // A stationary, nonzero bootstrap area avoids VRMonitor C201/C203.
         let origin = json!({"translation": [0,0,0], "yaw": 0});
@@ -122,10 +141,7 @@ impl Launch {
             }]
         });
         fs::write(&registry, serde_json::to_vec_pretty(&paths)?)?;
-        fs::write(
-            config.join("steamvr.vrsettings"),
-            serde_json::to_vec_pretty(&settings)?,
-        )?;
+        crate::settings::persist(&settings, &config.join("steamvr.vrsettings"))?;
         fs::write(
             config.join("chaperone_info.vrchap"),
             serde_json::to_vec_pretty(&room)?,
@@ -166,7 +182,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn launch(driver: &Path, quad: bool) -> io::Result<Self> {
+    pub fn launch(
+        driver: &Path,
+        quad: bool,
+        sources: Option<&[crate::gestures::Source]>,
+    ) -> io::Result<Self> {
         require_stopped()?;
         let driver = local_path(driver)?;
         for name in ["driver.vrdrivermanifest", r"bin\win64\driver_psvrp_pro.dll"] {
@@ -182,7 +202,13 @@ impl Runtime {
             &env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("找不到 LOCALAPPDATA"))?,
         ))?;
         let runtime = runtime_path(&local)?;
-        let launch = Launch::prepare(&local.join(r"PSVRP-Pro\steamvr"), &runtime, &driver, quad)?;
+        let root = local.join(r"PSVRP-Pro\steamvr");
+        let prepared = if let Some(layout) = sources {
+            inputs::stage(&root, &driver, layout)?
+        } else {
+            driver.clone()
+        };
+        let launch = Launch::prepare(&root, &runtime, &prepared, quad, sources.is_some())?;
         let job = Job::new()?;
         require_stopped()?;
         // Own vrserver itself, not a guessed PID discovered by image name.
@@ -300,8 +326,8 @@ mod tests {
         let runtime = root.join("Test Runtime");
         let driver = root.join("驱动").join(DRIVER);
         let original = env::var_os("VR_PATHREG_OVERRIDE");
-        let launch = Launch::prepare(&root, &runtime, &driver, false)?;
-        let other = Launch::prepare(&root, &runtime, &driver, true)?;
+        let launch = Launch::prepare(&root, &runtime, &driver, false, false)?;
+        let other = Launch::prepare(&root, &runtime, &driver, true, true)?;
         for (block, expected) in [(&launch.environment, "0"), (&other.environment, "1")] {
             let env = String::from_utf16_lossy(block);
             assert!(
@@ -323,12 +349,43 @@ mod tests {
         assert_eq!(settings["steamvr"]["forcedDriver"], DRIVER);
         assert_eq!(settings["steamvr"]["activateMultipleDrivers"], false);
         assert_eq!(settings["dashboard"]["enableDashboard"], false);
+        assert!(settings["dashboard"].get("laserRayWidthScale").is_none());
+        assert_eq!(settings["driver_psvrp_pro"]["hands"], false);
+        let hands = load(root.join("input-config/steamvr.vrsettings"))?;
+        assert_eq!(hands["dashboard"]["enableDashboard"], true);
+        assert_eq!(hands["dashboard"]["laserRayWidthScale"], 0.0);
+        assert_eq!(hands["driver_psvrp_pro"]["hands"], true);
+        assert_eq!(hands["steamvr"]["startDashboardFromAppLaunch"], false);
         assert_eq!(settings["driver_psvrp_pro"]["enable"], true);
         assert_eq!(
             load(config.join("chaperone_info.vrchap"))?["universes"][0]["universeID"],
             UNIVERSE.to_string()
         );
 
+        // Binding files and SteamVR's selections must survive a second hand
+        // session. The forced driver and room still belong to PSVRP.
+        let config = root.join("input-config");
+        let mut changed = hands;
+        changed["input"] = json!({"test_selection":"local-user-binding"});
+        changed["dashboard"]["laserRayWidthScale"] = json!(1.0);
+        changed["dashboard"]["laserLength"] = json!(0.8);
+        changed["dashboard"]["cursorScale"] = json!(1.25);
+        changed["steamvr"]["forcedDriver"] = json!("other");
+        fs::write(
+            config.join("steamvr.vrsettings"),
+            serde_json::to_vec(&changed)?,
+        )?;
+        fs::write(config.join("test-binding.json"), b"{}")?;
+        let next = Launch::prepare(&root, &runtime, &driver, false, true)?;
+        let paths = load(next.directory.join("openvrpaths.vrpath"))?;
+        assert_eq!(paths["config"], json!([config]));
+        let retained = load(config.join("steamvr.vrsettings"))?;
+        assert_eq!(retained["input"], changed["input"]);
+        assert_eq!(retained["dashboard"]["laserRayWidthScale"], 0.0);
+        assert_eq!(retained["dashboard"]["laserLength"], 0.8);
+        assert_eq!(retained["dashboard"]["cursorScale"], 1.25);
+        assert_eq!(retained["steamvr"]["forcedDriver"], DRIVER);
+        assert_eq!(fs::read(config.join("test-binding.json"))?, b"{}");
         let entries: Vec<_> = launch
             .environment
             .split(|&ch| ch == 0)

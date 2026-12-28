@@ -110,8 +110,28 @@ enum Request {
     StartStream,
     StopStream,
     SetVideo(crate::settings::Video),
-    SetInputSharing { enabled: bool },
-    SetOpenxrRotation { enabled: bool },
+    SetInputSharing {
+        enabled: bool,
+    },
+    ImportGesture {
+        path: std::path::PathBuf,
+    },
+    RemoveGesture {
+        id: String,
+    },
+    EnableGesture {
+        id: String,
+        enabled: bool,
+    },
+    BindGesture {
+        id: String,
+        output: String,
+        targets: Vec<String>,
+    },
+    ResetGestures,
+    SetOpenxrRotation {
+        enabled: bool,
+    },
     SetAudio(Audio),
 }
 
@@ -132,6 +152,15 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
+        Request::ImportGesture { path } => stream.gestures.import(&path),
+        Request::RemoveGesture { id } => stream.gestures.remove(&id),
+        Request::EnableGesture { id, enabled } => stream.gestures.enable(&id, enabled),
+        Request::BindGesture {
+            id,
+            output,
+            targets,
+        } => stream.gestures.bind(&id, output, targets),
+        Request::ResetGestures => stream.gestures.reset(),
         Request::SetOpenxrRotation { enabled: true } => Ok(()),
         Request::SetOpenxrRotation { enabled: false } => {
             Err("AADT 串流需要 OpenXR 旋转重投影。".to_string())
@@ -149,6 +178,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
     json!({"ok":true,"status":{
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
         "stream":active,"video":stream.video(),
+        "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
         "share_inputs":stream.share_inputs(),"sharing_error":stream.sharing_error(),
         "downlink":audio.downlink,"uplink":audio.uplink,"device_id":audio.device_id,

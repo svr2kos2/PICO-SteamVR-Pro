@@ -1,0 +1,226 @@
+#pragma once
+
+#include "route_input.h"
+#include "hand_skeleton.h"
+#include <mutex>
+
+namespace pvr {
+using namespace vr;
+
+// A headset can still carry ordinary routed components. Its eye tracking
+// component belongs to the HMD and is independent of the Dashboard pointer.
+class HeadsetRoutes {
+    DeviceRoutes routes;
+public:
+    void configure(const psvrp::routes::Snapshot* layout) { routes.configure(layout); }
+    void activate(PropertyContainerHandle_t props) {
+        auto* v=VRProperties();
+        v->SetStringProperty(props,Prop_ControllerType_String,"psvrp_pro_hmd");
+        v->SetStringProperty(props,Prop_InputProfilePath_String,"{psvrp_pro}/input/hmd_profile.json");
+        routes.activate(props,psvrp::routes::Hmd);
+    }
+    void update(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample) {
+        const bool tracked=frame && sample && frame->pose_id==sample->pose_id &&
+                           (frame->flags&psvrp::hands::head_valid);
+        psvrp::hands::Joint head{};
+        if (tracked) {
+            const auto& p=frame->position;
+            const auto& q=frame->rotation;
+            head={p[0],p[1],p[2],q[0],q[1],q[2],q[3]};
+        }
+        routes.update(sample,tracked ? &head : nullptr);
+    }
+    void deactivate() { routes.deactivate(); }
+};
+
+// SteamVR treats the laser pose as an offset from the right controller.
+// Compose inverse(palm) * head * gaze using one PHN1 snapshot. The palm,
+// skeleton and /eyetracking remain the original tracking measurements.
+class DashboardLaser {
+    VRInputComponentHandle_t pose{};
+    InputComponent claim;
+    psvrp::Dashboard dashboard;
+    bool pointing=false;
+
+    bool point(const psvrp::hands::Snapshot& frame,const psvrp::DashboardInput& input) {
+        const auto& p=frame.position;
+        const auto& q=frame.rotation;
+        const float head[]={p[0],p[1],p[2],q[0],q[1],q[2],q[3]};
+        const auto relative=componentOffset(head,&frame.hands[1].joints[0]);
+        float x=input.x,y=input.y,z=input.z;
+        const float n=std::sqrt(x*x+y*y+z*z);
+        if (!(n>.9f && n<1.1f && z<-.15f)) return false;
+        x/=n; y/=n; z/=n;
+        const float h=std::sqrt(x*x+z*z);
+        // Use the same roll convention as the head-local ray: -Z points
+        // at the target, +X lies in the head's horizontal plane.
+        const float gaze[3][3]={{-z/h,-x*y/h,-x},{0,h,-y},{x/h,-z*y/h,-z}};
+        auto m=relative;
+        for (int i=0;i<3;++i) {
+            const auto& r=relative.m[i];
+            for (int j=0;j<3;++j)
+                m.m[i][j]=r[0]*gaze[0][j]+r[1]*gaze[1][j]+r[2]*gaze[2][j];
+        }
+        return !VRDriverInput()->UpdatePoseComponent(pose,&m,0);
+    }
+    bool center() {
+        constexpr HmdMatrix34_t identity={{{1,0,0,0},{0,1,0,0},{0,0,1,0}}};
+        return !VRDriverInput()->UpdatePoseComponent(pose,&identity,0);
+    }
+public:
+    void activate(PropertyContainerHandle_t props) {
+        if (VRDriverInput()->CreatePoseComponent(props,"/pose/psvrp_gaze",&pose) || !pose ||
+            !claim.button(props,"/input/psvrp_claim/click") || !center()) {
+            pose=0;
+            claim={};
+            VRDriverLog()->Log("psvrp_pro: right Dashboard laser unavailable");
+        } else VRDriverLog()->Log("psvrp_pro: right Dashboard laser ready");
+    }
+    void visibilityChanged(bool shown) { dashboard.visibilityChanged(shown); }
+    bool clicking() const { return dashboard.clicking(); }
+    psvrp::DashboardInput update(const psvrp::hands::Snapshot* frame,
+                                 const psvrp::routes::Snapshot* sample,uint64_t now) {
+        if (!pose) return {};
+        const auto input=dashboard.update(frame,now,sample ? sample->capture() : 0);
+        if (input.valid && point(*frame,input)) {
+            pointing=true;
+            claim.set(input.claim);
+            return input;
+        }
+        if (input.valid) dashboard.update(nullptr,now,0);
+        claim.set(false);
+        return {};
+    }
+    // Release captured buttons before changing an invalid ray's offset.
+    void releaseIfIdle(bool valid) {
+        if (!valid && pointing && center()) pointing=false;
+    }
+    void deactivate() {
+        claim.set(false);
+        releaseIfIdle(false);
+        *this={};
+    }
+};
+
+class HandController final : public ITrackedDeviceServerDriver {
+    const bool left;
+    std::mutex lock;
+    uint32_t index=k_unTrackedDeviceIndexInvalid;
+    VRInputComponentHandle_t skeleton{};
+    DeviceRoutes routes;
+    DashboardLaser laser;
+    DriverPose_t current{};
+    uint64_t lastId{};
+    bool reported{};
+
+    bool publishBones(const psvrp::hands::Hand& hand) {
+        HandBones bones;
+        if (!skeleton || !handSkeleton(hand,left,bones)) return false;
+        auto* in=VRDriverInput();
+        const bool success=!in->UpdateSkeletonComponent(skeleton,VRSkeletalMotionRange_WithController,bones,31) &&
+                           !in->UpdateSkeletonComponent(skeleton,VRSkeletalMotionRange_WithoutController,bones,31);
+        if (!reported) {
+            VRDriverLog()->Log(success ? (left ? "psvrp_pro: left skeleton accepted (31 bones)" :
+                                                 "psvrp_pro: right skeleton accepted (31 bones)") :
+                                          "psvrp_pro: hand skeleton rejected");
+            reported=true;
+        }
+        return success;
+    }
+public:
+    explicit HandController(bool isLeft):left(isLeft) {}
+    void configure(const psvrp::routes::Snapshot* layout) { routes.configure(layout); }
+    void visibilityChanged(bool shown) {
+        std::lock_guard guard(lock);
+        laser.visibilityChanged(shown);
+    }
+    EVRInitError Activate(uint32_t id) override {
+        std::lock_guard guard(lock);
+        auto* in=VRDriverInput();
+        if (!in) return VRInitError_Init_InterfaceNotFound;
+        auto* v=VRProperties();
+        const auto props=v->TrackedDeviceToPropertyContainer(id);
+        v->SetStringProperty(props,Prop_ManufacturerName_String,"PSVRP");
+        v->SetStringProperty(props,Prop_ModelNumber_String,left?"PSVRP Pro Left Hand":"PSVRP Pro Right Hand");
+        v->SetStringProperty(props,Prop_RenderModelName_String,"{psvrp_pro}/rendermodels/psvrp_pro_hidden");
+        v->SetStringProperty(props,Prop_ControllerType_String,left?"psvrp_pro_left":"psvrp_pro_right");
+        v->SetInt32Property(props,Prop_ControllerRoleHint_Int32,left?TrackedControllerRole_LeftHand:TrackedControllerRole_RightHand);
+        v->SetInt32Property(props,Prop_ControllerHandSelectionPriority_Int32,-1);
+        v->SetStringProperty(props,Prop_InputProfilePath_String,left?"{psvrp_pro}/input/left_profile.json":
+                                                                     "{psvrp_pro}/input/right_profile.json");
+        if (in->CreateSkeletonComponent(props,left?"/input/skeleton/left":"/input/skeleton/right",
+                left?"/skeleton/hand/left":"/skeleton/hand/right","/pose/raw",VRSkeletalTracking_Full,
+                nullptr,0,&skeleton) || !skeleton)
+            VRDriverLog()->Log("psvrp_pro: hand skeleton component unavailable");
+        if (!left) laser.activate(props);
+        routes.activate(props,left ? psvrp::routes::Left : psvrp::routes::Right);
+        index=id;
+        VRDriverLog()->Log(left?"psvrp_pro: left hand activated":"psvrp_pro: right hand activated");
+        return VRInitError_None;
+    }
+    void Deactivate() override {
+        std::lock_guard guard(lock);
+        routes.deactivate();
+        if (!left) laser.deactivate();
+        skeleton=0;
+        index=k_unTrackedDeviceIndexInvalid;
+        current={};
+        lastId=0;
+        reported=false;
+    }
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*,char* out,uint32_t size) override { if (out && size) *out=0; }
+    DriverPose_t GetPose() override { std::lock_guard guard(lock); return current; }
+
+    void update(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample,uint64_t now) {
+        std::unique_lock guard(lock);
+        if (index==k_unTrackedDeviceIndexInvalid) return;
+        const auto id=frame ? frame->pose_id : 0;
+        const bool repeat=current.deviceIsConnected && id==lastId;
+        const auto* hand=frame ? &frame->hands[left?0:1] : nullptr;
+        // On explicit hand loss SteamVR otherwise synthesizes MouseUp at
+        // (0,0). Release at the last aim this pulse, then invalidate the palm
+        // on the next one. Never publish a fabricated pose or hold the click.
+        if (!left && hand && !hand->valid && laser.clicking()) {
+            laser.update(nullptr,nullptr,now);
+            routes.update(sample,nullptr);
+            return;
+        }
+        const bool active=hand && (repeat ? current.poseIsValid : publishBones(*hand));
+        // /pose/raw uses the unmodified palm. Wrist/finger basis corrections
+        // in handSkeleton do not apply to this device transform.
+        const auto* palm=active ? &hand->joints[0] : nullptr;
+        const bool matched=palm && sample && sample->pose_id==id;
+        if (!repeat && (active || !current.deviceIsConnected || current.poseIsValid)) {
+            DriverPose_t pose{};
+            pose.qWorldFromDriverRotation.w=pose.qDriverFromHeadRotation.w=pose.qRotation.w=1;
+            // Keep both roles stable through occlusion. Never present a stale
+            // skeleton as a tracked palm after losing one of the 26 joints.
+            pose.deviceIsConnected=true;
+            pose.poseIsValid=active;
+            pose.result=active?TrackingResult_Running_OK:TrackingResult_Running_OutOfRange;
+            if (active) {
+                const auto& p=*palm;
+                pose.vecPosition[0]=p.x;
+                pose.vecPosition[1]=p.y;
+                pose.vecPosition[2]=p.z;
+                const auto scale=1./std::sqrt(p.qx*p.qx+p.qy*p.qy+p.qz*p.qz+p.qw*p.qw);
+                pose.qRotation={p.qw*scale,p.qx*scale,p.qy*scale,p.qz*scale};
+            }
+            current=pose;
+            lastId=id;
+            const auto device=index;
+            // Publish the raw transform before the local laser offset. Neither
+            // takes the other frame's transform, even across reactivation.
+            guard.unlock();
+            VRServerDriverHost()->TrackedDevicePoseUpdated(device,pose,sizeof(pose));
+            guard.lock();
+            if (index!=device || lastId!=id) return;
+        }
+        const auto input=left ? psvrp::DashboardInput{} : laser.update(matched ? frame : nullptr,sample,now);
+        routes.update(sample,matched ? palm : nullptr,input);
+        if (!left) laser.releaseIfIdle(input.valid);
+    }
+};
+} // namespace pvr

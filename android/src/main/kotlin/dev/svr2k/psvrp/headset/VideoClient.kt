@@ -6,8 +6,10 @@ import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
 import dev.svr2k.psvrp.headset.protocol.Config
+import dev.svr2k.psvrp.headset.protocol.Controls
 import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
+import dev.svr2k.psvrp.headset.protocol.Hands
 import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Optics
 import dev.svr2k.psvrp.headset.protocol.Pose
@@ -25,6 +27,27 @@ import kotlin.concurrent.thread
 
 internal const val TAG = "PVS"
 
+/** The network thread owns this state. XR receives coalesced, immutable pairs.
+ * With only an opacity axis, zero alone hides passthrough. An explicit switch
+ * is authoritative from its first use, preserving the axis while closed. */
+internal class VideoMix {
+    private var visible: Boolean? = null
+    private var opacity: Float? = null
+    private var brightness = 1f
+    private val pending = AtomicReference<FloatArray?>()
+
+    fun apply(change: Controls) {
+        if (change.passthrough == null && change.opacity == null && change.brightness == null) return
+        change.passthrough?.let { visible = it }
+        change.opacity?.let { opacity = it }
+        change.brightness?.let { brightness = it }
+        val amount = if (visible == false) 0f else opacity ?: if (visible == true) 1f else 0f
+        pending.set(floatArrayOf(amount, brightness))
+    }
+
+    fun take(): FloatArray? = pending.getAndSet(null)
+}
+
 /** Network and codec work must not block OpenXR submission or head sampling. */
 internal class VideoClient(
     private val connection: Connection,
@@ -33,11 +56,12 @@ internal class VideoClient(
 ) : AutoCloseable {
     val frames = SurfaceFrames()
     val audio = HeadsetAudio(synthetic)
+    val mix = VideoMix()
     private val startup = Startup(connection)
     private val stopped = AtomicBoolean()
-    private data class Projection(val optics: Optics, val peripheralVrs: Boolean)
+    private data class Projection(val optics: Optics, val peripheralVrs: Boolean, val handsReady: Boolean)
     private val optics = CompletableFuture<Projection>()
-    private data class Motion(val pose: Pose, val gaze: Gaze?)
+    private data class Motion(val pose: Pose, val gaze: Gaze?, val hands: Hands?)
     private val latestPose = AtomicReference<Motion?>()
     private lateinit var offer: Stream.Offer
     private data class Targets(val left: Surface, val right: Surface?)
@@ -71,10 +95,10 @@ internal class VideoClient(
                 !codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }
             }
         } catch (error: RuntimeException) {
-            Log.w(TAG, "Unable to query HEVC support, using PSP4", error)
+            Log.w(TAG, "Unable to query HEVC support, using AVC", error)
             false
         }
-        offer = startup.negotiate(hevc)
+        offer = startup.negotiate(hevc, hands = true, controls = true)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -113,13 +137,14 @@ internal class VideoClient(
     fun decoding90Hz() = fps == 90 && !stopped.get() && received > decoded
     fun hasFutureFrame(currentFrame: Long) = fps == 90 && !stopped.get() && latestFrame > currentFrame
 
-    fun onOptics(values: FloatArray, peripheralVrs: Boolean) {
+    fun onOptics(values: FloatArray, peripheralVrs: Boolean, handsReady: Boolean) {
         val sample = values.headsetOptics()
         ipd = sample.poseIpd
-        optics.complete(Projection(sample, peripheralVrs))
+        optics.complete(Projection(sample, peripheralVrs, handsReady))
     }
 
-    fun onPose(ns: Long, sensorNs: Long, values: FloatArray, sweep: ((Pose) -> Gaze?)?): Boolean {
+    fun onPose(ns: Long, sensorNs: Long, values: FloatArray, sweep: ((Pose) -> Gaze?)?,
+               left: Int, right: Int, hands: FloatArray?): Boolean {
         if (stopped.get()) return false
         val pose = Pose(++poseId, ns, values.transform(), ipd)
         val gaze = when {
@@ -127,7 +152,7 @@ internal class VideoClient(
             sweep != null -> sweep(pose)
             else -> Gaze.tracked(ns, sensorNs, values)
         }
-        latestPose.set(Motion(pose, gaze))
+        latestPose.set(Motion(pose, gaze, hands?.let { Hands.snapshot(left, right, it) }))
         wake.offer(Unit)
         return sweep == null && gaze != null // Only physical samples count towards gazeValid.
     }
@@ -136,7 +161,7 @@ internal class VideoClient(
         while (!stopped.get()) {
             wake.take()
             val sample = latestPose.getAndSet(null) ?: continue
-            stream.sendPose(sample.pose, sample.gaze)
+            stream.sendPose(sample.pose, sample.gaze, sample.hands)
             if (++sent == 1L) {
                 Log.i(TAG, "POS1 started id=" + sample.pose.id)
                 stream.audio?.let { audio.start(connection.address.address, it) }
@@ -245,7 +270,8 @@ internal class VideoClient(
         try {
             // The PC is waiting for the real VIEW poses after negotiation.
             val request = optics.get(45, TimeUnit.SECONDS)
-            val stream = startup.accept(request.optics, request.peripheralVrs, dynamic = true) {
+            val stream = startup.accept(request.optics, request.peripheralVrs, dynamic = true,
+                handsReady = request.handsReady) {
                 Log.w(TAG, "Projection interrupted (${it.javaClass.simpleName}), retrying ${offer.version}")
             }
             val socket = startup.socket
@@ -267,9 +293,14 @@ internal class VideoClient(
                 Log.i(TAG, "VID4 decoders ready ${layout.renderWidth} ${layout.codec}")
             }
 
+            val controls: (Controls) -> Unit = { change ->
+                change.micMuted?.let { audio.setMuted(it) }
+                change.volume?.let { audio.volume = it }
+                mix.apply(change)
+            }
             socket.soTimeout = 65_000 // First frame may require a SteamVR cold start.
             while (!stopped.get()) {
-                val frame = stream.readLiveFrame(resize)
+                val frame = stream.readLiveFrame(controls, resize)
                 val receivedNs = if (timing != null) System.nanoTime() else 0L
                 latestFrame = frame.id
                 if (++received == 1L) {

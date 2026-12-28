@@ -100,7 +100,7 @@ impl Frame {
         self.write_with_rotation(out, false)
     }
 
-    /// PSP4 and PSP5 peers accept bit 3. Set it at send time so changing the
+    /// PSP4 through PSP7 accept bit 3. Set it at send time so changing the
     /// renderer does not change the driver frame or require a new keyframe.
     pub fn write_with_rotation(
         &self,

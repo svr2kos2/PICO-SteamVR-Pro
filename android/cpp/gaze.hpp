@@ -19,7 +19,7 @@ class Gaze {
     bool requestTime=true;
     bool picoRuntime=false,reportedPlaceholder=false;
 
-    void bind(XrInstance xr,XrSystemId system,XrSession session) {
+    void bind(XrInstance xr,XrSystemId system) {
         XrInstanceProperties runtime{XR_TYPE_INSTANCE_PROPERTIES};
         picoRuntime=xrGetInstanceProperties(xr,&runtime)==XR_SUCCESS &&
                     std::strncmp(runtime.runtimeName,"Pico XRRuntime",14)==0;
@@ -43,12 +43,6 @@ class Gaze {
         profile.countSuggestedBindings=1;
         profile.suggestedBindings=&binding;
         CHECK(xrSuggestInteractionProfileBindings(xr,&profile));
-        XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO,nullptr,1,&actions};
-        CHECK(xrAttachSessionActionSets(session,&attach));
-        XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
-        info.action=pose;
-        info.poseInActionSpace=identity;
-        CHECK(xrCreateActionSpace(session,&info,&space));
     }
 
 public:
@@ -60,13 +54,25 @@ public:
         pose=XR_NULL_HANDLE;
     }
 
-    void init(XrInstance xr,XrSystemId system,XrSession session) {
+    void init(XrInstance xr,XrSystemId system) {
         try {
-            bind(xr,system,session);
-            INFO("XR gaze binding ready");
+            bind(xr,system);
         } catch (const std::exception& e) {
             close();
             WARN("XR gaze unavailable, using centered focus: %s",e.what());
+        }
+    }
+
+    XrActionSet actionSet() const { return actions; }
+
+    void createSpace(XrSession session) {
+        XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        info.action=pose;
+        info.poseInActionSpace=identity;
+        if (XR_SUCCEEDED(xrCreateActionSpace(session,&info,&space))) INFO("XR gaze binding ready");
+        else {
+            WARN("XR gaze space unavailable, using centered focus");
+            close();
         }
     }
 
@@ -79,9 +85,6 @@ public:
         XrTime measured{};
     };
     Sample sample(XrSession session,XrSpace world,XrTime display,XrTime now) {
-        XrActiveActionSet active{actions,XR_NULL_PATH};
-        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO,nullptr,1,&active};
-        if (xrSyncActions(session,&sync)!=XR_SUCCESS) return {};
         XrActionStateGetInfo input{XR_TYPE_ACTION_STATE_GET_INFO,nullptr,pose};
         XrActionStatePose state{XR_TYPE_ACTION_STATE_POSE};
         if (xrGetActionStatePose(session,&input,&state)!=XR_SUCCESS || !state.isActive) return {};

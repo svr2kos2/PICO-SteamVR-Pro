@@ -1,0 +1,38 @@
+{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "steam.app.438100",
+  "bindings": {
+    "/actions/global": {
+      "poses": [
+        {
+          "output": "/actions/global/in/pose",
+          "path": "/user/hand/right/pose/raw"
+        }
+      ],
+      "skeleton": [
+        {
+          "output": "/actions/global/in/skeletonrighthand",
+          "path": "/user/hand/right/input/skeleton/right"
+        }
+      ],
+      "sources": [
+        {
+          "path": "/user/hand/right/input/psvrp_move",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/global/in/move"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "category": "steamvr_input",
+  "controller_type": "psvrp_pro_right",
+  "description": "",
+  "name": "PSVRP - VRChat right hand",
+  "options": {},
+  "simulated_actions": []
+}

@@ -3,10 +3,12 @@
 mod aadt;
 pub mod audio;
 mod frame;
+mod hands;
 pub mod legend;
 mod video;
 pub use aadt::{AadtProfile, Codec};
 pub use frame::{AUX_BYTES, Frame, MAX_AUX, MAX_HEVC};
+pub use hands::{Hand, Hands};
 pub use video::{Gaze, VideoLayout};
 
 use std::io::{self, Read, Write};
@@ -131,16 +133,16 @@ impl Optics {
         let b = packet::<92>(input, b"XRF2")?;
         Self::decode(&b)
     }
-    /// VID4 request only. Returns optics, peripheral VRS support and live
-    /// layout support. The host always acknowledges with an ordinary XRF2.
-    pub fn read_legend_request(input: &mut impl Read) -> io::Result<(Self, bool, bool)> {
+    /// VID4 request only. Returns optics, peripheral VRS support, live layout
+    /// support and hand tracker readiness. The reply is always ordinary XRF2.
+    pub fn read_legend_request(input: &mut impl Read) -> io::Result<(Self, bool, bool, bool)> {
         let mut b = [0; 92];
         input.read_exact(&mut b)?;
         let (vrs, dynamic) = match &b[..4] {
             b"XRF2" => (false, false),
             b"XRV1" => (true, false),
-            b"XRD0" => (false, true),
-            b"XRD1" => (true, true),
+            b"XRD0" | b"XRH0" => (false, true),
+            b"XRD1" | b"XRH1" => (true, true),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -148,7 +150,7 @@ impl Optics {
                 ));
             }
         };
-        Ok((Self::decode(&b)?, vrs, dynamic))
+        Ok((Self::decode(&b)?, vrs, dynamic, b[2] == b'H'))
     }
     fn decode(b: &[u8; 92]) -> io::Result<Self> {
         let result = Self([floats(b, 4), floats(b, 48)]);

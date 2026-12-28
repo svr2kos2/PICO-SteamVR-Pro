@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
+pub mod gestures;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Device {
     id: String,
@@ -15,6 +17,8 @@ pub struct Status {
     video: Video,
     share_inputs: bool,
     sharing_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gestures: Option<gestures::Gestures>,
     #[serde(flatten)]
     audio: Audio,
     devices: Vec<Device>,
@@ -31,6 +35,10 @@ struct Stream {
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
+    #[serde(default)]
+    hands_enabled: bool,
+    #[serde(default)]
+    hands_active: [bool; 2],
     vrs_supported: bool,
     dynamic_supported: bool,
     hevc_supported: bool,
@@ -108,7 +116,25 @@ enum Request {
     StopStream,
     SetAudio(Audio),
     SetVideo(Video),
-    SetInputSharing { enabled: bool },
+    SetInputSharing {
+        enabled: bool,
+    },
+    ImportGesture {
+        path: String,
+    },
+    EnableGesture {
+        id: String,
+        enabled: bool,
+    },
+    BindGesture {
+        id: String,
+        output: String,
+        targets: Vec<String>,
+    },
+    RemoveGesture {
+        id: String,
+    },
+    ResetGestures,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +146,9 @@ struct Response {
 
 const INVALID: &str = "核心返回的数据格式有误，请检查版本。";
 const TIMEOUT: &str = "核心未及时响应，请重新连接。";
-const LIMIT: u64 = 64 * 1024;
+// A snapshot can include module input/output declarations and the complete
+// routing graph in addition to the Windows audio device lists.
+const LIMIT: u64 = 512 * 1024;
 
 async fn response(reader: impl AsyncRead + Unpin) -> Result<Status, String> {
     let mut line = Vec::new();
@@ -518,6 +546,7 @@ mod tests {
             status["stream"] = serde_json::json!({
                 "frames":17,"dropped":1,"fps":90.0,"encode_us":1300,
                 "active_video":status["video"],"hfov_deg":99.5,"gaze_active":true,
+                "hands_enabled":true,"hands_active":[true,false],
                 "vrs_supported":true,"dynamic_supported":true,"hevc_supported":false
             });
             status["video"]["mbps"] = 700.into();
@@ -530,6 +559,8 @@ mod tests {
             let stream = saved.stream.unwrap();
             assert_eq!(stream.hfov_deg, Some(99.5));
             assert!(stream.gaze_active);
+            assert!(stream.hands_enabled);
+            assert_eq!(stream.hands_active, [true, false]);
             assert!(stream.vrs_supported);
             assert!(stream.dynamic_supported && stream.video_error.is_none());
             assert!(!stream.hevc_supported);
@@ -558,9 +589,10 @@ mod tests {
     #[test]
     fn rejects_unbounded_truncated_and_failed_responses() {
         tauri::async_runtime::block_on(async {
+            let oversized = vec![b'b'; LIMIT as usize + 1];
             for bytes in [
                 SAMPLE.trim_end().as_bytes(),
-                &[b'b'; LIMIT as usize + 1],
+                oversized.as_slice(),
                 b"{}\n",
                 b"{\"ok\":true}\n",
             ] {
