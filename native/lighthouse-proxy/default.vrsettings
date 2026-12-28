@@ -1,0 +1,4 @@
+{
+    "driver_lighthouse": { "enable": false },
+    "driver_psvrp_lighthouse": { "enable": true }
+}

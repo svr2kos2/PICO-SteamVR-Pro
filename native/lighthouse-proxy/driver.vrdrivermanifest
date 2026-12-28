@@ -1,0 +1,6 @@
+{
+    "name": "psvrp_lighthouse",
+    "directory": "",
+    "alwaysActivate": true,
+    "resourceOnly": false
+}

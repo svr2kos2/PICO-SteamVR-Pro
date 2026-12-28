@@ -186,6 +186,11 @@ impl Host {
     pub fn request_idr(&self) {
         self.mapping.shared().request_idr();
     }
+
+    /// Ask only the vrserver that acknowledged this session to shut down.
+    pub fn request_shutdown(&self, pid: u32) -> bool {
+        self.mapping.shared().request_shutdown(pid)
+    }
 }
 
 #[cfg(test)]

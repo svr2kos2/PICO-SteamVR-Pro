@@ -33,8 +33,8 @@ use windows_sys::Win32::{
         },
     },
     UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-        SW_HIDE, WM_CLOSE,
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
+        IsWindowVisible, PostMessageW, SW_HIDE, WM_CLOSE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -258,6 +258,9 @@ impl Job {
                 if pid == state.monitor
                     && IsWindowVisible(window) != 0
                     && GetWindow(window, GW_OWNER).is_null()
+                    // vrmonitor also has an unowned notification window.
+                    // Closing that would skip normal driver shutdown.
+                    && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
                     && state.job.owns(pid)
                 {
                     state.sent = PostMessageW(window, WM_CLOSE, 0, 0) != 0;

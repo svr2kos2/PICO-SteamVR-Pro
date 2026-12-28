@@ -1,0 +1,20 @@
+{
+  "action_sets": [{"name": "/actions/probe", "usage": "single"}],
+  "actions": [
+    {"name": "/actions/probe/in/trigger", "type": "vector1", "requirement": "optional"},
+    {"name": "/actions/probe/in/stick", "type": "vector2", "requirement": "optional"},
+    {"name": "/actions/probe/in/a", "type": "boolean", "requirement": "optional"},
+    {"name": "/actions/probe/out/left", "type": "vibration", "requirement": "optional"},
+    {"name": "/actions/probe/out/right", "type": "vibration", "requirement": "optional"}
+  ],
+  "default_bindings": [{"controller_type": "knuckles", "binding_url": "knuckles.json"}],
+  "localization": [{
+    "language_tag": "en_US",
+    "/actions/probe": "PSVRP Index probe",
+    "/actions/probe/in/trigger": "Trigger",
+    "/actions/probe/in/stick": "Thumbstick",
+    "/actions/probe/in/a": "A",
+    "/actions/probe/out/left": "Left haptic",
+    "/actions/probe/out/right": "Right haptic"
+  }]
+}

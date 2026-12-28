@@ -467,6 +467,13 @@ public:
     const char *const *GetInterfaceVersions() override { return k_InterfaceVersions; }
     void RunFrame() override {
         if (!mapping) return;
+        auto quit=pvr1::Atomic(mapping->slot().quit_pid);
+        if (quit.load(std::memory_order_acquire)==GetCurrentProcessId()) {
+            quit.store(0,std::memory_order_relaxed);
+            VRDriverLog()->Log("psvrp_pro: requesting SteamVR shutdown");
+            VRServerDriverHost()->VendorSpecificEvent(k_unTrackedDeviceIndex_Hmd,VREvent_DriverRequestedQuit,{},0.);
+            return;
+        }
         hmd.update();
         updateHands(false);
     }

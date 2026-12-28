@@ -43,7 +43,7 @@ if ($LASTEXITCODE) { throw 'Driver configuration failed.' }
 cmake --build $build --config Release --parallel 4
 if ($LASTEXITCODE) { throw 'Driver compilation failed.' }
 $release=Join-Path $build 'Release'
-foreach ($test in 'test_direct_pose','direct_composite_test') {
+foreach ($test in 'test_direct_pose','direct_composite_test','lighthouse_proxy') {
     & (Join-Path $release "$test.exe")
     if ($LASTEXITCODE) { throw "$test failed." }
 }
@@ -92,4 +92,13 @@ Copy-Item -LiteralPath (Join-Path $sdk 'OpenVR-LICENSE.txt') -Destination $out -
 $header=[IO.File]::ReadAllText((Join-Path $sdk 'nvEncodeAPI.h'))
 [IO.File]::WriteAllText((Join-Path $out 'NVENC-header-LICENSE.txt'), $header.Substring(0,$header.IndexOf('*/')+2)+[char]10)
 Copy-Item -LiteralPath (Join-Path $release 'driver_psvrp_pro.dll') -Destination $bin -Force
+# Experimental module, deliberately separate from the preview installation.
+$proxy=Join-Path $base 'psvrp_lighthouse'
+foreach ($part in 'bin\win64','resources\settings') {
+    [IO.Directory]::CreateDirectory((Join-Path $proxy $part)) | Out-Null
+}
+Copy-Item -LiteralPath "$release\driver_psvrp_lighthouse.dll" -Destination "$proxy\bin\win64" -Force
+Copy-Item -LiteralPath "$PSScriptRoot\lighthouse-proxy\driver.vrdrivermanifest" -Destination $proxy -Force
+Copy-Item -LiteralPath "$PSScriptRoot\lighthouse-proxy\default.vrsettings" -Destination "$proxy\resources\settings" -Force
+Copy-Item -LiteralPath "$sdk\OpenVR-LICENSE.txt" -Destination $proxy -Force
 Write-Host "Built external driver in $out. No SteamVR settings were changed."

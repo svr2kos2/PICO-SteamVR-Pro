@@ -166,7 +166,8 @@ struct Layout {
     VideoConfig video;
     std::array<u32,14> previous_pose_words;
     VideoControl video_control;
-    byte extensions[4096 - 616];
+    u32 quit_pid;
+    byte extensions[4096 - 620];
     byte aux[aux_bytes];
 };
 
@@ -198,6 +199,7 @@ static_assert(offsetof(Layout, request_idr) == trailer + 488);
 static_assert(offsetof(Layout, video) == trailer + 492 && sizeof(VideoConfig) == 32);
 static_assert(offsetof(Layout, previous_pose_words) == trailer + 524);
 static_assert(offsetof(Layout, video_control) == trailer + 580 && sizeof(VideoControl) == 36);
+static_assert(offsetof(Layout, quit_pid) == trailer + 616);
 static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, render_size)==8 &&
               offsetof(VideoControl, mbps)==12 && offsetof(VideoControl, reply_id)==16 &&
               offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24 &&

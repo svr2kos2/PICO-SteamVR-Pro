@@ -121,7 +121,11 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     EVRInputError CreatePoseComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
     EVRInputError UpdatePoseComponent(uint64_t,const HmdMatrix34_t*,double) override { return VRInputError_InvalidParam; }
     void VsyncEvent(double) override {}
-    void VendorSpecificEvent(uint32_t,EVREventType,const VREvent_Data_t&,double) override {}
+    unsigned quitRequests{};
+    void VendorSpecificEvent(uint32_t id,EVREventType type,const VREvent_Data_t&,double) override {
+        require(id==k_unTrackedDeviceIndex_Hmd && type==VREvent_DriverRequestedQuit,"shutdown event");
+        ++quitRequests;
+    }
     bool IsExiting() override { return false; }
     bool PollNextEvent(VREvent_t*,uint32_t) override { return false; }
     void GetRawTrackedDevicePoses(float,TrackedDevicePose_t*,uint32_t) override {}
@@ -1104,6 +1108,13 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     provider.RunFrame();
     require(!host.pose.poseIsValid,"stale sample retained");
     require(!host.present,"presence retained after pose timeout");
+    pvr1::Atomic(slot.quit_pid).store(GetCurrentProcessId()+1);
+    provider.RunFrame();
+    require(!host.quitRequests,"shutdown requested for foreign PID");
+    pvr1::Atomic(slot.quit_pid).store(GetCurrentProcessId());
+    provider.RunFrame();
+    provider.RunFrame();
+    require(host.quitRequests==1 && !pvr1::Atomic(slot.quit_pid).load(),"shutdown must be delivered once");
     direct->DestroyAllSwapTextureSets(GetCurrentProcessId());
     host.hmd->Deactivate();
     require(!pvr1::Atomic(slot.video_control.capability).load(),"control available after deactivation");

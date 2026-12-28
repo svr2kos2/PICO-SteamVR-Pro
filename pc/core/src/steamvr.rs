@@ -2,6 +2,7 @@
 //! isolates settings, bindings and the room from the user’s SteamVR environment.
 
 mod inputs;
+mod lighthouse;
 mod process;
 mod quad;
 
@@ -78,13 +79,15 @@ fn competing_driver(path: &Path) -> bool {
     let manifest = read_json(&path.join("driver.vrdrivermanifest")).unwrap_or(Value::Null);
     let name = manifest["name"].as_str().unwrap_or_default();
     // "psvrp" is the Lab controller driver, which also owns a Dashboard laser.
-    ["pico", DRIVER, "psvrp"].iter().any(|id| {
-        name.eq_ignore_ascii_case(id)
-            || path
-                .join(r"bin\win64")
-                .join(format!("driver_{id}.dll"))
-                .is_file()
-    })
+    ["pico", DRIVER, "psvrp", lighthouse::NAME]
+        .iter()
+        .any(|id| {
+            name.eq_ignore_ascii_case(id)
+                || path
+                    .join(r"bin\win64")
+                    .join(format!("driver_{id}.dll"))
+                    .is_file()
+        })
 }
 
 fn user_session(user: &Value, driver: &Path, logs: &Path) -> io::Result<(PathBuf, Value)> {
@@ -133,6 +136,7 @@ impl Launch {
         quad: bool,
         hands: bool,
         user_paths: Option<&Value>,
+        proxy: Option<&Path>,
     ) -> io::Result<Self> {
         // Keep the registry and logs private to this run. SteamVR needs a stable
         // config root for local binding files and per-application selections.
@@ -146,7 +150,7 @@ impl Launch {
         let logs = directory.join("logs");
         let registry = directory.join("openvrpaths.vrpath");
         fs::create_dir(&logs)?;
-        let (config, paths) = if let Some(user) = user_paths {
+        let (config, mut paths) = if let Some(user) = user_paths {
             user_session(user, driver, &logs)?
         } else {
             let config = Self::private_config(root, &directory, hands)?;
@@ -156,6 +160,12 @@ impl Launch {
             });
             (config, paths)
         };
+        let proxy_enabled = user_paths.is_some()
+            && proxy.is_some_and(|dir| {
+                lighthouse::prepare(runtime, &config, &mut paths, dir)
+                    .inspect_err(|e| eprintln!("Skipping Lighthouse proxy: {e}"))
+                    .is_ok()
+            });
         fs::write(&registry, serde_json::to_vec_pretty(&paths)?)?;
         // Shared configuration does not imply shared physical coordinates.
         // Keep existing rooms intact and let the HMD describe its own space.
@@ -169,6 +179,10 @@ impl Launch {
             ("VR_CONFIG_PATH", &config),
             ("VR_LOG_PATH", &logs),
             ("VR_OVERRIDE", runtime),
+            (
+                "PSVRP_LIGHTHOUSE_SESSION",
+                Path::new(if proxy_enabled { "1" } else { "0" }),
+            ),
             ("PSVRP_BOOTSTRAP_ROOM", Path::new(&room)),
             ("PSVRP_QUAD_VIEWS", Path::new(if quad { "1" } else { "0" })),
         ]);
@@ -305,6 +319,9 @@ impl Runtime {
             quad,
             sources.is_some(),
             (!private_steamvr).then_some(&paths),
+            env::var_os("PSVRP_LIGHTHOUSE_PROXY")
+                .as_deref()
+                .map(Path::new),
         )?;
         let job = Job::new()?;
         require_stopped()?;
@@ -389,15 +406,15 @@ impl Runtime {
         }
         Ok(())
     }
-}
 
-impl Drop for Runtime {
-    fn drop(&mut self) {
+    pub fn shutdown(&mut self, host: &psvrp_channel::Host) {
         self.layer.take();
-        // First allow the monitor to close normally. The private job also
-        // handles startup failures and abrupt termination of the core.
-        if self.job.close_monitor() {
-            let _ = self.server.wait(2000);
+        // Steam can start vrmonitor outside our job. Ask our own HMD to quit
+        // instead of closing a window that may belong to another instance.
+        if self.server.alive().unwrap_or(false)
+            && (host.request_shutdown(self.server.id) || self.job.close_monitor())
+        {
+            let _ = self.server.wait(3500);
         }
     }
 }
@@ -434,6 +451,91 @@ mod tests {
         let (_, value) = matches.next().unwrap_or_else(|| panic!("missing {key}"));
         assert!(matches.next().is_none(), "duplicate {key}");
         value.to_owned()
+    }
+
+    #[test]
+    fn proxy_is_session_only_and_conflicts_leave_native_drivers_alone() -> io::Result<()> {
+        with_user_fixture(|root| {
+            let config = root.join("config");
+            let runtime = root.join("SteamVR");
+            let driver = root.join(DRIVER);
+            let module = root.join(lighthouse::NAME);
+            let external = root.join("another-driver");
+            let backend = runtime.join(r"drivers\lighthouse\bin\win64\driver_lighthouse.dll");
+            let dll = module.join(r"bin\win64\driver_psvrp_lighthouse.dll");
+            for path in [
+                &config,
+                &external,
+                backend.parent().unwrap(),
+                dll.parent().unwrap(),
+            ] {
+                fs::create_dir_all(path)?;
+            }
+            fs::create_dir_all(module.join(r"resources\settings"))?;
+            fs::write(&backend, b"installed")?;
+            fs::write(&dll, b"proxy")?;
+            fs::write(
+                module.join("driver.vrdrivermanifest"),
+                include_bytes!("../../../native/lighthouse-proxy/driver.vrdrivermanifest"),
+            )?;
+            fs::write(
+                module.join(r"resources\settings\default.vrsettings"),
+                include_bytes!("../../../native/lighthouse-proxy/default.vrsettings"),
+            )?;
+            // A stale global registration must never activate this module.
+            let registry = json!({"config":[config], "external_drivers":[module,external]});
+            let settings = config.join("steamvr.vrsettings");
+            let check = |private: bool, opt_in: bool, expected: bool| -> io::Result<()> {
+                let launch = Launch::prepare(
+                    root,
+                    &runtime,
+                    &driver,
+                    false,
+                    false,
+                    (!private).then_some(&registry),
+                    opt_in.then_some(&module),
+                )?;
+                let paths = load(launch.directory.join("openvrpaths.vrpath"))?;
+                let drivers = if private {
+                    json!([driver])
+                } else if expected {
+                    json!([driver, external, module])
+                } else {
+                    json!([driver, external])
+                };
+                assert_eq!(paths["external_drivers"], drivers);
+                assert_eq!(
+                    launch_env(&launch, "PSVRP_LIGHTHOUSE_SESSION"),
+                    if expected { "1" } else { "0" }
+                );
+                assert_eq!(fs::read(&backend)?, b"installed");
+                Ok(())
+            };
+            fs::write(&settings, b"{}")?;
+            check(false, false, false)?;
+            check(false, true, true)?;
+            check(true, true, false)?;
+            assert_eq!(fs::read(&settings)?, b"{}");
+            for preference in [
+                json!({"driver_lighthouse":{"enable":true}}),
+                json!({"driver_lighthouse":{"enable":false}}),
+                json!({"driver_lighthouse":{"blocked_by_safe_mode":true}}),
+                json!({"driver_psvrp_lighthouse":{"blocked_by_safe_mode":true}}),
+                json!({"driver_psvrp_lighthouse":{"enable":false}}),
+                json!({"steamvr":{"forcedDriver":"other"}}),
+            ] {
+                fs::write(&settings, preference.to_string())?;
+                check(false, true, false)?;
+                assert_eq!(load(settings.clone())?, preference);
+            }
+            fs::write(&settings, b"{}")?;
+            let manifest = external.join("driver.vrdrivermanifest");
+            fs::write(&manifest, br#"{"name":"OpenHouse"}"#)?;
+            check(false, true, false)?;
+            fs::remove_file(manifest)?;
+            fs::remove_file(dll)?;
+            check(false, true, false)
+        })
     }
 
     #[test]
@@ -504,8 +606,15 @@ mod tests {
             fs::write(&source, &bytes)?;
             let (runtime, registry) = read_registry(root)?;
             let sessions = root.join("sessions");
-            let launch =
-                Launch::prepare(&sessions, &runtime, &driver, false, true, Some(&registry))?;
+            let launch = Launch::prepare(
+                &sessions,
+                &runtime,
+                &driver,
+                false,
+                true,
+                Some(&registry),
+                None,
+            )?;
             let staged = launch.directory.join("openvrpaths.vrpath");
             let logs = launch.directory.join("logs");
             let mut expected = original.clone();
@@ -540,7 +649,8 @@ mod tests {
             let runtime = root.join("runtime");
             let driver = root.join(DRIVER);
             let registry = json!({"config": [config]});
-            let prepare = || Launch::prepare(root, &runtime, &driver, false, true, Some(&registry));
+            let prepare =
+                || Launch::prepare(root, &runtime, &driver, false, true, Some(&registry), None);
             let empty = prepare()?;
             let encoded = launch_env(&empty, "PSVRP_BOOTSTRAP_ROOM");
             assert!(encoded.is_ascii() && encoded.len() < 512); // Headset::configure
@@ -585,7 +695,7 @@ mod tests {
                 json!({"config": [file]}),
                 json!({"config": [missing]}),
             ] {
-                let launch = Launch::prepare(root, root, root, false, true, Some(&registry));
+                let launch = Launch::prepare(root, root, root, false, true, Some(&registry), None);
                 assert!(launch.is_err(), "accepted invalid config: {registry}");
             }
             assert!(!missing.exists());
@@ -606,8 +716,8 @@ mod tests {
         let runtime = root.join("Test Runtime");
         let driver = root.join("驱动").join(DRIVER);
         let original = env::var_os("VR_PATHREG_OVERRIDE");
-        let launch = Launch::prepare(&root, &runtime, &driver, false, false, None)?;
-        let other = Launch::prepare(&root, &runtime, &driver, true, true, None)?;
+        let launch = Launch::prepare(&root, &runtime, &driver, false, false, None, None)?;
+        let other = Launch::prepare(&root, &runtime, &driver, true, true, None, None)?;
         for (block, expected) in [(&launch.environment, "0"), (&other.environment, "1")] {
             let env = String::from_utf16_lossy(block);
             assert!(
@@ -656,7 +766,7 @@ mod tests {
             serde_json::to_vec(&changed)?,
         )?;
         fs::write(config.join("test-binding.json"), b"{}")?;
-        let next = Launch::prepare(&root, &runtime, &driver, false, true, None)?;
+        let next = Launch::prepare(&root, &runtime, &driver, false, true, None, None)?;
         let paths = load(next.directory.join("openvrpaths.vrpath"))?;
         assert_eq!(paths["config"], json!([config]));
         let retained = load(config.join("steamvr.vrsettings"))?;

@@ -1,0 +1,22 @@
+{
+  "action_manifest_version": 0,
+  "name": "PSVRP Index probe",
+  "controller_type": "knuckles",
+  "category": "steamvr_input",
+  "bindings": {
+    "/actions/probe": {
+      "sources": [
+        {"path": "/user/hand/left/input/trigger", "mode": "trigger", "inputs": {"pull": {"output": "/actions/probe/in/trigger"}}},
+        {"path": "/user/hand/right/input/trigger", "mode": "trigger", "inputs": {"pull": {"output": "/actions/probe/in/trigger"}}},
+        {"path": "/user/hand/left/input/thumbstick", "mode": "joystick", "inputs": {"position": {"output": "/actions/probe/in/stick"}}},
+        {"path": "/user/hand/right/input/thumbstick", "mode": "joystick", "inputs": {"position": {"output": "/actions/probe/in/stick"}}},
+        {"path": "/user/hand/left/input/a", "mode": "button", "inputs": {"click": {"output": "/actions/probe/in/a"}}, "parameters": {"haptic_amplitude": "0"}},
+        {"path": "/user/hand/right/input/a", "mode": "button", "inputs": {"click": {"output": "/actions/probe/in/a"}}, "parameters": {"haptic_amplitude": "0"}}
+      ],
+      "haptics": [
+        {"path": "/user/hand/left/output/haptic", "output": "/actions/probe/out/left"},
+        {"path": "/user/hand/right/output/haptic", "output": "/actions/probe/out/right"}
+      ]
+    }
+  }
+}

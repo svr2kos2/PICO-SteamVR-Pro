@@ -16,6 +16,20 @@ fn fixture(run: impl FnOnce(Shared<'_>, Reader)) {
     run(mem, reader);
 }
 
+#[test]
+fn shutdown_requires_the_acknowledged_server() {
+    fixture(|mem, _| {
+        assert!(!mem.request_shutdown(0));
+        mem.word(OWNER).store(67, Relaxed);
+        assert!(!mem.request_shutdown(67));
+        mem.word(APPLIED).store(XRF1, Release);
+        assert!(!mem.request_shutdown(68));
+        assert_eq!(mem.get(QUIT_PID), 0);
+        assert!(mem.request_shutdown(67));
+        assert_eq!(mem.get(QUIT_PID), 67);
+    });
+}
+
 fn frame(mem: Shared<'_>, seq: u32, tick: u32, data: &[u8]) {
     mem.word(FRAME_SEQ).store(seq.wrapping_sub(1), Release);
     for (at, value) in [(68, 3840), (72, 1776), (76, data.len() as u32), (88, tick)] {

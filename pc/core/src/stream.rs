@@ -651,6 +651,12 @@ struct Live {
     hands: Option<HandWorker>,
 }
 
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.runtime.shutdown(&self.host);
+    }
+}
+
 impl Live {
     fn launch(
         driver: &Path,

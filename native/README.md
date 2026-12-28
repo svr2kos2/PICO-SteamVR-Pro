@@ -8,6 +8,12 @@
 
 旧布局按 RunFrame 更新。VID4 在 PostPresent 里以刷新边界前 1 ms 为目标发布，然后等到原刷新边界。提前发布会预占下一拍的编号。RunFrame 负责启动和停顿时的状态维护。若刚发布过 N，当前已有 N+1 与 N+2，且二者到达共享区还分别不到两个和一个刷新周期，则先用 N+1。若上次发布重复了 N，也允许从同样新鲜的 N+2 与 N+3 中先用 N+2。出现更大缺口直接跟上最新姿态。发布到 SteamVR 的姿态及其 ID 一同入历史，SubmitLayer 继续匹配真实渲染姿态。参见[桌面串流](../docs/streaming.md)。
 
+## Lighthouse 透明代理（实验）
+
+构建头显驱动时会单独生成 `target/native/psvrp_lighthouse` 和模拟测试。代理只在个人环境中按需加载。使用方法和 OpenHouse 实测结果见[透明代理对照](../tools/lighthouse-probe/README.md)。
+
+代理实现 `IServerTrackedDeviceProvider_004`，通过用户已安装驱动的 `HmdDriverFactory` 获取上游实例。只包装 `IVRServerDriverHost_006`。注册时交给 SteamVR 的仍是上游的设备对象，允许同步激活。按版本原样返回输入接口、属性和资源，每次上游轮询只消费一次事件。当前不修改姿态、绑定或输入，不启动第二个定位会话。
+
 ## 构建头显驱动
 
 在 Windows x64 的 PowerShell 7.3+ 中从仓库根目录运行。需要 CMake 3.20+、Visual Studio 2022 的 C++ 桌面开发工具和 Windows SDK。
@@ -182,6 +188,8 @@ Win64 本机小端。整块映射保留 `256 + 7680 × 3552 × 4` 字节。高�
 | T + 584、588、592 | 请求编号、单眼参考边长、总码率 Mbps |
 | T + 596、600 | 回复编号、错误码 |
 | T + 604 | 当前帧对应的配置编号 |
+| T + 608、612 | 在线调整的编码预设和编码格式 |
+| T + 616 | 主机请求退出的 vrserver PID，默认为 0。仅在当前 PID 与 XRF1 回执匹配时写入。头显驱动消费后清零，发送一次 `VREvent_DriverRequestedQuit`，让定位驱动在会话结束前释放设备。 |
 | T + 4096 | 1920 × 888 RG8 原始辅助平面 |
 
 协议依据 PICO-SteamVR-Pro-Lab 的 `61db09dfdccfee9fe9934be6d8b7a4be2e48e0cc`，主要参考 `streaming/driver/{channel.h,eye_projection.h,foveation.h,nvenc.h}` 和 `streaming/host/{sources.py,desk_wire.py,optics.py}` 的字段、时序和取值范围。头显驱动与测试还改编了同一版本 `streaming/driver/` 里的 `driver.cpp`、`display.h`、`direct_display.h`、`direct_pose.h`、`direct_composite.h`、`test_direct_pose.cpp` 和 `direct_composite_test.cpp`。构建和测试均无需访问旧仓。

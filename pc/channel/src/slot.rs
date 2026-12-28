@@ -34,6 +34,7 @@ const VIDEO_ERROR: usize = TRAILER + 600;
 const FRAME_CONFIG: usize = TRAILER + 604;
 const VIDEO_PRESET: usize = TRAILER + 608;
 const VIDEO_CODEC: usize = TRAILER + 612;
+const QUIT_PID: usize = TRAILER + 616;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -150,6 +151,14 @@ impl<'a> Shared<'a> {
             self.word(24 + i * 4).store(value.to_bits(), Release);
         }
         seq.store(odd.wrapping_add(1), Release);
+    }
+
+    pub(super) fn request_shutdown(self, pid: u32) -> bool {
+        if pid == 0 || self.word(APPLIED).load(Acquire) != XRF1 || self.get(OWNER) != pid {
+            return false;
+        }
+        self.word(QUIT_PID).store(pid, Release);
+        true
     }
 
     pub(super) fn request_idr(self) {
