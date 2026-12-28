@@ -54,6 +54,7 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
     fun setResumed(value: Boolean) = synchronized(lock) { changeGate(gate.copy(resumed = value)) }
     fun setFocused(value: Boolean) = synchronized(lock) { changeGate(gate.copy(focused = value)) }
     fun setMuted(value: Boolean) = synchronized(lock) { changeGate(gate.copy(muted = value)) }
+    val muted: Boolean get() = synchronized(lock) { gate.muted }
 
     // PSA1 fixes packet sizes at handshake. A change in recording state requires a new
     // handshake for the remaining directions, never a silent live recorder.

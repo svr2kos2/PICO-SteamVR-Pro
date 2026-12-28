@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
 
@@ -12,6 +13,10 @@ private const val PVS9 = 0x50565339
 private const val FRM9 = 0x46524d39
 private const val CFG1 = 0x43464731
 private const val CTL1 = 0x43544c31
+private const val XAS1 = 0x58415331
+private const val XAC1 = 0x58414331
+private const val XAD1 = 0x58414431
+private const val XAW1 = 0x58415731
 private const val RDY1 = 0x52445931
 internal const val MAX_VIDEO = 8 * 1024 * 1024
 private const val MAX_COMPRESSED = 4 * 1024 * 1024
@@ -203,20 +208,26 @@ private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
     config: Config, val optics: Optics?, layout: VideoLayout?,
-    val audio: AudioOffer?, private val version: Version?,
+    val audio: AudioOffer?, private val version: Version?, private val anchors: Boolean,
     private val vrsSupported: Boolean, private val dynamic: Boolean, private val handsEnabled: Boolean,
 ) {
     var config = config
         private set
     private var layout = layout
     private val eyeTracking = layout?.eyeTracking == true
+    private val anchorRequests = mutableSetOf<Int>()
+    private val anchorWrites = mutableSetOf<Int>()
+    @Volatile private var catalogSent = false
     private var lastFrame = 0L
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
-    enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false, val controls: Boolean = false) {
+    enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
+                       val controls: Boolean = false, val spatialOptions: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
-        PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true);
+        PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
+        PSPG(hands = true, controls = true, spatialOptions = true),
+        PSPH(dualHevc = true, hands = true, controls = true, spatialOptions = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -224,13 +235,23 @@ internal class Stream private constructor(
     class Offer(
         private val input: DataInputStream, private val output: OutputStream,
         val config: Config, val layout: VideoLayout?,
-        val audio: AudioOffer? = null, val version: Version? = null,
+        val audio: AudioOffer? = null, val version: Version? = null, val anchors: Boolean = false,
     ) {
         companion object {
             fun live(input: DataInputStream, output: OutputStream, version: Version): Offer {
                 val video = Config.read(input)
                 require(video.stereo) { "A live stream requires XRF2" }
-                return Offer(input, output, video, VideoLayout.read(input, video, version), AudioOffer.read(input), version)
+                val layout = VideoLayout.read(input, video, version)
+                val audio = AudioOffer.read(input)
+                val anchors = if (version.spatialOptions) {
+                    require(input.readInt() == XAS1) { "Expected XAS1" }
+                    when (input.readInt()) {
+                        0 -> false
+                        1 -> true
+                        else -> throw IllegalArgumentException("Invalid XAS1")
+                    }
+                } else false
+                return Offer(input, output, video, layout, audio, version, anchors)
             }
         }
 
@@ -247,7 +268,7 @@ internal class Stream private constructor(
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied, layout, audio, version,
+            return Stream(input, output, config, applied, layout, audio, version, anchors,
                 advertiseVrs, advertiseDynamic, advertiseHands)
         }
     }
@@ -262,6 +283,25 @@ internal class Stream private constructor(
     }
 
     private var lastHandsActive: Boolean? = null
+
+    @Synchronized fun sendCatalog(catalog: ByteArray) {
+        check(anchors && lastPose != 0L && !catalogSent)
+        output.write(catalog)
+        output.flush()
+        catalogSent = true
+    }
+
+    @Synchronized fun sendAck(ack: AnchorAck) {
+        check(catalogSent)
+        output.write(ack.bytes())
+        output.flush()
+    }
+
+    @Synchronized fun sendAnchor(report: AnchorReport) {
+        check(catalogSent)
+        output.write(report.bytes())
+        output.flush()
+    }
 
     @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
@@ -281,8 +321,10 @@ internal class Stream private constructor(
         readFrame(auxiliaryBuffer, null)
 
     /** The live client reads only mask, never the reusable auxiliary bytes. */
-    fun readLiveFrame(controls: ((Controls) -> Unit)? = null, resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
-        readFrame(livePlane.scratch, livePlane, resize, controls)
+    fun readLiveFrame(controls: ((Controls) -> Unit)? = null, onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
+                      onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
+                      resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
+        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
@@ -304,11 +346,29 @@ internal class Stream private constructor(
 
     private fun readFrame(auxiliary: ByteArray, live: LivePlane?,
                           update: ((Config, VideoLayout) -> Unit)? = null,
-                          controls: ((Controls) -> Unit)? = null): Frame = with(input) {
+                          controls: ((Controls) -> Unit)? = null,
+                          onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
+                          onAnchorWrite: ((AnchorWrite) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
-        while (type == CFG1 || type == CTL1) {
-            if (type == CTL1) {
+        while (type == CFG1 || type == CTL1 || type == XAC1 || type == XAD1 || type == XAW1) {
+            if (type == XAW1) {
+                require(catalogSent && onAnchorWrite != null) { "Unnegotiated anchor write" }
+                val command = AnchorWrite.read(input)
+                if (anchorWrites.add(command.request)) {
+                    require(anchorWrites.size <= 1024) { "Too many anchor writes" }
+                    onAnchorWrite(command)
+                }
+            } else if (type == XAC1 || type == XAD1) {
+                require(anchors && onAnchorRequest != null) { "Unnegotiated anchor request" }
+                val id = readInt()
+                val command = AnchorRequest(id, if (type == XAD1) UUID(readLong(), readLong()) else null)
+                // Always consume the full command, including a retransmitted delete's UUID.
+                if (anchorRequests.add(id)) {
+                    require(anchorRequests.size <= 1024) { "Too many anchor requests" }
+                    onAnchorRequest(command)
+                }
+            } else if (type == CTL1) {
                 require(version?.controls == true && controls != null) { "Unnegotiated CTL1" }
                 controls(Controls.read(input))
             } else {

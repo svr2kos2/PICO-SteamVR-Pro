@@ -2,20 +2,23 @@
 <resources>
     <string name="app_name">PICO SteamVR Pro</string>
     <string name="title">连接电脑</string>
-    <string name="explain">仅在可信局域网使用，请核对电脑 IP。串流会发送头姿和双眼视锥。\n眼动和手部追踪分别授权。授权后，电脑会向 SteamVR 提供视线、双手关节与捏合强度。拒绝授权仍可串流。\n在电脑「设置」中开启「共享输入数据」后，其他本机应用也可读取头姿、瞳距及已授权的追踪数据。</string>
+    <string name="explain">请核对 IP，只点选你信任的电脑。连接后，头显会按电脑设置使用麦克风和空间锚点。首次使用需允许相应的系统权限。</string>
+    <string name="data_note">串流会发送头姿和双眼视锥。授权后，电脑可接收眼动、手部追踪和麦克风声音。开启空间对齐后，电脑会读取应用安装标识、所有房间的锚点档案和可见锚点的位姿。电脑可添加或删除本应用的锚点，修改备注、校准和基站记录。\n电脑开启「共享输入数据」后，其他本机应用也可读取头姿、瞳距及已授权的追踪数据。</string>
+    <string name="manual">手动连接</string>
     <string name="pc_address">电脑 IPv4 地址</string>
     <string name="port">端口</string>
     <string name="probe_port" translatable="false">9944</string>
-    <string name="discover">发现电脑</string>
-    <string name="searching">正在查找局域网内的电脑…</string>
-    <string name="audio_consent">允许本次串流向这台电脑发送麦克风声音</string>
-    <string name="audio_note">音频输入、音频输出和麦克风处理请在电脑端设置。拒绝录音仍可听到电脑声音。</string>
-    <string name="no_pc">未发现电脑，请手动输入 IP 地址。</string>
-    <string name="choose_pc">选择电脑</string>
-    <string name="offline">本地自检</string>
-    <string name="connect">开始串流</string>
-    <string name="cancel">取消</string>
-    <string name="ready">可先用本地自检验证解码</string>
+    <string name="discover">刷新</string>
+    <string name="searching">正在查找局域网电脑…</string>
+    <string name="waiting">请在电脑上打开 PSVRP，确保已启动串流服务。</string>
+    <string name="no_pc">未发现电脑</string>
+    <string name="off_network">无法搜索局域网，请检查网络连接后刷新。</string>
+    <string name="no_pc_help">确认头显与电脑在同一局域网，电脑已启动串流服务。也可以手动输入地址。</string>
+    <string name="found">找到 %1$d 台电脑</string>
+    <string name="connect_to">连接到 %1$s</string>
+    <string name="offline">离线预览</string>
+    <string name="close_preview">收起预览</string>
+    <string name="connect">连接</string>
     <string name="expected">双眼测试帧　左眼蓝色 · 右眼橙色</string>
     <string name="offline_active">正在校验内置样例…</string>
     <string name="bad_address">请输入 1 至 65535 之间的端口。</string>

@@ -2,6 +2,7 @@
 #include "gaze.hpp"
 #include "hands.hpp"
 #include "passthrough.hpp"
+#include "spatial_anchor.hpp"
 #include <android/native_window_jni.h>
 #include <cmath>
 #include <cstdio>
@@ -182,6 +183,7 @@ struct Client {
     Renderer renderer;
     Gaze gaze;
     Hands hands;
+    SpatialAnchors anchors;
     Passthrough passthrough;
     VideoMix mix;
     bool controls=false,alphaBlend=false;
@@ -194,6 +196,7 @@ struct Client {
     bool running=false,focused=false,refresh=false,localFloor=false,handsReady=false;
     Client(JNIEnv* env,jobject activity):bridge(env,activity) {}
     ~Client() {
+        anchors.close();
         passthrough.close();
         bridge.close();
         hands.close();
@@ -266,6 +269,8 @@ struct Client {
         if (handExtension && interaction) extensions.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
         if (passExtension) extensions.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
         if (passExtension && alphaBlend) extensions.push_back(XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME);
+        const auto baseExtensions=extensions.size();
+        bool anchorSupport=anchors.configure(bridge.env,bridge.activity,list,extensions);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO,&android};
         strcpy(ci.applicationInfo.applicationName,"PICO SteamVR Pro");
@@ -273,6 +278,19 @@ struct Client {
         ci.enabledExtensionCount=extensions.size();
         ci.enabledExtensionNames=extensions.data();
         XrResult result=xrCreateInstance(&ci,&xr);
+        // PICO's first pass can return EXTENSION_NOT_PRESENT even for
+        // enumerated extensions. Retry the complete list before dropping BD.
+        for (int attempt=1;anchorSupport && result==XR_ERROR_EXTENSION_NOT_PRESENT && attempt<3;++attempt) {
+            xr=XR_NULL_HANDLE;
+            result=xrCreateInstance(&ci,&xr);
+        }
+        if (anchorSupport && XR_FAILED(result)) {
+            WARN("XR rejected anchors result=%d, continuing without spatial data",result);
+            anchorSupport=false;
+            ci.enabledExtensionCount=baseExtensions;
+            xr=XR_NULL_HANDLE;
+            result=xrCreateInstance(&ci,&xr);
+        }
         auto retry=[&](bool& enabled,const char* name) {
             if (XR_SUCCEEDED(result) || !enabled) return;
             WARN("XR rejected extension list result=%d, retrying without %s",result,name);
@@ -305,6 +323,7 @@ struct Client {
         XrSessionCreateInfo si{XR_TYPE_SESSION_CREATE_INFO,&binding};
         si.systemId=system;
         CHECK(xrCreateSession(xr,&si,&session));
+        anchors.init(xr,session,anchorSupport);
         XrReferenceSpaceCreateInfo space{XR_TYPE_REFERENCE_SPACE_CREATE_INFO,nullptr,XR_REFERENCE_SPACE_TYPE_LOCAL,identity};
         CHECK(xrCreateReferenceSpace(session,&space,&world));
         space.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
@@ -349,9 +368,16 @@ struct Client {
             if (r==XR_EVENT_UNAVAILABLE) return true;
             CHECK(r);
             if (event.type==XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) return false;
+            if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                const auto& change=*reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                if (change.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL)
+                    anchors.invalidate(change.changeTime);
+                continue;
+            }
             if (event.type!=XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
             auto state=reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state;
             INFO("XR state=%d",state);
+            if (focused && state!=XR_SESSION_STATE_FOCUSED) anchors.invalidate();
             focused=state==XR_SESSION_STATE_FOCUSED;
             bridge.env->CallVoidMethod(bridge.activity,bridge.xrFocus,jboolean(focused));
             bridge.check();
@@ -524,7 +550,10 @@ struct Client {
                     }
                 }
                 layers[0].space=layers[1].space=world;
-                if (opticsSent) pose(predictionMs,fs.predictedDisplayTime);
+                if (opticsSent) {
+                    anchors.tick(world,head,fs.predictedDisplayTime,focused);
+                    pose(predictionMs,fs.predictedDisplayTime);
+                }
                 const bool hasSource=displayed || pending;
                 const bool drawEnabled=fs.shouldRender && profile!=0;
                 if (drawEnabled && hasSource) renderer.acquire(profile);

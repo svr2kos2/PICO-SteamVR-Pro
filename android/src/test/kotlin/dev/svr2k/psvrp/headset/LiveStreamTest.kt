@@ -1,6 +1,12 @@
 package dev.svr2k.psvrp.headset
 
 import dev.svr2k.psvrp.headset.protocol.AUX_SIZE
+import dev.svr2k.psvrp.headset.protocol.AnchorReport
+import dev.svr2k.psvrp.headset.protocol.AnchorRequest
+import dev.svr2k.psvrp.headset.protocol.AnchorAck
+import dev.svr2k.psvrp.headset.protocol.AnchorCatalog
+import dev.svr2k.psvrp.headset.protocol.AnchorProfile
+import dev.svr2k.psvrp.headset.protocol.AnchorWrite
 import dev.svr2k.psvrp.headset.protocol.Controls
 import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
@@ -8,16 +14,21 @@ import dev.svr2k.psvrp.headset.protocol.Hands
 import dev.svr2k.psvrp.headset.protocol.MAX_VIDEO
 import dev.svr2k.psvrp.headset.protocol.Stream
 import dev.svr2k.psvrp.headset.protocol.VideoCodec
+import dev.svr2k.psvrp.headset.protocol.VisibleAnchor
 import dev.svr2k.psvrp.headset.protocol.stereoSplit
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.nio.ByteBuffer
@@ -100,8 +111,10 @@ class LiveStreamTest {
     private fun open(bytes: ByteArray) = negotiate(bytes).accept(Probe.optics)
 
     /** A deterministic socket double, including the wake-up error before our first XRF2 write. */
-    private class Peer(bytes: ByteArray, abortWrite: Boolean = false) : Socket() {
-        private val source = bytes.inputStream()
+    private class Peer(bytes: ByteArray, abortWrite: Boolean = false, readFailure: IOException? = null) : Socket() {
+        private val source = if (readFailure == null) bytes.inputStream() else object : InputStream() {
+            override fun read(): Int = throw readFailure
+        }
         val sent = object : ByteArrayOutputStream() {
             override fun write(b: ByteArray, off: Int, len: Int) {
                 if (abortWrite && size() >= 4) throw SocketException("Software caused connection abort")
@@ -114,6 +127,100 @@ class LiveStreamTest {
         override fun setSoTimeout(timeout: Int) = Unit
         override fun getInputStream() = source
         override fun getOutputStream() = sent
+    }
+
+    private val newSession = "NEW1".toByteArray()
+    private val resume = "RSM1".toByteArray()
+    private val resumed = "OKR1".toByteArray()
+    private val sessionId = ByteArray(16) { (it * 17).toByte() }
+
+    @Test fun everyVersionAndProjectionRetryRepeatsTheCorrectSessionHandshake() {
+        for (wake in listOf(false, true)) {
+            fun reply(n: Int) = if (wake) resumed else resume + ByteArray(16) { n.toByte() }
+            val unsupported = Peer(reply(1))
+            val interrupted = Peer(reply(2) + vid4())
+            val accepted = Peer(reply(3) + vid4() + eyes)
+            val peers = ArrayDeque(listOf(unsupported, interrupted, accepted))
+            Startup(request) { peers.removeFirst() }.use { startup ->
+                val id = sessionId.copyOf().takeIf { wake }
+                val offer = startup.negotiate(hevc = true, anchors = true, resumable = true, resumeId = id)
+                assertEquals(Stream.Version.PSP9, offer.version)
+                val header = if (wake) resume + sessionId else newSession
+                assertArrayEquals(header + "PSPH".toByteArray(), unsupported.sent.toByteArray())
+                assertArrayEquals(id ?: ByteArray(16) { 2 }, startup.resumeId)
+                id?.fill(0)
+                startup.resumeId?.fill(0)
+                startup.accept(Probe.optics, handsReady = true)
+                assertArrayEquals(if (wake) sessionId else ByteArray(16) { 3 }, startup.resumeId)
+                val wire = header + "PSP9XRH0".toByteArray() + eyes.copyOfRange(4, 92)
+                assertArrayEquals(wire, interrupted.sent.toByteArray())
+                assertArrayEquals(wire, accepted.sent.toByteArray())
+            }
+        }
+    }
+
+    @Test fun legacyCoreMaySkipNewSessionOnlyBeforeTheFirstByte() {
+        for (failure in listOf(null, SocketException("Connection reset by peer"))) {
+            val rejected = Peer(byteArrayOf(), readFailure = failure)
+            val old = Peer(byteArrayOf())
+            val accepted = Peer(vid4() + eyes)
+            val peers = ArrayDeque(listOf(rejected, old, accepted))
+            Startup(request) { peers.removeFirst() }.use {
+                assertEquals(Stream.Version.PSP8, it.negotiate(anchors = true, resumable = true).version)
+                assertNull(it.resumeId)
+                it.accept(Probe.optics)
+                assertArrayEquals(newSession, rejected.sent.toByteArray())
+                assertArrayEquals("PSPG".toByteArray(), old.sent.toByteArray())
+                assertArrayEquals("PSP8XRD0".toByteArray(), accepted.sent.toByteArray().copyOf(8))
+            }
+        }
+        for (failure in listOf(SocketTimeoutException(), SocketException("Network is unreachable"))) {
+            val peers = ArrayDeque(listOf(Peer(byteArrayOf(), readFailure = failure)))
+            Startup(request) { peers.removeFirst() }.use {
+                assertSame(failure, assertThrows(IOException::class.java) { it.negotiate(resumable = true) })
+            }
+        }
+    }
+
+    @Test fun failedOrStoppedSessionHandshakeNeverSendsTrackingOrFallsBack() {
+        fun rejected(bytes: ByteArray, id: ByteArray?, error: Class<out Exception>) {
+            val peer = Peer(bytes)
+            val only = ArrayDeque(listOf(peer))
+            Startup(request) { only.removeFirst() }.use {
+                assertThrows(error) { it.negotiate(resumable = true, resumeId = id) }
+                assertArrayEquals(if (id == null) newSession else resume + id, peer.sent.toByteArray())
+                assertNull(it.resumeId)
+            }
+        }
+        for (id in listOf(null, sessionId)) {
+            rejected("END1".toByteArray(), id, Stream.HostStopped::class.java)
+            rejected("BAD1".toByteArray(), id, IllegalArgumentException::class.java)
+            rejected("R".toByteArray(), id, EOFException::class.java)
+        }
+        rejected(resume + sessionId.copyOf(15), null, EOFException::class.java)
+        rejected(resume + ByteArray(16), null, IllegalArgumentException::class.java)
+        rejected(resumed, null, IllegalArgumentException::class.java)
+        rejected(byteArrayOf(), sessionId, EOFException::class.java)
+        rejected(resume + sessionId, sessionId, IllegalArgumentException::class.java)
+        for (invalid in listOf(ByteArray(16), sessionId.copyOf(15), sessionId.copyOf(17))) {
+            val peer = Peer(resumed)
+            Startup(request) { peer }.use {
+                assertThrows(IllegalArgumentException::class.java) { it.negotiate(resumeId = invalid) }
+                assertEquals(0, peer.sent.size())
+            }
+        }
+    }
+
+    @Test fun wakeUpAbortsIfTheHostStopsBeforeTheReplacementProjection() {
+        val first = Peer(resumed + vid4() + spatial(1))
+        val stopped = Peer("END1".toByteArray())
+        val peers = ArrayDeque(listOf(first, stopped))
+        Startup(request) { peers.removeFirst() }.use {
+            assertTrue(it.negotiate(anchors = true, resumeId = sessionId).anchors)
+            assertThrows(Stream.HostStopped::class.java) { it.accept(Probe.optics) }
+            assertArrayEquals(resume + sessionId, stopped.sent.toByteArray())
+            assertNull(it.resumeId)
+        }
     }
 
     private fun ctl(mask: Int, pass: Float = 1f, alpha: Float = .4f, volume: Float = .25f,
@@ -150,6 +257,264 @@ class LiveStreamTest {
                 assertEquals(Controls(false, null, null, null, null), changes.last())
                 assertEquals(3, changes.size)
                 assertArrayEquals(ready(1728), peer.sent.toByteArray().takeLast(8).toByteArray())
+            }
+        }
+    }
+
+    @Test fun anchorConsentIsIndependentAndSingleUseForTheChosenComputer() {
+        val host = "192.168.2.2"
+        val first = AnchorConsent.grant(host, 9944)
+        assertFalse(MicConsent.consume(host, 9944, first))
+        assertTrue(AnchorConsent.consume(host, 9944, first))
+        assertFalse(AnchorConsent.consume(host, 9944, first))
+        assertFalse(AnchorConsent.consume("192.168.2.3", 9944, AnchorConsent.grant(host, 9944)))
+        assertFalse(AnchorConsent.consume(host, 9945, AnchorConsent.grant(host, 9944)))
+    }
+
+    @Test fun anchorNegotiationPreservesTrackingHandshakeAndDoesNotLeakOnFallback() {
+        val key = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+        val uuid = ByteArray(16) { (255 - it).toByte() }
+        val values = floatArrayOf(.125f, 1.75f, -1.5f, 0f, .6f, 0f, .8f)
+        val second = ByteArray(16) { it.toByte() }
+        val ids = uuid + second
+        val other = floatArrayOf(2f, .5f, 0f, 0f, 0f, 0f, 1f)
+        val visible = listOf(VisibleAnchor(ids.anchorId(0), values.transform()),
+            VisibleAnchor(ids.anchorId(16), other.transform()))
+        val report = AnchorReport(1, 19, key, visible, -1, 2, second.anchorId())
+        val catalog = AnchorCatalog(key, mapOf(uuid.anchorId() to AnchorProfile())).bytes()
+        for (dual in listOf(false, true)) for (fallback in listOf(false, true)) {
+            val rejected = Peer(byteArrayOf())
+            val options = if (fallback) byteArrayOf() else spatial(1)
+            val peer = Peer(vid4(flags = if (dual) 3 else 1) + options + eyes)
+            val peers = ArrayDeque(if (fallback) listOf(rejected, peer) else listOf(peer))
+            Startup(request) { peers.removeFirst() }.use { startup ->
+                val offer = startup.negotiate(hevc = dual, hands = true, controls = true, anchors = true)
+                val version = if (dual) "PSPH" else "PSPG"
+                if (fallback) assertEquals(version, String(rejected.sent.toByteArray()))
+                val hello = if (!fallback) version else if (dual) "PSP9" else "PSP8"
+                assertEquals(hello, offer.version?.name)
+                assertEquals(!fallback, offer.anchors)
+                val stream = startup.accept(Probe.optics, handsReady = true)
+                assertThrows(IllegalStateException::class.java) { stream.sendAnchor(report) }
+                assertThrows(IllegalStateException::class.java) { stream.sendCatalog(catalog) }
+                stream.sendPose(Probe.pose)
+                assertThrows(IllegalStateException::class.java) { stream.sendAnchor(report) }
+                if (fallback) assertThrows(IllegalStateException::class.java) { stream.sendCatalog(catalog) }
+                else {
+                    stream.sendCatalog(catalog)
+                    assertThrows(IllegalStateException::class.java) { stream.sendCatalog(catalog) }
+                    stream.sendAnchor(report)
+                }
+                val wire = ByteBuffer.wrap(peer.sent.toByteArray())
+                fun take(n: Int) = ByteArray(n).also { wire.get(it) }
+                assertEquals(hello + "XRH0", String(take(8)))
+                assertArrayEquals(Probe.optics.packet().copyOfRange(4, 92), take(88))
+                assertArrayEquals(Probe.pose.packet(true), take(80))
+                if (!fallback) {
+                    assertArrayEquals(catalog, take(catalog.size))
+                    assertEquals(56 + 2 * 44, wire.remaining())
+                    assertEquals("XRA3", String(take(4)))
+                    assertEquals(1, wire.int)
+                    assertEquals(19, wire.int)
+                    assertArrayEquals(ByteArray(16) { (it * 17).toByte() }, take(16))
+                    assertEquals(-1, wire.int)
+                    assertEquals(2, wire.int)
+                    assertArrayEquals(second, take(16))
+                    assertEquals(2, wire.int)
+                    assertArrayEquals(uuid, take(16))
+                    values.forEach { assertEquals(it, wire.float, 0f) }
+                    assertArrayEquals(second, take(16))
+                    other.forEach { assertEquals(it, wire.float, 0f) }
+                }
+                assertFalse(wire.hasRemaining())
+            }
+        }
+    }
+
+    @Test fun untrackedAnchorNeverCarriesThePreviousLocation() {
+        val installation = UUID.randomUUID()
+        val pose = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 1f).transform()
+        val visible = VisibleAnchor(UUID.randomUUID(), pose)
+        for (state in listOf(0, 2, 4)) {
+            val bytes = AnchorReport(state, 3, installation).bytes()
+            assertEquals(state, ByteBuffer.wrap(bytes).getInt(4))
+            assertEquals(56, bytes.size)
+            assertArrayEquals(ByteArray(28), bytes.copyOfRange(28, 56))
+            assertThrows(IllegalArgumentException::class.java) {
+                AnchorReport(state, 3, installation, listOf(visible))
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) { AnchorReport(3, 3, installation) }
+        assertThrows(IllegalArgumentException::class.java) { AnchorReport(1, 3, installation) }
+        assertThrows(IllegalArgumentException::class.java) { AnchorReport(0, 0, installation) }
+        assertThrows(IllegalArgumentException::class.java) { AnchorReport(0, 1, UUID(0, 0)) }
+        assertThrows(IllegalArgumentException::class.java) { AnchorReport(1, 3, installation, listOf(visible, visible)) }
+        val many = List(129) { VisibleAnchor(UUID(1, it.toLong()), pose) }
+        assertEquals(56 + 128 * 44, AnchorReport(1, 3, installation, many.take(128)).bytes().size)
+        assertThrows(IllegalArgumentException::class.java) { AnchorReport(1, 3, installation, many) }
+    }
+
+    @Test fun persistenceIsIndependentOfTracking() {
+        val installation = UUID.randomUUID()
+        val id = UUID.randomUUID()
+        for (result in 1..4) {
+            val created = if (result == 2) id else null
+            val packet = AnchorReport(0, 1, installation, emptyList(), 9, result, created).bytes()
+            assertEquals(9, ByteBuffer.wrap(packet).getInt(28))
+            assertEquals(result, ByteBuffer.wrap(packet).getInt(32))
+            assertEquals(created ?: UUID(0, 0), packet.anchorId(36))
+            assertEquals(0, ByteBuffer.wrap(packet).getInt(52))
+            assertThrows(IllegalArgumentException::class.java) {
+                AnchorReport(0, 1, installation, emptyList(), 0, result, created)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                AnchorReport(0, 1, installation, emptyList(), 9, result, if (created == null) id else null)
+            }
+        }
+    }
+
+    private fun spatial(flag: Int) = ByteBuffer.allocate(8).put("XAS1".toByteArray()).putInt(flag).array()
+    private fun create(id: Int) = ByteBuffer.allocate(8).put("XAC1".toByteArray()).putInt(id).array()
+    private fun remove(id: Int, uid: UUID) = ByteBuffer.allocate(24).put("XAD1".toByteArray()).putInt(id)
+        .putLong(uid.mostSignificantBits).putLong(uid.leastSignificantBits).array()
+
+    private fun write(id: Int, uid: UUID, rev: Int, body: ByteArray) =
+        ByteBuffer.allocate(32 + body.size).put("XAW1".toByteArray()).putInt(id)
+            .putLong(uid.mostSignificantBits).putLong(uid.leastSignificantBits)
+            .putInt(rev).putInt(body.size).put(body).array()
+
+    @Test fun metadataWritesFollowCatalogAndInterleaveOnlyBetweenFrames() {
+        val uid = UUID.randomUUID()
+        val body = """{"name":"卧室"}""".toByteArray()
+        val set = write(-2, uid, 12, body)
+        val first = stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val peer = Peer(vid4() + spatial(1) + eyes + set + set + first + write(4, uid, 13, byteArrayOf()) + stereoFrame(2))
+        Startup(request) { peer }.use { startup ->
+            startup.negotiate(anchors = true)
+            val stream = startup.accept(Probe.optics)
+            stream.sendPose(Probe.pose)
+            stream.sendCatalog(AnchorCatalog(UUID.randomUUID(), mapOf(uid to AnchorProfile(12))).bytes())
+            val accepted = mutableListOf<AnchorWrite>()
+            repeat(2) { stream.readLiveFrame(onAnchorWrite = { accepted.add(it) }) }
+            assertEquals(listOf(-2, 4), accepted.map { it.request })
+            assertEquals(listOf(12, 13), accepted.map { it.expected })
+            assertEquals(listOf(uid, uid), accepted.map { it.id })
+            assertArrayEquals(body, accepted[0].payload)
+            assertEquals(0, accepted[1].payload.size)
+            stream.sendAck(AnchorAck(-2, 1, 13))
+            val ack = ByteBuffer.wrap(peer.sent.toByteArray().takeLast(16).toByteArray())
+            assertEquals(0x58414b31, ack.int)
+            assertEquals(-2, ack.int)
+            assertEquals(1, ack.int)
+            assertEquals(13, ack.int)
+        }
+    }
+
+    @Test fun profileWritesRequirePermissionAndABoundedLength() {
+        val uid = UUID.randomUUID()
+        val clear = write(1, uid, 9, byteArrayOf())
+        for (catalogSent in listOf(false, true)) {
+            val packet = clear.copyOf()
+            if (catalogSent) ByteBuffer.wrap(packet).putInt(28, 32769)
+            val peer = Peer(vid4() + spatial(1) + eyes + packet)
+            Startup(request) { peer }.use { startup ->
+                startup.negotiate(anchors = true)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose)
+                if (catalogSent) stream.sendCatalog(AnchorCatalog(UUID.randomUUID(), emptyMap()).bytes())
+                else assertThrows(IllegalStateException::class.java) { stream.sendAck(AnchorAck(1, 3, 0)) }
+                assertThrows(IllegalArgumentException::class.java) {
+                    stream.readLiveFrame(onAnchorWrite = { fail() })
+                }
+            }
+        }
+    }
+
+    @Test fun spatialOptionsRequireTheCompleteFlagAndStayFixedDuringRetry() {
+        for (option in listOf(spatial(2), spatial(-1), create(1))) {
+            Startup(request) { Peer(vid4() + option) }.use { startup ->
+                assertThrows(IllegalArgumentException::class.java) { startup.negotiate(anchors = true) }
+            }
+        }
+        Startup(request) { Peer(vid4() + spatial(1).copyOf(7)) }.use { startup ->
+            assertThrows(EOFException::class.java) { startup.negotiate(anchors = true) }
+        }
+        val peers = ArrayDeque(listOf(Peer(vid4() + spatial(0)), Peer(vid4() + spatial(1) + eyes)))
+        Startup(request) { peers.removeFirst() }.use { startup ->
+            assertFalse(startup.negotiate(anchors = true).anchors)
+            assertThrows(IllegalArgumentException::class.java) { startup.accept(Probe.optics) }
+        }
+    }
+
+    @Test fun disabledSpatialDataStopsRequestsAndReportsButLeavesVideoAvailable() {
+        for (command in listOf(create(7), remove(8, UUID.randomUUID()))) {
+            val first = stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+            val peer = Peer(vid4() + spatial(0) + eyes + first + command)
+            Startup(request) { peer }.use { startup ->
+                assertFalse(startup.negotiate(anchors = true).anchors)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose)
+                assertThrows(IllegalStateException::class.java) { stream.sendAnchor(AnchorReport(2, 1, UUID.randomUUID())) }
+                assertEquals(1L, stream.readLiveFrame().id)
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame(onAnchorRequest = { fail() }) }
+            }
+        }
+    }
+
+    @Test fun anchorCreationIsOncePerRequestPerSessionBetweenFrames() {
+        val first = stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val commands = create(123) + ctl(1) + create(123) + first + create(-1) + create(123) + stereoFrame(2)
+        val ids = mutableListOf<Int>()
+        repeat(2) {
+            val peer = Peer(vid4() + spatial(1) + eyes + commands)
+            Startup(request) { peer }.use { startup ->
+                startup.negotiate(anchors = true)
+                val stream = startup.accept(Probe.optics)
+                assertEquals(1L, stream.readLiveFrame({}, { ids.add(it.id) }).id)
+                assertEquals(2L, stream.readLiveFrame(onAnchorRequest = { ids.add(it.id) }).id)
+            }
+        }
+        assertEquals(listOf(123, -1, 123, -1), ids)
+    }
+
+    @Test fun anchorCreationRequiresNegotiationAndNonzeroRequest() {
+        for (anchors in listOf(false, true)) {
+            val options = if (anchors) spatial(1) else byteArrayOf()
+            val peer = Peer(vid4() + options + eyes + create(if (anchors) 0 else 123) + stereoFrame())
+            Startup(request) { peer }.use { startup ->
+                startup.negotiate(controls = true, anchors = anchors)
+                val stream = startup.accept(Probe.optics)
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame(onAnchorRequest = { fail() }) }
+            }
+        }
+    }
+
+    @Test fun deleteRequestsRetainAllUuidBytesAndShareTheSessionSequenceWithCreate() {
+        val id = UUID.fromString("fedcba98-7654-3210-abcd-ef0123456789")
+        val command = remove(-123, id)
+        val first = stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val peer = Peer(vid4() + spatial(1) + eyes + command + command + first +
+            create(-123) + create(2) + remove(2, id) + stereoFrame(2))
+        Startup(request) { peer }.use { startup ->
+            startup.negotiate(anchors = true)
+            val stream = startup.accept(Probe.optics)
+            val accepted = mutableListOf<AnchorRequest>()
+            repeat(2) { stream.readLiveFrame(onAnchorRequest = { accepted.add(it) }) }
+            assertEquals(listOf(AnchorRequest(-123, id), AnchorRequest(2)), accepted)
+            assertArrayEquals(command.copyOfRange(4, 24), accepted.first().bytes())
+            assertArrayEquals(create(2).copyOfRange(4, 8), accepted.last().bytes())
+        }
+    }
+
+    @Test fun deleteRejectsMalformedCommands() {
+        val id = UUID.randomUUID()
+        for (command in listOf(remove(0, id), remove(3, UUID(0, 0)), remove(1, id).copyOf(23))) {
+            val peer = Peer(vid4() + spatial(1) + eyes + command)
+            Startup(request) { peer }.use { startup ->
+                startup.negotiate(anchors = true)
+                val stream = startup.accept(Probe.optics)
+                val error = assertThrows(Exception::class.java) { stream.readLiveFrame(onAnchorRequest = { fail() }) }
+                if (command.size == 24) assertTrue(error is IllegalArgumentException) else assertTrue(error is EOFException)
             }
         }
     }

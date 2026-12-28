@@ -6,6 +6,7 @@ import dev.svr2k.psvrp.headset.protocol.Stream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.OutputStream
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -24,16 +25,35 @@ internal class Startup(
     private lateinit var original: Stream.Offer
     private var interrupted: IOException? = null
     private var attempted = false
+    private var requestSession = false
+    private var requestedId: ByteArray? = null
+    @Volatile private var acceptedId: ByteArray? = null
 
     val socket: Socket get() = active.get() ?: throw Stream.HostStopped()
+    val resumeId: ByteArray? get() = acceptedId?.copyOf()
 
-    private fun connect(version: Stream.Version, retry: Boolean): Stream.Offer {
+    private fun open(retry: Boolean): OutputStream {
         val current = socket
         current.tcpNoDelay = true
         current.connect(connection.address, if (retry) 2_000 else 5_000)
         current.soTimeout = if (retry) 3_000 else 10_000
         input = DataInputStream(current.getInputStream().buffered(64 * 1024))
-        return connection.negotiate(input, current.getOutputStream(), version)
+        return current.getOutputStream()
+    }
+
+    private fun connect(version: Stream.Version, retry: Boolean): Stream.Offer {
+        // Each replacement before POS1 needs a new offer. Only an explicit
+        // wake-up may send RSM1, always with the original live session's ID.
+        acceptedId = null
+        var output = open(retry)
+        val id = if (requestSession) connection.session(input, output, requestedId) else null
+        if (requestSession && id == null) {
+            check(requestedId == null)
+            requestSession = false
+            replaceSocket()
+            output = open(retry = true)
+        }
+        return connection.negotiate(input, output, version).also { acceptedId = id }
     }
 
     private fun replaceSocket() {
@@ -46,8 +66,13 @@ internal class Startup(
         runCatching { previous.close() }
     }
 
-    fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false): Stream.Offer {
+    fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false,
+                  anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null): Stream.Offer {
+        requestSession = resumable || resumeId != null
+        requestedId = resumeId?.copyOf()
         val first = when {
+            anchors && hevc -> Stream.Version.PSPH
+            anchors -> Stream.Version.PSPG
             controls && hevc -> Stream.Version.PSP9
             controls -> Stream.Version.PSP8
             hands && hevc -> Stream.Version.PSP7
@@ -62,6 +87,8 @@ internal class Startup(
                 return original
             } catch (e: Connection.NoReply) {
                 version = when (version) {
+                    Stream.Version.PSPH -> Stream.Version.PSP9
+                    Stream.Version.PSPG -> Stream.Version.PSP8
                     Stream.Version.PSP9 -> Stream.Version.PSP7
                     Stream.Version.PSP8 -> Stream.Version.PSP6
                     Stream.Version.PSP7 -> Stream.Version.PSP5
@@ -122,8 +149,8 @@ internal class Startup(
             replaceSocket()
             onRetry(error)
             val next = connect(checkNotNull(original.version), retry = true)
-            require(next.config == original.config && next.layout == original.layout) {
-                "电脑端画面或眼动设置已更改，请重新连接"
+            require(next.config == original.config && next.layout == original.layout && next.anchors == original.anchors) {
+                "电脑端画面、眼动或空间对齐设置已更改，请重新连接"
             }
             if (input.available() > 0) checkStop()
             return next

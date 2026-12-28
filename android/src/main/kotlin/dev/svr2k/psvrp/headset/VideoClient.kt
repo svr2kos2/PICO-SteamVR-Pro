@@ -6,6 +6,10 @@ import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
 import dev.svr2k.psvrp.headset.protocol.Config
+import dev.svr2k.psvrp.headset.protocol.AnchorAck
+import dev.svr2k.psvrp.headset.protocol.AnchorWrite
+import dev.svr2k.psvrp.headset.protocol.AnchorReport
+import dev.svr2k.psvrp.headset.protocol.AnchorRequest
 import dev.svr2k.psvrp.headset.protocol.Controls
 import dev.svr2k.psvrp.headset.protocol.Frame
 import dev.svr2k.psvrp.headset.protocol.Gaze
@@ -20,6 +24,7 @@ import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -52,7 +57,6 @@ internal class VideoMix {
 internal class VideoClient(
     private val connection: Connection,
     synthetic: (() -> ByteArray)?,
-    private val onFailure: (Exception) -> Unit,
 ) : AutoCloseable {
     val frames = SurfaceFrames()
     val audio = HeadsetAudio(synthetic)
@@ -63,6 +67,10 @@ internal class VideoClient(
     private val optics = CompletableFuture<Projection>()
     private data class Motion(val pose: Pose, val gaze: Gaze?, val hands: Hands?)
     private val latestPose = AtomicReference<Motion?>()
+    var anchorStore: AnchorStore? = null
+    private val acknowledgements = ConcurrentLinkedQueue<AnchorAck>()
+    private val anchorRequests = ConcurrentLinkedQueue<AnchorRequest>()
+    private val latestAnchor = AtomicReference<AnchorReport?>()
     private lateinit var offer: Stream.Offer
     private data class Targets(val left: Surface, val right: Surface?)
     private class Resize(config: Config, layout: VideoLayout) {
@@ -85,9 +93,12 @@ internal class VideoClient(
     @Volatile private var latestFrame = 0L
     @Volatile var hostStopped = false
         private set
+    @Volatile var failure: Exception? = null
+        private set
+    val resumeId: ByteArray? get() = startup.resumeId
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
-    fun negotiate(): Stream.Offer {
+    fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?): Stream.Offer {
         // Advertise dual HEVC only when a regular decoder exists. Actual instance
         // and resolution limits are checked when the two codecs are configured.
         val hevc = try {
@@ -98,7 +109,8 @@ internal class VideoClient(
             Log.w(TAG, "Unable to query HEVC support, using AVC", error)
             false
         }
-        offer = startup.negotiate(hevc, hands = true, controls = true)
+        offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
+            resumable = resumable, resumeId = resumeId)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -157,16 +169,51 @@ internal class VideoClient(
         return sweep == null && gaze != null // Only physical samples count towards gazeValid.
     }
 
+    private fun writeProfile(command: AnchorWrite) {
+        anchorStore?.write(command) {
+            if (!stopped.get()) {
+                acknowledgements.add(it)
+                wake.offer(Unit)
+            }
+        }
+    }
+
     private fun sendPoses(stream: Stream) {
+        var spatial = false
+        fun sendReports() {
+            if (!spatial || (latestAnchor.get() == null && acknowledgements.isEmpty())) return
+            if (anchorStore?.hasAccess() != true) {
+                spatial = false
+                return
+            }
+            while (true) stream.sendAck(acknowledgements.poll() ?: break)
+            latestAnchor.getAndSet(null)?.let(stream::sendAnchor)
+        }
         while (!stopped.get()) {
             wake.take()
+            // An invalidation must reach the host even if head tracking has
+            // stopped. Never interleave a packet with the first POS1 + EYE1.
+            if (sent != 0L) sendReports()
             val sample = latestPose.getAndSet(null) ?: continue
             stream.sendPose(sample.pose, sample.gaze, sample.hands)
             if (++sent == 1L) {
+                anchorStore?.takeIf { it.hasAccess() }?.let {
+                    stream.sendCatalog(it.catalog)
+                    spatial = true
+                    Log.i(TAG, "XAL1 count=" + it.ids.size / 16)
+                    sendReports()
+                }
                 Log.i(TAG, "POS1 started id=" + sample.pose.id)
                 stream.audio?.let { audio.start(connection.address.address, it) }
             }
         }
+    }
+
+    fun takeAnchorRequest() = anchorRequests.poll()?.bytes()
+
+    fun onAnchor(report: AnchorReport) {
+        latestAnchor.set(report)
+        wake.offer(Unit)
     }
 
     private fun openCodec(config: Config, target: Surface, codec: VideoCodec, label: String): MediaCodec {
@@ -300,7 +347,9 @@ internal class VideoClient(
             }
             socket.soTimeout = 65_000 // First frame may require a SteamVR cold start.
             while (!stopped.get()) {
-                val frame = stream.readLiveFrame(controls, resize)
+                val frame = stream.readLiveFrame(controls, {
+                    if (anchorStore?.hasAccess() == true) anchorRequests.add(it)
+                }, ::writeProfile, resize)
                 val receivedNs = if (timing != null) System.nanoTime() else 0L
                 latestFrame = frame.id
                 if (++received == 1L) {
@@ -361,7 +410,7 @@ internal class VideoClient(
     }
 
     private fun fail(error: Exception) {
-        if (stop()) onFailure(error)
+        if (stop()) failure = error
     }
 
     fun stop(): Boolean {

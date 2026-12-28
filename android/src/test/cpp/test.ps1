@@ -23,4 +23,7 @@ $exe = Join-Path $out 'projection-tests.exe'
 $pass = Join-Path $out 'passthrough-tests.exe'
 & $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "$PSScriptRoot\passthrough.cpp" -o $pass
 & $pass
-Write-Host 'Passed OpenXR hand samples, projection geometry, passthrough and layer sizing tests.'
+$tracking = Join-Path $out 'anchor-tracking-tests.exe'
+& $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "$PSScriptRoot\anchor_tracking.cpp" -o $tracking
+& $tracking
+Write-Host 'Passed OpenXR hand samples, anchor tracking and deletion, projection geometry, passthrough and layer sizing tests.'

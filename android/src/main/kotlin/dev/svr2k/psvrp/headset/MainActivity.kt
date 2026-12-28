@@ -1,15 +1,16 @@
 package dev.svr2k.psvrp.headset
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
-import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.TextView
 import java.net.DatagramSocket
@@ -19,24 +20,33 @@ import java.util.concurrent.Future
 import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newFixedThreadPool(2)
     private lateinit var offline: Button
     private lateinit var find: Button
     private lateinit var connect: Button
-    private lateinit var microphone: CheckBox
+    private lateinit var peers: LinearLayout
+    private lateinit var empty: TextView
+    private lateinit var previewPanel: View
+    private lateinit var report: TextView
     private lateinit var host: EditText
     private lateinit var port: EditText
     private lateinit var status: TextView
     private lateinit var preview: TextureView
-    private var pending: Future<*>? = null
-    private var generation = 0
+    private var scan: Future<*>? = null
+    private var scanId = 0
+    private var decoding: Future<*>? = null
+    private var previewId = 0
+    private var canLaunch = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
         offline = requireViewById(R.id.offline)
         connect = requireViewById(R.id.connect)
-        microphone = requireViewById(R.id.microphone)
+        peers = requireViewById(R.id.peers)
+        empty = requireViewById(R.id.empty)
+        previewPanel = requireViewById(R.id.preview_panel)
+        report = requireViewById(R.id.preview_report)
         find = requireViewById(R.id.discover)
         host = requireViewById(R.id.host)
         port = requireViewById(R.id.port)
@@ -57,73 +67,133 @@ class MainActivity : Activity() {
             val targetHeight = (view.width * 1776f / 3840f).roundToInt()
             if (view.height != targetHeight) view.layoutParams = view.layoutParams.apply { height = targetHeight }
         }
-        offline.setOnClickListener { localPreview() }
-        find.setOnClickListener { search() }
+        preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                if (previewPanel.visibility == View.VISIBLE) localPreview(texture)
+            }
+            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                cancelPreview()
+                return true
+            }
+            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
+            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {}
+        }
+        offline.setOnClickListener {
+            if (previewPanel.visibility == View.VISIBLE) closePreview() else {
+                offline.setText(R.string.close_preview)
+                report.setText(R.string.offline_active)
+                previewPanel.visibility = View.VISIBLE
+                preview.surfaceTexture?.let { localPreview(it) }
+                previewPanel.post { previewPanel.requestRectangleOnScreen(
+                    android.graphics.Rect(0, 0, previewPanel.width, previewPanel.height)) }
+            }
+        }
+        find.setOnClickListener { readPort()?.let { search(it) } }
         connect.setOnClickListener {
-            if (pending != null) cancel() else launchStream()
+            readPort()?.let { launchStream(host.text.toString().trim(), it) }
+        }
+        port.setOnEditorActionListener { _, action, _ ->
+            action == EditorInfo.IME_ACTION_DONE && connect.performClick()
         }
     }
 
-    private fun launchStream() {
-        val ip = host.text.toString().trim()
-        val number = port.text.toString().toIntOrNull() ?: 0
+    override fun onResume() {
+        super.onResume()
+        canLaunch = true
+        search(port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: STREAM_PORT)
+    }
+
+    private fun readPort(): Int? {
+        val number = port.text.toString().toIntOrNull()
+        if (number != null && number in 1..65535) return number
+        port.requestFocus()
+        port.error = getString(R.string.bad_address)
+        return null
+    }
+
+    private fun launchStream(ip: String, number: Int) {
+        if (!canLaunch) return
         try {
-            Connection(ip, number)
+            lanAddress(ip, number)
         } catch (_: IllegalArgumentException) {
-            status.setText(R.string.bad_connection)
+            host.requestFocus()
+            host.error = getString(R.string.bad_connection)
             return
         }
-        val launch = Intent(this, StreamActivity::class.java)
+        // Only an explicit tap on a validated endpoint issues one-session tokens.
+        // Ignore subsequent taps until returning from the streaming activity.
+        canLaunch = false
+        cancelSearch()
+        closePreview()
+        status.setText(R.string.xr_start)
+        startActivity(Intent(this, StreamActivity::class.java)
             .putExtra("host", ip).putExtra("port", number)
-        if (microphone.isChecked) {
-            launch.putExtra("micConsent", MicConsent.grant(ip, number))
-            microphone.isChecked = false
-        }
-        startActivity(launch)
+            .putExtra("anchorConsent", AnchorConsent.grant(ip, number))
+            .putExtra("micConsent", MicConsent.grant(ip, number)))
     }
 
-    private fun busy(active: Boolean) {
-        for (view in listOf(host, port, find, offline, microphone)) view.isEnabled = !active
-        connect.setText(if (active) R.string.cancel else R.string.connect)
+    private fun cancelSearch() {
+        scanId++
+        scan?.cancel(true)
+        scan = null
     }
 
-    private fun search() {
-        val number = port.text.toString().toIntOrNull() ?: 0
-        if (number !in 1..65535) {
-            status.setText(R.string.bad_address)
-            return
-        }
-        val token = ++generation
-        busy(true)
+    private fun search(number: Int) {
+        if (!canLaunch || scan != null) return
+        val token = ++scanId
+        find.isEnabled = false
+        find.alpha = .55f
         status.setText(R.string.searching)
-        pending = worker.submit {
-            val peers = runCatching { DatagramSocket().use { discover(it, number) } }.getOrDefault(emptyList())
+        peers.removeAllViews()
+        empty.setText(R.string.waiting)
+        empty.visibility = View.VISIBLE
+        scan = worker.submit {
+            val result = runCatching {
+                DatagramSocket().use { socket ->
+                    discover(socket, number) { ip ->
+                        runOnUiThread {
+                            if (token == scanId) showPeer(ip, number, token)
+                        }
+                    }
+                }
+            }
             runOnUiThread {
-                if (token != generation) return@runOnUiThread
-                pending = null
-                busy(false)
-                status.setText(if (peers.isEmpty()) R.string.no_pc else R.string.ready)
-                if (peers.size == 1) host.setText(peers.single())
-                if (peers.size > 1) {
-                    AlertDialog.Builder(this).setTitle(R.string.choose_pc)
-                        .setItems(peers.toTypedArray()) { _, i -> host.setText(peers[i]) }.show()
+                if (token != scanId) return@runOnUiThread
+                scan = null
+                find.isEnabled = true
+                find.alpha = 1f
+                if (peers.childCount == 0) {
+                    status.setText(R.string.no_pc)
+                    empty.setText(if (result.isFailure) R.string.off_network else R.string.no_pc_help)
+                } else {
+                    status.text = getString(R.string.found, peers.childCount)
                 }
             }
         }
     }
 
-    private fun localPreview() {
-        val token = ++generation
-        busy(true)
+    private fun showPeer(ip: String, number: Int, token: Int) {
+        empty.visibility = View.GONE
+        val row = layoutInflater.inflate(R.layout.computer, peers, false)
+        val address = if (number == STREAM_PORT) ip else "$ip:$number"
+        row.requireViewById<TextView>(R.id.address).text = address
+        row.contentDescription = getString(R.string.connect_to, address)
+        row.setOnClickListener {
+            if (token == scanId) launchStream(ip, number)
+        }
+        peers.addView(row)
+    }
+
+    private fun localPreview(texture: SurfaceTexture) {
+        if (decoding != null) return
+        val token = ++previewId
         preview.alpha = 0f
-        status.setText(R.string.offline_active)
-        val texture = preview.surfaceTexture
-        pending = worker.submit {
+        decoding = worker.submit {
             var rendered = false
             val message = try {
                 val local = Probe.offline { name -> assets.open(name).bufferedReader().use { it.readText() } }
                 if (Thread.currentThread().isInterrupted) return@submit
-                val surface = Surface(checkNotNull(texture))
+                val surface = Surface(texture)
                 try {
                     renderSample(local, surface)
                     rendered = true
@@ -138,28 +208,32 @@ class MainActivity : Activity() {
                 getString(R.string.no_decoder)
             }
             runOnUiThread {
-                if (token != generation) return@runOnUiThread
-                pending = null
-                busy(false)
+                if (token != previewId) return@runOnUiThread
+                decoding = null
                 preview.alpha = if (rendered) 1f else 0f
-                status.text = message
+                report.text = message
             }
         }
     }
 
-    private fun cancel() {
-        generation++
-        pending?.cancel(true)
-        pending = null
-        busy(false)
-        status.setText(R.string.ready)
+    private fun cancelPreview() {
+        previewId++
+        decoding?.cancel(true)
+        decoding = null
         preview.alpha = 0f
     }
 
-    override fun onStop() {
-        microphone.isChecked = false
-        cancel()
-        super.onStop()
+    private fun closePreview() {
+        cancelPreview()
+        previewPanel.visibility = View.GONE
+        offline.setText(R.string.offline)
+    }
+
+    override fun onPause() {
+        canLaunch = false
+        cancelSearch()
+        closePreview()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -168,8 +242,11 @@ class MainActivity : Activity() {
     }
 }
 
+internal val MicConsent = SessionConsent()
+internal val AnchorConsent = SessionConsent()
+
 /** A direct launch or a restored intent cannot reuse the previous session's permission. */
-internal object MicConsent {
+internal class SessionConsent {
     private var pending: Triple<String, Int, String>? = null
 
     @Synchronized fun grant(ip: String, port: Int): String = UUID.randomUUID().toString().also {
