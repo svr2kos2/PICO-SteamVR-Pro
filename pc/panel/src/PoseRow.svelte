@@ -1,0 +1,55 @@
+<script lang="ts">
+  import { ChevronDown } from "@lucide/svelte";
+  import { posePreview, type Matrix3x4 } from "./model";
+
+  let { source, matrix }: { source: string; matrix: Matrix3x4 } = $props();
+  const preview = $derived(posePreview(matrix));
+
+  // Entries are row-major. Round only the compact pose preview, never the
+  // expanded matrix so the user can select all 12 original values.
+  function rawMatrix(matrix: Matrix3x4) {
+    const cells = matrix.map(String);
+    const width = (column: number) => Math.max(...[0, 4, 8].map(i => cells[i + column].length));
+    return [0, 4, 8].map(i => cells.slice(i, i + 4)
+      .map((v, column) => v.padStart(width(column))).join("  ")).join("\n");
+  }
+</script>
+
+<details>
+  <summary title="展开查看原始 3 × 4 矩阵">
+    <span class="source">{source}</span>
+    <span class="readings">
+      {#each ["X", "Y", "Z"] as label, i}
+        <span class="axis"><span>{label}</span>{preview.position[i]}</span>
+      {/each}
+      {#each ["偏航", "俯仰", "滚转"] as label, i}
+        <span class="axis"><span>{label}</span>{preview.angles[i]}°</span>
+      {/each}
+      {#if preview.singular}
+        <span class="singular">俯仰接近 ±90°，滚转合并到偏航显示。</span>
+      {/if}
+    </span>
+    <span class="expand">矩阵 <ChevronDown size={15}/></span>
+  </summary>
+  <pre aria-label={source + "原始 3 × 4 矩阵"}>{rawMatrix(matrix)}</pre>
+</details>
+
+<style>
+  :global(details) + details { border-top: 1px solid var(--border) }
+  .axis span { color: var(--secondary); font-weight: 400 }
+  .expand { display: flex; align-items: center }
+  summary {
+    display: grid; padding: 10px 14px; grid-template-columns: minmax(116px, 1fr) 3fr auto;
+    align-items: center; gap: 7px; cursor: pointer; list-style: none; font-size: 13px;
+  }
+  summary:hover { background: #f8faff }
+  summary:focus-visible { outline: 2px solid #6ca6ff; outline-offset: -2px }
+  .source { font-weight: 600 }
+  .readings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px 8px }
+  .axis { white-space: nowrap }
+  .axis span { display: inline-block; width: 30px; font-size: 12px }
+  .singular { grid-column: 1 / -1; font-size: 12px; color: var(--secondary) }
+  .expand { color: var(--blue); gap: 4px }
+  details[open] .expand :global(svg) { transform: rotate(180deg) }
+  pre { margin: 0; padding: 12px 14px; background: #f5f7fb; font: 13px/1.65 Consolas, monospace; overflow: auto; user-select: text }
+</style>

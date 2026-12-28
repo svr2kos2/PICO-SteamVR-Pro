@@ -101,7 +101,7 @@
       </select>
       <ChevronDown size={16}/>
     </div>
-    <p id="input-note">需在头显端允许录音。在 VRChat 或 Discord 中选择同名录音设备。</p>
+    <p id="input-note">请在头显系统中允许录音。在 VRChat 或 Discord 中选择同名录音设备。</p>
     <div class="current">
       <span class={["badge", { online: core?.uplink_active }]}>
         当前状态<span class="dot"></span><span>{direction(core, "uplink")}</span>

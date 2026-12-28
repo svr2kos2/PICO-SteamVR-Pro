@@ -58,6 +58,162 @@ export type GestureChange =
   | { command: "remove_gesture"; args: { id: string } }
   | { command: "bind_gesture"; args: { id: string; output: string; targets: string[] } };
 
+export const alignmentPhases = {
+  disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
+  creating: "正在创建锚点", measuring: "正在读取校准", applying: "正在接管",
+  conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
+  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", paused: "已暂停",
+} as const;
+
+export const calibrationHint = "请确认校准仍适用。优先读取 Space Calibrator 已保存的静态档案，无需打开应用。若档案不匹配，请保持外部工具运行至保存完成，以便通过临时原点读取。恢复自动对齐前请撤销外部偏移。";
+
+export type SpatialAnchor = {
+  target: string;
+  anchor: string;
+  name: string;
+  saved: boolean;
+  visible: boolean;
+  selected: boolean;
+  stations: number;
+  live_stations: number;
+  can_update: boolean;
+  can_delete: boolean;
+  station_summary?: string;
+  warning: string;
+};
+
+export type Matrix3x4 = [
+  number, number, number, number,
+  number, number, number, number,
+  number, number, number, number,
+];
+
+function fixed(value: number, digits: number) {
+  const text = value.toFixed(digits);
+  return Number(text) === 0 ? (0).toFixed(digits) : text;
+}
+
+export function positionPreview(point: [number, number, number]) {
+  return point.map(v => fixed(v, 3));
+}
+
+// Row-major transform acting on column vectors. Intrinsic Y-X-Z rotation
+// R = Ry(yaw) Rx(pitch) Rz(roll), with pitch in [-90°, 90°].
+export function posePreview(m: Matrix3x4) {
+  const cosPitch = Math.hypot(m[4], m[5]);
+  // Near a pole yaw and roll are not independently observable. Keep their
+  // combined rotation in yaw and fix roll to zero instead of amplifying noise.
+  const singular = cosPitch < 1e-6;
+  const yaw = singular ? Math.atan2(-m[8], m[0]) : Math.atan2(m[2], m[10]);
+  const pitch = Math.atan2(-m[6], cosPitch);
+  const roll = singular ? 0 : Math.atan2(m[4], m[5]);
+  return {
+    position: positionPreview([m[3], m[7], m[11]]),
+    angles: [yaw, pitch, roll].map(v => fixed(v * 180 / Math.PI, 2)),
+    singular,
+  };
+}
+
+export type StationPose = {
+  serial: string;
+  database: Matrix3x4 | null;
+  reported: Matrix3x4 | null;
+};
+
+export type StationStatus = StationPose & {
+  connected: boolean | null;
+  valid: boolean | null;
+  standing?: Matrix3x4 | null;
+  openhouse_uncertainty_mm: number | null;
+  database_variance: number | null;
+  origin: boolean;
+};
+
+type StationSource = "openhouse" | "database";
+
+function available(value: number | null): value is number {
+  return value != null && Number.isFinite(value) && value >= 0;
+}
+
+export function stationSource(alignment: Pick<Alignment, "station_source" | "stations">): StationSource {
+  // Older cores only supplied per-station values. Even then keep one source
+  // for the entire table, including stations with no estimate.
+  return alignment.station_source ??
+    (alignment.stations.some(s => available(s.openhouse_uncertainty_mm)) ? "openhouse" : "database");
+}
+
+const millimetres = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
+export function driverPose(station: StationStatus) {
+  return station.connected === true && station.valid === true ? station.reported : null;
+}
+
+export function stationUncertainty(station: StationStatus, source: StationSource) {
+  if (!driverPose(station)) return { text: "—", title: undefined };
+  const estimate = source === "database";
+  const value = estimate ? station.database_variance : station.openhouse_uncertainty_mm;
+  if (!available(value)) return { text: "未提供", title: undefined };
+  const mm = estimate ? Math.sqrt(value) * 1000 : value;
+  return {
+    text: mm > 0 && mm < 0.001 ? "< 0.001 mm" : (estimate ? "约 " : "") + millimetres.format(mm) + " mm",
+    title: estimate ? `数据库历史方差原值（variance） ${value}，仅供参考` : `OpenHouse 原值 ${value} mm`,
+  };
+}
+
+export type AnchorDetails = {
+  target: string;
+  anchor: string;
+  format: string | null;
+  revision: number;
+  universe: string | null;
+  origin: string | null;
+  anchor_from_lighthouse: Matrix3x4 | null;
+  center_m?: [number, number, number] | null;
+  stations: (StationPose & { anchor_from_station?: Matrix3x4 | null })[];
+  station_check?: {
+    summary: string;
+    rows: {
+      serial: string;
+      note: string;
+      position_mm: number | null;
+      angle_deg: number | null;
+      exceeded: boolean;
+    }[];
+  };
+};
+
+export type Alignment = {
+  enabled: boolean;
+  catalog_ready: boolean;
+  cached: boolean;
+  phase: keyof typeof alignmentPhases;
+  message: string;
+  devices: number;
+  station_status_known: boolean;
+  station_universe: string | null;
+  station_source?: StationSource;
+  online_stations: number;
+  valid_stations: number;
+  stations: StationStatus[];
+  saved: number;
+  applied: boolean;
+  can_add: boolean;
+  can_pause: boolean;
+  can_resume: boolean;
+  can_cancel: boolean;
+  anchors: SpatialAnchor[];
+  details?: AnchorDetails;
+  position_error_mm: number | null;
+  angle_error_deg: number | null;
+};
+
+export type AlignmentChange =
+  | { command: "set_alignment"; args: { enabled: boolean } }
+  | { command: "alignment_action"; args:
+    | { action: "add" | "pause" | "resume" | "cancel" }
+    | { action: "update" | "forget" | "delete"; target: string }
+    | { action: "rename"; target: string; name: string }
+  };
+
 export const codecs = [
   { value: "avc", name: "AVC", detail: "H.264" },
   { value: "hevc", name: "HEVC", detail: "H.265" },
@@ -90,6 +246,7 @@ export type Snapshot = Audio & {
   private_steamvr?: boolean;
   share_inputs: boolean;
   sharing_error: string | null;
+  alignment?: Alignment;
   gestures?: Gestures;
   stream?: {
     address: string | null;
@@ -120,7 +277,7 @@ export type Snapshot = Audio & {
 
 export function steamVrMode(snapshot: Snapshot | null) {
   const saved = snapshot?.private_steamvr ?? false;
-  // A session can survive a short disconnect. Only the core knows whether
+  // A session survives a headset disconnect. Only the core knows whether
   // SteamVR has started and which environment it actually loaded.
   const active = snapshot?.stream?.private_steamvr ?? null;
   return { saved, active, pending: active !== null && active !== saved };
@@ -241,7 +398,7 @@ export const phases: Record<string, [string, string]> = {
   listening: ["等待头显连接", "请先退出 SteamVR，再在头显端选择这台电脑。"],
   connected: ["正在启动 SteamVR", "已收到头显位姿，正在等待第一帧。"],
   streaming: ["正在串流", "关闭控制面板不会中断串流。"],
-  reconnecting: ["等待重新连接", "请用同一台头显重新连接，30 秒后将重新等待新会话。"],
+  reconnecting: ["头显待机", "SteamVR 保持运行，等待原头显重连。休眠唤醒后会自动重连，已退出应用时请重新点选电脑。"],
   stopping: ["正在停止串流", "正在关闭本次启动的 SteamVR。"],
   error: ["串流已结束", "请检查设备连接后重试。"],
 };

@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyingVideo, canApply, direction, gazeStatus, micSources, pendingAudio, picture, preferences,
-  qualityLevels, steamVrMode, validVideo, videoChanged,
+  applyingVideo, canApply, direction, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
+  qualityLevels, stationSource, stationUncertainty, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -24,6 +24,64 @@ const base = {
 test("an unavailable core cannot receive settings", () => {
   assert.equal(direction(null, "uplink"), "状态未知");
   assert.equal(canApply(null, preferences(base)), false);
+});
+
+test("one uncertainty source per room, including old cores and genuine zeros", () => {
+  const driver = { connected: true, valid: true, reported: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] };
+  const known = { ...driver, openhouse_uncertainty_mm: 0, database_variance: 0.0000240486934 };
+  const missing = { ...driver, openhouse_uncertainty_mm: null, database_variance: 0 };
+  const stations = [missing, known];
+  assert.equal(stationSource({ stations }), "openhouse");
+  assert.equal(stationSource({ station_source: "database", stations }), "database");
+  assert.equal(stationSource({ station_source: "openhouse", stations: [missing] }), "openhouse");
+  assert.equal(stationSource({ stations: [missing] }), "database");
+  assert.equal(stationUncertainty(missing, "openhouse").text, "未提供");
+  assert.equal(stationUncertainty(known, "openhouse").text, "0 mm");
+  assert.equal(stationUncertainty(missing, "database").text, "约 0 mm");
+  assert.deepEqual(stationUncertainty(known, "database"), {
+    text: "约 4.904 mm", title: "数据库历史方差原值（variance） 0.0000240486934，仅供参考",
+  });
+  assert.equal(stationUncertainty({ ...driver, database_variance: 1e-22 }, "database").text, "< 0.001 mm");
+  for (const state of [{ connected: false }, { connected: null }, { valid: false }, { valid: null }, { reported: null }]) {
+    for (const source of ["openhouse", "database"]) {
+      const station = { ...known, ...state, database: driver.reported };
+      assert.deepEqual(stationUncertainty(station, source), { text: "—", title: undefined });
+    }
+  }
+  for (const value of [null, undefined, NaN, Infinity, -1]) {
+    const invalid = { ...driver, database_variance: value, openhouse_uncertainty_mm: value };
+    assert.equal(stationSource({ stations: [invalid] }), "database");
+    for (const source of ["openhouse", "database"]) {
+      assert.deepEqual(stationUncertainty(invalid, source), { text: "未提供", title: undefined });
+    }
+  }
+});
+
+test("Lighthouse pose previews use metres and intrinsic Y-X-Z degrees", () => {
+  // Ry(90°) Rx(30°) Rz(-90°), plus translation.
+  const c = Math.sqrt(3) / 2;
+  const m = [-0.5, 0, c, 0.12345, -c, 0, -0.5, -2.6, 0, -1, 0, 1];
+  assert.deepEqual(posePreview(m), {
+    position: ["0.123", "-2.600", "1.000"], angles: ["90.00", "30.00", "-90.00"], singular: false,
+  });
+});
+
+test("Euler previews preserve the combined turn at both pitch poles despite rounding noise", () => {
+  const s = Math.SQRT1_2;
+  for (const sign of [1, -1]) {
+    // Ry(0°) Rx(±90°) Rz(45°) leaves yaw ∓45° when roll is fixed at 0°.
+    const m = [s, -s, 1e-9, 0, -1e-10, 1e-10, -sign * 1.00000001, 0, sign * s, sign * s, 0, 0];
+    const preview = posePreview(m);
+    assert(preview.singular);
+    assert.deepEqual(preview.angles, sign > 0 ? ["-45.00", "90.00", "0.00"] : ["45.00", "-90.00", "0.00"]);
+  }
+});
+
+test("tiny negative values never display a negative zero or change the raw pose", () => {
+  const m = [1, 1e-9, -1e-9, -0.00004, -1e-9, 1, 1e-9, -0, 1e-9, -1e-9, 1, 0];
+  assert.deepEqual(posePreview(Object.freeze(m)), {
+    position: ["0.000", "0.000", "0.000"], angles: ["0.00", "0.00", "0.00"], singular: false,
+  });
 });
 
 test("SteamVR defaults to the user's environment without guessing the running mode", () => {

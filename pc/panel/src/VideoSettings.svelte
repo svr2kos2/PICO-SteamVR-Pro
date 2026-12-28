@@ -143,10 +143,10 @@
 </div>
 
 <div class="next" role="status">
-  {#if !active}
+  {#if core.phase === "reconnecting"}
+    头显待机，等待重连。设置自动保存。
+  {:else if !active}
     设置自动保存，下次串流时生效。
-  {:else if core.phase === "reconnecting"}
-    正在等待头显重新连接。设置自动保存。
   {:else if stream?.dynamic_supported}
     设置自动应用。切换画质档位或编码格式可能短暂黑屏，部分游戏会沿用原渲染尺寸。
   {:else}

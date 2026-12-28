@@ -29,7 +29,7 @@ header { background: white; border-bottom: 1px solid var(--border) }
 .section-title, footer, footer span, article, .option, .peer, .actions span {
   display: flex; align-items: center;
 }
-.bar { height: 72px; gap: clamp(24px, 6vw, 84px) }
+.bar { height: 72px; gap: clamp(24px, 6vw, 84px); white-space: nowrap }
 .brand { font-size: 18px; font-weight: 650; letter-spacing: -.45px; gap: 11px }
 nav { gap: 20px; height: 100% }
 nav button {
@@ -42,6 +42,7 @@ nav button[aria-current]::after {
   background: var(--blue); width: 100%; border-radius: 4px;
 }
 .pending { width: 6px; height: 6px; border-radius: 50%; background: var(--blue); position: absolute; right: -4px }
+.pending.warning { background: #c46a06 }
 .connection { margin-left: auto; color: var(--secondary); gap: 9px; font-size: 13px }
 .dot { display: inline-block; width: 7px; height: 7px; background: #92a0b7; border-radius: 50% }
 .connection .dot { box-shadow: 0 0 0 4px #edf0f6 }
@@ -111,6 +112,7 @@ footer span { gap: 8px }
   color: #694916; background: #fff7e5; border: 1px solid #f5e4bf; padding: 13px 18px;
   border-radius: 12px; margin-bottom: 14px; gap: 10px;
 }
+.alignment-alert button { margin-left: auto; flex-shrink: 0; padding: 0 }
 .option { padding: 23px 0 }
 .settings-card p { margin-top: 7px; color: var(--secondary); font-size: 13px; line-height: 1.55 }
 .switch {
@@ -137,30 +139,24 @@ footer span { gap: 8px }
 @media (max-width: 850px) {
   .routes { gap: 14px }
   article { align-items: start; flex-direction: column; padding: 18px 20px; gap: 12px }
-  .bar { gap: 24px }
-  nav { gap: 10px }
   .hero { min-height: 248px }
   .settings .option { padding: 18px 0 }
 }
-@media (min-width: 851px) and (max-width: 950px) {
+@media (min-width: 851px) and (max-width: 990px) {
   .bar { gap: 24px }
   nav { gap: 12px }
+  nav button { padding: 0 5px }
 }
-@media (min-width: 591px) and (max-width: 805px) {
+@media (min-width: 591px) and (max-width: 850px) {
   .bar { gap: 14px }
   .brand { font-size: 16px; gap: 8px }
   nav { gap: 8px }
   nav button { padding: 0 4px; gap: 5px }
   .connection { font-size: 12px }
 }
-@media (min-width: 621px) and (max-width: 685px) {
-  nav { gap: 5px }
-  nav button { padding: 0 2px; gap: 4px }
-  nav .pending { right: -2px; top: calc(50% - 13px) }
-}
-@media (max-width: 620px) {
+@media (max-width: 730px) {
   nav button svg { display: none }
-  nav button { white-space: nowrap }
+  nav .pending { right: -2px; top: calc(50% - 13px) }
 }
 @media (max-width: 590px) {
   .bar { flex-wrap: wrap; gap: 0; height: auto; padding-top: 12px }

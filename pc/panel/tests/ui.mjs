@@ -21,6 +21,7 @@ try {
     window.changes = [];
     window.shared = [];
     window.steamVrChanges = [];
+    window.alignmentChanges = [];
     window.videoChanges = [];
     window.gestureChanges = [];
     window.__TAURI_INTERNALS__ = {
@@ -39,6 +40,7 @@ try {
             dynamic_supported: false, hevc_supported: false, video_error: null,
           };
         } else if (command === "stop_stream") {
+          if (window.rejectStop) throw "关闭本次 SteamVR 会话失败。";
           window.testState.phase = "idle";
           window.testState.stream = null;
           window.testState.peer = null;
@@ -114,6 +116,69 @@ try {
           if (window.pauseMode) await new Promise(resolve => { window.releaseMode = resolve; });
           // Keep the currently running SteamVR instance intact.
           window.testState.private_steamvr = args.enabled;
+        } else if (command === "alignment_details") {
+          const result = structuredClone(window.testState);
+          const item = result.alignment.anchors.find(a => a.target === args.target);
+          if (!item) throw "锚点不存在";
+          const pose = (x, y, z) => [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z];
+          result.alignment.details = {
+            target: window.mismatchedTarget ? "f".repeat(32) : item.target,
+            anchor: item.anchor + "-fcac-4314-a08b-4e65ab76caf0",
+            format: item.saved ? "calibration_v1" : item.name ? "note_v1" : null,
+            revision: item.saved ? 17 : item.name ? 1 : 0,
+            universe: item.saved ? "18446744073709551615" : null, origin: item.saved ? "LHB-3" : null,
+            anchor_from_lighthouse: item.saved ? [0, 0, 1, -9.01, 0, 1, 0, 2.123, -1, 0, 0, 0.187] : null,
+            station_check: structuredClone(window.stationCheck),
+            stations: item.saved ? [
+              { serial: "LHB-3", database: pose(0, 0, 0), reported: pose(0.0000123456789, -0.000011, -0.11) },
+              { serial: "LHB-4", database: [1, 0, 0, 1.234567, 0, 0, -1, 2.5678, 0, 1, 0, -0.5432], reported: null },
+              { serial: "LHB-5", database: null, reported: [1, -1e-8, -1e-8, 3, -1e-8, -1, 0, 1, -1e-8, 0, -1, 5] },
+            ] : [],
+          };
+          if (item.saved && window.stationPoseProfile) {
+            Object.assign(result.alignment.details, {
+              format: "calibration_v2", universe: null, origin: null,
+              anchor_from_lighthouse: null, center_m: window.stationPoseProfile.center,
+              stations: [
+                { serial: "LHB-3", database: null, reported: null,
+                  anchor_from_station: [0, 0, 1, -1.23, 0, 1, 0, 2.3456, -1, 0, 0, 0.187] },
+                { serial: "LHB-5", database: null, reported: null, anchor_from_station: pose(1.8, 2.1, -3.2) },
+              ],
+            });
+          }
+          return result;
+        } else if (command === "set_alignment" || command === "alignment_action") {
+          window.alignmentChanges.push(args);
+          if (window.rejectAlignment) throw "未找到空间对齐模块。";
+          const state = window.testState.alignment;
+          const entry = state.anchors.find(a => a.target === args.target);
+          if (command === "set_alignment") {
+            Object.assign(state, { enabled: args.enabled, phase: args.enabled ? "waiting" : "disabled" });
+          } else if (args.action === "add" && state.can_add) {
+            Object.assign(state, { phase: "creating", can_add: false, can_cancel: true });
+          } else if (args.action === "cancel" && state.can_cancel) {
+            Object.assign(state, { phase: "ready", can_add: true, can_cancel: false });
+          } else if (args.action === "pause" && state.can_pause) {
+            Object.assign(state, { phase: "paused", applied: false, can_pause: false, can_resume: true });
+          } else if (args.action === "resume" && state.can_resume) {
+            Object.assign(state, { phase: "active", applied: true, can_pause: true, can_resume: false });
+          } else if (args.action === "rename" && entry) {
+            entry.name = args.name;
+          } else if (args.action === "delete" && entry?.visible && entry.can_delete) {
+            state.phase = "deleting";
+            // Leave the row intact until the simulated headset acknowledges deletion.
+            window.acknowledgeDelete = () => {
+              state.phase = "ready";
+              state.anchors = state.anchors.filter(a => a !== entry);
+              if (entry.saved) state.saved--;
+            };
+          } else if (args.action === "forget" && entry?.saved) {
+            Object.assign(entry, { name: "", saved: false, stations: 0, live_stations: 0 });
+            state.saved--;
+          } else if (args.action === "update" && entry?.can_update) {
+            if (!entry.saved) state.saved++;
+            Object.assign(entry, { saved: true, stations: 2, live_stations: 2, can_update: false, warning: "" });
+          } else throw "无效的空间对齐操作。";
         } else if (command === "set_audio") {
           if (window.rejectAudio) throw "保存音频设置失败。";
           window.changes.push(args.settings);
@@ -154,6 +219,9 @@ try {
   assert(await failure.isVisible());
   assert.equal(await sharing.count(), 0);
   assert.equal(await privateMode.count(), 0);
+  await text("环境").click();
+  assert(await failure.isVisible());
+  assert.equal(await page.getByRole("switch", { name: "空间对齐" }).count(), 0);
   await text("输入").click();
   assert(await failure.isVisible());
   assert.equal(await text("导入模块").count(), 0);
@@ -385,7 +453,7 @@ try {
   assert.equal(await text("正在应用…").count(), 0);
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await text("刷新状态").click();
-  await page.getByText(/正在等待头显重新连接/).waitFor();
+  await page.getByText(/头显待机，等待重连/).waitFor();
   await page.evaluate(() => {
     window.testState.phase = "streaming";
     window.testState.stream.video_error = "调整码率失败";
@@ -502,6 +570,7 @@ try {
   assert(await page.evaluate(start => window.calls.slice(start)
     .every(command => command === "status" || command === "set_input_sharing"), offset));
   await checkSteamVrMode(page, text, privateMode, sharing);
+  await checkAlignment(page, text);
   await checkGestures(page, text);
   await text("音频").click();
   assert(await playback.isChecked());
@@ -534,11 +603,29 @@ try {
   assert.equal(await page.evaluate(() => window.calls.filter(c => c === "start_stream").length), 1);
   assert.equal(await page.evaluate(() => window.calls.filter(c => c === "stop_stream").length), 1);
   await text("概览").click();
+  await page.evaluate(() => {
+    window.testState.phase = "reconnecting";
+    window.testState.stream.error = "与头显的连接已中断。";
+    window.rejectStop = true;
+  });
+  await text("刷新状态").click();
+  await text("头显待机").waitFor();
+  assert(await page.getByText(/SteamVR 保持运行，等待原头显重连/).isVisible());
+  assert(await page.getByText(/停止串流或退出 PSVRP 会关闭/).isVisible());
+  assert.equal(await page.getByText(/30 秒|头显驱动已就绪/).count(), 0);
+  const stop = text("停止串流");
+  assert(await stop.isEnabled());
+  assert(await stop.evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
+  await stop.click();
+  await text("关闭本次 SteamVR 会话失败。").waitFor();
+  assert(await stop.isEnabled());
+  await page.evaluate(() => { window.rejectStop = false; });
   await text("停止串流").click();
   await text("串流服务已关闭").waitFor();
   await page.evaluate(() => { window.testState = null; });
-  await text("刷新状态").click();
-  await text("尚未连接核心").waitFor();
+  // Let the regular poll detect the outage. Clicking here can race the poll
+  // and hit the same button after it has already changed to "重新连接".
+  await text("尚未连接核心").waitFor({ timeout: 6000 });
   assert(!(await failure.isVisible()));
   assert.equal(await page.evaluate(() => window.calls.filter(c => c === "restart_core").length), 2);
   assert.equal(await page.evaluate(() => window.calls.at(-1)), "status");
@@ -616,6 +703,626 @@ async function checkSteamVrMode(page, text, toggle, sharing) {
   ]);
   assert(await page.evaluate(offset => window.calls.slice(offset)
     .every(command => command === "status" || command === "set_private_steamvr"), start));
+}
+
+async function checkAlignment(page, text) {
+  const toggle = page.getByRole("switch", { name: "空间对齐" });
+  await text("环境").click();
+  assert(await text("环境设置").isVisible());
+  assert.equal(await text("环境").getAttribute("aria-current"), "page");
+  assert(await text("当前核心不支持空间对齐，请更新桌面程序。").isVisible());
+  assert.equal(await toggle.count(), 0); // A core without this optional feature.
+  const start = await page.evaluate(() => {
+    window.beforeAlignment = structuredClone(window.testState);
+    Object.assign(window.testState, {
+      private_steamvr: true, phase: "listening",
+      alignment: {
+        enabled: false, catalog_ready: false, cached: false, phase: "disabled", message: "", devices: 0,
+        saved: 1, applied: false, can_add: false, can_cancel: false, can_pause: false, can_resume: false,
+        position_error_mm: null, angle_error_deg: null,
+        station_universe: null, station_status_known: false, online_stations: 0, valid_stations: 0, stations: [],
+        anchors: [{
+          target: "1".repeat(32), anchor: "0a36fd28", name: "客厅", saved: true, visible: false,
+          selected: false, stations: 3, live_stations: 0, can_update: false, can_delete: false, warning: "",
+        }],
+      },
+    });
+    window.testState.stream.private_steamvr = null;
+    return window.calls.length;
+  });
+  await text("刷新状态").click();
+  assert(await toggle.isDisabled());
+  assert.equal(await page.getByRole("switch").count(), 1);
+  await text("设置").click();
+  assert.equal(await toggle.count(), 0);
+  assert(await page.getByRole("switch", { name: "使用私有 SteamVR 实例" }).isVisible());
+  assert(await page.getByRole("switch", { name: "共享输入数据" }).isVisible());
+  await text("环境").click();
+  assert(await toggle.isDisabled());
+  assert(await text("添加锚点").isDisabled());
+  const row = (name) => page.getByRole("listitem").filter({ hasText: name });
+  const room = row("0a36fd28");
+  const remove = room.getByRole("button", { name: "解除绑定" });
+  const deleteAnchor = page.getByRole("button", { name: "删除锚点", exact: true });
+  assert.equal(await deleteAnchor.count(), 0);
+  assert.equal(await room.count(), 0);
+  assert(await page.getByText(/锚点和校准保存在头显上/).isVisible());
+  await page.evaluate(() => {
+    window.testState.private_steamvr = false;
+    window.rejectAlignment = true;
+  });
+  await text("刷新状态").click();
+  await toggle.click();
+  await text("未找到空间对齐模块。").waitFor();
+  assert(!(await toggle.isChecked()));
+  assert.equal(await page.getByText(/勾选空间锚点/).count(), 0);
+  await page.evaluate(() => { window.rejectAlignment = false; });
+  await toggle.click();
+  assert(await toggle.isChecked());
+  assert(await text("添加锚点").isDisabled());
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    window.testState.stream.private_steamvr = false;
+    Object.assign(window.testState.alignment, { phase: "waiting", can_add: true });
+  });
+  await text("刷新状态").click();
+  assert.equal(await room.count(), 0);
+  assert(await page.getByText(/旧版头显客户端请更新后重连/).isVisible());
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment, { phase: "syncing", catalog_ready: true });
+  });
+  await text("刷新状态").click();
+  assert(await text("正在同步锚点").isVisible());
+  assert(await remove.isDisabled());
+  assert(await room.getByRole("button", { name: "重命名" }).isDisabled());
+  assert(await text("添加锚点").isDisabled());
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment, { phase: "ready", can_add: false });
+  });
+  await text("刷新状态").click();
+  assert(await toggle.isDisabled());
+  assert(await text("添加锚点").isDisabled());
+  assert(await page.getByText(/保存锚点需要至少一台基站的有效位姿/).isVisible());
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment, { can_add: true, valid_stations: 1 });
+  });
+  await text("刷新状态").click();
+  assert(await text("添加锚点").isEnabled());
+  assert.equal(await page.getByText(/保存锚点需要至少一台基站/).count(), 0);
+  const staticHint = /请确认校准仍适用.*优先读取 Space Calibrator 已保存的静态档案.*无需打开应用.*若档案不匹配.*临时原点.*撤销外部偏移/;
+  assert(await page.getByText(staticHint).isVisible());
+  assert(await page.getByText(/等待 Lighthouse 设备上线并识别当前房间/).isVisible());
+  assert.equal(await page.getByText(/当前基站在线|基站移动/).count(), 0);
+  assert(await room.getByText("未定位").isVisible());
+  await checkAnchorDetails(page, room);
+  await room.getByRole("button", { name: "重命名" }).click();
+  const field = page.getByRole("textbox", { name: "锚点名称" });
+  assert.equal(await field.inputValue(), "客厅");
+  for (const value of ["   ", "a\tb", "😀".repeat(65)]) {
+    await field.fill(value);
+    assert(await text("保存名称").isDisabled());
+  }
+  const longName = "A".repeat(62) + "😀台";
+  await field.fill("  " + longName + "  ");
+  await page.evaluate(() => { window.rejectAlignment = true; });
+  await text("保存名称").click();
+  await page.getByRole("dialog").getByRole("alert").waitFor();
+  assert.equal(await field.inputValue(), "  " + longName + "  ");
+  await page.evaluate(() => { window.rejectAlignment = false; });
+  await text("保存名称").click();
+  await text(longName).waitFor();
+  await remove.click();
+  assert(await page.getByText(/空间锚点本身会保留/).isVisible());
+  await text("取消").click();
+  assert.equal(await page.evaluate(() => window.testState.alignment.saved), 1);
+  await text("添加锚点").click();
+  await text("正在创建锚点").waitFor();
+  assert(await remove.isDisabled());
+  await page.evaluate(() => { window.testState.alignment.phase = "measuring"; });
+  await text("正在读取校准").waitFor({ timeout: 2500 }); // No manual refresh.
+  await text("取消操作").click();
+  await text("已就绪").waitFor();
+
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    Object.assign(state, {
+      phase: "active", can_pause: true, applied: true, can_add: false,
+      station_universe: "18446744073709551615", station_status_known: true, online_stations: 1, valid_stations: 0,
+      stations: [
+        { serial: "LHB-019ABE35", origin: true, connected: true, valid: false,
+          openhouse_uncertainty_mm: 0.125, database_variance: 0,
+          database: [1, 0, 0, 1.25, 0, 1, 0, 0, 0, 0, 1, -1.5], reported: null },
+        { serial: "LHB-2", origin: false, connected: false, valid: false,
+          openhouse_uncertainty_mm: null, database_variance: 0.0000240486934,
+          database: null, reported: null },
+        { serial: "LHB-3", origin: false, connected: null, valid: null,
+          openhouse_uncertainty_mm: null, database_variance: null,
+          database: null, reported: null },
+      ],
+    });
+    Object.assign(state.anchors[0], {
+      selected: true, visible: true, live_stations: 2,
+      station_summary: "当前没有基站上报有效位姿，无法比对相对布局。",
+    });
+    state.anchors.push({
+      target: "2".repeat(32), anchor: "abcd1234", name: "", saved: false, visible: true,
+      selected: false, stations: 0, live_stations: 0, can_update: false, can_delete: false, warning: "",
+      station_summary: "忽略未绑定的比对",
+    });
+  });
+  await text("刷新状态").click();
+  await text("已对齐").waitFor();
+  assert(await text("当前使用").isVisible());
+  assert(await room.getByText(/当前没有基站上报有效位姿/).isVisible());
+  assert(await text("当前基站在线 1 台 · 位姿有效 0 台").isVisible());
+  assert(await page.getByText(/驱动暂未提供有效的位置和朝向/).isVisible());
+  assert(await text("已保存 3 台基站（保存时驱动位姿有效 2 台）").isVisible());
+  assert(await page.getByText(/旧版头显客户端请更新后重连/).isVisible());
+  assert.equal(await deleteAnchor.count(), 0);
+  assert(await remove.isEnabled());
+  assert(await text("添加锚点").isDisabled());
+  assert(await page.getByText(/保存锚点需要至少一台基站的有效位姿/).isVisible());
+  assert.equal(await text("绑定对齐").count(), 0);
+  assert.equal(await page.getByText(staticHint).count(), 0);
+  await checkAnchorComparison(page, room);
+  await checkStations(page);
+  assert(await text("添加锚点").isEnabled());
+  assert(await page.getByText(/新锚点将使用当前对齐/).isVisible());
+  assert.equal(await text("更新锚点").count(), 0);
+  await text("绑定对齐").click();
+  assert(await page.getByRole("dialog").getByText(/将使用当前对齐.*仅保存当前位姿有效的基站.*位置和朝向/).isVisible());
+  await text("确认绑定").click();
+  await text("共 2 个 · 已绑定 2 · 已定位 2").waitFor();
+  await text("暂停对齐").click();
+  await text("恢复自动对齐").click();
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    Object.assign(state, {
+      phase: "active", applied: true, can_add: true, can_pause: true,
+      position_error_mm: 63.17, angle_error_deg: 4, message: "已按锚点对齐。", valid_stations: 1,
+    });
+    state.anchors.forEach(a => { a.can_delete = true; });
+    state.stations[0].valid = true;
+    Object.assign(state.anchors[0], { selected: true, can_update: false, warning: "此锚点与其他锚点的对齐结果冲突。", station_summary: "" });
+  });
+  await text("刷新状态").click();
+  await text("已对齐").waitFor();
+  assert(await text("添加锚点").isEnabled());
+  assert(await text("当前使用").isVisible());
+  assert(await text("63.2 mm").isVisible());
+  assert(await text("4.00°").isVisible());
+  assert(await text("此锚点与其他锚点的对齐结果冲突。").isVisible());
+  assert(await text("当前基站在线 1 台 · 位姿有效 1 台").isVisible());
+  assert.equal(await page.getByText(/驱动暂未提供有效的位置和朝向/).count(), 0);
+  assert(await text("已保存 3 台基站（保存时驱动位姿有效 2 台）").isVisible());
+  assert.equal(await page.getByText(/旧版头显客户端/).count(), 0);
+  await text("概览").click();
+  assert(await page.getByRole("alert").filter({ hasText: "对齐仍生效。此锚点与其他锚点的对齐结果冲突。" }).isVisible());
+  await text("查看锚点").click();
+  await text("暂停对齐").click();
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment.anchors[0], { selected: false, can_update: true });
+  });
+  await text("刷新状态").click();
+  for (const width of [1024, 700, 640]) {
+    await page.setViewportSize({ width, height: 480 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+      [...document.querySelectorAll("main, main li")].every(e => e.scrollWidth <= e.clientWidth + 1)));
+  }
+  await text("更新锚点").click();
+  assert(await page.getByText(/将替换此锚点的对齐和基站记录/).isVisible());
+  assert(await page.getByRole("dialog").getByText(staticHint).isVisible());
+  await text("确认更新").click();
+  await text("此锚点与其他锚点的对齐结果冲突。").waitFor({ state: "detached" });
+  const second = row("abcd1234");
+  const deleteSecond = second.getByRole("button", { name: "删除锚点" });
+  await deleteSecond.click();
+  assert(await page.getByText(/永久删除头显中的空间锚点、名称和校准数据.*需要重新校准/).isVisible());
+  // The pending destructive action must close on loss of visibility or support.
+  await page.evaluate(() => { window.testState.alignment.anchors[1].can_delete = false; });
+  await text("确认删除锚点").waitFor({ state: "detached", timeout: 2500 });
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    Object.assign(state, { phase: "ready", can_add: true, can_pause: true, message: "" });
+    state.anchors[1].can_delete = true;
+    state.anchors.push({
+      target: "4".repeat(32), anchor: "bef00461", name: "", saved: false, visible: false,
+      selected: false, stations: 0, live_stations: 0, can_update: true, can_delete: true, warning: "",
+    });
+  });
+  await text("刷新状态").click();
+  await deleteSecond.click();
+  await text("确认删除锚点").click();
+  await text("正在删除锚点").waitFor();
+  assert(await remove.isDisabled());
+  assert(await text("添加锚点").isDisabled());
+  assert(await second.isVisible());
+  assert.equal(await deleteAnchor.count(), 0);
+  await page.evaluate(() => { window.acknowledgeDelete(); });
+  await text("刷新状态").click();
+  assert.equal(await second.count(), 0);
+  const unbound = row("bef00461");
+  assert.equal(await unbound.getByRole("button", { name: "解除绑定" }).count(), 0);
+  assert.equal(await unbound.getByRole("button", { name: "删除锚点" }).count(), 0);
+  assert.equal(await unbound.getByRole("button", { name: "绑定对齐" }).count(), 0);
+  assert(await unbound.getByText("未定位").isVisible());
+  const dialog = page.getByRole("dialog");
+  await unbound.getByRole("button", { name: "详细信息" }).click();
+  await dialog.getByText("未写入").waitFor();
+  assert(await dialog.getByText("修订号 0", { exact: true }).isVisible());
+  await page.keyboard.press("Escape");
+  await unbound.getByRole("button", { name: "重命名" }).click();
+  await field.fill("另一间房");
+  await text("保存名称").click();
+  await text("另一间房").waitFor();
+  await unbound.getByRole("button", { name: "详细信息" }).click();
+  await dialog.getByText("note_v1").waitFor();
+  assert(await dialog.getByText("修订号 1", { exact: true }).isVisible());
+  assert(await dialog.getByText("未定位 · 未绑定").isVisible());
+  assert(await dialog.getByText(/尚未绑定对齐，暂无相对变换/).isVisible());
+  assert.equal(await dialog.locator("details").count(), 0);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.testState.alignment.anchors[1].visible = true; });
+  await text("刷新状态").click();
+  await unbound.getByRole("button", { name: "删除锚点" }).click();
+  assert(await page.getByText(/尚未绑定对齐/).isVisible());
+  await text("确认删除锚点").click();
+  await text("正在删除锚点").waitFor();
+  await page.evaluate(() => { window.acknowledgeDelete(); });
+  await text("刷新状态").click();
+  assert.equal(await unbound.count(), 0);
+  await text("共 1 个 · 已绑定 1 · 已定位 1").waitFor();
+  await remove.click();
+  // A pending confirmation must not transfer to another record with the same short ID.
+  await page.evaluate(() => { window.testState.alignment.anchors[0].target = "3".repeat(32); });
+  await text("确认解除绑定").waitFor({ state: "detached", timeout: 2500 });
+  await page.evaluate(() => { window.testState.alignment.anchors[0].visible = false; });
+  await text("刷新状态").click();
+  assert.equal(await deleteAnchor.count(), 0);
+  await remove.click();
+  await text("确认解除绑定").click();
+  await text("共 1 个 · 已绑定 0 · 已定位 0").waitFor();
+  assert(await room.getByText("未绑定对齐").isVisible());
+  assert.equal(await text(longName).count(), 0);
+  await room.getByRole("button", { name: "详细信息" }).click();
+  await dialog.waitFor();
+  // Never carry a stale live list across sessions without an explicit cache.
+  await page.evaluate(() => {
+    window.testState.phase = "reconnecting";
+    Object.assign(window.testState.stream, { server_pid: null, private_steamvr: null });
+  });
+  await dialog.waitFor({ state: "detached", timeout: 2500 });
+  assert.equal(await room.count(), 0);
+  await checkCachedAnchors(page, text, room);
+  assert.deepEqual(await page.evaluate(() => window.alignmentChanges), [
+    { enabled: true }, { enabled: true },
+    { action: "rename", target: "1".repeat(32), name: longName },
+    { action: "rename", target: "1".repeat(32), name: longName },
+    { action: "add" }, { action: "cancel" },
+    { action: "update", target: "2".repeat(32) }, { action: "pause" }, { action: "resume" }, { action: "pause" },
+    { action: "update", target: "1".repeat(32) }, { action: "delete", target: "2".repeat(32) },
+    { action: "rename", target: "4".repeat(32), name: "另一间房" },
+    { action: "delete", target: "4".repeat(32) }, { action: "forget", target: "3".repeat(32) },
+  ]);
+  assert(await page.evaluate(offset => window.calls.slice(offset)
+    .every(cmd => ["status", "set_alignment", "alignment_action", "alignment_details"].includes(cmd)), start));
+  await page.evaluate(() => { window.testState = window.beforeAlignment; });
+  await text("刷新状态").click();
+}
+
+async function checkAnchorComparison(page, room) {
+  const dialog = page.getByRole("dialog", { name: "锚点详细信息" });
+  const check = dialog.getByRole("region", { name: /基站比对.*查看时快照/ });
+  const inspect = room.getByRole("button", { name: "详细信息" });
+  assert.equal(await page.getByText("忽略未绑定的比对").count(), 0);
+  const original = await page.evaluate(() => window.testState.alignment);
+  for (const count of [0, 1, 2]) {
+    const summary = await page.evaluate(n => {
+      const state = window.testState.alignment;
+      const matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+      const labels = ["当前没有基站上报有效位姿，无法比对相对布局。", "只有 1 台共同基站，无法比对相对布局。",
+        "2 台共同基站，最大相对偏差 36.0 mm / 0.60°。"];
+      const rows = ["LHB-3", "LHB-5", "LHB-4", "LHB-019ABE35"].map((serial, i) => {
+        const compared = n === 2 && i < 2;
+        const note = i === 3 ? "仅当前房间有记录，锚点未保存这台基站。" :
+          i === 2 ? "保存时没有驱动上报的有效位姿。" :
+          i >= n ? "当前离线，没有可用的驱动位姿。" :
+          compared ? "与 " + (i === 0 ? "LHB-5" : "LHB-3") + " 的相对位置差超限。" : "缺少第二台共同基站。";
+        return { serial, note, position_mm: compared ? 36.018 : null, angle_deg: compared ? 0.598 : null,
+          exceeded: compared };
+      });
+      state.stations = rows.map(({ serial }, i) => ({
+        serial, connected: i < n, valid: i < n, origin: i === 0, database: matrix, reported: i < n ? matrix : null,
+        openhouse_uncertainty_mm: null, database_variance: 0,
+      }));
+      Object.assign(state, { online_stations: n, valid_stations: n, can_add: n > 0 });
+      window.stationCheck = { summary: labels[n], rows };
+      Object.assign(state.anchors[0], {
+        station_summary: labels[n],
+        warning: n === 2 ? "LHB-3 与 LHB-5 的相对位姿偏差为 36.0 mm / 0.60°，位置偏差超过 30 mm。请核对基站和校准。" : "",
+      });
+      return labels[n];
+    }, count);
+    await page.getByText("刷新状态", { exact: true }).click();
+    assert(await room.getByText(summary).isVisible());
+    assert.equal(await room.locator(".row-warning").count(), count === 2 ? 1 : 0);
+    if (count === 2) {
+      assert(await page.getByText("已对齐", { exact: true }).isVisible());
+      assert(await room.getByText("当前使用").isVisible());
+      assert(await page.getByRole("button", { name: "暂停对齐" }).isEnabled());
+      const warning = await room.locator(".row-warning").innerText();
+      await page.getByText("概览", { exact: true }).click();
+      const notice = page.getByRole("alert").filter({ hasText: "对齐仍生效。" + warning.trim() });
+      assert(await notice.isVisible());
+      await notice.getByText("查看锚点").click();
+    }
+    await inspect.click();
+    await check.getByText(summary).waitFor();
+    if (count < 2) {
+      assert.equal(await check.getByText("未比对").count(), 4);
+      assert.equal(await check.getByText("超限").count(), 0);
+      assert(!/mm|°/.test(await check.innerText()));
+      assert(await check.getByText(count ? /缺少第二台/ : /当前离线/).first().isVisible());
+      await page.keyboard.press("Escape");
+    }
+  }
+  const summary = await page.evaluate(() => window.stationCheck.summary);
+  const rows = check.getByRole("listitem");
+  assert.equal(await rows.count(), 4);
+  assert.equal(await check.getByText("超限", { exact: true }).count(), 2);
+  assert(await check.getByText(/相对其他共同基站的最大位置和角度偏差/).isVisible());
+  assert.match(await rows.first().innerText(), /相对位置差.*36\.0 mm.*相对角度差.*0\.60°.*与 LHB-5/s);
+  assert.match(await rows.nth(1).innerText(), /与 LHB-3/);
+  assert.equal(await check.getByText("未比对").count(), 2);
+  assert.match(await rows.last().innerText(), /LHB-019ABE35.*仅当前房间有记录/s);
+  assert(!/mm|°/.test(await rows.last().innerText()));
+  assert(await check.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+    [...el.querySelectorAll("li")].every(row => row.scrollWidth <= row.clientWidth + 1)));
+  assert.deepEqual(page.viewportSize(), { width: 640, height: 480 });
+  assert.deepEqual(await dialog.locator("h3").allTextContents().then(headings =>
+    headings.map(h => h.trim().slice(0, 4))), ["相对变换", "基站比对", "基站位姿"]);
+  const before = await page.evaluate(() => {
+    window.stationCheck.summary = "轮询不应改写快照";
+    return window.calls.length;
+  });
+  await page.waitForFunction(n => window.calls.slice(n).includes("status"), before, { timeout: 2500 });
+  assert(await check.getByText(summary).isVisible());
+  assert(!(await page.evaluate(n => window.calls.slice(n).includes("alignment_details"), before)));
+  // A lost location invalidates the comparison until the user explicitly reopens the dialog.
+  await page.evaluate(() => { window.testState.alignment.anchors[0].visible = false; });
+  await dialog.getByText("未定位 · 已绑定").waitFor({ timeout: 2500 });
+  assert.equal(await check.count(), 0);
+  await page.evaluate(() => { window.testState.alignment.anchors[0].visible = true; });
+  await dialog.getByText("已定位 · 已绑定").waitFor({ timeout: 2500 });
+  assert.equal(await check.count(), 0);
+  await page.keyboard.press("Escape");
+  await page.evaluate(value => { window.testState.alignment = value; }, original);
+  await page.getByText("刷新状态", { exact: true }).click();
+}
+
+async function checkStations(page) {
+  const table = page.getByRole("table", { name: "基站状态" });
+  const row = serial => table.getByRole("row").filter({ hasText: serial });
+  const first = row("LHB-019ABE35");
+  assert(await page.getByText("当前房间 18446744073709551615").isVisible());
+  const header = table.getByRole("columnheader", { name: /位置不确定度/ });
+  assert.equal(await header.count(), 1);
+  assert.match(await header.innerText(), /OpenHouse/);
+  assert.equal(await table.getByRole("columnheader").count(), 5);
+  assert(await first.getByText("原点").isVisible());
+  assert(await first.getByText("已连接").isVisible());
+  assert(await first.getByText("待上报").isVisible());
+  assert.equal(await first.getByRole("cell").nth(2).innerText(), "—");
+  assert(await first.getByText("查看历史").isVisible());
+  assert(await page.getByText(/仅驱动上报的有效位姿参与比对/).isVisible());
+  assert(await row("LHB-2").getByText("未连接").isVisible());
+  assert(await row("LHB-2").getByText("离线").isVisible());
+  assert.equal(await row("LHB-2").getByRole("cell").nth(2).innerText(), "—");
+  assert.equal(await row("LHB-2").getByRole("button").count(), 0);
+  assert.equal(await row("LHB-3").getByText("未知").count(), 2);
+  assert.equal(await row("LHB-3").getByRole("cell").nth(2).innerText(), "—");
+  assert.equal(await table.getByText("0 mm", { exact: true }).count(), 0);
+  const expand = first.getByRole("button");
+  await expand.click();
+  assert(await table.getByText("历史数据库", { exact: true }).isVisible());
+  assert.equal(await table.getByText("当前驱动", { exact: true }).count(), 0);
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    state.valid_stations = 1;
+    state.can_add = true;
+    state.anchors[1].can_update = true;
+    Object.assign(state.stations[0], { valid: true, reported: [0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0],
+      standing: [1, 0, 0, -2.25, 0, 1, 0, 1.5, 0, 0, 1, 0.125] });
+  });
+  await table.getByText("当前驱动", { exact: true }).waitFor({ timeout: 2500 });
+  assert.equal(await first.getByRole("cell").nth(2).innerText(), "0.125 mm");
+  assert(await first.getByText("有效", { exact: true }).isVisible());
+  assert.match(await table.locator("summary").first().innerText(), /SteamVR 站姿.*-2\.250.*1\.500.*0\.125/s);
+  assert(await table.getByText(/SteamVR 实际回读.*位置（米）.*内旋（度）/).isVisible());
+  assert(await table.getByText(/Lighthouse 原始空间/).isVisible());
+  const pose = table.locator("summary").filter({ hasText: "驱动" });
+  assert.match(await pose.innerText(), /偏航\s*90\.00°/);
+  assert.match(await table.locator("summary").filter({ hasText: "历史数据库" }).innerText(), /1\.250.*-1\.500/s);
+  await pose.click();
+  assert.deepEqual(page.viewportSize(), { width: 640, height: 480 });
+  assert(await table.evaluate(t => t.scrollWidth <= t.clientWidth + 1 &&
+    [...t.querySelectorAll("summary")].every(row => row.scrollWidth <= row.clientWidth + 1)));
+  // An actual zero differs from an unavailable value. Polling keeps rows open.
+  await page.evaluate(() => {
+    window.testState.alignment.stations[0].openhouse_uncertainty_mm = 0;
+  });
+  await first.getByText("0 mm", { exact: true }).waitFor({ timeout: 2500 });
+  assert(await table.locator("details[open] pre").isVisible());
+  // An offline station keeps its historical coordinates, never its live pose or uncertainty.
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    Object.assign(state, { station_source: "openhouse", online_stations: 0, valid_stations: 0 });
+    Object.assign(state.stations[0], { connected: false, valid: false });
+  });
+  await first.getByText("离线").waitFor({ timeout: 2500 });
+  assert.equal(await table.getByText("SteamVR 站姿", { exact: true }).count(), 0);
+  assert(await first.getByText("原点").isVisible());
+  assert(await table.getByText("历史数据库", { exact: true }).isVisible());
+  assert.equal(await table.getByText("当前驱动", { exact: true }).count(), 0);
+  assert.match(await header.innerText(), /OpenHouse/);
+  assert.equal(await first.getByRole("cell").nth(2).innerText(), "—");
+  assert.equal(await first.getByRole("cell").nth(2).getAttribute("title"), null);
+  // Even a valid pose cannot turn a missing OpenHouse estimate into a database value.
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    Object.assign(state, { online_stations: 1, valid_stations: 1 });
+    Object.assign(state.stations[0], { connected: true, valid: true, openhouse_uncertainty_mm: null });
+  });
+  await first.getByText("未提供").waitFor({ timeout: 2500 });
+  assert.match(await header.innerText(), /OpenHouse/);
+  await page.evaluate(() => {
+    const state = window.testState.alignment;
+    state.station_source = "database";
+    state.stations[0].openhouse_uncertainty_mm = 12.3;
+  });
+  await first.getByText("约 0 mm", { exact: true }).waitFor({ timeout: 2500 });
+  assert.equal(await header.count(), 1);
+  assert.match(await header.innerText(), /数据库历史参考/);
+  assert(await page.getByText(/历史方差估算，不代表当前精度.*平方米.*尚未确认/).isVisible());
+  const estimate = row("LHB-2").getByRole("cell").nth(2);
+  assert.equal(await estimate.innerText(), "—");
+  assert.equal(await estimate.getAttribute("title"), null);
+  assert.equal(await row("LHB-3").getByRole("cell").nth(2).innerText(), "—");
+  await page.evaluate(() => { window.testState.alignment.stations[0].database_variance = 0.0000240486934; });
+  await first.getByText("约 4.904 mm").waitFor({ timeout: 2500 });
+  assert.match(await first.getByRole("cell").nth(2).getAttribute("title"), /历史方差原值.*0\.0000240486934/);
+  assert(await table.evaluate(t => t.scrollWidth <= t.clientWidth + 1));
+  // A stale list must disappear as soon as the active room is unknown.
+  await page.evaluate(() => { window.testState.alignment.station_universe = null; });
+  await table.waitFor({ state: "detached", timeout: 2500 });
+  assert.equal(await page.getByText(/LHB-019ABE35|当前基站在线/).count(), 0);
+  assert(await page.getByText(/等待 Lighthouse 设备上线并识别当前房间/).isVisible());
+  await page.evaluate(() => { window.testState.alignment.station_universe = "37"; });
+  await page.getByText("当前房间 37", { exact: true }).waitFor({ timeout: 2500 });
+  assert.equal(await table.locator("summary").count(), 0);
+}
+
+async function checkCachedAnchors(page, text, room) {
+  // SteamVR can still supply live station information after the headset leaves.
+  assert(await page.getByRole("table", { name: "基站状态" }).isVisible());
+  await page.evaluate(() => {
+    window.testState.phase = "listening";
+    const state = window.testState.alignment;
+    Object.assign(state, { cached: true, saved: 1, catalog_ready: false, phase: "waiting", can_cancel: true });
+    Object.assign(state.anchors[0], {
+      saved: true, name: "缓存客厅", selected: true, visible: true, warning: "已过期的警告",
+      can_update: true, can_delete: true, station_summary: "已过期的比对",
+    });
+    Object.assign(window.testState.stream, { server_pid: null, private_steamvr: null });
+  });
+  await text("刷新状态").click();
+  await text("上次同步 · 只读").waitFor();
+  assert.equal(await text("基站状态").count(), 0);
+  for (const label of ["已过期的警告", "已过期的比对", "当前使用", "已定位", "删除锚点", "更新锚点", "取消操作"]) {
+    assert.equal(await text(label).count(), 0);
+  }
+  assert(await text("添加锚点").isDisabled());
+  assert(await room.getByRole("button", { name: "重命名" }).isDisabled());
+  assert(await text("解除绑定").isDisabled());
+  const inspect = room.getByRole("button", { name: "详细信息" });
+  await inspect.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("上次同步 · 只读 · 已绑定").waitFor();
+  assert.equal(await dialog.getByRole("heading", { name: /基站比对/ }).count(), 0);
+  assert.equal(await dialog.getByText("历史数据库", { exact: true }).count(), 2);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    // A new connection must not edit cached entries even if other flags allow it.
+    Object.assign(window.testState.alignment, { phase: "syncing", catalog_ready: true });
+  });
+  await text("刷新状态").click();
+  assert(await inspect.isEnabled());
+  assert(await text("解除绑定").isDisabled());
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment, { phase: "ready", can_cancel: false, can_add: true });
+  });
+  await text("刷新状态").click();
+  assert(await text("添加锚点").isDisabled());
+  assert(await text("解除绑定").isDisabled());
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment, { cached: false, saved: 0, anchors: [] });
+  });
+  await text("刷新状态").click();
+  await text("共 0 个 · 已绑定 0 · 已定位 0").waitFor();
+  assert.equal(await text("上次同步 · 只读").count(), 0);
+  assert.equal(await room.count(), 0);
+}
+
+async function checkAnchorDetails(page, room) {
+  const dialog = page.getByRole("dialog", { name: "锚点详细信息" });
+  const open = room.getByRole("button", { name: "详细信息" });
+  await open.click();
+  await dialog.getByText("0a36fd28-fcac-4314-a08b-4e65ab76caf0").waitFor();
+  assert(await dialog.getByText("calibration_v1").isVisible());
+  assert(await dialog.getByText("修订号 17").isVisible());
+  assert(await dialog.getByText("18446744073709551615").isVisible());
+  assert(await dialog.getByText("未定位 · 已绑定").isVisible());
+  assert.equal(await dialog.getByText("LHB-3").count(), 2);
+  assert(await dialog.getByText("LHB-5").isVisible());
+  assert.equal(await dialog.getByText("历史数据库", { exact: true }).count(), 2);
+  assert.equal(await dialog.getByText("保存时驱动", { exact: true }).count(), 2);
+  assert(await dialog.getByText(/历史数据库坐标不参与比对/).isVisible());
+  const matrix = dialog.locator("details").filter({ hasText: "Lighthouse → 锚点" });
+  const coordinates = await matrix.locator("summary").innerText();
+  assert.match(coordinates, /-9\.010.*2\.123.*0\.187/s);
+  assert.match(coordinates, /偏航\s*90\.00°.*俯仰\s*0\.00°.*滚转\s*0\.00°/s);
+  assert(await dialog.getByText(/Y-X-Z 内旋/).isVisible());
+  assert(await dialog.getByText(/滚转合并到偏航/).isVisible());
+  const previews = dialog.locator("summary");
+  assert.equal(await previews.count(), 5);
+  assert.equal(await dialog.locator("details[open]").count(), 0);
+  assert.match(await previews.last().innerText(), /偏航\s*-180\.00°.*滚转\s*-180\.00°/s);
+  assert(!(await previews.nth(1).innerText()).includes("-0.000"));
+  assert.deepEqual(page.viewportSize(), { width: 640, height: 480 });
+  assert(await previews.evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth + 1)));
+  await matrix.locator("summary").click();
+  assert(await matrix.locator("pre").isVisible());
+  const driver = dialog.locator("details").filter({ hasText: "驱动" }).first();
+  await driver.locator("summary").click();
+  const raw = await driver.locator("pre").innerText();
+  assert(raw.includes("0.0000123456789"));
+  assert.equal(raw.split("\n").length, 3);
+  assert.equal(raw.trim().split(/\s+/).length, 12);
+  assert(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1 &&
+    [...d.querySelectorAll("*")].some(e => e.scrollHeight > e.clientHeight && getComputedStyle(e).overflowY === "auto")));
+  const before = await page.evaluate(() => window.calls.length);
+  await page.waitForFunction(n => window.calls.slice(n).includes("status"), before, { timeout: 2500 });
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c === "alignment_details").length), 1);
+  assert(await driver.locator("pre").isVisible());
+  await dialog.getByRole("button", { name: "关闭详细信息" }).click();
+  await page.evaluate(() => { window.stationPoseProfile = { center: [0.01954, -0.00004, 0.45] }; });
+  await open.click();
+  await dialog.getByText("calibration_v2").waitFor();
+  assert(await dialog.getByText("校准中心").isVisible());
+  assert.match(await dialog.locator(".center").innerText(), /X 0\.020.*Y 0\.000.*Z 0\.450/s);
+  assert.equal(await dialog.getByText(/房间编号|原点基站|历史数据库|保存时驱动|Lighthouse → 锚点/).count(), 0);
+  assert(await dialog.getByText(/多台匹配时联合计算/).isVisible());
+  const stationPoses = dialog.locator("details").filter({ hasText: "基站 → 锚点" });
+  assert.equal(await stationPoses.count(), 2);
+  const sample = stationPoses.first();
+  assert.match(await sample.locator("summary").innerText(), /-1\.230.*2\.346.*0\.187.*偏航\s*90\.00°/s);
+  assert.equal(await dialog.locator("details[open]").count(), 0);
+  await sample.locator("summary").click();
+  assert.match(await sample.locator("pre").innerText(), /2\.3456/);
+  assert(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.stationPoseProfile.center = null; });
+  await open.click();
+  await dialog.getByText("calibration_v2").waitFor();
+  assert.equal(await dialog.locator(".center").innerText(), "未记录");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.stationPoseProfile = null; window.mismatchedTarget = true; });
+  await open.click();
+  await dialog.getByText(/锚点已变化/).waitFor();
+  assert.equal(await dialog.getByText("LHB-3").count(), 0);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.mismatchedTarget = false; });
 }
 
 async function checkGestures(page, text) {
@@ -768,9 +1475,12 @@ async function checkGestures(page, text) {
   await page.evaluate(() => { window.testState.gestures.modules.at(-1).error = "模块执行已暂停。"; });
   await text("模块执行已暂停。").waitFor();
   assert.equal(await text("-0.36").count(), 0);
-  for (const width of [640, 685, 686, 805, 806, 850, 851, 950, 951, 1024]) {
+  for (const width of [640, 730, 731, 850, 851, 990, 991, 1024]) {
     await page.setViewportSize({ width, height: 480 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "input width " + width);
+    assert(await page.locator(".connection").evaluate(el =>
+      el.getBoundingClientRect().right <= innerWidth - parseFloat(getComputedStyle(el.parentElement).paddingRight) + 1
+    ), "header width " + width);
     assert(await down.evaluate(element => element.getBoundingClientRect().right <= innerWidth));
   }
   await page.setViewportSize({ width: 640, height: 480 });

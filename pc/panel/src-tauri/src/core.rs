@@ -21,6 +21,8 @@ pub struct Status {
     sharing_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gestures: Option<gestures::Gestures>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alignment: Option<Alignment>,
     #[serde(flatten)]
     audio: Audio,
     devices: Vec<Device>,
@@ -29,6 +31,158 @@ pub struct Status {
     audio_error: Option<String>,
     downlink_active: bool,
     uplink_active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Alignment {
+    enabled: bool,
+    #[serde(default)]
+    catalog_ready: bool,
+    #[serde(default)]
+    cached: bool,
+    phase: String,
+    message: String,
+    devices: usize,
+    #[serde(default)]
+    station_status_known: bool,
+    station_universe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station_source: Option<String>,
+    #[serde(default)]
+    online_stations: usize,
+    #[serde(default)]
+    valid_stations: usize,
+    #[serde(default)]
+    stations: Vec<StationStatus>,
+    saved: usize,
+    applied: bool,
+    can_add: bool,
+    can_pause: bool,
+    can_resume: bool,
+    can_cancel: bool,
+    anchors: Vec<Anchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<AnchorDetails>,
+    position_error_mm: Option<f64>,
+    angle_error_deg: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AnchorDetails {
+    target: String,
+    anchor: String,
+    format: Option<String>,
+    revision: u64,
+    universe: Option<String>,
+    origin: Option<String>,
+    anchor_from_lighthouse: Option<[f64; 12]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    center_m: Option<[f64; 3]>,
+    stations: Vec<StationDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station_check: Option<StationCheck>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StationCheck {
+    summary: String,
+    rows: Vec<StationCheckRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StationCheckRow {
+    serial: String,
+    note: String,
+    position_mm: Option<f64>,
+    angle_deg: Option<f64>,
+    exceeded: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StationDetails {
+    serial: String,
+    database: Option<[f64; 12]>,
+    reported: Option<[f64; 12]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_from_station: Option<[f64; 12]>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StationStatus {
+    #[serde(flatten)]
+    pose: StationDetails,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standing: Option<[f64; 12]>,
+    connected: Option<bool>,
+    valid: Option<bool>,
+    openhouse_uncertainty_mm: Option<f64>,
+    database_variance: Option<f64>,
+    origin: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Anchor {
+    target: String,
+    anchor: String,
+    name: String,
+    saved: bool,
+    visible: bool,
+    selected: bool,
+    stations: usize,
+    live_stations: usize,
+    can_update: bool,
+    #[serde(default)]
+    can_delete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station_summary: Option<String>,
+    warning: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlignmentAction {
+    Add,
+    Update,
+    Rename,
+    Forget,
+    Delete,
+    Pause,
+    Resume,
+    Cancel,
+}
+
+fn valid_anchor_target(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl AlignmentAction {
+    fn request(self, target: Option<String>, name: Option<String>) -> Result<Request, String> {
+        let targeted = matches!(
+            self,
+            Self::Rename | Self::Update | Self::Forget | Self::Delete
+        );
+        if target.as_deref().is_some_and(|id| !valid_anchor_target(id))
+            || targeted != target.is_some()
+        {
+            return Err("锚点标识有误，请刷新后重试。".into());
+        }
+        let name = match (name.as_deref(), &self) {
+            (Some(s), Self::Rename)
+                if (1..=64).contains(&s.trim().chars().count())
+                    && !s.chars().any(char::is_control) =>
+            {
+                Some(s.trim().to_owned())
+            }
+            (None, Self::Rename) => return Err("请输入锚点名称。".into()),
+            (None, _) => None,
+            _ => return Err("锚点名称需要 1 至 64 个字符，不能包含控制字符。".into()),
+        };
+        Ok(Request::AlignmentAction {
+            action: self,
+            target,
+            name,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -124,6 +278,19 @@ enum Request {
     },
     SetPrivateSteamvr {
         enabled: bool,
+    },
+    SetAlignment {
+        enabled: bool,
+    },
+    AlignmentDetails {
+        target: String,
+    },
+    AlignmentAction {
+        action: AlignmentAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     ImportGesture {
         path: String,
@@ -356,6 +523,35 @@ pub async fn set_private_steamvr(
 }
 
 #[tauri::command]
+pub async fn set_alignment(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetAlignment { enabled }).await
+}
+
+#[tauri::command]
+pub async fn alignment_details(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    target: String,
+) -> Result<Status, String> {
+    if !valid_anchor_target(&target) {
+        return Err("锚点标识有误，请刷新后重试。".into());
+    }
+    send(core.pid(false)?, Request::AlignmentDetails { target }).await
+}
+
+#[tauri::command]
+pub async fn alignment_action(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    action: AlignmentAction,
+    target: Option<String>,
+    name: Option<String>,
+) -> Result<Status, String> {
+    send(core.pid(false)?, action.request(target, name)?).await
+}
+
+#[tauri::command]
 pub async fn set_audio(
     core: tauri::State<'_, crate::lifecycle::Core>,
     settings: Audio,
@@ -452,6 +648,195 @@ mod tests {
         assert!(after.share_inputs);
         assert_eq!(after.sharing_error.as_deref(), Some("无法发布共享数据"));
         assert_eq!(after.video, before.video);
+    }
+
+    #[test]
+    fn alignment_round_trip_and_actions() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(legacy.alignment.is_none());
+        status["alignment"] = json!({
+            "enabled":true, "catalog_ready":true, "cached":false, "phase":"conflict", "message":"当前可见的锚点相互冲突。",
+            "devices":2, "saved":2, "applied":false, "can_add":false,
+            "station_universe":"18446744073709551615","station_status_known":true,"online_stations":1,"valid_stations":1,
+            "station_source":"openhouse",
+            "stations":[
+                {"serial":"LHB-1","connected":true,"valid":true,"origin":true,
+                 "openhouse_uncertainty_mm":0.125,"database_variance":2.40486934e-5,
+                 "database":[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.],
+                 "reported":[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.],
+                 "standing":[1.,0.,0.,2.,0.,1.,0.,0.,0.,0.,1.,0.]},
+                {"serial":"LHB-2","connected":null,"valid":null,"origin":false,
+                 "openhouse_uncertainty_mm":null,"database_variance":null,"database":null,"reported":null}
+            ],
+            "can_pause":false, "can_resume":true, "can_cancel":false,
+            "position_error_mm":94.5,"angle_error_deg":2.5,
+            "anchors":[
+                {"anchor":"ac1356be","target":"df".repeat(16),"name":"客厅","saved":true,
+                 "visible":true,"selected":false,"stations":3,"live_stations":2,
+                 "station_summary":"只有 1 台共同基站，无法比对相对布局。",
+                 "can_update":true,"can_delete":true,"warning":""},
+                {"anchor":"ac1356be","target":"ed".repeat(16),"name":"客厅北","saved":true,
+                 "visible":true,"selected":false,"stations":2,"live_stations":0,
+                 "can_update":false,"can_delete":false,"warning":""}
+            ]
+        });
+        let live: Status = serde_json::from_value(status.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(live).unwrap()["alignment"],
+            status["alignment"]
+        );
+        // Older cores don't report station availability or headset deletion.
+        let mut previous = status["alignment"].clone();
+        for key in [
+            "online_stations",
+            "valid_stations",
+            "station_universe",
+            "station_source",
+            "station_status_known",
+            "catalog_ready",
+            "cached",
+            "stations",
+        ] {
+            previous.as_object_mut().unwrap().remove(key);
+        }
+        previous["anchors"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("can_delete");
+        let old: Alignment = serde_json::from_value(previous).unwrap();
+        assert!(!old.station_status_known && !old.anchors[0].can_delete && !old.catalog_ready);
+        assert!(!old.cached && old.stations.is_empty() && old.station_universe.is_none());
+        assert!(old.station_source.is_none() && old.anchors[1].station_summary.is_none());
+        status["alignment"]["cached"] = json!(true);
+        status["alignment"]["catalog_ready"] = json!(false);
+        let cached: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(cached.alignment.unwrap().cached);
+        assert_eq!(
+            serde_json::to_value(Request::SetAlignment { enabled: true }).unwrap(),
+            json!({"op":"set_alignment","enabled":true})
+        );
+        for verb in [
+            "add", "update", "rename", "forget", "delete", "pause", "resume", "cancel",
+        ] {
+            let action = serde_json::from_value::<AlignmentAction>(json!(verb)).unwrap();
+            let target =
+                matches!(verb, "update" | "rename" | "forget" | "delete").then(|| "df".repeat(16));
+            let name = (verb == "rename").then(|| " 客厅南 ".to_string());
+            let mut expected = json!({"op":"alignment_action","action":verb});
+            if let Some(id) = &target {
+                expected["target"] = json!(id);
+            }
+            if name.is_some() {
+                expected["name"] = json!("客厅南");
+            }
+            let request = action.request(target, name).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), expected);
+        }
+        for old in ["capture", "verify", "reset", "clear_all"] {
+            assert!(serde_json::from_value::<AlignmentAction>(json!(old)).is_err());
+        }
+    }
+
+    #[test]
+    fn anchor_details_preserve_ids_and_both_station_sources() {
+        use serde_json::json;
+        let target = "af".repeat(16);
+        assert!(valid_anchor_target(&target));
+        for invalid in ["a".repeat(31), "0".repeat(33), "z".repeat(32)] {
+            assert!(!valid_anchor_target(&invalid));
+        }
+        assert_eq!(
+            serde_json::to_value(Request::AlignmentDetails {
+                target: target.clone()
+            })
+            .unwrap(),
+            json!({"op":"alignment_details","target":target})
+        );
+        let matrix = [1., 0., 0., 1.25, 0., 1., 0., -2., 0., 0., 1., 0.5];
+        let mut value = json!({
+            "target":target, "anchor":"aec28acd-f404-412c-b882-05fa1158ca05",
+            "format":"calibration_v1","revision":17,
+            "universe":"18446744073709551615","origin":"LHB-1",
+            "anchor_from_lighthouse":matrix,
+            "stations":[
+                {"serial":"LHB-1","database":matrix,"reported":matrix},
+                {"serial":"LHB-2","database":null,"reported":matrix}
+            ]
+        });
+        let details: AnchorDetails = serde_json::from_value(value.clone()).unwrap();
+        assert!(details.station_check.is_none());
+        assert_eq!(serde_json::to_value(details).unwrap(), value);
+        value["station_check"] = json!({
+            "summary":"已比对 2 台共同基站的相对布局。",
+            "rows":[
+                {"serial":"LHB-1","note":"相对 LHB-2 超限。","position_mm":40.1,"angle_deg":0.0,"exceeded":true},
+                {"serial":"LHB-2","note":"相对 LHB-1 超限。","position_mm":40.1,"angle_deg":0.0,"exceeded":true},
+                {"serial":"LHB-3","note":"仅当前房间有记录。","position_mm":null,"angle_deg":null,"exceeded":false}
+            ]
+        });
+        let details: AnchorDetails = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(details).unwrap(), value);
+        value["stations"][0]["database"] = json!([1., 2., 3.]);
+        assert!(serde_json::from_value::<AnchorDetails>(value).is_err());
+    }
+
+    #[test]
+    fn anchor_details_preserve_center_and_station_poses_in_anchor_space() {
+        use serde_json::json;
+        let mut value = json!({
+            "target":"af".repeat(16),"anchor":"aec28acd-f404-412c-b882-05fa1158ca05",
+            "format":"calibration_v2","revision":18,"universe":"37","origin":"LHB-1",
+            "anchor_from_lighthouse":null,"center_m":[0.25,1.8,-0.65],
+            "stations":[{
+                "serial":"LHB-1","database":null,"reported":null,
+                "anchor_from_station":[1.,0.,0.,-1.25,0.,1.,0.,2.,0.,0.,1.,0.5]
+            }]
+        });
+        let details: AnchorDetails = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(details).unwrap(), value);
+        value["center_m"] = json!([0., 1.]);
+        assert!(serde_json::from_value::<AnchorDetails>(value.clone()).is_err());
+        value["center_m"] = json!(null);
+        assert!(serde_json::from_value::<AnchorDetails>(value.clone()).is_ok());
+        value["stations"][0]["anchor_from_station"] = json!([1., 2., 3.]);
+        assert!(serde_json::from_value::<AnchorDetails>(value).is_err());
+    }
+
+    #[test]
+    fn unbound_anchor_details_distinguish_notes_from_unwritten_data() {
+        use serde_json::json;
+        for (format, revision) in [(None, 0), (Some("note_v1"), 1)] {
+            let details: AnchorDetails = serde_json::from_value(json!({
+                "target":"f".repeat(32), "anchor":"aec28acd-f404-412c-b882-05fa1158ca05",
+                "format":format, "revision":revision, "universe":null, "origin":null,
+                "anchor_from_lighthouse":null, "stations":[]
+            }))
+            .unwrap();
+            assert_eq!(details.format.as_deref(), format);
+            assert_eq!(details.revision, revision);
+        }
+    }
+
+    #[test]
+    fn anchor_commands_require_the_right_target_and_name() {
+        use AlignmentAction::*;
+        let target = || Some("ab".repeat(16));
+        for action in [Forget, Delete, Update, Rename] {
+            assert!(action.request(None, None).is_err());
+        }
+        assert!(Forget.request(Some(" ".into()), None).is_err());
+        assert!(Delete.request(Some(" ".into()), None).is_err());
+        assert!(Delete.request(target(), Some("客厅".into())).is_err());
+        assert!(Cancel.request(target(), None).is_err());
+        assert!(Update.request(target(), Some("客厅".into())).is_err());
+        assert!(Rename.request(target(), None).is_err());
+        for invalid in ["   ".to_string(), "a\nb".to_string(), "锚".repeat(65)] {
+            assert!(Rename.request(target(), Some(invalid)).is_err());
+        }
+        assert!(Rename.request(target(), Some("📍".repeat(64))).is_ok());
     }
 
     #[test]

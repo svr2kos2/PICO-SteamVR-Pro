@@ -3,19 +3,20 @@
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowRight, Box, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
-    Hand, Mic, Monitor, PanelBottom, RefreshCw, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
+    Hand, Mic, Monitor, PanelBottom, RefreshCw, Scan, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
     applyingVideo, canApply, changed, direction, phases, preferences, steamVrMode,
-    validVideo, videoChanged, type Audio, type GestureChange, type Snapshot, type Video,
+    validVideo, videoChanged, type AlignmentChange, type Audio, type GestureChange, type Snapshot, type Video,
   } from "./model";
+  import AlignmentSettings from "./AlignmentSettings.svelte";
   import AudioSettings from "./AudioSettings.svelte";
   import Headset from "./Headset.svelte";
   import InputSettings from "./InputSettings.svelte";
   import VideoSettings from "./VideoSettings.svelte";
   import mark from "../app-icon.svg";
 
-  let page = $state<"overview" | "audio" | "video" | "input" | "settings">("overview");
+  let page = $state<"overview" | "audio" | "video" | "input" | "environment" | "settings">("overview");
   let core = $state.raw<Snapshot | null>(null);
   let audio = $state<Audio>({
     downlink: false, uplink: false, device_id: null, output_id: null, mic_source: "UNPROCESSED",
@@ -31,6 +32,18 @@
   const settingCommands = { share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr" };
   let settingErrors = $state({ share_inputs: "", private_steamvr: "" });
   const steamVr = $derived(steamVrMode(core));
+  const steamVrRunning = $derived(steamVr.active !== null || !!core?.stream?.server_pid ||
+    core?.phase === "streaming" || core?.phase === "reconnecting");
+  let alignmentError = $state("");
+  const alignmentAlert = $derived.by(() => {
+    const state = core?.alignment;
+    if (!state?.enabled || core?.phase !== "streaming") return "";
+    if (state.cached && state.phase !== "error" && state.phase !== "blocked") return "";
+    if (state.phase === "error" || state.phase === "blocked") return state.message || "暂时无法恢复空间对齐。";
+    const warning = state.anchors.find(a => a.visible && a.warning)?.warning ||
+      (state.phase === "conflict" ? "检测到锚点冲突，请检查房间和基站位置。" : "");
+    return warning && state.applied ? "对齐仍生效。" + warning : warning;
+  });
   let gestureError = $state("");
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
@@ -49,6 +62,7 @@
     if (core && videoChanged(core.video, value.video)) videoError = "";
     if (core?.share_inputs !== value.share_inputs) settingErrors.share_inputs = "";
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
+    if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
@@ -69,6 +83,7 @@
       clearMessage();
       streamError = "";
       settingErrors = { share_inputs: "", private_steamvr: "" };
+      alignmentError = "";
       gestureError = "";
     }
     try {
@@ -144,6 +159,33 @@
       return !!updated;
     } catch (error) {
       gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
+      return false;
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function readDetails(target: string) {
+    // A one-off details response may arrive after a newer status poll. Only
+    // the open dialog consumes it, never replace the main snapshot with it.
+    const snapshot = await invoke<Snapshot>("alignment_details", { target });
+    const details = snapshot.alignment?.details;
+    if (!details || details.target !== target) throw "锚点已变化，请刷新后重试。";
+    return details;
+  }
+
+  async function editAlignment({ command, args }: AlignmentChange) {
+    if (saving || switching || !core?.alignment) return false;
+    switching = true;
+    ++ticket;
+    loading = false;
+    alignmentError = "";
+    try {
+      applySnapshot(await invoke<Snapshot>(command, args));
+      stamp();
+      return true;
+    } catch (error) {
+      alignmentError = typeof error === "string" ? error : "空间对齐操作未完成，请刷新状态。";
       return false;
     } finally {
       switching = false;
@@ -253,6 +295,15 @@
     }, 300);
     return () => window.clearInterval(timer);
   });
+
+  // SteamVR can keep reporting stations while the headset is on standby.
+  $effect(() => {
+    if (page !== "environment" || !core?.alignment || !steamVrRunning) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 750);
+    return () => window.clearInterval(timer);
+  });
 </script>
 
 <header>
@@ -276,6 +327,10 @@
       <button aria-current={page === "input" ? "page" : undefined} onclick={() => page = "input"}>
         <Hand size={17} />输入
       </button>
+      <button aria-current={page === "environment" ? "page" : undefined} onclick={() => page = "environment"}>
+        <Scan size={17} />环境
+        {#if alignmentAlert}<span class="pending warning" aria-label="空间对齐提醒"></span>{/if}
+      </button>
       <button aria-current={page === "settings" ? "page" : undefined} onclick={() => page = "settings"}>
         <Settings size={17} />设置
       </button>
@@ -289,15 +344,26 @@
 
 <main>
   {#if page === "overview"}
+    {#if alignmentAlert}
+      <div class="notice alignment-alert" role="alert">
+        <CircleAlert size={17}/>{alignmentAlert}
+        <button class="link" onclick={() => page = "environment"}>查看锚点 <ArrowRight size={15}/></button>
+      </div>
+    {/if}
     <section class="hero" aria-labelledby="session-title">
       <div class="art"><Headset live={core?.phase === "streaming"}/></div>
       <div class="copy">
         <div class="eyebrow"><Wifi size={17} /> 局域网串流</div>
         <h1 id="session-title">{session?.[0] ?? (lastCheck ? "尚未连接核心" : "正在连接核心")}</h1>
-        <p role="status">{streamError || core?.stream?.error || session?.[1] || failed || "正在读取本机串流状态。"}</p>
+        {#if core?.phase === "reconnecting"}
+          <p role="status">{session?.[1]}</p>
+          {#if streamError || core.stream?.error}<p role="alert">{streamError || core.stream?.error}</p>{/if}
+        {:else}
+          <p role="status">{streamError || core?.stream?.error || session?.[1] || failed || "正在读取本机串流状态。"}</p>
+        {/if}
         {#if core?.phase === "listening" && core.stream?.address}
           <p class="metrics">本机地址　{core.stream.address}</p>
-        {:else if core?.peer}
+        {:else if core?.peer && core.phase !== "reconnecting"}
           <p class="metrics">{core.peer}
             {#if core.phase === "streaming" && core.stream}
               · {core.stream.fps.toFixed(1)} fps · 编码 {(core.stream.encode_us/1000).toFixed(1)} ms
@@ -319,7 +385,11 @@
             {core ? "刷新状态" : "重新连接"}
           </button>
         </div>
-        {#if core}<p class="trust">仅在可信局域网开启服务，同网段设备可直接连接。</p>{/if}
+        {#if core?.phase === "reconnecting"}
+          <p class="trust">停止串流或退出 PSVRP 会关闭本次启动的 SteamVR。</p>
+        {:else if core}
+          <p class="trust">仅在可信局域网开启服务，同网段设备可直接连接。</p>
+        {/if}
       </div>
     </section>
 
@@ -382,6 +452,24 @@
         <InputSettings {core} error={gestureError} busy={saving || switching} edit={editGesture} />
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取输入设置。"}</div>
+      {/if}
+    </section>
+  {:else if page === "environment"}
+    <section class="settings environment" aria-labelledby="environment-title">
+      <div class="section-title">
+        <h1 id="environment-title">环境设置</h1>
+        <button class="link" disabled={loading || saving || switching} onclick={() => refresh(true)}>
+          <span class={{ spin: loading }}><RefreshCw size={16} /></span>
+          {core ? "刷新状态" : "重新连接"}
+        </button>
+      </div>
+      {#if !core}
+        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取环境设置。"}</div>
+      {:else if core.alignment}
+        <AlignmentSettings alignment={core.alignment} session={core.phase} {steamVrRunning} privateMode={steamVr.active ?? steamVr.saved}
+          busy={saving || switching} error={alignmentError} edit={editAlignment} {readDetails}/>
+      {:else}
+        <div class="notice" role="status"><CircleAlert size={17}/>当前核心不支持空间对齐，请更新桌面程序。</div>
       {/if}
     </section>
   {:else if page === "settings"}
