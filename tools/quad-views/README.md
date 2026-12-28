@@ -18,7 +18,7 @@
 
 ### 注册范围
 
-开关默认关闭。开启后，仅在本机默认 OpenXR 运行时为 SteamVR 且已确认本次头显驱动的会话内，将本目录分发的 [64 位隐式层](automatic.json) 临时登记到当前用户的 `HKCU\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit`。不改 SteamVR、游戏目录或 OpenXR 默认运行时。会话结束时移除本安装路径对应的登记，短时断线的 30 秒重连期仍属于原会话。若进程异常终止，下次从原目录启动服务时会清理残留。
+开关默认关闭。开启后，仅在本机默认 OpenXR 运行时为 SteamVR 且已确认本次头显驱动的会话内，将本目录分发的 [64 位隐式层](automatic.json) 临时登记到当前用户的 `HKCU\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit`。不改 SteamVR、游戏目录或 OpenXR 默认运行时。[头显待机](../../docs/streaming.md#待机与重连)期间仍属于原会话，会话结束时移除本安装路径对应的登记。若进程异常终止，下次从原目录启动服务时会清理残留。
 
 该用户下的普通 64 位 OpenXR 程序都可能在此期间看到并加载隐式层。要求不加载第三方层的游戏请关闭总开关并重新连接。避免和其他四视图层同时启用。以管理员运行的游戏可能忽略 HKCU。当前仅验证 Windows x64、SteamVR/OpenXR 2.19.7 和单采样 RGBA8、RGBA16F 布局，未验证其他游戏的反作弊兼容性。
 
