@@ -110,6 +110,15 @@ enum Request {
     StartStream,
     StopStream,
     SetVideo(crate::settings::Video),
+    SetDial(crate::settings::Dial),
+    ConfigureHeadset {},
+    SetHomeCapture {
+        enabled: bool,
+    },
+    SetPassthrough(crate::settings::Passthrough),
+    HeadsetControl {
+        action: u8,
+    },
     SetInputSharing {
         enabled: bool,
     },
@@ -172,6 +181,11 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
             .map_err(|e| e.to_string()),
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
         Request::SetVideo(next) => stream.save_video(next),
+        Request::SetDial(next) => stream.save_dial(next),
+        Request::ConfigureHeadset {} => stream.configure_headset(),
+        Request::SetHomeCapture { enabled } => stream.set_home_capture(enabled),
+        Request::SetPassthrough(next) => stream.set_passthrough(next),
+        Request::HeadsetControl { action } => stream.headset_control(action),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
         Request::SetIndexFusion { enabled } => stream.save_index_fusion(enabled),
@@ -210,7 +224,9 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
     let sound = stream.audio().status();
     json!({"ok":true,"status":{
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
-        "stream":active,"video":stream.video(),
+        "stream":active,"video":stream.video(),"dial":stream.dial(),
+        "capture":stream.capture(),"passthrough":stream.passthrough(),
+        "headset_setup":stream.headset_setup(),
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
         "private_steamvr":stream.private_steamvr(),
@@ -351,6 +367,27 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(instance(&name, &local_acl()?, true).is_err());
         let r = exchange(&name, b"{\"op\":\"status\"}\n").await?;
+        assert_eq!(
+            r["status"]["dial"],
+            json!({"enabled":true,"rotation":"passthrough","press":"off"})
+        );
+        assert_eq!(r["status"]["capture"], json!({"settings":0,"home":false}));
+        assert_eq!(
+            r["status"]["passthrough"],
+            json!({"enabled":false,"arms":false,"protect_overlay":false})
+        );
+        assert_eq!(
+            r["status"]["stream"].get("headset_input"),
+            Some(&Value::Null)
+        );
+        assert_eq!(
+            r["status"]["headset_setup"],
+            json!({
+                "busy":false,"arm_sync_busy":false,"arm_sync_pending":false,"can_configure":false,
+                "message":null,"error":null,"arm_sync_error":null
+            })
+        );
+        assert_eq!(r["status"]["stream"]["passthrough_supported"], false);
         assert_eq!(r["status"]["uplink_active"], false);
         assert_eq!(r["status"]["downlink"], true);
         assert!(r["status"]["outputs"].is_array());
@@ -404,6 +441,20 @@ mod tests {
             |enabled: bool| format!("{{\"op\":\"set_index_fusion\",\"enabled\":{enabled}}}\n");
         let preset = |id: &str| format!("{{\"op\":\"set_fusion_preset\",\"preset\":\"{id}\"}}\n");
         for invalid in [
+            r#"{"op":"configure_headset"}"#,
+            r#"{"op":"set_headset_setup","auto":true}"#,
+            r#"{"op":"set_home_capture","enabled":1}"#,
+            r#"{"op":"set_passthrough","enabled":true}"#,
+            r#"{"op":"set_passthrough","enabled":false}"#,
+            r#"{"op":"set_passthrough","enabled":true,"arms":true,"protect_overlay":1}"#,
+            r#"{"op":"headset_control","action":32}"#,
+            r#"{"op":"headset_control","action":33}"#,
+            r#"{"op":"headset_control","action":34}"#,
+            r#"{"op":"headset_control","action":-1}"#,
+            r#"{"op":"set_dial","enabled":true,"rotation":"system_volume","press":"off"}"#,
+            r#"{"op":"set_dial","enabled":true,"rotation":"volume","press":"game_key"}"#,
+            r#"{"op":"set_dial","enabled":true,"rotation":"volume","press":"off","settings":19}"#,
+            r#"{"op":"set_dial","enabled":true,"rotation":"volume"}"#,
             r#"{"op":"set_index_fusion","enabled":true,"left":"LHR-00000001"}"#,
             r#"{"op":"set_fusion_preset","preset":"auto","enabled":true}"#,
             r#"{"op":"set_fusion_preset","preset":true}"#,
@@ -428,6 +479,30 @@ mod tests {
         assert_eq!(enabled["status"]["phase"], "idle");
         assert!(enabled["status"]["sharing_error"].is_null());
         let saved = || Controller::new(dir.join("video-v1.json"), false, Audio::default());
+        assert!(saved().share_inputs());
+        let dial = exchange(&name, b"{\"op\":\"set_dial\",\"enabled\":false,\"rotation\":\"brightness\",\"press\":\"passthrough_toggle\"}\n").await?;
+        let expected = json!({"enabled":true,"rotation":"brightness","press":"passthrough_toggle"});
+        assert_eq!(dial["status"]["dial"], expected);
+        assert_eq!(json!(saved().dial()), expected);
+        let press = exchange(&name, b"{\"op\":\"headset_control\",\"action\":18}\n").await?;
+        assert_eq!(
+            press["status"]["capture"],
+            json!({"settings":18,"home":false})
+        );
+        let home = exchange(&name, b"{\"op\":\"set_home_capture\",\"enabled\":true}\n").await?;
+        assert_eq!(
+            home["status"]["capture"],
+            json!({"settings":18,"home":true})
+        );
+        assert_eq!(json!(saved().capture()), home["status"]["capture"]);
+        for (enabled, arms) in [(true, false), (false, true), (true, true)] {
+            let pass = json!({"enabled":enabled,"arms":arms,"protect_overlay":true});
+            let mut request = pass.clone();
+            request["op"] = json!("set_passthrough");
+            let response = exchange(&name, format!("{request}\n").as_bytes()).await?;
+            assert_eq!(response["status"]["passthrough"], pass);
+            assert_eq!(json!(saved().passthrough()), pass);
+        }
         assert!(saved().share_inputs());
         let matched = exchange(&name, fusion(true).as_bytes()).await?;
         assert_eq!(matched["status"]["index_fusion"], true);

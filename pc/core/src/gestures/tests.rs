@@ -468,6 +468,115 @@ fn typed_fanout_relay_cycle_and_hot_switch() {
 }
 
 #[test]
+fn passthrough_feature_gates_all_inputs_without_replaying_the_held_axis() {
+    use crate::settings::{Dial, Passthrough, Press};
+    let mut c = routing::Controls::default();
+    let mapping = Dial {
+        press: Press::PassthroughToggle,
+        ..Default::default()
+    };
+    c.environment(Environment::new(Passthrough::default(), true, true));
+    c.update([None; 5], [false; 6]);
+    let held = [Some(1.), Some(0.75), None, Some(0.4), None];
+    c.update(held, [true; 6]);
+    c.dial(mapping, -503, true);
+    assert_eq!(c.take().unwrap()[4], 8);
+    let enabled = Passthrough {
+        enabled: true,
+        arms: true,
+        protect_overlay: false,
+    };
+    c.environment(Environment::new(enabled, true, true));
+    c.update(held, [true; 6]);
+    assert!(c.take().is_none());
+    c.dial(mapping, -503, false);
+    let arm = c.take().unwrap();
+    assert_eq!(arm[4], 0x63);
+    assert_eq!(arm[8..12], 1f32.to_le_bytes());
+    assert_eq!(arm[12..16], 0f32.to_le_bytes());
+    c.dial(mapping, -754, false);
+    let fade = c.take().unwrap();
+    assert_eq!(fade[4], 3);
+    let alpha = f32::from_le_bytes(fade[12..16].try_into().unwrap());
+    assert!((0.1..0.13).contains(&alpha));
+    c.environment(Environment::new(
+        Passthrough {
+            protect_overlay: true,
+            ..enabled
+        },
+        true,
+        true,
+    ));
+    assert_eq!(c.take().unwrap()[4], 0xe0);
+    c.environment(Environment::new(Passthrough::default(), true, true));
+    let off = c.take().unwrap();
+    assert_eq!(off[4], 0x21);
+    assert_eq!(off[8..12], 0f32.to_le_bytes());
+    c.environment(Environment::new(enabled, true, true));
+    assert!(c.take().is_none());
+}
+
+#[test]
+fn disabling_arm_only_keeps_the_background_virtual() {
+    use crate::settings::{Dial, Passthrough};
+    let mut c = routing::Controls::default();
+    let mut policy = Passthrough {
+        enabled: true,
+        arms: true,
+        protect_overlay: false,
+    };
+    c.environment(Environment::new(policy, true, true));
+    c.dial(Dial::default(), -503, false);
+    assert_eq!(c.take().unwrap()[4], 0x63);
+    policy.arms = false;
+    c.environment(Environment::new(policy, true, true));
+    let closed = c.take().unwrap();
+    assert_eq!(closed[4], 0x23);
+    assert_eq!(closed[8..16], [0; 8]);
+    c.dial(Dial::default(), -1257, false);
+    assert_eq!(c.take().unwrap()[12..16], 0.25f32.to_le_bytes());
+    policy.arms = true;
+    c.environment(Environment::new(policy, true, true));
+    let fade = c.take().unwrap();
+    let amount = f32::from_le_bytes(fade[12..16].try_into().unwrap());
+    assert!((0.25 - amount).abs() < 0.005);
+}
+
+#[test]
+fn arm_only_is_reversible_and_a_press_in_the_closed_detent_opens_the_view() {
+    use crate::settings::{Dial, Passthrough, Press};
+    let mut c = routing::Controls::default();
+    let mapping = Dial {
+        press: Press::PassthroughToggle,
+        ..Default::default()
+    };
+    c.environment(Environment::new(
+        Passthrough {
+            enabled: true,
+            arms: true,
+            protect_overlay: false,
+        },
+        true,
+        true,
+    ));
+    for (turns, pressed, mask, visible, amount) in [
+        (-99, false, 3, 0f32, 0f32),
+        (0, true, 0x63, 1., 1.),
+        (4525, false, 3, 1., 0.),
+        (503, false, 0x23, 0., 0.),
+        (-503, false, 0x63, 1., 0.),
+        (0, true, 0x23, 0., 0.),
+        (0, true, 0x63, 1., 0.),
+    ] {
+        c.dial(mapping, turns, pressed);
+        let packet = c.take().unwrap();
+        assert_eq!(packet[4], mask);
+        assert_eq!(packet[8..12], visible.to_le_bytes());
+        assert_eq!(packet[12..16], amount.to_le_bytes());
+    }
+}
+
+#[test]
 fn control_packets_are_opt_in_edge_triggered_and_coalesced() {
     let mut c = routing::Controls::default();
     c.update([None; 5], [false; 6]);
@@ -488,6 +597,41 @@ fn control_packets_are_opt_in_edge_triggered_and_coalesced() {
     assert_eq!(packet[4], 17);
     assert_eq!(&packet[8..12], &[0; 4]);
     assert_eq!(&packet[24..], &[0; 4]);
+}
+
+#[test]
+fn a_static_gesture_does_not_overwrite_a_dial_adjustment() {
+    use crate::settings::{Dial, Rotation};
+    let mut c = routing::Controls::default();
+    let mut inputs = [None, Some(0.5), Some(1.), Some(0.5), None];
+    c.update(inputs, [false; 6]);
+    assert_eq!(c.take().unwrap()[4], 14);
+    for rotation in [
+        Rotation::Passthrough,
+        Rotation::Volume,
+        Rotation::Brightness,
+    ] {
+        c.dial(
+            Dial {
+                enabled: true,
+                rotation,
+                ..Dial::default()
+            },
+            -1257,
+            false,
+        );
+    }
+    c.update(inputs, [false; 6]);
+    let packet = c.take().unwrap();
+    assert_eq!(packet[4], 15);
+    for (i, value) in [1_f32, 0.75, 0.75, 0.25].into_iter().enumerate() {
+        assert_eq!(packet[8 + 4 * i..12 + 4 * i], value.to_le_bytes());
+    }
+    c.update(inputs, [false; 6]);
+    assert!(c.take().is_none());
+    inputs[1] = Some(0.6);
+    c.update(inputs, [false; 6]);
+    assert_eq!(c.take().unwrap()[4], 2);
 }
 
 #[test]

@@ -24,6 +24,57 @@ pub fn persist(value: &impl Serialize, path: &Path) -> io::Result<()> {
     result
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Rotation {
+    #[default]
+    Passthrough,
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Press {
+    #[default]
+    Off,
+    PassthroughToggle,
+}
+
+/// Keep "enabled" for older panels. Actual input is gated by Capture.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Dial {
+    pub enabled: bool,
+    pub rotation: Rotation,
+    pub press: Press,
+}
+
+impl Default for Dial {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rotation: Rotation::default(),
+            press: Press::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    pub settings: u8,
+    pub home: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Passthrough {
+    pub enabled: bool,
+    pub arms: bool,
+    pub protect_overlay: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
@@ -38,6 +89,13 @@ pub struct Preferences {
     fusion_preset: Option<String>,
     #[serde(default)]
     pub alignment: bool,
+    #[serde(default)]
+    pub dial: Dial,
+    /// None allows one-time migration from a previously configured APK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Capture>,
+    #[serde(default)]
+    pub passthrough: Passthrough,
 }
 
 impl Preferences {
@@ -61,6 +119,10 @@ impl Preferences {
                 fields.remove("peripheral_vrs");
             }
             let mut saved: Self = serde_json::from_value(stored)?;
+            saved.dial.enabled = true;
+            if saved.capture.is_some_and(|c| c.settings > 31) {
+                saved.capture = Some(Capture::default());
+            }
             // Retain a previously selected family even if its resources are
             // missing now. Falling back to auto could claim another device.
             saved.index_fusion = saved.fusion_preset() != "off";
@@ -210,6 +272,21 @@ impl Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_dial_off_keeps_the_mapping_without_claiming_keys() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("psvrp-dial-{}.json", std::process::id()));
+        let raw = br#"{"share_inputs":true,"dial":{"enabled":false,"rotation":"volume","press":"passthrough_toggle"}}"#;
+        fs::write(&path, raw)?;
+        let p = Preferences::load(&path);
+        assert!(p.share_inputs && p.dial.enabled);
+        assert_eq!(p.dial.rotation, Rotation::Volume);
+        assert_eq!(p.dial.press, Press::PassthroughToggle);
+        assert_eq!(p.capture, None);
+        assert_eq!(p.passthrough, Passthrough::default());
+        assert_eq!(fs::read(&path)?, raw);
+        fs::remove_file(path)
+    }
 
     #[test]
     fn old_fusion_switch_and_saved_family_survive_reload() -> io::Result<()> {

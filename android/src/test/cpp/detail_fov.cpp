@@ -242,6 +242,16 @@ void legendProjection(const aadt_profile::Profile& profile) {
         display=p;
         VideoMix{1.f,0.f}.apply(display);
         assert(display.settings.x==0 && display.settings.z==0 && p.settings.z==m.opacity);
+        display=p;
+        display.settings.w=0;
+        VideoMix{0.f,1.f,true,true,true}.apply(display);
+        assert(display.settings.z==m.opacity && display.settings.w==3.f);
+        display.settings.w=0;
+        VideoMix{1.f,1.f,true,true,true}.apply(display);
+        assert(display.settings.z==0 && display.settings.w==2.f);
+        display.settings.w=1;
+        VideoMix{1.f,1.f,false,true,true}.apply(display);
+        assert(display.settings.w==1.f);
         auto square=legend;
         square.height=square.width;
         const auto trial=project(m,view,eye,square,codedCrop).sampling;

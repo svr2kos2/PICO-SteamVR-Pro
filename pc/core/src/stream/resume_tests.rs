@@ -102,6 +102,45 @@ fn complete(
 }
 
 #[test]
+fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::Result<()> {
+    let (mut client, mut pending) = pair(OLD)?;
+    client.write_all(b"PSPK")?;
+    optics().write(&mut client)?;
+    Pose {
+        id: 1,
+        sample_ns: 900,
+        values: [0., 1.6, 0., 0., 0., 0., 1., 0.064],
+    }
+    .write(&mut client)?;
+    Gaze::MISSING.write(&mut client)?;
+    let mut snapshot = [0; 72];
+    snapshot[..4].copy_from_slice(b"XHI2");
+    snapshot[11] = 1;
+    snapshot[15] = 1;
+    snapshot[50] = 0x80;
+    snapshot[54] = 0x10; // Extended CTL1 arm support, no status bits set yet.
+    snapshot[56..].fill(7);
+    client.write_all(&snapshot[..71])?;
+    assert!(
+        drive(&mut pending, None, |p| matches!(p.step, Step::Headset(..))
+            && p.used == 71)?
+        .is_none()
+    );
+    assert!(pending.headset.is_none());
+    client.write_all(&snapshot[71..])?;
+    client.write_all(b"RDY1\0\0\x06\xc0")?;
+    let result = drive(&mut pending, None, |_| false)?.unwrap();
+    assert_eq!(result.first.pose.id, 1);
+    let link = pending.headset.as_ref().unwrap();
+    assert_eq!(link.target(Some(true), Instant::now()).unwrap().missing, 7);
+    assert!(matches!(
+        HeadsetPacket::read(&mut pending.socket)?,
+        HeadsetPacket::Ready(1728)
+    ));
+    Ok(())
+}
+
+#[test]
 fn automatic_resume_tracks_a_new_address_only_after_complete_tracking() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     let id = manual(&mut client, &mut pending, None)?;

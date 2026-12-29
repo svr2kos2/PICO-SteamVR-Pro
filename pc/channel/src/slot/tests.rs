@@ -17,6 +17,19 @@ fn fixture(run: impl FnOnce(Shared<'_>, Reader)) {
 }
 
 #[test]
+fn overlay_request_does_not_survive_another_connection() {
+    fixture(|mem, mut reader| {
+        mem.word(FUSION_SOURCES).store(0x201, Release);
+        assert_eq!(mem.get(TRAILER + 624), 0);
+        mem.set_overlay(true);
+        assert_eq!(mem.get(TRAILER + 624), 1);
+        reader.reset(mem, 200);
+        assert_eq!(mem.get(TRAILER + 624), 0);
+        assert_eq!(mem.fusion_sources(), [1, 2]);
+    });
+}
+
+#[test]
 fn fusion_sources_share_one_word_after_the_shutdown_request() {
     fixture(|mem, _| {
         assert_eq!(mem.fusion_sources(), [0, 0]);

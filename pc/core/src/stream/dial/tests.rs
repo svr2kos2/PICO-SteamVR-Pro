@@ -1,0 +1,820 @@
+use super::super::{HeadsetPacket, Shared};
+use super::*;
+use crate::{
+    gestures::Controls,
+    settings::{Press, Rotation},
+};
+
+const MAPPING: Dial = Dial {
+    enabled: true,
+    rotation: Rotation::Passthrough,
+    press: Press::PassthroughToggle,
+};
+
+fn packet(seq: u32) -> Sample {
+    Sample {
+        flags: 0x207,
+        seq,
+        epoch: 1,
+        report: 0x9203,
+        ..Default::default()
+    }
+}
+
+fn fixture(hex: &str) -> Vec<u8> {
+    let hex: String = hex.split_ascii_whitespace().collect();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn common_vectors_and_exact_framing() {
+    let command_vector = fixture(include_str!("../../../../../protocol/fixtures/xhc1.hex"));
+    assert_eq!(command(7, 19, false).as_slice(), command_vector);
+    let mut bytes = fixture(include_str!("../../../../../protocol/fixtures/xhi1.hex"));
+    assert_eq!(bytes.len(), 52);
+    assert!(HeadsetPacket::read(&mut &bytes[..51]).is_err());
+    bytes.extend_from_slice(b"RDY1\0\0\x06\xc0");
+    let mut input = bytes.as_slice();
+    let HeadsetPacket::Dial(sample) = HeadsetPacket::read(&mut input).unwrap() else {
+        panic!()
+    };
+    assert_eq!((sample.flags, sample.seq, sample.epoch), (0x327, 11, 3));
+    assert_eq!((sample.total, sample.events), (-1257, 42));
+    assert_eq!(sample.presses, [1, 2, 0, 0]);
+    assert_eq!(sample.report, 0x0007d303);
+    assert_eq!((sample.ack(), sample.settings(), sample.held()), (7, 19, 2));
+    assert!(matches!(
+        HeadsetPacket::read(&mut input),
+        Ok(HeadsetPacket::Ready(1728))
+    ));
+    for (offset, bits) in [(7, 8), (7, 4), (7, 1), (7, 2), (7, 64), (50, 128), (51, 4)] {
+        let mut altered = bytes.clone();
+        altered[offset] ^= bits;
+        assert!(HeadsetPacket::read(&mut altered.as_slice()).is_err());
+    }
+}
+
+#[test]
+fn extended_vectors_and_independent_home_ack() {
+    let cmd = fixture(include_str!("../../../../../protocol/fixtures/xhc2.hex"));
+    assert_eq!(command(7, HOME_ON, true).as_slice(), cmd);
+    let bytes = fixture(include_str!("../../../../../protocol/fixtures/xhi2.hex"));
+    assert_eq!(bytes.len(), 72);
+    assert!(HeadsetPacket::read(&mut &bytes[..71]).is_err());
+    let mut wire = bytes.as_slice();
+    let HeadsetPacket::Dial(mut s) = HeadsetPacket::read(&mut wire).unwrap() else {
+        panic!()
+    };
+    assert!(wire.is_empty());
+    assert_eq!(
+        (s.flags, s.seq, s.epoch, s.total, s.events, s.report),
+        (0x327, 11, 3, -1257, 42, 0x7d303)
+    );
+    let now = Instant::now();
+    let mut link = Link {
+        serial: 7,
+        ..Default::default()
+    };
+    link.receive(s, now).unwrap();
+    let status = link.status(now);
+    assert!(status.extended && status.home && status.navigation && status.allow_input);
+    assert!(status.arm_supported && status.arm_active && !status.arm_unavailable);
+    assert_eq!(status.accessibility, Some(true));
+    assert_eq!(status.service_bound, Some(true));
+    assert_eq!(status.can_open_by_app, Some(false));
+    assert_eq!(status.mask_enabled, Some(true));
+    assert_eq!(status.passthrough, Some(true));
+    let target = link.target(Some(true), now).unwrap();
+    assert_eq!(target.nonce, std::array::from_fn(|i| i as u8 + 1));
+    assert_eq!(target.missing, 0);
+    assert!(serde_json::to_value(status).unwrap().get("nonce").is_none());
+    assert!(link.request(34, now).is_err());
+    link.configure(Some(Capture {
+        settings: 19,
+        home: false,
+    }));
+    assert_eq!(link.outbound(now).0, Some(command(8, HOME_OFF, true)));
+    s.seq += 1;
+    s.report = 0x89303;
+    s.extra.as_mut().unwrap().bits &= !(1 << 11);
+    link.receive(s, now).unwrap();
+    let status = link.status(now);
+    assert!(!status.pending && !status.failed && !status.navigation && !status.home);
+    assert_eq!(status.settings, 19);
+    let later = now + ACTIVE;
+    assert!(link.target(Some(true), later).is_none());
+    assert_eq!(link.status(later).accessibility, None);
+    s.seq += 1;
+    s.extra.as_mut().unwrap().nonce = [0; 16];
+    assert!(link.receive(s, later).is_err());
+}
+
+#[test]
+fn arm_target_is_separate_from_manual_accessibility_and_requires_extension() {
+    let now = Instant::now();
+    let mut legacy = Link::default();
+    legacy.receive(packet(1), now).unwrap();
+    assert!(legacy.target(Some(true), now).is_none());
+    legacy.configure(Some(Capture {
+        settings: 18,
+        home: true,
+    }));
+    assert!(legacy.outbound(now).0.is_none());
+    let ready = (2 << 1) | (2 << 5) | (2 << 7);
+    for (bits, missing) in [
+        (ready, 0),
+        (ready | (1 << 3), 0),
+        (ready ^ (3 << 1), 1),
+        (ready ^ (3 << 5), 2),
+        (ready ^ (3 << 7), 4),
+        (ready ^ (2 << 5), 2),
+        (0, 7),
+    ] {
+        let mut link = Link::default();
+        let extra = Some(Extra {
+            bits: bits | (1 << 12),
+            nonce: [42; 16],
+        });
+        let s = Sample {
+            flags: 4,
+            report: 0x8000,
+            extra,
+            ..packet(1)
+        };
+        link.receive(s, now).unwrap();
+        assert_eq!(link.target(Some(true), now).unwrap().missing, missing);
+        let disabled = link.target(None, now).unwrap();
+        assert_eq!(disabled.arms, None);
+        assert_eq!(disabled.missing, missing & crate::adb::ACCESSIBILITY);
+        assert!(!link.status(now).allow_input);
+        link.configure(Some(Capture {
+            settings: 0,
+            home: true,
+        }));
+        assert!(link.outbound(now).0.is_none());
+        assert!(link.request(16, now).is_err());
+    }
+    for (bits, missing_when_off) in [
+        (ready, 8),                         // enable=1 -> MASK_OFF
+        ((ready ^ (3 << 7)), 0),            // enable=0 -> clean
+        ((ready ^ (2 << 7)), 0),            // Unknown, don't write blindly.
+        ((ready ^ (3 << 5)), 10),           // canopenbyapp=1, enable=1 -> CAN_OPEN | MASK_OFF
+        ((ready ^ (3 << 1)) ^ (3 << 7), 1), // accessibility missing, enable=0 -> ACCESSIBILITY only
+    ] {
+        let mut link = Link::default();
+        let s = Sample {
+            flags: 4,
+            report: 0x8000,
+            extra: Some(Extra {
+                bits: bits | (1 << 12),
+                nonce: [42; 16],
+            }),
+            ..packet(1)
+        };
+        link.receive(s, now).unwrap();
+        let target = link.target(Some(false), now).unwrap();
+        assert_eq!(target.missing, missing_when_off);
+        if bits & (3 << 7) == 0 {
+            assert_eq!(target.mask_enabled, None);
+        }
+        let mut old = Link::default();
+        old.receive(
+            Sample {
+                extra: Some(Extra {
+                    bits,
+                    nonce: [42; 16],
+                }),
+                ..s
+            },
+            now,
+        )
+        .unwrap();
+        for want in [true, false] {
+            let t = old.target(Some(want), now).unwrap();
+            assert_eq!(t.arms, None);
+            assert_eq!(t.missing, missing_when_off & crate::adb::ACCESSIBILITY);
+        }
+    }
+    let mut link = Link::default();
+    let extra = Some(Extra {
+        bits: ready,
+        nonce: [0; 16],
+    });
+    link.receive(
+        Sample {
+            flags: 4,
+            report: 0x8000,
+            extra,
+            ..packet(1)
+        },
+        now,
+    )
+    .unwrap();
+    assert!(link.target(Some(true), now).is_none());
+}
+
+#[test]
+fn only_segmentation_requires_both_fresh_mask_flags() {
+    let shared = Shared::default();
+    let all = Passthrough {
+        enabled: true,
+        arms: true,
+        protect_overlay: true,
+    };
+    shared.preferences().passthrough = all;
+    let legacy = Environment::new(all, false, false);
+    let overlay = Environment::new(all, true, false);
+    let segment = Environment::new(all, true, true);
+    assert_eq!(shared.environment(), legacy);
+    let now = Instant::now();
+    let mut link = Link::default();
+    let mut first = Sample {
+        flags: 4,
+        report: 0x8000,
+        extra: Some(Extra::default()),
+        ..packet(1)
+    };
+    link.receive(first, now).unwrap();
+    shared.connect_headset(true, Some(link));
+    assert_eq!(shared.environment(), legacy);
+    for (bits, expected) in [
+        (0x144, legacy),   // Both flags, no extension capability.
+        (0x1000, overlay), // No reports of any permission or flag.
+        (0x1040, overlay),
+        (0x1100, overlay),
+        (0x1124, overlay), // Accessibility cannot replace a missing mask flag.
+        (0x1140, segment), // No accessibility, binding or local crown grant.
+        (0x1142, segment), // Explicitly denied accessibility.
+    ] {
+        first.seq += 1;
+        first.extra.as_mut().unwrap().bits = bits;
+        shared.receive_headset(first).unwrap();
+        assert_eq!(shared.environment(), expected);
+    }
+    first.seq += 1;
+    first.extra.as_mut().unwrap().bits |= 1 << 14;
+    shared.receive_headset(first).unwrap();
+    assert_eq!(shared.environment(), segment);
+    assert!(
+        shared
+            .headset()
+            .as_mut()
+            .unwrap()
+            .status(Instant::now())
+            .arm_unavailable
+    );
+    shared.preferences().passthrough.enabled = false;
+    assert_eq!(
+        shared.environment(),
+        Environment::new(Passthrough::default(), true, false)
+    );
+    shared.preferences().passthrough.enabled = true;
+    shared.headset().as_mut().unwrap().last = Some((now - IDLE, first));
+    assert_eq!(shared.environment(), overlay);
+    shared.connect_headset(false, None);
+    assert_eq!(shared.environment(), legacy);
+    assert_eq!(shared.preferences().passthrough, all);
+}
+
+#[test]
+fn ctl1_keeps_the_arm_interval_private_and_resumes_at_the_same_position() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    let mut input = Sample {
+        flags: 4,
+        report: 0x8000,
+        extra: Some(Extra {
+            bits: 0x1000,
+            nonce: [0; 16],
+        }),
+        ..packet(1)
+    };
+    let policy = Passthrough {
+        enabled: true,
+        arms: true,
+        protect_overlay: true,
+    };
+    let mut c = Controls::default();
+    link.receive(input, now).unwrap();
+    c.environment(link.environment(policy, now));
+    // Even with no accessibility permission, service or mask flags, overlay
+    // protection is available. The first 503 ticks must not expose the room.
+    read_change(&mut c, 0xa0);
+    c.dial(MAPPING, -503, false);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[0., 0.]);
+    input.seq += 1;
+    input.extra.as_mut().unwrap().bits = 0x1142;
+    link.receive(input, now).unwrap();
+    c.environment(link.environment(policy, now));
+    assert_eq!(&read_change(&mut c, 0xe3)[..2], &[1., 0.]);
+    c.environment(link.environment(policy, now + IDLE));
+    assert_eq!(&read_change(&mut c, 0xa3)[..2], &[0., 0.]);
+    c.dial(MAPPING, -754, false);
+    let amount = read_change(&mut c, 3)[1];
+    assert!((0.1..0.13).contains(&amount));
+    input.seq += 1;
+    link.receive(input, now + IDLE).unwrap();
+    c.environment(link.environment(policy, now + IDLE));
+    assert_eq!(&read_change(&mut c, 0xe3)[..2], &[1., amount]);
+    input.seq += 1;
+    input.extra.as_mut().unwrap().bits = 0x1000;
+    link.receive(input, now + IDLE).unwrap();
+    c.environment(link.environment(policy, now + IDLE));
+    assert_eq!(&read_change(&mut c, 0xa3)[..2], &[1., amount]);
+}
+
+#[test]
+fn legacy_ctl1_never_uses_extension_bits_and_keeps_ordinary_passthrough() {
+    let mut c = Controls::default();
+    let shared = Shared::default();
+    shared.preferences().passthrough = Passthrough {
+        enabled: true,
+        arms: false,
+        protect_overlay: true,
+    };
+    c.environment(shared.environment());
+    assert!(c.take().is_none());
+    c.dial(MAPPING, -1257, false);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[1., 0.25]);
+    c.suspend();
+    shared.connect_headset(true, None);
+    shared.preferences().passthrough.arms = true;
+    c.environment(shared.environment());
+    c.dial(MAPPING, -503, false);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[0., 0.]);
+    c.dial(MAPPING, -4525, false);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[1., 1.]);
+    c.dial(MAPPING, 4525, false);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[0., 0.]);
+}
+
+#[test]
+fn offline_environment_can_be_enabled_edited_and_reactivated() {
+    use super::super::Controller;
+    use crate::{
+        audio::Audio,
+        settings::{Preferences, persist},
+    };
+    let dir = std::env::temp_dir().join(format!("psvrp-pass-{}", std::process::id()));
+    let path = dir.join("settings-v1.json");
+    assert!(!path.exists());
+    let mut initial = Preferences::default();
+    initial.passthrough.enabled = true;
+    persist(&initial, &path).unwrap();
+    let mut controller = Controller::new(dir.join("video-v1.json"), false, Audio::default());
+    let mut pass = Passthrough {
+        enabled: true,
+        arms: true,
+        protect_overlay: true,
+    };
+    controller.set_passthrough(pass).unwrap();
+    assert_eq!(Preferences::load(&path).passthrough, pass);
+    assert_eq!(
+        controller.shared.environment(),
+        Environment::new(pass, false, false)
+    );
+    pass.enabled = false;
+    controller.set_passthrough(pass).unwrap();
+    pass.enabled = true;
+    controller.set_passthrough(pass).unwrap();
+    assert_eq!(controller.passthrough(), pass);
+    assert_eq!(Preferences::load(&path).passthrough, pass);
+    drop(controller);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn sync_times_out_without_a_busy_loop_and_retries_after_grant_returns() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    link.configure(Some(Capture {
+        settings: 0,
+        home: false,
+    }));
+    link.receive(packet(1), now).unwrap();
+    assert_eq!(link.outbound(now).0, Some(command(1, 0, false)));
+    let later = now + TIMEOUT;
+    link.receive(packet(2), later).unwrap();
+    assert!(link.outbound(later).0.is_none());
+    assert!(link.status(later).failed);
+    link.receive(packet(3), later).unwrap();
+    assert!(link.outbound(later).0.is_none());
+    link.receive(
+        Sample {
+            flags: 4,
+            epoch: 2,
+            report: 0x8000,
+            ..packet(4)
+        },
+        later,
+    )
+    .unwrap();
+    assert!(link.outbound(later).0.is_none());
+    link.receive(
+        Sample {
+            epoch: 3,
+            ..packet(5)
+        },
+        later,
+    )
+    .unwrap();
+    assert_eq!(link.outbound(later).0, Some(command(2, 0, false)));
+    link.request(PAUSE, later).unwrap();
+    assert_eq!(link.outbound(later).0, Some(command(3, PAUSE, false)));
+    let escaped = Sample {
+        epoch: 4,
+        flags: 0,
+        report: 0x3b203,
+        ..packet(6)
+    };
+    link.receive(escaped, later).unwrap();
+    assert_eq!(link.outbound(later).0, Some(command(4, 0, false)));
+    assert!(link.status(later).paused);
+}
+
+#[test]
+fn saved_capture_reconciles_after_authorization_and_preserves_escape() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    link.configure(Some(Capture {
+        settings: 16,
+        home: true,
+    }));
+    let mut s = Sample {
+        flags: 0,
+        report: 0xa000,
+        extra: Some(Extra::default()),
+        ..packet(1)
+    };
+    link.receive(s, now).unwrap();
+    assert!(link.outbound(now).0.is_none());
+    s.seq += 1;
+    s.extra.as_mut().unwrap().bits = 1;
+    s.report |= 1;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.outbound(now).0, Some(command(1, 16, true)));
+    link.configure(Some(Capture {
+        settings: 18,
+        home: true,
+    }));
+    link.configure(Some(Capture {
+        settings: 19,
+        home: true,
+    }));
+    assert!(link.outbound(now).0.is_none());
+    s.seq += 1;
+    s.report = 0x1b001;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.outbound(now).0, Some(command(2, 19, true)));
+    s.seq += 1;
+    s.report = 0x2b301;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.outbound(now).0, Some(command(3, HOME_ON, true)));
+    s.seq += 1;
+    s.report = 0x3b301;
+    s.extra.as_mut().unwrap().bits |= 1 << 11;
+    link.receive(s, now).unwrap();
+    assert!(link.outbound(now).0.is_none());
+    let status = link.status(now);
+    assert!(status.paused && status.home && !status.pending && !status.failed);
+    assert_eq!(status.settings, 19);
+}
+
+#[test]
+fn first_authorized_apk_selection_is_migrated_once_and_explicit_off_wins() {
+    let path = std::env::temp_dir().join(format!("psvrp-capture-{}.json", std::process::id()));
+    let shared = Shared {
+        preference_file: std::sync::Mutex::new(path.clone()),
+        ..Default::default()
+    };
+    shared.connect_headset(true, None);
+    shared
+        .receive_headset(Sample {
+            flags: 4,
+            report: 0x8000,
+            ..packet(1)
+        })
+        .unwrap();
+    assert!(shared.preferences().capture.is_none());
+    shared
+        .receive_headset(Sample {
+            epoch: 2,
+            ..packet(2)
+        })
+        .unwrap();
+    let saved = crate::settings::Preferences::load(&path);
+    assert_eq!(
+        saved.capture,
+        Some(Capture {
+            settings: 18,
+            home: false
+        })
+    );
+    shared.connect_headset(false, None);
+    shared.preferences().capture = Some(Capture::default());
+    shared.connect_headset(true, None);
+    shared.receive_headset(packet(1)).unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        shared.headset().as_mut().unwrap().outbound(now).0,
+        Some(command(1, 0, false))
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn command_requires_authorization_and_matching_ack_even_for_same_settings() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    assert!(link.request(0, now).is_err());
+    let mut off = Sample {
+        flags: 4,
+        report: 0x8000,
+        ..packet(1)
+    };
+    link.receive(off, now).unwrap();
+    assert!(link.request(16, now).is_err());
+    assert!(link.request(RESUME, now).is_err());
+    off.seq += 1;
+    off.report |= 1;
+    link.receive(off, now).unwrap();
+    assert!(link.request(34, now).is_err());
+    link.request(0, now).unwrap();
+    assert!(link.request(16, now).is_err());
+    assert_eq!(link.outbound(now).0, Some(command(1, 0, false)));
+    assert_eq!(link.outbound(now).0, None);
+    off.seq += 1;
+    link.receive(off, now + RETRY).unwrap();
+    assert!(link.status(now + RETRY).pending);
+    assert_eq!(link.outbound(now + RETRY).0, Some(command(1, 0, false)));
+    off.seq += 1;
+    off.report |= 1 << 16;
+    link.receive(off, now + RETRY).unwrap();
+    let status = link.status(now + RETRY);
+    assert!(!status.pending && !status.failed && status.authorized && !status.bound);
+    assert_eq!(link.outbound(now + 2 * RETRY).0, None);
+    link.request(19, now + 2 * RETRY).unwrap();
+    link.request(PAUSE, now + 2 * RETRY).unwrap();
+    assert_eq!(
+        link.outbound(now + 2 * RETRY).0,
+        Some(command(3, PAUSE, false))
+    );
+    let expired = now + 2 * RETRY + TIMEOUT;
+    assert_eq!(link.outbound(expired).0, None);
+    assert!(link.status(expired).failed && !link.status(expired).pending);
+}
+
+#[test]
+fn pause_cancels_queued_input_and_cannot_be_overridden_by_a_previous_ack() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    link.remap(MAPPING);
+    link.receive(packet(1), now).unwrap();
+    link.request(18, now).unwrap();
+    assert_eq!(link.outbound(now).0, Some(command(1, 18, false)));
+    let mut sample = Sample {
+        presses: [0, 1, 0, 0],
+        ..packet(2)
+    };
+    link.receive(sample, now).unwrap();
+    link.request(PAUSE, now).unwrap();
+    assert_eq!(link.outbound(now), (Some(command(2, PAUSE, false)), None));
+    sample.seq += 1;
+    sample.report |= 1 << 16;
+    sample.events = 1;
+    sample.total = -1257;
+    link.receive(sample, now).unwrap();
+    assert!(link.status(now).pending);
+    assert!(link.outbound(now).1.is_none());
+    let paused = Sample {
+        flags: 0,
+        epoch: 2,
+        report: 0x2b203,
+        ..packet(4)
+    };
+    link.receive(paused, now).unwrap();
+    let status = link.status(now);
+    assert!(status.paused && !status.pending && !status.failed);
+    assert!(link.outbound(now).1.is_none());
+    link.request(RESUME, now).unwrap();
+    assert_eq!(link.outbound(now).0, Some(command(3, RESUME, false)));
+    link.receive(
+        Sample {
+            seq: 5,
+            report: 0x3b203,
+            ..paused
+        },
+        now,
+    )
+    .unwrap();
+    assert!(link.status(now).failed);
+}
+
+#[test]
+fn first_delta_is_used_without_replaying_lost_focus_stale_or_reconnected_input() {
+    let now = Instant::now();
+    let shared = Shared::default();
+    shared.connect_headset(true, None);
+    {
+        let mut slot = shared.headset();
+        let link = slot.as_mut().unwrap();
+        link.receive(packet(1), now).unwrap();
+        let mut sample = Sample {
+            events: 1,
+            total: -1257,
+            ..packet(2)
+        };
+        link.receive(sample, now).unwrap();
+        assert_eq!(link.outbound(now).1, Some((Dial::default(), -1257, false)));
+        link.remap(MAPPING);
+        sample.seq += 1;
+        sample.events += 1;
+        sample.total -= 1257;
+        link.receive(sample, now).unwrap();
+        assert_eq!(link.outbound(now).1, Some((MAPPING, -1257, false)));
+        assert!(link.outbound(now).1.is_none());
+        sample.seq += 1;
+        sample.flags |= 0x20;
+        sample.presses[1] += 1;
+        link.receive(sample, now).unwrap();
+        assert_eq!(link.status(now).held, CROWN);
+        assert!(link.outbound(now).1.is_none());
+        let stale = now + ACTIVE;
+        assert_eq!(link.status(stale).held, 0);
+        assert!(!link.status(stale).live);
+        sample.seq += 1;
+        sample.events += 1;
+        sample.total -= 1257;
+        sample.flags &= !0x20;
+        link.receive(sample, stale).unwrap();
+        assert!(link.outbound(stale).1.is_none());
+        sample.seq += 1;
+        sample.presses[1] += 1;
+        link.receive(sample, stale).unwrap();
+        let focus_lost = Sample {
+            epoch: 2,
+            flags: 0,
+            ..packet(sample.seq + 1)
+        };
+        link.receive(focus_lost, stale).unwrap();
+        assert!(link.outbound(stale).1.is_none());
+        assert!(!link.status(stale).focused);
+        link.request(0, stale).unwrap();
+    }
+    shared.connect_headset(false, None);
+    assert!(shared.headset().is_none());
+    shared.connect_headset(true, None);
+    let mut slot = shared.headset();
+    let link = slot.as_mut().unwrap();
+    assert!(!link.status(now).pending);
+    link.receive(packet(1), now).unwrap();
+    assert!(link.outbound(now).1.is_none());
+    assert!(link.receive(packet(1), now).is_err());
+    assert!(
+        link.receive(
+            Sample {
+                report: 0x19203,
+                ..packet(2)
+            },
+            now
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn short_press_waits_for_release_and_escape_cancels_a_held_button() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    link.remap(MAPPING);
+    link.receive(packet(1), now).unwrap();
+    let down = Sample {
+        flags: 0x227,
+        presses: [0, 1, 0, 0],
+        ..packet(2)
+    };
+    link.receive(down, now).unwrap();
+    assert!(link.outbound(now).1.is_none());
+    let up = Sample {
+        flags: 0x207,
+        seq: 3,
+        ..down
+    };
+    link.receive(up, now).unwrap();
+    assert_eq!(link.outbound(now).1, Some((MAPPING, 0, true)));
+    let tap = Sample {
+        seq: 4,
+        presses: [0, 2, 0, 0],
+        ..up
+    };
+    link.receive(tap, now).unwrap();
+    assert_eq!(link.outbound(now).1, Some((MAPPING, 0, true)));
+    assert!(link.receive(Sample { seq: 5, ..up }, now).is_err());
+    link.receive(
+        Sample {
+            seq: 5,
+            presses: [0, 3, 0, 0],
+            ..down
+        },
+        now,
+    )
+    .unwrap();
+    link.receive(
+        Sample {
+            epoch: 2,
+            flags: 0,
+            report: 0xb203,
+            ..packet(6)
+        },
+        now,
+    )
+    .unwrap();
+    assert!(link.status(now).paused);
+    assert_eq!(link.status(now).held, 0);
+    assert!(link.outbound(now).1.is_none());
+}
+
+#[test]
+fn rotation_only_and_saved_but_inactive_keys_never_trigger_a_tap() {
+    let now = Instant::now();
+    for report in [0x9203, 0x9201, 0x9200, 0xb203, 0x8203] {
+        let mut link = Link::default();
+        link.remap(MAPPING);
+        let s = Sample {
+            flags: 5,
+            report,
+            ..packet(1)
+        };
+        link.receive(s, now).unwrap();
+        link.receive(
+            Sample {
+                seq: 2,
+                events: 1,
+                total: 100,
+                ..s
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(link.status(now).intercept, 0);
+        assert_eq!(
+            link.outbound(now).1,
+            (report == 0x9203).then_some((MAPPING, 100, false))
+        );
+    }
+}
+
+fn read_change(c: &mut Controls, mask: u8) -> [f32; 5] {
+    let wire = c.take().unwrap();
+    assert_eq!(&wire[..4], b"CTL1");
+    assert_eq!(&wire[4..8], &[mask, 0, 0, 0]);
+    std::array::from_fn(|i| f32::from_le_bytes(wire[8 + 4 * i..12 + 4 * i].try_into().unwrap()))
+}
+
+#[test]
+fn controls_start_in_vr_and_reverse_immediately_at_full_passthrough() {
+    let mut c = Controls::default();
+    c.dial(
+        Dial {
+            enabled: false,
+            ..Dial::default()
+        },
+        -1257,
+        true,
+    );
+    c.dial(
+        Dial {
+            press: Press::Off,
+            ..MAPPING
+        },
+        0,
+        true,
+    );
+    assert!(c.take().is_none());
+    for (turns, amount) in [(-1257, 0.25), (-5028, 1.), (1257, 0.75), (5028, 0.)] {
+        c.dial(MAPPING, turns, false);
+        let values = read_change(&mut c, 3);
+        assert_eq!(values[1], amount);
+        assert_eq!(values[0] > 0., amount > 0.);
+    }
+    c.dial(MAPPING, 0, true);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[1., 1.]);
+    c.dial(MAPPING, 0, true);
+    assert_eq!(read_change(&mut c, 1)[0], 0.);
+    c.dial(MAPPING, -1257, false);
+    assert_eq!(&read_change(&mut c, 3)[..2], &[1., 0.25]);
+    for (rotation, channel) in [(Rotation::Volume, 2), (Rotation::Brightness, 3)] {
+        let mapping = Dial {
+            rotation,
+            ..MAPPING
+        };
+        c.dial(mapping, -2514, false);
+        assert_eq!(read_change(&mut c, 1 << channel)[channel], 0.5);
+        c.dial(mapping, 1257, false);
+        assert_eq!(read_change(&mut c, 1 << channel)[channel], 0.75);
+    }
+}

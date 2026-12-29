@@ -13,6 +13,21 @@
 
 namespace pvr {
 
+// SteamVR switches the scene back to the compositor on leaving a game.
+// Resolve only on a scene change or swap-set allocation, never in Present.
+inline bool compositorProcess(uint32_t pid) {
+    if (!pid) return false;
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if (!process) return false;
+    wchar_t path[1024];
+    DWORD size=DWORD(std::size(path));
+    const bool read=QueryFullProcessImageNameW(process,0,path,&size)!=FALSE;
+    CloseHandle(process);
+    if (!read) return false;
+    const auto* slash=wcsrchr(path,L'\\');
+    return !_wcsicmp(slash?slash+1:path,L"vrcompositor.exe");
+}
+
 // A single horizontally packed application atlas must fit at full render size.
 static_assert(2*pvr1::max_render_width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
 static_assert(pvr1::max_render_height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
@@ -26,6 +41,7 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
         uint32_t pid;
         Handle handle[3]{};
         Texture image[3];
+        bool system=false;
     };
     std::mutex mutex;
     std::vector<Set> sets;
@@ -46,6 +62,8 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     ComPtr<IDXGIKeyedMutex> syncKey;
     uint64_t nextTick=0, reportAt=0;
     unsigned count=0, matches=0, raw=0, invalid=0, dropped=0, stacked=0;
+    unsigned systemFrames=0, protectedFrames=0;
+    std::atomic<bool> game{}, dashboard{};
     uint64_t sourcePulse{}, sourceId{};
     unsigned repeats{}, jumps{}, pulseRepeats{}, pulseJumps{};
     Clock clock;
@@ -59,9 +77,12 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
         sprintf_s(line,"psvrp_pro: Direct Mode %s (0x%08lx)",reason,static_cast<unsigned long>(hr));
         vr::VRDriverLog()->Log(line);
     }
-    Texture find(Handle h) const {
+    Texture find(Handle h,bool& system) const {
         if (h) for (auto &s:sets)
-            for (int i=0;i<3;++i) if (s.handle[i]==h) return s.image[i];
+            for (int i=0;i<3;++i) if (s.handle[i]==h) {
+                system &= s.system;
+                return s.image[i];
+            }
         return {};
     }
     HRESULT acquire(Handle sync) {
@@ -105,6 +126,13 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
         if (matched) ++matches; else ++raw;
         psvrp_quad::Access access(quad.queue());
         bool attached=access && quad.attach(sets,layers.front());
+        // A single game texture often has opaque alpha everywhere. Only
+        // SteamVR's own idle/dashboard submission may supply first-layer UI.
+        auto& base=layers.front();
+        base.systemOnly=layers.size()==1 && !attached && standaloneSystem(base.systemOnly);
+        if (base.systemOnly) ++systemFrames;
+        if ((base.systemOnly || layers.size()>1) && pvr1::Atomic(channel->overlay_band).load()==1)
+            ++protectedFrames;
         const HRESULT hr=video.enqueueLocked(context,source,*composite,layers);
         if(attached)quad.waitForDraw(video.graphicsDevice());
         if (hr==S_OK) {
@@ -125,6 +153,11 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     }
 
 public:
+    bool standaloneSystem(bool compositorOwned) const {
+        return compositorOwned && (!game.load() || dashboard.load());
+    }
+    void sceneChanged(uint32_t pid) { game=pid && !compositorProcess(pid); }
+    void dashboardChanged(bool visible) { dashboard=visible; }
     explicit DirectDisplay(std::function<void(uint64_t)> tick={}):onPulse(std::move(tick)) {}
     DirectPoseHistory history;
     uint64_t refreshTick() const { return clock.count(); }
@@ -188,6 +221,9 @@ public:
         history.clear();
         poseOrder={};
         count=matches=raw=invalid=dropped=stacked=regressed=0;
+        systemFrames=protectedFrames=0;
+        game=false;
+        dashboard=false;
     }
     void CreateSwapTextureSet(uint32_t pid,const SwapTextureSetDesc_t *in,SwapTextureSet_t *out) override {
         if (!out) return;
@@ -200,6 +236,7 @@ public:
             return;
         }
         Set set{pid};
+        set.system=compositorProcess(pid);
         D3D11_TEXTURE2D_DESC d{};
         d.Width=in->nWidth; d.Height=in->nHeight;
         d.Format=DXGI_FORMAT(in->nFormat);
@@ -224,7 +261,8 @@ public:
 #endif
         sets.push_back(std::move(set));
         char line[128];
-        sprintf_s(line,"psvrp_pro: swap %ux%u format=%u samples=%u",d.Width,d.Height,unsigned(d.Format),d.SampleDesc.Count);
+        sprintf_s(line,"psvrp_pro: swap %ux%u format=%u samples=%u pid=%u system=%u",d.Width,d.Height,
+                  unsigned(d.Format),d.SampleDesc.Count,pid,unsigned(sets.back().system));
         vr::VRDriverLog()->Log(line);
     }
     void DestroySwapTextureSet(Handle h) override {
@@ -245,9 +283,10 @@ public:
         if (!channel || rejected) return;
         if (layers.size()>=16) { rejected=true; return; }
         DirectLayer layer{};
+        layer.systemOnly=layers.empty();
         for (int e=0;e<2;++e) {
             layer.eye[e]=eyes[e];
-            layer.color[e]=find(eyes[e].hTexture);
+            layer.color[e]=find(eyes[e].hTexture,layer.systemOnly);
             if (!layer.color[e]) { rejected=true; report("missing layer texture",E_HANDLE); return; }
         }
         if (layers.empty()) {
@@ -295,8 +334,8 @@ public:
         resetLayers();
         if (++count==1 || count%450==0) {
             char line[220];
-            sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u regressed=%u",
-                      count,matches,raw,invalid,dropped,stacked,regressed);
+            sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u regressed=%u system=%u protected=%u",
+                      count,matches,raw,invalid,dropped,stacked,regressed,systemFrames,protectedFrames);
             vr::VRDriverLog()->Log(line);
             if (pvr1::video_config(*channel).aadt()) {
                 sprintf_s(line,"psvrp_pro: Source poses frames=%u same=%u jump=%u pulseSame=%u pulseJump=%u",

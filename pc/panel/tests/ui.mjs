@@ -24,6 +24,8 @@ try {
     window.alignmentChanges = [];
     window.videoChanges = [];
     window.gestureChanges = [];
+    window.dialChanges = [];
+    window.headsetChanges = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (command, args) => {
         window.calls.push(command);
@@ -59,6 +61,33 @@ try {
               stream.active_video.mbps = args.settings.mbps;
               stream.active_video.preset = args.settings.preset;
             }
+          }
+        } else if (command === "set_dial") {
+          if (window.rejectDial) throw "无法保存旋钮映射。";
+          window.dialChanges.push(args.settings);
+          window.testState.dial = args.settings;
+        } else if (["configure_headset", "set_passthrough", "set_home_capture"].includes(command)) {
+          window.headsetChanges.push([command, args]);
+          const setup = window.testState.headset_setup;
+          if (command === "configure_headset") {
+            setup.busy = true;
+            setup.can_configure = false;
+          } else if (command === "set_home_capture") {
+            window.testState.capture.home = args.enabled;
+            const input = window.testState.stream?.headset_input;
+            if (input?.live && input.extended && input.authorized && input.allow_input) input.pending = true;
+          } else if (command === "set_passthrough") {
+            if (window.rejectPassthrough) throw "无法保存透视设置。";
+            window.testState.passthrough = args;
+          }
+          // These are PC preferences. The APK reports the actual layer and key interception separately.
+        } else if (command === "headset_control") {
+          const input = window.testState.stream?.headset_input;
+          window.dialChanges.push(args.action);
+          if (args.action < 32) window.testState.capture.settings = args.action;
+          if (input?.live && (args.action === 32 || (input.authorized && input.allow_input))) {
+            input.pending = true;
+            input.failed = false;
           }
         } else if (command.endsWith("_gesture") || command === "reset_gestures") {
           window.gestureChanges.push({ command, args });
@@ -209,6 +238,13 @@ try {
   const privateMode = page.getByRole("switch", { name: "使用私有 SteamVR 实例" });
   await page.goto(server.resolvedUrls.local[0]);
   await text("尚未连接核心").waitFor();
+  const back = page.getByRole("button", { name: "返回", exact: true });
+  assert(await back.isDisabled());
+  await text("输入").click();
+  await text("输入").click(); // a repeated tab does not add a history entry
+  await back.click();
+  assert.equal(await text("概览").getAttribute("aria-current"), "page");
+  assert(await back.isDisabled());
   await text("核心离线").first().waitFor();
   assert.deepEqual(await page.evaluate(() => window.calls), ["status"]);
   await text("重新连接").click();
@@ -595,6 +631,7 @@ try {
   await checkSteamVrMode(page, text, privateMode, sharing);
   await checkAlignment(page, text);
   await checkGestures(page, text);
+  await checkHeadsetSetup(page, text);
   await text("音频").click();
   assert(await playback.isChecked());
   assert.equal(await output.inputValue(), "speaker-1");
@@ -928,6 +965,8 @@ async function checkAlignment(page, text) {
   await text("概览").click();
   assert(await page.getByRole("alert").filter({ hasText: "对齐仍生效。此锚点与其他锚点的对齐结果冲突。" }).isVisible());
   await text("查看锚点").click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "anchors-title");
+  assert(await text("空间锚点").evaluate(el => el.getBoundingClientRect().top < innerHeight));
   await text("暂停对齐").click();
   await page.evaluate(() => {
     Object.assign(window.testState.alignment.anchors[0], { selected: false, can_update: true });
@@ -1417,6 +1456,367 @@ async function checkFusionPresets(page, text) {
   await refresh();
 }
 
+async function checkHeadsetSetup(page, text) {
+  const switchFor = name => page.getByRole("switch", { name, exact: true });
+  const passthrough = switchFor("透视");
+  const arms = switchFor("手臂透视");
+  const overlay = switchFor("不透视 Overlay");
+  const home = switchFor("接管返回主菜单");
+  const back = page.getByRole("button", { name: "返回", exact: true });
+  const armWarning = page.locator(".arm-alert");
+  const mismatch = page.locator("#arms-requirements");
+  const jump = text("查看透视设置");
+  const configure = page.getByRole("button", { name: "通过 ADB 开启" });
+  const refresh = () => text("刷新状态").click();
+  const report = async changes => {
+    await page.evaluate(value => Object.assign(window.testState.stream.headset_input, value), changes);
+    await refresh();
+  };
+  const changes = () => page.evaluate(() => window.headsetChanges);
+  await text("设置").click();
+  assert.equal(await page.locator("#headset-settings").count(), 0);
+  await text("环境").click();
+  await page.evaluate(() => {
+    window.testState.headset_setup = {
+      can_configure: true, busy: false, arm_sync_busy: false, arm_sync_pending: false,
+      error: null, arm_sync_error: null, message: null,
+    };
+    window.testState.stream.passthrough_supported = true;
+    window.testState.stream.headset_input = {
+      live: true, extended: true, settings: 0, allow_input: true, accessibility: false,
+      service_bound: false, can_open_by_app: true, mask_enabled: null, home: false, passthrough: false,
+      arm_supported: true, arm_unavailable: false, arm_active: false,
+      focused: true, authorized: false, bound: false, rotating: false, pending: false, failed: false,
+      paused: false, navigation: false, intercept: 0, held: 0, events: 0, presses: 0,
+    };
+  });
+  await refresh();
+  await passthrough.click();
+  assert(await passthrough.isChecked());
+  assert.equal(await text("环境").getAttribute("aria-current"), "page");
+  await arms.click();
+  assert(await arms.isChecked());
+  assert.match(await mismatch.innerText(), /控制标志不符/);
+  await report({ can_open_by_app: null });
+  assert.match(await mismatch.innerText(), /未回报完整/);
+  await report({ can_open_by_app: false, mask_enabled: false });
+  assert.match(await mismatch.innerText(), /手臂分割未开启/);
+  await page.getByText(/断开连接或关闭透视总开关后，自动恢复/).waitFor();
+  assert.equal(await page.getByText(/debug\.pxr\.seg\.mask/).count(), 0);
+  assert.equal(await page.getByRole("button", { name: /立即应用|前往头显配置/ }).count(), 0);
+  await text("概览").click();
+  assert.match(await armWarning.innerText(), /手臂分割未开启/);
+  await jump.click();
+  await mismatch.waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "passthrough-title");
+  await back.click();
+  assert.equal(await text("概览").getAttribute("aria-current"), "page");
+  await back.click();
+  await page.evaluate(() => { window.testState.headset_setup.can_configure = false; });
+  await refresh();
+  assert.match(await mismatch.innerText(), /无法匹配头显.*重新连接串流/);
+  await text("输入").click();
+  await page.getByText(/无法匹配头显.*重新连接串流后再通过 ADB 开启无障碍服务/).waitFor();
+  assert.equal(await configure.count(), 0);
+  await page.evaluate(() => { window.testState.headset_setup.can_configure = true; });
+  await refresh();
+  await configure.waitFor();
+  assert(await home.isEnabled());
+  assert.deepEqual(await changes(), [
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false }],
+  ]);
+  await configure.click();
+  await text("正在开启…").waitFor();
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    busy: false, can_configure: true, message: "已发送无障碍配置，等待头显确认。",
+  }));
+  await text("已发送无障碍配置，等待头显确认。").waitFor();
+  assert.deepEqual((await changes()).slice(2), [["configure_headset", {}]]);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, { message: null, error: "未找到对应头显。" }));
+  await refresh();
+  await text("未找到对应头显。").waitFor();
+  await page.evaluate(() => { window.testState.headset_setup.error = null; });
+  await report({ can_open_by_app: false, mask_enabled: true });
+  await text("概览").click();
+  assert.equal(await armWarning.count(), 0); // Accessibility can still be off.
+  await text("输入").click();
+  await report({ accessibility: true, authorized: true, service_bound: false });
+  assert.equal(await configure.count(), 0);
+  await text("无障碍服务已授权，正在等待服务绑定。").waitFor();
+  await text("环境").click();
+  await page.getByText(/前 5%.*10%.*手臂/).waitFor();
+  await page.getByText(/SteamVR 单独合成的浮窗和菜单.*游戏画面/).waitFor();
+  await passthrough.click();
+  await overlay.click();
+  assert(await arms.isChecked());
+  assert(await overlay.isChecked());
+  assert(!(await passthrough.isChecked()));
+  await report({ mask_enabled: false });
+  assert.equal(await mismatch.count(), 0);
+  await text("概览").click();
+  assert.equal(await armWarning.count(), 0);
+  await back.click();
+  await page.evaluate(() => { window.testState.headset_setup.arm_sync_error = "无法恢复原有手臂设置。"; });
+  await refresh();
+  await text("无法恢复原有手臂设置。").waitFor();
+  await page.evaluate(() => { window.testState.headset_setup.arm_sync_error = null; });
+  await report({ mask_enabled: true });
+  await page.evaluate(() => { window.rejectPassthrough = true; });
+  await passthrough.click();
+  await text("无法保存透视设置。").waitFor();
+  assert(!(await passthrough.isChecked()));
+  await page.evaluate(() => { window.rejectPassthrough = false; });
+  await passthrough.click();
+  assert(await passthrough.isChecked());
+  await text("头显当前显示全虚拟画面。").waitFor();
+  await text("输入").click();
+  assert.equal(await text("前往「环境 → 透视」").count(), 0);
+  await text("环境").click();
+  await report({ passthrough: true, arm_active: true });
+  await text("手臂透视已生效。").waitFor();
+  await report({ arm_active: false, arm_unavailable: true });
+  await page.getByText(/无法使用手臂透视，仍可使用全景透视/).waitFor();
+  await text("概览").click();
+  assert.match(await armWarning.innerText(), /无法使用手臂透视/);
+  await back.click();
+  assert.equal(await page.getByText(/不支持浮窗保护/).count(), 0);
+  await report({ arm_supported: false, mask_enabled: false });
+  await page.getByText(/不支持浮窗保护/).waitFor();
+  await report({ extended: false });
+  await text("当前头显应用不回报画面状态。").waitFor();
+  await page.getByText(/不支持浮窗保护/).waitFor();
+  await page.evaluate(() => {
+    window.savedInput = window.testState.stream.headset_input;
+    delete window.testState.stream.headset_input;
+    window.testState.stream.passthrough_supported = false;
+  });
+  await refresh();
+  await page.getByText(/当前头显应用不支持透视/).waitFor();
+  assert.equal(await text("等待头显回报画面状态。").count(), 0);
+  await page.evaluate(() => {
+    window.testState.stream.headset_input = window.savedInput;
+    window.testState.stream.passthrough_supported = true;
+  });
+  await refresh();
+  assert(await passthrough.isChecked());
+  await overlay.click(); // A lost prerequisite must not block suboption edits.
+  await page.evaluate(() => { window.testState.phase = "reconnecting"; });
+  await refresh();
+  await arms.click();
+  assert(!(await arms.isChecked()));
+  await passthrough.click();
+  assert(!(await passthrough.isChecked()));
+  await overlay.click();
+  await passthrough.click();
+  assert(await passthrough.isChecked());
+  await arms.click();
+  assert(await arms.isChecked());
+  assert.equal(await page.getByText(/请先连接头显|不支持浮窗保护|无法使用手臂透视/).count(), 0);
+  await text("概览").click();
+  assert.equal(await armWarning.count(), 0);
+  assert.deepEqual((await changes()).slice(3), [
+    ["set_passthrough", { enabled: false, arms: true, protect_overlay: false }],
+    ["set_passthrough", { enabled: false, arms: true, protect_overlay: true }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false }],
+    ["set_passthrough", { enabled: false, arms: false, protect_overlay: false }],
+    ["set_passthrough", { enabled: false, arms: false, protect_overlay: true }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: true }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true }],
+  ]);
+  await page.evaluate(() => { window.testState.phase = "streaming"; });
+  await report({ extended: true, arm_supported: true, arm_unavailable: false, mask_enabled: false });
+  await armWarning.waitFor();
+  await report({ extended: true, mask_enabled: true, allow_input: true, accessibility: true, authorized: true,
+    service_bound: true, bound: true, passthrough: false });
+  await armWarning.waitFor({ state: "detached" });
+  // Turning arms off while headset mask_enabled=true prompts disable, hides while syncing, and clears once confirmed.
+  await text("环境").click();
+  await arms.click();
+  assert(!(await arms.isChecked()));
+  assert.match(await mismatch.innerText(), /手臂分割仍开启/);
+  await text("概览").click();
+  assert.match(await armWarning.innerText(), /手臂分割仍开启/);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_busy: true, arm_sync_error: null }));
+  await refresh();
+  await armWarning.waitFor({ state: "detached" });
+  await text("环境").click();
+  await text("正在通过 ADB 应用手臂透视设置…").waitFor();
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_busy: false, arm_sync_pending: true }));
+  await refresh();
+  await text("手臂透视设置已发送，等待头显确认…").waitFor();
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_error: "请在头显中允许 USB 调试。" }));
+  await refresh();
+  await text("请在头显中允许 USB 调试。").waitFor();
+  assert.equal(await text("手臂透视设置已发送，等待头显确认…").count(), 0);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_pending: false, arm_sync_error: null }));
+  await report({ mask_enabled: false });
+  assert.equal(await mismatch.count(), 0);
+  await text("输入").click();
+  await page.getByText(/返回主菜单弹窗.*主菜单图标.*长按旋钮 3 秒/).waitFor();
+  await home.click();
+  await text("正在同步到头显…").waitFor();
+  assert(await home.isChecked());
+  assert(await home.isEnabled());
+  await report({ pending: false, home: true, navigation: true });
+  await text("正在屏蔽返回主菜单。").waitFor();
+  assert(await home.isChecked());
+  assert.equal(await page.evaluate(() => window.testState.stream.headset_input.settings), 0);
+  await text("已拦截系统菜单").waitFor();
+  await page.locator(".capture").getByText(/长按旋钮 3 秒/).waitFor();
+  await home.click();
+  await report({ pending: false, home: false, navigation: false });
+  assert(!(await home.isChecked()));
+  assert.deepEqual((await changes()).slice(-2), [
+    ["set_home_capture", { enabled: true }], ["set_home_capture", { enabled: false }],
+  ]);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+}
+
+async function checkDial(page, text) {
+  const dial = page.getByRole("region", { name: "头显按键" });
+  const rotation = dial.getByRole("combobox", { name: "旋转" });
+  const press = dial.getByRole("combobox", { name: "短按" });
+  const rotate = dial.getByRole("checkbox", { name: "旋转控制" });
+  const tap = dial.getByRole("checkbox", { name: "拦截旋钮按下" });
+  const home = dial.getByRole("switch", { name: "接管返回主菜单" });
+  const back = page.getByRole("button", { name: "返回", exact: true });
+  const ai = dial.getByRole("checkbox", { name: "拦截 AI 键" });
+  const pause = dial.getByRole("button", { name: "暂停本次接管" });
+  const resume = dial.getByRole("button", { name: "恢复接管" });
+  const next = dial.getByRole("button", { name: "前往「环境 → 透视」" });
+  const update = changes => page.evaluate(value => Object.assign(window.testState.stream.headset_input, value), changes);
+  const refresh = () => text("刷新状态").click();
+
+  assert.equal(await dial.count(), 0); // Older core.
+  await page.evaluate(() => {
+    window.savedStream = window.testState.stream;
+    Object.assign(window.testState, {
+      phase: "idle", stream: null, dial: { enabled: true, rotation: "passthrough", press: "off" },
+      capture: { settings: 0, home: false },
+      passthrough: { enabled: false, arms: false, protect_overlay: false },
+      headset_setup: { can_configure: false, busy: false, arm_sync_busy: false, error: null, arm_sync_error: null, message: null },
+    });
+  });
+  await refresh();
+  await rotation.waitFor();
+  assert.equal(await dial.getByRole("switch").count(), 1);
+  assert.equal(await pause.count(), 0);
+  for (const select of [rotation, press]) {
+    assert(await select.isDisabled());
+    assert.equal(await select.inputValue(), "");
+    assert.equal(await select.locator("option:checked").textContent(), "开启下方旋钮控制");
+  }
+  assert.equal(await next.count(), 0);
+  await rotate.click();
+  assert(await rotation.isEnabled());
+  assert(await press.isDisabled());
+  assert.equal(await rotation.inputValue(), "passthrough");
+  await next.waitFor();
+  await page.evaluate(() => { window.rejectDial = true; });
+  await rotation.selectOption("volume");
+  await text("无法保存旋钮映射。").waitFor();
+  assert.equal(await rotation.inputValue(), "passthrough");
+  await page.evaluate(() => { window.rejectDial = false; });
+  await rotation.selectOption("brightness");
+  await dial.getByText(/顺时针调高串流亮度/).waitFor();
+  assert.equal(await next.count(), 0);
+  await rotation.selectOption("volume");
+  await tap.click();
+  assert(await press.isEnabled());
+  assert.equal(await press.inputValue(), "off");
+  await press.selectOption("passthrough_toggle");
+  await tap.click();
+  assert(await press.isDisabled());
+  assert.equal(await next.count(), 0);
+  await tap.click();
+  assert.equal(await press.inputValue(), "passthrough_toggle");
+  await next.click(); // A short press alone also needs the feature enabled.
+  assert.equal(await page.evaluate(() => document.activeElement.id), "passthrough-title");
+  assert.equal(await text("环境").getAttribute("aria-current"), "page");
+  await back.click();
+  assert.equal(await text("输入").getAttribute("aria-current"), "page");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "dial-environment-link");
+  assert.deepEqual(await page.evaluate(() => window.dialChanges.filter(c => typeof c !== "number")), [
+    { enabled: true, rotation: "brightness", press: "off" },
+    { enabled: true, rotation: "volume", press: "off" },
+    { enabled: true, rotation: "volume", press: "passthrough_toggle" },
+  ]);
+  const switches = dial.getByRole("checkbox");
+  assert.equal(await switches.count(), 5);
+  for (const checkbox of await switches.all()) {
+    if (!(await checkbox.isChecked())) await checkbox.click();
+    assert(await checkbox.isChecked());
+  }
+  assert.deepEqual(await page.evaluate(() => window.dialChanges.filter(c => typeof c === "number")), [16, 18, 16, 18, 19, 23, 31]);
+  const before = await page.evaluate(() => window.dialChanges.length);
+  await home.click();
+  assert(await home.isChecked());
+  assert.deepEqual(await page.evaluate(() => window.testState.capture), { settings: 31, home: true });
+  assert.equal(await page.getByText(/允许电脑控制|打开无障碍设置/).count(), 0);
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    window.testState.stream = window.savedStream;
+    window.testState.stream.headset_input = {
+      live: true, extended: true, allow_input: true, settings: 0, home: false, focused: true, authorized: false, bound: false,
+      rotating: false, pending: false, failed: false, paused: false, navigation: false,
+      intercept: 0, held: 0, events: 0, presses: 0,
+    };
+  });
+  await refresh();
+  await text("等待无障碍授权").waitFor();
+  assert(await rotate.isChecked()); // The APK hasn't applied the saved preferences yet.
+  assert.equal(await dial.getByText(/允许电脑控制|打开无障碍设置|前三项/).count(), 0);
+  await ai.click();
+  assert(!(await ai.isChecked()));
+  assert.equal(await text("正在同步到头显…").count(), 0); // Not sent until authorized.
+  await update({ authorized: true, accessibility: true, bound: true, pending: true });
+  await text("正在同步到头显…").waitFor();
+  await ai.click(); // Edits during a pending acknowledgement replace the desired mask.
+  assert(await ai.isChecked());
+  await update({ pending: false, failed: true });
+  await dial.locator(".capture").getByText(/头显尚未确认/).waitFor();
+  assert(await rotate.isChecked());
+  await update({ failed: false, settings: 31, home: true, authorized: true, bound: true, rotating: true,
+    intercept: 15, navigation: true, events: 8 });
+  await dial.getByText(/正在接管旋转控制.*旋转 8 次/).waitFor();
+  await ai.click();
+  await pause.click();
+  await update({ pending: false, failed: true });
+  await dial.getByText(/头显尚未确认接管操作/).waitFor();
+  assert.equal(await dial.getByText(/设置已保存，头显尚未确认/).count(), 0);
+  await pause.click();
+  await update({ pending: false, paused: true, rotating: false, intercept: 0, navigation: false });
+  await text("本次接管已暂停").waitFor();
+  await rotate.click();
+  assert(!(await rotate.isChecked()));
+  await update({ pending: false, settings: 14 });
+  await dial.getByText("正在同步到头显…", { exact: true }).first().waitFor({ state: "detached" });
+  await resume.click();
+  assert(await resume.isDisabled());
+  assert.deepEqual(await page.evaluate(idx => window.dialChanges.slice(idx), before), [30, 31, 30, 32, 32, 14, 33]);
+  await update({ pending: false, paused: false, focused: false });
+  await text("等待串流回到前台").waitFor();
+  await update({ focused: true, intercept: 14, navigation: true, presses: 2 });
+  await text("已拦截系统菜单").waitFor();
+  await dial.getByText(/旋钮按下 2 次/).waitFor();
+  await dial.locator(".capture").getByText(/长按旋钮 3 秒/).waitFor();
+  assert(await dial.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await update({ live: false });
+  await text("头显输入已中断").waitFor();
+  assert.equal(await pause.count(), 0);
+  assert.equal(await dial.getByText(/正在接管/).count(), 0);
+  assert(await rotate.isEnabled());
+  await page.evaluate(() => {
+    delete window.testState.stream.headset_input;
+    window.testState.capture = { settings: 0, home: false };
+    window.headsetChanges = [];
+  });
+}
+
 async function checkGestures(page, text) {
   await text("输入").click();
   await text("当前核心不支持手势模块，请更新桌面程序。").waitFor();
@@ -1492,6 +1892,7 @@ async function checkGestures(page, text) {
   await live.getByText("右手 · 暂无有效追踪").waitFor();
   assert(await fusion.evaluate(button => button.getBoundingClientRect().right <= innerWidth));
   await checkFusionPresets(page, text);
+  await checkDial(page, text);
   await page.evaluate(() => {
     const output = (id, name, kind, device) => ({ id, name, kind, targets: ["steamvr." + device], active: false, value: 0 });
     const builtin = (id, name, outputs) => ({ id, name, outputs, inputs: [], builtin: true, enabled: true, error: null });

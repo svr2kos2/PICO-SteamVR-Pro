@@ -23,6 +23,14 @@ pub struct Status {
     fusion_preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fusion_presets: Option<Vec<Device>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dial: Option<Dial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<Capture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passthrough: Option<Passthrough>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headset_setup: Option<HeadsetSetup>,
     share_inputs: bool,
     sharing_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +200,91 @@ impl AlignmentAction {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dial {
+    enabled: bool,
+    rotation: Rotation,
+    press: DialPress,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Rotation {
+    Passthrough,
+    Volume,
+    Brightness,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DialPress {
+    Off,
+    PassthroughToggle,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Capture {
+    settings: u8,
+    home: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Passthrough {
+    enabled: bool,
+    arms: bool,
+    protect_overlay: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HeadsetSetup {
+    can_configure: bool,
+    busy: bool,
+    #[serde(default)]
+    arm_sync_busy: bool,
+    #[serde(default)]
+    arm_sync_pending: bool,
+    error: Option<String>,
+    #[serde(default)]
+    arm_sync_error: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HeadsetInput {
+    live: bool,
+    settings: u8,
+    paused: bool,
+    pending: bool,
+    failed: bool,
+    focused: bool,
+    authorized: bool,
+    bound: bool,
+    navigation: bool,
+    rotating: bool,
+    intercept: u8,
+    held: u8,
+    events: u64,
+    presses: u32,
+    #[serde(default)]
+    extended: bool,
+    #[serde(default)]
+    allow_input: bool,
+    accessibility: Option<bool>,
+    service_bound: Option<bool>,
+    can_open_by_app: Option<bool>,
+    mask_enabled: Option<bool>,
+    #[serde(default)]
+    home: bool,
+    passthrough: Option<bool>,
+    #[serde(default)]
+    arm_supported: bool,
+    #[serde(default)]
+    arm_active: bool,
+    #[serde(default)]
+    arm_unavailable: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct Stream {
     address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,6 +295,10 @@ struct Stream {
     fusion_preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fusion_sources: Option<[Option<u8>; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headset_input: Option<HeadsetInput>,
+    #[serde(default)]
+    passthrough_supported: bool,
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -298,6 +395,15 @@ enum Request {
     SetFusionPreset {
         preset: String,
     },
+    SetDial(Dial),
+    HeadsetControl {
+        action: u8,
+    },
+    ConfigureHeadset,
+    SetHomeCapture {
+        enabled: bool,
+    },
+    SetPassthrough(Passthrough),
     SetAlignment {
         enabled: bool,
     },
@@ -555,6 +661,66 @@ pub async fn set_fusion_preset(
     preset: String,
 ) -> Result<Status, String> {
     send(core.pid(false)?, Request::SetFusionPreset { preset }).await
+}
+
+#[tauri::command]
+pub async fn set_dial(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    settings: Dial,
+) -> Result<Status, String> {
+    send(
+        core.pid(false)?,
+        Request::SetDial(Dial {
+            enabled: true,
+            ..settings
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn headset_control(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    action: u8,
+) -> Result<Status, String> {
+    // Five preference bits, then the temporary pause/resume commands.
+    if action > 33 {
+        return Err("头显接管操作无效，请刷新状态。".into());
+    }
+    send(core.pid(false)?, Request::HeadsetControl { action }).await
+}
+
+#[tauri::command]
+pub async fn configure_headset(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::ConfigureHeadset).await
+}
+
+#[tauri::command]
+pub async fn set_home_capture(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetHomeCapture { enabled }).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_passthrough(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+    arms: bool,
+    protect_overlay: bool,
+) -> Result<Status, String> {
+    send(
+        core.pid(false)?,
+        Request::SetPassthrough(Passthrough {
+            enabled,
+            arms,
+            protect_overlay,
+        }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -960,6 +1126,105 @@ mod tests {
                     value["stream"]["index_fusion"],
                     status["stream"]["index_fusion"]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn dial_preferences_and_headset_confirmation_round_trip_independently() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        status["stream"] = json!({
+            "frames":0,"dropped":0,"fps":0.0,"encode_us":0,"gaze_active":false,
+            "vrs_supported":false,"dynamic_supported":false,"hevc_supported":false
+        });
+        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(legacy.dial.is_none() && legacy.headset_setup.is_none());
+        assert!(legacy.passthrough.is_none() && legacy.capture.is_none());
+        assert!(legacy.stream.unwrap().headset_input.is_none());
+        status["stream"]["headset_input"] = json!({
+            "live":true, "settings":19, "paused":false, "pending":true, "failed":false,
+            "focused":true, "authorized":true, "bound":true, "navigation":true,
+            "rotating":true, "intercept":3, "held":2, "events":987, "presses":6
+        });
+        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
+        let input = legacy.stream.unwrap().headset_input.unwrap();
+        assert!(!input.extended && input.accessibility.is_none() && input.passthrough.is_none());
+        status["stream"]["passthrough_supported"] = json!(true);
+        status["capture"] = json!({"settings":5, "home":false});
+        status["passthrough"] = json!({"enabled":true, "arms":false, "protect_overlay":true});
+        status["headset_setup"] = json!({
+            "busy":false, "arm_sync_busy":false, "arm_sync_pending":true, "can_configure":true,
+            "error":null, "arm_sync_error":null, "message":"等待头显应用确认"
+        });
+        status["stream"]["headset_input"]
+            .as_object_mut()
+            .unwrap()
+            .extend(
+                json!({
+                    "extended":true,"allow_input":true,"accessibility":true,"service_bound":false,
+                    "can_open_by_app":false,"mask_enabled":true,"home":true,"passthrough":null,
+                    "arm_supported":true,"arm_active":false,"arm_unavailable":false
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+        for rotation in ["passthrough", "volume", "brightness"] {
+            for press in ["off", "passthrough_toggle"] {
+                status["dial"] = json!({"enabled":true, "rotation":rotation, "press":press});
+                let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+                let result = serde_json::to_value(&parsed).unwrap();
+                assert_eq!(result["dial"], status["dial"]);
+                assert_eq!(result["capture"], status["capture"]);
+                assert_eq!(result["passthrough"], status["passthrough"]);
+                assert_eq!(result["headset_setup"], status["headset_setup"]);
+                assert_eq!(result["stream"]["passthrough_supported"], true);
+                assert_eq!(
+                    result["stream"]["headset_input"],
+                    status["stream"]["headset_input"]
+                );
+                assert_eq!(
+                    serde_json::to_value(Request::SetDial(parsed.dial.unwrap())).unwrap(),
+                    json!({"op":"set_dial", "enabled":true, "rotation":rotation, "press":press})
+                );
+            }
+        }
+        for action in 0..=33 {
+            assert_eq!(
+                serde_json::to_value(Request::HeadsetControl { action }).unwrap(),
+                json!({"op":"headset_control","action":action})
+            );
+        }
+        status["dial"]["rotation"] = json!("unknown");
+        assert!(serde_json::from_value::<Dial>(status["dial"].clone()).is_err());
+    }
+
+    #[test]
+    fn headset_commands_separate_one_time_setup_and_independent_switches() {
+        use serde_json::{json, to_value};
+        assert_eq!(
+            to_value(Request::ConfigureHeadset).unwrap(),
+            json!({"op":"configure_headset"})
+        );
+        for enabled in [false, true] {
+            assert_eq!(
+                to_value(Request::SetHomeCapture { enabled }).unwrap(),
+                json!({"op":"set_home_capture","enabled":enabled})
+            );
+            for arms in [false, true] {
+                for protect_overlay in [false, true] {
+                    assert_eq!(
+                        to_value(Request::SetPassthrough(Passthrough {
+                            enabled,
+                            arms,
+                            protect_overlay
+                        }))
+                        .unwrap(),
+                        json!({"op":"set_passthrough","enabled":enabled,"arms":arms,"protect_overlay":protect_overlay})
+                    );
+                }
             }
         }
     }

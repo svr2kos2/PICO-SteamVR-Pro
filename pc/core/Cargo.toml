@@ -13,12 +13,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [target.'cfg(windows)'.dependencies]
+adb_client = { version = "4.0.1", default-features = false, features = ["usb"] }
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
 base64 = "0.22"
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 ring = "0.17.14"
 psvrp-channel = { path = "../channel" }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros", "sync"] }
 windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
     "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
     "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging",

@@ -67,12 +67,18 @@ void main() {
         vec3 c=clamp(texture(video,crop.xy+(pixel/packing.zw)*crop.zw).rgb,0.,1.);
         vec3 linear=mix(pow((c+.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(.04045)));
         float alpha=settings.z;
-        if (settings.w!=0.) {
+        if (settings.w==1.) {
             alpha*=maskAlpha(pixel);
-        } else if (packing.w>packing.z) {
+        } else if (packing.w>packing.z && settings.w!=3.) {
             float rows=float((colorSide+2u)/3u);
             vec2 mask=vec2(pixel.x,side+clamp(pixel.y*(rows/side),.5,rows-.5));
-            alpha*=clamp(texture(video,crop.xy+(mask/packing.zw)*crop.zw).r,0.,1.);
+            float band=clamp(texture(video,crop.xy+(mask/packing.zw)*crop.zw).r,0.,1.);
+            if (settings.w==2.) {
+                // The scene is already composited. Attenuate only the
+                // uncovered fraction, clamping codec noise at both ends.
+                float uncovered=band<.02 ? 0. : band>.98 ? 1. : band;
+                alpha=mix(1.,alpha,uncovered);
+            } else alpha*=band;
         }
         color=vec4(linear*(alpha*settings.x),alpha);
         return;

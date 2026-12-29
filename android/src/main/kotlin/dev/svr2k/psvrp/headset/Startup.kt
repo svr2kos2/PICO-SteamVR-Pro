@@ -67,10 +67,15 @@ internal class Startup(
     }
 
     fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false,
-                  anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null): Stream.Offer {
+                  anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null,
+                  crown: Boolean = false, setup: Boolean = false): Stream.Offer {
         requestSession = resumable || resumeId != null
         requestedId = resumeId?.copyOf()
         val first = when {
+            setup && hevc -> Stream.Version.PSPL
+            setup -> Stream.Version.PSPK
+            crown && hevc -> Stream.Version.PSPJ
+            crown -> Stream.Version.PSPI
             anchors && hevc -> Stream.Version.PSPH
             anchors -> Stream.Version.PSPG
             controls && hevc -> Stream.Version.PSP9
@@ -87,6 +92,10 @@ internal class Startup(
                 return original
             } catch (e: Connection.NoReply) {
                 version = when (version) {
+                    Stream.Version.PSPL -> Stream.Version.PSPJ
+                    Stream.Version.PSPK -> Stream.Version.PSPI
+                    Stream.Version.PSPJ -> Stream.Version.PSPH
+                    Stream.Version.PSPI -> Stream.Version.PSPG
                     Stream.Version.PSPH -> Stream.Version.PSP9
                     Stream.Version.PSPG -> Stream.Version.PSP8
                     Stream.Version.PSP9 -> Stream.Version.PSP7

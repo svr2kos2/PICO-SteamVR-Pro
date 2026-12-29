@@ -3,6 +3,7 @@ package dev.svr2k.psvrp.headset
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import dev.svr2k.psvrp.headset.protocol.Config
@@ -32,22 +33,27 @@ import kotlin.concurrent.thread
 
 internal const val TAG = "PVS"
 
-/** The network thread owns this state. XR receives coalesced, immutable pairs.
- * With only an opacity axis, zero alone hides passthrough. An explicit switch
- * is authoritative from its first use, preserving the axis while closed. */
+/** The network thread owns the requested mix. Closing the switch suppresses
+ * both layers without losing the selected transparency or arm preference. */
 internal class VideoMix {
     private var visible: Boolean? = null
     private var opacity: Float? = null
     private var brightness = 1f
+    private var arms = false
+    private var protectOverlay = false
     private val pending = AtomicReference<FloatArray?>()
 
     fun apply(change: Controls) {
-        if (change.passthrough == null && change.opacity == null && change.brightness == null) return
+        if (change.passthrough == null && change.opacity == null && change.brightness == null &&
+            change.arms == null && change.protectOverlay == null) return
         change.passthrough?.let { visible = it }
         change.opacity?.let { opacity = it }
         change.brightness?.let { brightness = it }
+        change.arms?.let { arms = it }
+        change.protectOverlay?.let { protectOverlay = it }
         val amount = if (visible == false) 0f else opacity ?: if (visible == true) 1f else 0f
-        pending.set(floatArrayOf(amount, brightness))
+        val showArms = arms && (visible == true || amount > 0f)
+        pending.set(floatArrayOf(amount, brightness, if (showArms) 1f else 0f, if (protectOverlay) 1f else 0f))
     }
 
     fun take(): FloatArray? = pending.getAndSet(null)
@@ -71,6 +77,21 @@ internal class VideoClient(
     private val acknowledgements = ConcurrentLinkedQueue<AnchorAck>()
     private val anchorRequests = ConcurrentLinkedQueue<AnchorRequest>()
     private val latestAnchor = AtomicReference<AnchorReport?>()
+    private val crownReports = CrownOutbox()
+    var handshake: CrownHandshake? = null
+    @Volatile var passthroughShown: PassthroughReport? = null
+    val crownCommands = ArrayBlockingQueue<Int>(8)
+    @Volatile var crownFocused = false
+    @Volatile private var lastVideoMs = 0L
+    val crownLive get() = sent > 0 && !stopped.get() && offer.version?.crown == true
+    fun crownReady(): Boolean {
+        val frame = lastVideoMs
+        return crownLive && crownFocused && CrownState.fresh(SystemClock.elapsedRealtime(), frame)
+    }
+    fun reportCrown(packet: ByteArray, reset: Boolean) {
+        crownReports.offer(packet, reset)
+        wake.offer(Unit)
+    }
     private lateinit var offer: Stream.Offer
     private data class Targets(val left: Surface, val right: Surface?)
     private class Resize(config: Config, layout: VideoLayout) {
@@ -98,7 +119,7 @@ internal class VideoClient(
     val resumeId: ByteArray? get() = startup.resumeId
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
-    fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?): Stream.Offer {
+    fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?, crown: Boolean): Stream.Offer {
         // Advertise dual HEVC only when a regular decoder exists. Actual instance
         // and resolution limits are checked when the two codecs are configured.
         val hevc = try {
@@ -110,7 +131,7 @@ internal class VideoClient(
             false
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
-            resumable = resumable, resumeId = resumeId)
+            resumable = resumable, resumeId = resumeId, crown = crown, setup = crown)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -181,6 +202,9 @@ internal class VideoClient(
     private fun sendPoses(stream: Stream) {
         var spatial = false
         fun sendReports() {
+            // At most one baseline and one cumulative update per wake. The first
+            // POS1 (+ EYE1) and optional catalog always precede headset inputs.
+            if (offer.version?.crown == true) repeat(2) { crownReports.poll()?.let(stream::sendCrown) }
             if (!spatial || (latestAnchor.get() == null && acknowledgements.isEmpty())) return
             if (anchorStore?.hasAccess() != true) {
                 spatial = false
@@ -195,7 +219,7 @@ internal class VideoClient(
             // stopped. Never interleave a packet with the first POS1 + EYE1.
             if (sent != 0L) sendReports()
             val sample = latestPose.getAndSet(null) ?: continue
-            stream.sendPose(sample.pose, sample.gaze, sample.hands)
+            stream.sendPose(sample.pose, sample.gaze, sample.hands, if (sent == 0L) handshake?.initial else null)
             if (++sent == 1L) {
                 anchorStore?.takeIf { it.hasAccess() }?.let {
                     stream.sendCatalog(it.catalog)
@@ -349,7 +373,8 @@ internal class VideoClient(
             while (!stopped.get()) {
                 val frame = stream.readLiveFrame(controls, {
                     if (anchorStore?.hasAccess() == true) anchorRequests.add(it)
-                }, ::writeProfile, resize)
+                }, ::writeProfile, { word -> crownCommands.offer(word) }, resize)
+                if (offer.version?.crown == true) lastVideoMs = SystemClock.elapsedRealtime()
                 val receivedNs = if (timing != null) System.nanoTime() else 0L
                 latestFrame = frame.id
                 if (++received == 1L) {
@@ -423,7 +448,11 @@ internal class VideoClient(
     }
 
     override fun close() {
-        stop()
-        worker.join(1_500)
+        try {
+            stop()
+            worker.join(1_500)
+        } finally {
+            handshake?.close()
+        }
     }
 }

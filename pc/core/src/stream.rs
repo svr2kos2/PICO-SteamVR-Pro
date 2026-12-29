@@ -1,12 +1,15 @@
 //! A trusted-LAN listener owned by the desktop core. The panel can stop the
 //! listener without exiting the application. Only validated tracking starts VR.
+mod dial;
+mod setup;
+
 use crate::{
     alignment,
     audio::Audio,
     audio_live,
-    gestures::{HandWorker, Library, Pipeline},
+    gestures::{Controls, Environment, HandWorker, Library, Pipeline},
     session::{Outcome, Output, Session},
-    settings::{self, Preferences, Video},
+    settings::{self, Capture, Dial, Passthrough, Preferences, Video},
     steamvr::{FusionPreset, FusionState, Runtime},
 };
 use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
@@ -74,6 +77,8 @@ pub struct Status {
     gaze_active: bool,
     hands_enabled: bool,
     hands_active: [bool; 2],
+    headset_input: Option<dial::Status>,
+    passthrough_supported: bool,
     #[serde(skip)]
     hand_at: [Option<Instant>; 2],
     rotation_supported: bool,
@@ -123,6 +128,9 @@ struct Shared {
     audio: Arc<audio_live::Control>,
     snapshot: Mutex<Status>,
     preferences: Mutex<Preferences>,
+    preference_file: Mutex<PathBuf>,
+    headset: Mutex<Option<dial::Link>>,
+    setup: Arc<setup::Control>,
     video: Mutex<Video>,
     video_changed: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
@@ -154,6 +162,77 @@ impl Shared {
     }
     fn preferences(&self) -> std::sync::MutexGuard<'_, Preferences> {
         self.preferences.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn save_preferences(&self, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
+        // Serialize the first APK migration with panel edits. Video readers
+        // keep seeing the old snapshot until the atomic rename completes.
+        let path = self.preference_file.lock().unwrap();
+        let mut next = self.preferences().clone();
+        update(&mut next);
+        settings::persist(&next, &path).map_err(|_| "无法保存设置，请检查配置目录。".to_owned())?;
+        *self.preferences() = next;
+        Ok(())
+    }
+    fn headset(&self) -> std::sync::MutexGuard<'_, Option<dial::Link>> {
+        self.headset.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn connect_headset(&self, supported: bool, initial: Option<dial::Link>) {
+        let mut link = self.headset();
+        self.setup.disconnect();
+        *link = supported.then(|| {
+            let mut next = initial.unwrap_or_default();
+            let prefs = self.preferences();
+            next.remap(prefs.dial);
+            next.configure(prefs.capture);
+            next
+        });
+        let inherited = link.as_mut().and_then(dial::Link::inherit);
+        // Only a fully admitted socket can reach here. Trigger an immediate
+        // non-blocking arm-flag sync if ADB is already connected.
+        if let Some(target) = self.setup_target(link.as_ref()) {
+            let _ = self.setup.sync_arms(target, false);
+        }
+        drop(link);
+        self.inherit_capture(inherited);
+    }
+    fn inherit_capture(&self, capture: Option<Capture>) {
+        if let Some(capture) = capture
+            && let Err(e) = self.save_preferences(|p| {
+                p.capture.get_or_insert(capture);
+            })
+        {
+            eprintln!("Cannot save initial headset controls: {e}");
+        }
+    }
+    fn receive_headset(&self, sample: dial::Sample) -> io::Result<()> {
+        let inherited = {
+            let mut link = self.headset();
+            let link = link.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+            link.receive(sample, Instant::now())?;
+            // Queue under the same lock as preference reconciliation. An
+            // older heartbeat must not supersede a later switch or disconnect.
+            if let Some(target) = self.setup_target(Some(link)) {
+                self.setup.poll_arms(target);
+            }
+            link.inherit()
+        };
+        self.inherit_capture(inherited);
+        Ok(())
+    }
+    fn setup_target(&self, link: Option<&dial::Link>) -> Option<setup::Target> {
+        if self.stopped() {
+            return None;
+        }
+        let pass = self.preferences().passthrough;
+        link?.target(pass.enabled.then_some(pass.arms), Instant::now())
+    }
+    fn environment(&self) -> Environment {
+        let pass = self.preferences().passthrough;
+        self.headset()
+            .as_ref()
+            .map(|link| link.environment(pass, Instant::now()))
+            .unwrap_or_else(|| Environment::new(pass, false, false))
     }
     fn video(&self) -> Video {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
@@ -207,6 +286,7 @@ impl Shared {
                 address: s.address,
                 peer: Some(peer),
                 rotation_supported: true,
+                passthrough_supported: caps.controls,
                 vrs_supported: caps.vrs,
                 dynamic_supported: caps.dynamic,
                 hevc_supported: caps.hevc,
@@ -250,12 +330,14 @@ impl Controller {
                 .collect(),
             worker: None,
             shared: Arc::new(Shared {
+                setup: Arc::new(setup::Control::default()),
                 alignment: Arc::new(alignment::Control::new(
                     path.with_file_name("anchor-preview-v1.json"),
                 )),
                 preferences: Mutex::new(Preferences::load(
                     &path.with_file_name("settings-v1.json"),
                 )),
+                preference_file: Mutex::new(path.with_file_name("settings-v1.json")),
                 ..Shared::default()
             }),
             path,
@@ -282,6 +364,71 @@ impl Controller {
     }
     pub fn share_inputs(&self) -> bool {
         self.shared.preferences().share_inputs
+    }
+    pub fn dial(&self) -> Dial {
+        self.shared.preferences().dial
+    }
+    pub fn save_dial(&mut self, mut next: Dial) -> Result<(), String> {
+        next.enabled = true;
+        self.save_preferences(|prefs| prefs.dial = next)?;
+        if let Some(link) = self.shared.headset().as_mut() {
+            link.remap(next);
+        }
+        Ok(())
+    }
+    pub fn capture(&self) -> Capture {
+        self.shared.preferences().capture.unwrap_or_default()
+    }
+    fn edit_capture(&mut self, edit: impl FnOnce(&mut Capture)) -> Result<(), String> {
+        self.save_preferences(|p| edit(p.capture.get_or_insert_default()))?;
+        if let Some(link) = self.shared.headset().as_mut() {
+            link.configure(Some(self.capture()));
+        }
+        Ok(())
+    }
+    pub fn headset_control(&mut self, action: u8) -> Result<(), String> {
+        if action < 32 {
+            return self.edit_capture(|c| c.settings = action);
+        }
+        if !self.running() {
+            return Err("请先连接头显。".into());
+        }
+        self.shared
+            .headset()
+            .as_mut()
+            .ok_or("请连接支持旋钮的头显客户端。")?
+            .request(action, Instant::now())
+    }
+    pub fn headset_setup(&self) -> setup::Status {
+        let link = self.shared.headset();
+        self.shared
+            .setup
+            .status(self.shared.setup_target(link.as_ref()))
+    }
+    pub fn configure_headset(&self) -> Result<(), String> {
+        let link = self.shared.headset();
+        let target = self
+            .shared
+            .setup_target(link.as_ref())
+            .ok_or("请连接支持无障碍检测的头显客户端。")?;
+        self.shared.setup.configure_accessibility(target)
+    }
+    pub fn set_home_capture(&mut self, enabled: bool) -> Result<(), String> {
+        self.edit_capture(|c| c.home = enabled)
+    }
+    pub fn passthrough(&self) -> Passthrough {
+        self.shared.preferences().passthrough
+    }
+    pub fn set_passthrough(&mut self, next: Passthrough) -> Result<(), String> {
+        let previous = self.shared.preferences().passthrough;
+        self.save_preferences(|p| p.passthrough = next)?;
+        if next.enabled != previous.enabled || (next.enabled && next.arms != previous.arms) {
+            let link = self.shared.headset();
+            if let Some(target) = self.shared.setup_target(link.as_ref()) {
+                let _ = self.shared.setup.sync_arms(target, true);
+            }
+        }
+        Ok(())
     }
     pub fn private_steamvr(&self) -> bool {
         self.shared.preferences().private_steamvr
@@ -341,12 +488,7 @@ impl Controller {
             .then_some("无法创建共享内存，请检查是否有其他实例占用，再重新开启共享。")
     }
     fn save_preferences(&mut self, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
-        let mut next = self.shared.preferences().clone();
-        update(&mut next);
-        settings::persist(&next, &self.path.with_file_name("settings-v1.json"))
-            .map_err(|_| "无法保存设置，请检查配置目录。".to_string())?;
-        *self.shared.preferences() = next;
-        Ok(())
+        self.shared.save_preferences(update)
     }
     pub fn save_private_steamvr(&mut self, enabled: bool) -> Result<(), String> {
         self.save_preferences(|prefs| prefs.private_steamvr = enabled)
@@ -422,8 +564,15 @@ impl Controller {
             current.vrs_supported = false;
         }
         if !matches!(current.phase, "connected" | "streaming") {
+            current.passthrough_supported = false;
             current.hands_enabled = false;
             current.hands_active = [false; 2];
+        } else {
+            current.headset_input = self
+                .shared
+                .headset()
+                .as_mut()
+                .map(|link| link.status(Instant::now()));
         }
         if current.phase != "streaming" {
             current.fusion_sources = None;
@@ -445,10 +594,12 @@ impl Controller {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok());
         let shared = Arc::new(Shared {
+            setup: Arc::clone(&self.shared.setup),
             alignment: Arc::clone(&self.shared.alignment),
             pipeline: Arc::clone(&self.gestures.pipeline),
             audio: Arc::clone(&self.shared.audio),
             preferences: Mutex::new(self.shared.preferences().clone()),
+            preference_file: Mutex::new(self.path.with_file_name("settings-v1.json")),
             video: Mutex::new(self.video()),
             ..Default::default()
         });
@@ -558,6 +709,7 @@ impl Tracking {
 }
 
 enum HeadsetPacket {
+    Dial(dial::Sample),
     Catalog(alignment::Inventory),
     Ack(alignment::Ack),
     Anchor(alignment::Report),
@@ -571,6 +723,7 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XHI1" | b"XHI2" => dial::Sample::read(input, packet[3] == b'2').map(Self::Dial),
             b"XAL1" => alignment::Inventory::read(input).map(Self::Catalog),
             b"XAK1" => alignment::Ack::read(input).map(Self::Ack),
             b"XRA2" => alignment::Report::read(input).map(Self::Anchor),
@@ -618,6 +771,7 @@ enum Step {
     ResumeId,
     Projection(Video),
     Tracking(Video, Optics),
+    Headset(Video, Optics, Tracking),
 }
 
 // Only the current in-memory runtime and its pending joins hold these bytes.
@@ -667,6 +821,8 @@ struct Capabilities {
     dynamic: bool,
     hands: bool,
     controls: bool,
+    dial: bool,
+    extended: bool,
 }
 
 impl Capabilities {
@@ -696,6 +852,7 @@ impl Capabilities {
 struct Pending {
     socket: TcpStream,
     audio: Option<audio_live::Offer>,
+    headset: Option<dial::Link>,
     caps: Capabilities,
     ip: IpAddr,
     greeting: Greeting,
@@ -711,6 +868,7 @@ impl Pending {
         Ok(Self {
             socket,
             audio: None,
+            headset: None,
             caps: Capabilities::default(),
             ip,
             greeting: Greeting::Legacy,
@@ -768,6 +926,7 @@ impl Pending {
                 Step::ResumeId => 16,
                 Step::Projection(_) => 92,
                 Step::Tracking(_, _) => 80, // POS1 followed by EYE1, even when gaze is missing.
+                Step::Headset(..) => 72,
             };
             match self.socket.read(&mut self.data[self.used..length]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -824,6 +983,10 @@ impl Pending {
                             | b"PSPF"
                             | b"PSPG"
                             | b"PSPH"
+                            | b"PSPI"
+                            | b"PSPJ"
+                            | b"PSPK"
+                            | b"PSPL"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -832,9 +995,19 @@ impl Pending {
                     }
                     self.caps.hevc = matches!(
                         input,
-                        b"PSP5" | b"PSP7" | b"PSP9" | b"PSPB" | b"PSPD" | b"PSPF" | b"PSPH"
+                        b"PSP5"
+                            | b"PSP7"
+                            | b"PSP9"
+                            | b"PSPB"
+                            | b"PSPD"
+                            | b"PSPF"
+                            | b"PSPH"
+                            | b"PSPJ"
+                            | b"PSPL"
                     );
-                    let catalog = matches!(input, b"PSPG" | b"PSPH");
+                    self.caps.extended = matches!(input, b"PSPK" | b"PSPL");
+                    self.caps.dial = self.caps.extended || matches!(input, b"PSPI" | b"PSPJ");
+                    let catalog = self.caps.dial || matches!(input, b"PSPG" | b"PSPH");
                     let negotiated = catalog || matches!(input, b"PSPE" | b"PSPF");
                     self.caps.anchor_management = catalog && use_anchors;
                     self.caps.multi =
@@ -848,7 +1021,7 @@ impl Pending {
                     if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "HEVC requires PSP5, PSP7, PSP9, PSPB, PSPD, PSPF or PSPH",
+                            "HEVC requires PSP5, PSP7, PSP9, PSPB, PSPD, PSPF, PSPH, PSPJ or PSPL",
                         ));
                     }
                     let video = self.caps.compatible_video(video);
@@ -878,8 +1051,24 @@ impl Pending {
                     self.step = Step::Tracking(v, applied);
                     self.deadline = Instant::now() + Duration::from_secs(5);
                 }
-                Step::Tracking(v, optics) => {
-                    let first = Tracking::read(&mut &self.data[..length])?;
+                Step::Tracking(v, optics) | Step::Headset(v, optics, _) => {
+                    let first = if let Step::Headset(_, _, first) = self.step {
+                        if &self.data[..4] != b"XHI2" {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        let sample = dial::Sample::read(&mut &self.data[4..length], true)?;
+                        let mut link = dial::Link::default();
+                        link.receive(sample, Instant::now())?;
+                        self.headset = Some(link);
+                        first
+                    } else {
+                        let first = Tracking::read(&mut &self.data[..length])?;
+                        if self.caps.extended {
+                            self.step = Step::Headset(v, optics, first);
+                            continue;
+                        }
+                        first
+                    };
                     let peer = self.admitted_peer(peer)?;
                     self.socket.set_nonblocking(false)?;
                     // A decoder/swapchain rebuild may briefly pause POS1.
@@ -915,6 +1104,7 @@ struct Live {
     peer: Peer,
     pose_base: u64,
     hands: Option<HandWorker>,
+    controls: Arc<Mutex<Controls>>,
 }
 
 impl Drop for Live {
@@ -966,6 +1156,11 @@ impl Live {
             changing: None,
             peer,
             pose_base: 0,
+            // A dial can still control CTL1 if the hand worker is unavailable.
+            controls: hands
+                .as_ref()
+                .map(|h| h.controls.clone())
+                .unwrap_or_default(),
             hands,
         })
     }
@@ -1138,12 +1333,11 @@ fn serve(
             client.caps,
             live.as_ref().map(|run| run.private_steamvr),
         );
+        shared.connect_headset(client.caps.dial, client.headset);
         let run = match &mut live {
             Some(run) => {
-                if !matches!(client.greeting, Greeting::Automatic(_))
-                    && let Some(worker) = &run.hands
-                {
-                    *worker.controls.lock().unwrap() = Default::default();
+                if !matches!(client.greeting, Greeting::Automatic(_)) {
+                    *run.controls.lock().unwrap() = Default::default();
                 }
                 run.peer = peer;
                 run.host.reset();
@@ -1159,6 +1353,7 @@ fn serve(
                 ) {
                     Ok(run) => live.insert(run),
                     Err(e) => {
+                        shared.connect_headset(false, None);
                         shared.listening(Some(&e));
                         continue;
                     }
@@ -1179,7 +1374,9 @@ fn serve(
                 client.caps.anchor_management,
             )
         });
+        run.host.set_overlay(shared.environment().protect_overlay);
         let result = pump(shared, run, client.socket, first, &tcp, client.caps);
+        shared.connect_headset(false, None);
         // Publish unworn immediately, before waiting on any audio/IPC teardown.
         run.host.reset();
         if let Some(session) = alignment {
@@ -1188,11 +1385,14 @@ fn serve(
         }
         if let Some(worker) = &run.hands {
             worker.reset();
+        } else {
+            run.controls.lock().unwrap().suspend();
         }
         shared.update(|s| {
             s.gaze_at = None;
             s.hand_at = [None; 2];
             s.hands_enabled = false;
+            s.passthrough_supported = false;
             s.fusion_sources = None;
             s.rotation_supported = false;
             s.vrs_supported = false;
@@ -1263,6 +1463,15 @@ fn pump(
             let mut for_hands = None;
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Dial(sample) => {
+                        if !caps.dial
+                            || caps.extended != sample.extended()
+                            || shared.receive_headset(sample).is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Catalog(inventory) => {
                         if !caps.anchor_management {
                             break;
@@ -1319,11 +1528,7 @@ fn pump(
                 pending.samples[1] = Some(sample);
             }
         });
-        let controls = run
-            .hands
-            .as_ref()
-            .filter(|_| caps.controls)
-            .map(|h| h.controls.clone());
+        let controls = run.controls.clone();
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
@@ -1338,7 +1543,33 @@ fn pump(
                     eprintln!("Anchor request failed: {e}");
                     return;
                 }
-                if let Some(change) = controls.as_ref().and_then(|c| c.lock().unwrap().take())
+                let (request, motion) = if caps.dial {
+                    shared
+                        .headset()
+                        .as_mut()
+                        .map(|link| link.outbound(Instant::now()))
+                        .unwrap_or_default()
+                } else {
+                    (None, None)
+                };
+                if let Some(request) = request
+                    && let Err(e) = writer.write_all(&request)
+                {
+                    eprintln!("Headset input request failed: {e}");
+                    return;
+                }
+                let change = if caps.controls {
+                    let pass = shared.environment();
+                    let mut controls = controls.lock().unwrap();
+                    controls.environment(pass);
+                    if let Some((mapping, turns, pressed)) = motion {
+                        controls.dial(mapping, turns, pressed);
+                    }
+                    controls.take()
+                } else {
+                    None
+                };
+                if let Some(change) = change
                     && let Err(e) = writer.write_all(&change)
                 {
                     eprintln!("Headset control send failed: {e}");
@@ -1409,6 +1640,9 @@ fn pump(
                     last_picture = Instant::now();
                     last_sample = Instant::now();
                     shared.update(|s| s.active_video = Some(run.video));
+                }
+                if samples.iter().any(Option::is_some) {
+                    run.host.set_overlay(shared.environment().protect_overlay);
                 }
                 for sample in samples.into_iter().flatten() {
                     last_sample = Instant::now();
@@ -1813,6 +2047,10 @@ mod tests {
             (b"PSPF", true, false),
             (b"PSPG", false, true),
             (b"PSPH", true, true),
+            (b"PSPI", false, true),
+            (b"PSPJ", true, true),
+            (b"PSPK", false, true),
+            (b"PSPL", true, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let mut client = TcpStream::connect(listener.local_addr()?)?;
@@ -1832,8 +2070,16 @@ mod tests {
             assert!(caps.hands && caps.controls);
             assert_eq!(caps.anchors, !matches!(prefix, b"PSPE" | b"PSPF"));
             assert_eq!((caps.hevc, caps.multi), (hevc, multi));
-            assert_eq!(caps.anchor_management, matches!(prefix, b"PSPG" | b"PSPH"));
-            if matches!(prefix, b"PSPE" | b"PSPF" | b"PSPG" | b"PSPH") {
+            assert_eq!(caps.extended, matches!(prefix, b"PSPK" | b"PSPL"));
+            assert_eq!(
+                caps.dial,
+                matches!(prefix, b"PSPI" | b"PSPJ") || caps.extended
+            );
+            assert_eq!(
+                caps.anchor_management,
+                matches!(prefix, b"PSPG" | b"PSPH") || caps.dial
+            );
+            if matches!(prefix, b"PSPE" | b"PSPF") || caps.anchor_management {
                 let mut offer = [0; 88];
                 client.read_exact(&mut offer)?;
                 assert_eq!(&offer[80..87], b"XAS1\0\0\0");

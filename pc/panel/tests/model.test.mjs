@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyingVideo, canApply, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
-  qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
+  applyingVideo, armFlagRequirements, canApply, captureOptions, captureStatus, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
+  headsetReport, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -162,6 +162,105 @@ test("tiny negative values never display a negative zero or change the raw pose"
   assert.deepEqual(posePreview(Object.freeze(m)), {
     position: ["0.000", "0.000", "0.000"], angles: ["0.00", "0.00", "0.00"], singular: false,
   });
+});
+
+test("no offline arm warnings or old reports when a headset disconnects", () => {
+  for (const phase of ["idle", "listening", "connected", "reconnecting", "error"]) {
+    const saved = { enabled: true, arms: true, protect_overlay: true };
+    const headset_input = { live: true, extended: true, arm_supported: true, passthrough: true };
+    const result = headsetReport({ ...base, phase, passthrough: saved, stream: { headset_input } });
+    assert.equal(result.report, null);
+    assert.equal(result.flagsReady, false);
+    assert.equal(result.armIssue, null);
+    assert.equal(result.active, null);
+  }
+});
+
+test("only two current APK flags gate arms, independently of accessibility and room passthrough", () => {
+  const input = { live: true, extended: true, allow_input: false, authorized: false, bound: false,
+    accessibility: false, service_bound: false, arm_supported: true, can_open_by_app: false, mask_enabled: true, passthrough: true };
+  const read = (extra, arms = true, setup = {}, enabled = true) => headsetReport({
+    ...base, phase: "streaming", passthrough: { enabled, arms, protect_overlay: false },
+    stream: { headset_input: { ...input, ...extra } },
+    headset_setup: { can_configure: true, busy: false, ...setup },
+  });
+  assert.deepEqual(read({}).flags, armFlagRequirements(true));
+  assert.equal(read({}).flagsReady, true);
+  assert.equal(read({}).armIssue, null);
+  assert.equal(read({ accessibility: null }).armIssue, null);
+  for (const [key, required] of [["can_open_by_app", false], ["mask_enabled", true]]) {
+    for (const value of [!required, null, undefined]) {
+      const current = read({ [key]: value });
+      assert.equal(current.flagsReady, false);
+      assert.equal(current.armIssue, value == null ? "unknown" : key === "mask_enabled" ? "enable" : "flags");
+      assert.equal(current.active, true);
+    }
+  }
+  for (const can_open_by_app of [true, false, null]) {
+    assert.equal(read({ can_open_by_app, mask_enabled: false }, false).flagsReady, true);
+    assert.equal(read({ can_open_by_app, mask_enabled: false }, false).armIssue, null);
+    assert.equal(read({ can_open_by_app, mask_enabled: true }, false).armIssue, "disable");
+  }
+  const unknown = read({ can_open_by_app: null, mask_enabled: null }, false);
+  assert(!unknown.flagsReady && !unknown.armAlert);
+  assert.match(unknown.armStatus, /尚未确认/);
+  assert.equal(read({ passthrough: null }).active, null);
+  assert.equal(read({ live: false }).armIssue, "waiting");
+  assert.equal(read({ extended: false }).armIssue, "unsupported");
+  assert.equal(read({ arm_supported: false }).armIssue, "unsupported");
+  assert.equal(read({ arm_unavailable: true }).armIssue, "runtime");
+  const mismatch = { mask_enabled: false };
+  assert.equal(read(mismatch, true, { can_configure: false }).armIssue, "unmatched");
+  assert.equal(read(mismatch, true, { can_configure: false, busy: true }).armIssue, "enable");
+  assert.equal(read({}, true, { can_configure: false }).armIssue, null);
+  const pending = { arm_sync_pending: true };
+  assert.match(read(mismatch, true, pending).armStatus, /等待头显确认/);
+  assert.match(read({ live: false }, true, pending).armStatus, /等待头显确认/);
+  assert.equal(read(mismatch, true, pending).armAlert, null);
+  const busy = { arm_sync_busy: true };
+  assert.match(read(mismatch, true, busy).armStatus, /正在通过 ADB/);
+  const failure = { arm_sync_error: "手臂设置未确认" };
+  assert.equal(read(mismatch, true, { ...failure, ...busy, ...pending }).armAlert, failure.arm_sync_error);
+  for (const setup of [{}, pending, busy, failure]) {
+    const off = read(mismatch, true, setup, false);
+    assert(!off.armIssue && !off.armStatus && !off.armAlert);
+    assert.equal(off.armError, setup.arm_sync_error ?? null);
+  }
+});
+
+test("known legacy clients, no heartbeat, and missing status are distinct", () => {
+  const read = stream => headsetReport({ ...base, phase: "streaming", passthrough: { enabled: true, arms: true }, stream });
+  assert.equal(read({}).armIssue, "waiting");
+  for (const supported of [false, true]) {
+    const client = read({ passthrough_supported: supported });
+    assert.equal(client.supported, supported);
+    assert(client.legacy && client.extensionUnsupported);
+  }
+  assert(read({ headset_input: { live: true, extended: false } }).extensionUnsupported);
+  const interrupted = read({ passthrough_supported: true, headset_input: { live: false, extended: true } });
+  assert.equal(interrupted.armIssue, "waiting");
+  assert(!interrupted.legacy && !interrupted.extensionUnsupported);
+});
+
+test("headset capture distinguishes confirmed preferences from active subscriptions", () => {
+  const input = { live: true, focused: true, authorized: true, bound: true, paused: false, settings: 19,
+    rotating: true, intercept: 3, navigation: true };
+  assert.deepEqual(captureOptions.map(o => o.bit), [16, 1, 2, 4, 8]);
+  assert.equal(captureStatus(input, false), "等待头显连接");
+  assert.equal(captureStatus(null, true), "未连接头显输入");
+  for (const [changes, label] of [
+    [{ live: false }, "头显输入已中断"],
+    [{ paused: true, focused: false }, "本次接管已暂停"],
+    [{ extended: true, allow_input: false, authorized: false }, "等待无障碍授权"],
+    [{ rotating: false, intercept: 0, home: true, settings: 0 }, "已拦截系统菜单"],
+    [{ authorized: false, bound: false }, "等待无障碍授权"],
+    [{ bound: false }, "等待输入服务"],
+    [{ focused: false }, "等待串流回到前台"],
+    [{ rotating: false, intercept: 0, navigation: false }, "等待接管"],
+    [{ settings: 0, rotating: false, intercept: 0, navigation: false }, "由系统控制"],
+    [{ navigation: false }, "系统菜单可用"],
+    [{ pending: true }, "已拦截系统菜单"],
+  ]) assert.equal(captureStatus({ ...input, ...changes }, true), label);
 });
 
 test("only confirmed SteamVR activity while listening prompts the user to exit", () => {

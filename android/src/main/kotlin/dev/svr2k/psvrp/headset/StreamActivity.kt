@@ -51,6 +51,7 @@ class StreamActivity : Activity() {
     private val micDecision = CompletableFuture<Boolean>()
     private lateinit var connection: Connection
     @Volatile private var client: VideoClient? = null
+    private var crown: CrownController? = null
     @Volatile private var closed = false
     private val wake = WakeGate()
     private val power by lazy { getSystemService(PowerManager::class.java) }
@@ -62,7 +63,7 @@ class StreamActivity : Activity() {
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             wake.display(intent.action == Intent.ACTION_SCREEN_ON)
-            updateAudio()
+            updateForeground()
         }
     }
     private var target: Surface? = null
@@ -102,6 +103,12 @@ class StreamActivity : Activity() {
         val anchors = state == null && (granted || (debug && intent.getBooleanExtra("anchors", false)))
         val allowMic = MicConsent.consume(connection.address.address.hostAddress.orEmpty(),
             connection.address.port, intent.getStringExtra("micConsent")) && !probe && state == null
+        val allowCrown = CrownConsent.consume(connection.address.address.hostAddress.orEmpty(),
+            connection.address.port, intent.getStringExtra("crownConsent")) && !probe && state == null
+        if (allowCrown) {
+            crown = CrownController(this, { client }, { wake.active() && generation == wake.generation })
+            crown?.start()
+        }
         val synthetic = if (probe) createMicProbe() else null
         val resumable = !probe && state == null
         if (resumable) {
@@ -117,7 +124,7 @@ class StreamActivity : Activity() {
             var problem: Exception? = null
             try {
                 streamUntilExit(synthetic, resumable) attempt@{ video, resumeId ->
-                    val offer = video.negotiate(anchors, resumable, resumeId)
+                    val offer = video.negotiate(anchors, resumable, resumeId, allowCrown)
                     val layout = requireNotNull(offer.layout)
                     val gaze = layout.eyeTracking && !forceCenter &&
                         allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
@@ -144,6 +151,7 @@ class StreamActivity : Activity() {
                     Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
                     Log.i(TAG, "Hand input enabled=$hands")
                     System.loadLibrary("psvrp_headset")
+                    if (offer.version?.setup == true) video.handshake = checkNotNull(crown).prepare()
                     // Only an explicitly armed, one-session debug comparison. No timing
                     // collection or profile changes on ordinary launches or reconnect.
                     val diagnostic = !resuming && debug && (layout.narrowAtlas || layout.legend) && offer.config.fps == 90
@@ -215,7 +223,7 @@ class StreamActivity : Activity() {
             video.audio.setMuted(muted)
             video.audio.volume = volume
             client = video
-            runOnUiThread { updateAudio() }
+            runOnUiThread { updateForeground() }
             var problem: Exception? = null
             try {
                 if (!closed) attempt(video, session)
@@ -321,21 +329,31 @@ class StreamActivity : Activity() {
         super.onResume()
         wake.display(power.isInteractive)
         wake.foreground(true)
-        updateAudio()
+        updateForeground()
     }
 
     override fun onPause() {
         wake.foreground(false)
-        updateAudio()
+        updateForeground()
         super.onPause()
     }
 
-    private fun updateAudio() {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        crown?.refresh(blur = !hasFocus)
+    }
+
+    private fun updateForeground() {
         client?.audio?.setResumed(wake.active() && generation == wake.generation)
+        crown?.refresh()
     }
 
     private fun xrFocus(focused: Boolean) {
-        client?.audio?.setFocused(focused)
+        client?.let {
+            it.crownFocused = focused
+            runOnUiThread { if (it === client) crown?.refresh(blur = !focused) }
+            it.audio.setFocused(focused)
+        }
     }
 
     private fun openDecoder(surface: Surface) {
@@ -353,6 +371,12 @@ class StreamActivity : Activity() {
 
     private fun nextVideo(): IntArray? = client?.nextVideo()
     private fun nextMix(): FloatArray? = client?.mix?.take()
+
+    private fun supportArmPassthrough() = client?.handshake != null
+
+    private fun passthroughShown(shown: Boolean, armsActive: Boolean, armsUnavailable: Boolean) {
+        client?.passthroughShown = PassthroughReport(shown, armsActive, armsUnavailable)
+    }
 
     private fun optics(values: FloatArray, peripheralVrs: Boolean, handsReady: Boolean) =
         checkNotNull(client).onOptics(values, peripheralVrs, handsReady)
@@ -389,6 +413,7 @@ class StreamActivity : Activity() {
             client?.close()
         } finally {
             client = null
+            runOnUiThread { crown?.refresh() }
             target?.release()
             target = null
             rightTarget?.release()
@@ -398,6 +423,7 @@ class StreamActivity : Activity() {
 
     override fun onDestroy() {
         closed = true
+        crown?.stop()
         wake.close()
         if (screenRegistered) unregisterReceiver(screen)
         eyeDecision.complete(false)

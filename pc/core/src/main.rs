@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod adb;
+#[cfg(windows)]
 mod alignment;
 #[cfg(any(windows, test))]
 mod audio;
@@ -11,6 +13,8 @@ mod gestures;
 #[cfg(windows)]
 mod ipc;
 mod probe;
+#[cfg(windows)]
+mod processes;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod session;
 #[cfg(any(windows, test))]

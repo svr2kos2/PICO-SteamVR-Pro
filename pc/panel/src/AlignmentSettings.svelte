@@ -133,10 +133,10 @@
   {/key}
 {/if}
 
-<section class="settings-card anchors" aria-labelledby="anchors-label">
+<section class="settings-card anchors" id="anchors-settings" aria-labelledby="anchors-title">
   <div class="list-heading">
     <div class="line">
-      <h3 id="anchors-label">空间锚点</h3>
+      <h3 id="anchors-title" tabindex="-1">空间锚点</h3>
       {#if cached}
         <span class="tag pending-location">上次同步 · 只读</span>
         <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved}</span>

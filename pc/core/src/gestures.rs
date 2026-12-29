@@ -1,11 +1,13 @@
 //! Gesture declarations, input graph and SteamVR routing.
 //! Only the hand worker executes recognition. Video and audio never wait on it.
+mod passthrough;
 mod routing;
 #[cfg(test)]
 mod tests;
 mod wasm;
+pub use passthrough::Environment;
 use routing::Graph;
-pub use routing::Source;
+pub use routing::{Controls, Source};
 mod worker;
 pub use worker::HandWorker;
 

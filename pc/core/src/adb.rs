@@ -1,0 +1,145 @@
+//! The APK is the only source of readiness. Explicit Accessibility requests or
+//! automatic arm-flag synchronization invoke bounded ADB jobs.
+mod server;
+mod usb;
+
+const NO_DEVICE: &str = "没有可用的头显调试连接。请开启 USB 调试，用数据线连接电脑并允许调试。";
+const REQUEST_AUTH: &str = "请在头显中允许这台电脑进行 USB 调试，然后重试。";
+const WRONG_DEVICE: &str = "无法匹配正在串流的头显。请连接同一台 B3110，确认已开启 USB 调试。";
+pub(crate) const ACCESSIBILITY: u8 = 1;
+pub(crate) const CAN_OPEN: u8 = 2;
+pub(crate) const MASK_ON: u8 = 4;
+pub(crate) const MASK_OFF: u8 = 8;
+pub(crate) const RESTORE: u8 = 16;
+const ARM_SESSION: &str = include_str!("adb/arm-session.sh");
+const MATCH: &str = r#"session=/sdcard/Android/data/dev.svr2k.psvrp.headset/files/psvrp-session-id
+[ "$(getprop ro.product.model)" = B3110 ] || exit 1
+[ "$(cat "$session" 2>/dev/null)" = '@nonce@' ] || exit 1
+"#;
+
+// The list is merged inside Android. Never send existing accessibility
+// selections to the PC, replace another service, or read back our changes.
+// Reject unexpected output from "settings" rather than writing it back.
+const ADD_SERVICE: &str = r#"user=$(am get-current-user) || exit 1
+case "$user" in ''|*[!0-9]*) exit 1;; esac
+services() { settings --user "$user" get secure enabled_accessibility_services; }
+old=$(services) || exit 1
+case "$old" in
+    null|'') previous='' ;;
+    *[!a-zA-Z0-9._:/\$-]*) exit 1 ;;
+    */*) previous="$old:" ;;
+    *) exit 1 ;;
+esac
+pkg=dev.svr2k.psvrp.headset
+component="$pkg/$pkg.CrownService"
+case ":$old:" in
+    *":$component:"*|*":$pkg/.CrownService:"*) ;;
+    *)
+        [ "$(services)" = "$old" ] || exit 1
+        settings --user "$user" put secure enabled_accessibility_services "$previous$component" || exit 1 ;;
+esac
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    NoDevice(String),
+    Auth(String),
+    Other(String),
+}
+
+impl Failure {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::NoDevice(m) | Self::Auth(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+trait Shell {
+    fn run(&self, command: &str) -> Result<String, String>;
+}
+
+struct Target {
+    nonce: [u8; 16],
+    missing: u8,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(result, "{b:02x}").unwrap();
+    }
+    result
+}
+
+impl Target {
+    fn guard(&self) -> String {
+        MATCH.replace("@nonce@", &hex(&self.nonce))
+    }
+
+    /// Identify the ADB transport, not the settings. A fresh file is produced
+    /// by the user-launched APK for precisely this connection. Do not select
+    /// by IP, a stale USB serial, the first "device", or model name alone.
+    fn identify(&self, shell: &impl Shell) -> Result<bool, String> {
+        let cmd = self.guard() + "echo PSVRP_MATCH";
+        let output = shell.run(&cmd)?;
+        Ok(output.trim() == "PSVRP_MATCH")
+    }
+
+    fn apply(&self, shell: &impl Shell) -> Result<(), String> {
+        if self.missing == 0 {
+            return Ok(());
+        }
+        // Repeat the connection guard in the same process as the mutations.
+        // Only the fixed byte array's lowercase hex ever enters the script.
+        let mut cmd = self.guard();
+        if self.missing & ACCESSIBILITY != 0 {
+            cmd.push_str(ADD_SERVICE);
+        }
+        if self.missing & (CAN_OPEN | MASK_ON | MASK_OFF | RESTORE) != 0 {
+            // Start the on-device rollback helper before the first write.
+            // Leave restoration to the same helper if the transport goes away.
+            let script = ARM_SESSION
+                .replace("@nonce@", &hex(&self.nonce))
+                .replace("@restore@", if self.missing == RESTORE { "1" } else { "0" });
+            for line in script.lines().map(str::trim) {
+                if !line.is_empty() && !line.starts_with('#') {
+                    cmd.push_str(line);
+                    cmd.push('\n');
+                }
+            }
+        }
+        if self.missing & CAN_OPEN != 0 {
+            cmd.push_str("setprop debug.pxr.seg.mask.canopenbyapp 0 || exit 1\n");
+        }
+        if self.missing & MASK_ON != 0 {
+            cmd.push_str("setprop debug.pxr.seg.mask.enable 1 || exit 1\n");
+        }
+        if self.missing & MASK_OFF != 0 {
+            cmd.push_str("setprop debug.pxr.seg.mask.enable 0 || exit 1\n");
+        }
+        cmd.push_str("echo PSVRP_SENT");
+        if shell.run(&cmd)?.trim() != "PSVRP_SENT" {
+            return Err("配置指令未完成，请保持头显连接并重试。实际状态以头显回报为准。".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn configure(nonce: [u8; 16], missing: u8) -> Result<(), Failure> {
+    if nonce == [0; 16]
+        || (missing != RESTORE && missing & !(ACCESSIBILITY | CAN_OPEN | MASK_ON | MASK_OFF) != 0)
+        || (missing & (MASK_ON | MASK_OFF)) == (MASK_ON | MASK_OFF)
+    {
+        return Err(Failure::Other("请从头显连接页重新连接电脑。".into()));
+    }
+    let target = Target { nonce, missing };
+    match server::endpoints()? {
+        Some(ports) => server::configure(&target, &ports),
+        None => usb::configure(target),
+    }
+}
+
+#[cfg(test)]
+mod tests;

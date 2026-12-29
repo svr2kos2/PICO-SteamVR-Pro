@@ -73,6 +73,8 @@ val videoPort = providers.gradleProperty("probePort")
 val audioPort = providers.gradleProperty("audioProbePort")
 tasks.withType<Test>().configureEach {
     inputs.files(samples)
+    inputs.files("../protocol/fixtures/xhc1.hex", "../protocol/fixtures/xhi1.hex",
+        "../protocol/fixtures/xhc2.hex", "../protocol/fixtures/xhi2.hex")
     systemProperty("psvrp.fixtures", rootDir.resolve("../protocol/fixtures").absolutePath)
     if (videoPort.isPresent || audioPort.isPresent) {
         if (videoPort.isPresent) {

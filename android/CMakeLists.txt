@@ -43,7 +43,7 @@ target_compile_options(psvrp_headset PRIVATE -Wall -Wextra -Werror -Wno-missing-
 target_link_options(psvrp_headset PRIVATE -Wl,-z,max-page-size=16384)
 target_include_directories(psvrp_headset PRIVATE "${sdk}/prefab/modules/headers/include"
     "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../native/include")
-target_link_libraries(psvrp_headset PRIVATE openxr_loader vulkan mediandk android log)
+target_link_libraries(psvrp_headset PRIVATE openxr_loader vulkan mediandk android log dl)
 
 find_program(GLSLC glslc PATHS "${ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"
     "${ANDROID_NDK}/shader-tools/windows-x86_64" "${ANDROID_NDK}/shader-tools/linux-x86_64"

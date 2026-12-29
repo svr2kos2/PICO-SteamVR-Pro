@@ -1,17 +1,20 @@
 <script lang="ts">
   import { ChevronDown, CircleAlert, Crosshair, FileUp, Gamepad2, RotateCcw, Trash2 } from "@lucide/svelte";
   import {
-    currentFusionSources, fusionNote, fusionOptions, gestureKinds, type GestureChange, type Snapshot,
+    currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type GestureChange, type Snapshot,
   } from "./model";
   import GestureTargets from "./GestureTargets.svelte";
+  import DialSettings from "./DialSettings.svelte";
 
-  let { core, busy, error, edit, fusionError, setFusion }: {
+  let { core, busy, error, edit, dialError, showSection, fusionError, setFusion }: {
     core: Snapshot;
     busy: boolean;
     error: string;
+    dialError: string;
+    showSection: (section: "passthrough") => void;
     fusionError: string;
     setFusion: (preset?: string) => Promise<void>;
-    edit: (change: GestureChange) => Promise<boolean>;
+    edit: (change: GestureChange | DialChange) => Promise<boolean>;
   } = $props();
 
   const stream = $derived(core.phase === "streaming" ? core.stream : null);
@@ -125,6 +128,11 @@
       {/if}
     </div>
   </div>
+{/if}
+
+{#if core.dial && core.capture}
+  <DialSettings dial={core.dial} capture={core.capture} passthrough={core.passthrough}
+    setup={core.headset_setup} input={stream?.headset_input} streaming={!!stream} {busy} {edit} {showSection} error={dialError} />
 {/if}
 
 <div class="toolbar">

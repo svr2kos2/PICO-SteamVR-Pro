@@ -173,6 +173,8 @@ private:
     }
 
 public:
+    void sceneChanged(uint32_t pid) { direct.sceneChanged(pid); }
+    void dashboardChanged(bool visible) { direct.dashboardChanged(visible); }
     bool prepare(pvr1::Layout &slot,const psvrp::routes::Snapshot* layout) {
         routes.configure(layout);
         const auto request=pvr1::requested_optics(slot);
@@ -434,8 +436,12 @@ class Provider final : public IServerTrackedDeviceProvider {
         VREvent_t event{};
         auto* host=VRServerDriverHost();
         for (int i=0;i<128 && host->PollNextEvent(&event,sizeof(event));++i) {
+            if (event.eventType==VREvent_SceneApplicationChanged)
+                hmd.sceneChanged(event.data.process.pid);
             if (event.eventType==VREvent_DashboardActivated || event.eventType==VREvent_DashboardDeactivated) {
                 const bool visible=event.eventType==VREvent_DashboardActivated;
+                hmd.dashboardChanged(visible);
+                if (!reader) continue;
                 visibility=int(visible);
                 left.visibilityChanged(visible);
                 right.visibilityChanged(visible);
@@ -447,8 +453,9 @@ class Provider final : public IServerTrackedDeviceProvider {
     }
     void updateHands(bool present) {
         std::lock_guard guard(handPublisher);
-        if (!reader) return;
+        // Direct Mode needs scene changes even with hand tracking disabled.
         const bool visibilityEvent=!present && pollVisibility();
+        if (!reader) return;
         // Raw palm pose and laser offset use separate OpenVR calls. Keep the
         // pair out of the compositor's input sampling phase by publishing on
         // the same pulse as the HMD. RunFrame covers startup and missed pulses.

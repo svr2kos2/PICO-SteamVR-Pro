@@ -36,6 +36,7 @@ const VIDEO_PRESET: usize = TRAILER + 608;
 const VIDEO_CODEC: usize = TRAILER + 612;
 const QUIT_PID: usize = TRAILER + 616;
 const FUSION_SOURCES: usize = TRAILER + 620;
+const OVERLAY_BAND: usize = TRAILER + 624;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -74,6 +75,10 @@ impl<'a> Shared<'a> {
         // One driver publication carries both sides. Upper bytes are reserved.
         let [left, right, ..] = self.word(FUSION_SOURCES).load(Acquire).to_le_bytes();
         [left, right]
+    }
+
+    pub(super) fn set_overlay(self, enabled: bool) {
+        self.word(OVERLAY_BAND).store(u32::from(enabled), Release);
     }
 
     fn copy(self, at: usize, len: usize) -> Vec<u8> {
@@ -446,6 +451,7 @@ impl Reader {
     }
 
     pub(super) fn reset(&mut self, mem: Shared<'_>, now: u64) {
+        mem.set_overlay(false);
         mem.write_gaze(0, [0., 0., 0., 1.], 0);
         mem.write_pose(0, [0.0; 8], 0, 0);
         self.resume_video(mem, now);

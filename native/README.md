@@ -217,6 +217,9 @@ Win64 本机小端。整块映射保留 `256 + 7680 × 3552 × 4` 字节。高�
 | T + 608、612 | 在线调整的编码预设和编码格式 |
 | T + 616 | 主机请求退出的 vrserver PID，默认为 0。仅在当前 PID 与 XRF1 回执匹配时写入。头显驱动消费后清零，发送一次 `VREvent_DriverRequestedQuit`，让定位驱动在会话结束前释放设备。 |
 | T + 620 | 驱动写入的原子 u32。低字节为左手，次低字节为右手。0 未激活，1 PICO 手追，2 Index，3 暂无有效追踪，4 Index 仅输入有效，5 回退普通手追。 |
+| T + 624 | PC 写入的原子 u32。1 表示请求在 VID4 长画布下方的灰度带写入每眼浮窗未覆盖比例。关闭或浮窗消失后，复用编码表面时清回白色。 |
 | T + 4096 | 1920 × 888 RG8 原始辅助平面 |
+
+启用浮窗保护后，普通游戏首层的透明度不参与覆盖率计算，后续图层按各自的 alpha 累积。若 SteamVR 在默认空间或仪表板中只提交一层，驱动会检查两眼纹理是否都归属 `vrcompositor.exe`，符合条件时取这一层的 alpha。场景和仪表板事件的处理独立于手追。日志中的 `system` 和 `protected` 分别统计系统单层帧和请求保护的界面帧。
 
 协议依据 PICO-SteamVR-Pro-Lab 的 `61db09dfdccfee9fe9934be6d8b7a4be2e48e0cc`，主要参考 `streaming/driver/{channel.h,eye_projection.h,foveation.h,nvenc.h}` 和 `streaming/host/{sources.py,desk_wire.py,optics.py}` 的字段、时序和取值范围。头显驱动与测试还改编了同一版本 `streaming/driver/` 里的 `driver.cpp`、`display.h`、`direct_display.h`、`direct_pose.h`、`direct_composite.h`、`test_direct_pose.cpp` 和 `direct_composite_test.cpp`。构建和测试均无需访问旧仓。

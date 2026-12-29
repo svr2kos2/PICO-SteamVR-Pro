@@ -1,5 +1,7 @@
 //! Resolve names once when configuration changes, never in the frame loop.
+use super::passthrough::{Environment, SPAN, Stage};
 use super::{Entry, Kind, Loaded, MAX_OUTPUTS, Signal};
+use crate::settings::{Dial, Press, Rotation};
 use psvrp_channel::input::{Component, MAX_ROUTES};
 use ring::digest::{SHA256, digest};
 use serde::Serialize;
@@ -246,8 +248,13 @@ impl Default for Frame {
 /// Keep button edges and the latest slider value even when video is slower
 /// than hand tracking. The video writer only holds this lock for a snapshot.
 pub struct Controls {
+    environment: Environment,
+    stage: Stage,
+    extension: u32,
     mask: u32,
+    sent: u32,
     values: [f32; 5],
+    absolute: [f32; 3],
     held: [bool; 5],
     initialized: bool,
     steps: [bool; 6],
@@ -255,8 +262,18 @@ pub struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
+            // Unfiltered signal graph. The writer applies the device and
+            // user policy before every packet, also on a resumed socket.
+            environment: Environment {
+                enabled: true,
+                ..Default::default()
+            },
+            stage: Stage::Off,
+            extension: 0,
             mask: 0,
+            sent: 0,
             values: [0., 1., 1., 1., 0.],
+            absolute: [0.; 3],
             held: [false; 5],
             initialized: false,
             steps: [false; 6],
@@ -264,9 +281,114 @@ impl Default for Controls {
     }
 }
 impl Controls {
+    pub fn environment(&mut self, policy: Environment) {
+        if self.environment == policy {
+            return;
+        }
+        if !policy.enabled || !self.environment.enabled {
+            // Discard uncommitted edges and travel. Turning a feature on
+            // should never replay a gesture made while it was unavailable.
+            self.mask &= !3;
+            if !policy.enabled && self.sent & 3 != 0 {
+                self.mask |= 1;
+            }
+            self.values[0] = 0.;
+            self.values[1] = 1.;
+            self.stage = Stage::Off;
+        } else if policy.arms != self.environment.arms && self.visible_opacity() > 0. {
+            let previous = self.visible_opacity();
+            self.values[1] = if policy.arms {
+                Stage::position_for_room(previous)
+            } else {
+                self.stage.update(previous)
+            };
+            self.values[0] = if self.values[1] > 0. { 1. } else { 0. };
+            self.mask |= 3;
+            self.stage = Stage::Off;
+        } else if policy.segment != self.environment.segment && self.stage != Stage::Off {
+            // The APK may confirm changed mask flags while the dial is still.
+            // Send the same position again without rebasing the user's travel.
+            self.mask |= 3;
+        }
+        if !policy.extended {
+            // Even an extension-clear packet is invalid on an older decoder.
+            self.extension = 0;
+        }
+        self.environment = policy;
+    }
+
+    // Before an explicit switch, an opacity-only CTL1 also reveals the room.
+    // With neither field sent the headset starts in full VR.
+    fn visible_opacity(&self) -> f32 {
+        if self.values[0] == 1. || (self.sent | self.mask) & 3 == 2 {
+            self.values[1]
+        } else {
+            0.
+        }
+    }
+
+    fn toggle(&mut self, channel: usize) {
+        if channel == 0 && self.environment.arms {
+            // A turn in the closed detent is still fully virtual. A short
+            // press here should open the view, not toggle an invisible axis.
+            let mut stage = self.stage;
+            stage.update(self.visible_opacity());
+            if stage == Stage::Off {
+                self.values[0] = 0.;
+                stage.update(self.values[1]);
+                if stage == Stage::Off {
+                    self.values[1] = 1.;
+                }
+            } else {
+                self.values[0] = 1.;
+            }
+        }
+        self.values[channel] = 1. - self.values[channel];
+        self.mask |= 1 << channel;
+        if channel == 0 && self.values[0] == 1. && self.values[1] == 0. {
+            self.values[1] = 1.;
+            self.mask |= 2;
+        }
+    }
+
+    pub fn dial(&mut self, mapping: Dial, turns: i64, pressed: bool) {
+        if !mapping.enabled {
+            return;
+        }
+        if turns != 0 {
+            let delta = turns as f32 / SPAN as f32;
+            match mapping.rotation {
+                Rotation::Passthrough if !self.environment.enabled => (),
+                Rotation::Passthrough => {
+                    let old = self.visible_opacity();
+                    let next = (old - delta).clamp(0., 1.);
+                    if next != old {
+                        self.values[0] = if next > 0. { 1. } else { 0. };
+                        self.values[1] = next;
+                        self.mask |= 3;
+                    }
+                }
+                Rotation::Volume | Rotation::Brightness => {
+                    let i = if mapping.rotation == Rotation::Volume {
+                        2
+                    } else {
+                        3
+                    };
+                    self.values[i] = (self.values[i] + delta).clamp(0., 1.);
+                    self.mask |= 1 << i;
+                }
+            }
+        }
+        if self.environment.enabled && pressed && mapping.press == Press::PassthroughToggle {
+            // The switch may still be implicit following an opacity gesture.
+            self.values[0] = if self.visible_opacity() > 0. { 1. } else { 0. };
+            self.toggle(0);
+        }
+    }
+
     // A fresh hand sample must not synthesize a button edge after waking.
     // Keep the volume and mute toggle in sync with the resuming headset.
-    pub(super) fn suspend(&mut self) {
+    pub fn suspend(&mut self) {
         let [_, _, volume, _, mute] = self.values;
         *self = Self::default();
         self.values[2] = volume;
@@ -281,7 +403,10 @@ impl Controls {
                 let channel = n + 1;
                 let up = pair[0] && !self.steps[2 * n];
                 let down = pair[1] && !self.steps[2 * n + 1];
-                if up != down && frame[channel].is_none() {
+                if up != down
+                    && frame[channel].is_none()
+                    && (channel != 1 || self.environment.enabled)
+                {
                     let delta = if up { 0.1 } else { -0.1 };
                     self.values[channel] = (self.values[channel] + delta).clamp(0., 1.);
                     self.mask |= 1 << channel;
@@ -290,16 +415,26 @@ impl Controls {
         }
         self.steps = steps;
         for (i, s) in frame.into_iter().enumerate() {
-            if let Some(value) = s {
+            if !self.environment.enabled
+                && i == 1
+                && let Some(value) = s
+            {
+                self.absolute[0] = value;
+            }
+            if let Some(value) = s
+                && (i > 1 || self.environment.enabled)
+            {
                 if i == 0 || i == 4 {
                     if self.initialized && !self.held[i] {
-                        self.values[i] = 1. - self.values[i];
-                        self.mask |= 1 << i;
+                        self.toggle(i);
                     }
                 } else if !self.held[i]
-                    || (self.values[i] - value).abs() >= 0.001
-                    || (self.values[i] != value && (value == 1. || value == 0.))
+                    || (self.absolute[i - 1] - value).abs() >= 0.001
+                    || (self.absolute[i - 1] != value && (value == 1. || value == 0.))
                 {
+                    // Compare against the last gesture, not a dial-adjusted
+                    // output. An unmoving slider must not undo a turn.
+                    self.absolute[i - 1] = value;
                     self.values[i] = value;
                     self.mask |= 1 << i;
                 }
@@ -309,18 +444,39 @@ impl Controls {
         self.initialized = true;
     }
     pub fn take(&mut self) -> Option<[u8; 28]> {
-        if self.mask == 0 {
+        let mut values = self.values;
+        let mut mask = self.mask;
+        if self.environment.arms && self.environment.enabled && mask & 3 != 0 {
+            values[1] = self.stage.update(self.visible_opacity());
+            values[0] = match self.stage {
+                Stage::Room => 1.,
+                Stage::Arms if self.environment.segment => 1.,
+                _ => 0.,
+            };
+            mask |= 3;
+        }
+        let mut extension = 0;
+        if self.environment.enabled {
+            if self.environment.segment && self.stage != Stage::Off {
+                extension |= 0x40;
+            }
+            if self.environment.protect_overlay {
+                extension |= 0x80;
+            }
+        }
+        if extension != self.extension {
+            mask |= 0x20 | extension;
+            self.extension = extension;
+        }
+        if mask == 0 {
             return None;
         }
         let mut packet = [0; 28];
         packet[..4].copy_from_slice(b"CTL1");
-        packet[4..8].copy_from_slice(&std::mem::take(&mut self.mask).to_le_bytes());
-        for (dst, v) in packet[8..]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(self.values)
-        {
+        self.sent |= self.mask;
+        self.mask = 0;
+        packet[4..8].copy_from_slice(&mask.to_le_bytes());
+        for (dst, v) in packet[8..].as_chunks_mut::<4>().0.iter_mut().zip(values) {
             dst.copy_from_slice(&v.to_le_bytes());
         }
         Some(packet)

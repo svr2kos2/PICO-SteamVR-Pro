@@ -137,6 +137,11 @@ impl Host {
         self.mapping.shared().fusion_sources()
     }
 
+    /// Keep the coverage band opt-in, including when reusing a live encoder.
+    pub fn set_overlay(&self, enabled: bool) {
+        self.mapping.shared().set_overlay(enabled);
+    }
+
     /// Publish xyz, xyzw and IPD. Uses the same PC time base as the driver.
     pub fn publish_pose(&mut self, id: u64, values: [f32; 8]) -> Result<(), Error> {
         let mut arrival = 0;

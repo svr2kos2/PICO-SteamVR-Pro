@@ -11,12 +11,15 @@ internal data class Controls(
     val volume: Float?,
     val brightness: Float?,
     val micMuted: Boolean?,
+    val arms: Boolean? = null,
+    val protectOverlay: Boolean? = null,
 ) {
     companion object {
-        fun read(input: DataInputStream): Controls {
+        fun read(input: DataInputStream, setup: Boolean = false): Controls {
             val packet = ByteBuffer.wrap(ByteArray(24).also(input::readFully)).order(ByteOrder.LITTLE_ENDIAN)
             val mask = packet.int
-            require(mask in 1..31) { "Invalid CTL1 mask" }
+            val extended = mask and 0x20 != 0
+            require(mask in 1..31 || (setup && extended && mask in 32..255)) { "Invalid CTL1 mask" }
             fun value(bit: Int): Float? {
                 val sample = packet.float
                 if (mask and (1 shl bit) == 0) return null
@@ -27,7 +30,9 @@ internal data class Controls(
                 require(it == 0f || it == 1f) { "Invalid CTL1 toggle" }
                 it == 1f
             }
-            return Controls(toggle(0), value(1), value(2), value(3), toggle(4))
+            return Controls(toggle(0), value(1), value(2), value(3), toggle(4),
+                if (extended) mask and 0x40 != 0 else null,
+                if (extended) mask and 0x80 != 0 else null)
         }
     }
 }

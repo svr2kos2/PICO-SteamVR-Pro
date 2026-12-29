@@ -18,6 +18,7 @@ struct DirectLayer {
     uint32_t detailX[2]{},detailWidth{},detailHeight{};
     Focus frameFocus{};
     bool quad{};
+    bool systemOnly{}; // A standalone SteamVR layer, with no game underneath.
 
     const vr::HmdMatrix34_t &head(int side) const {
         // Some producers supply the shared HMD transform only on the left.
@@ -37,7 +38,8 @@ class DirectComposite {
     struct Parameters {
         DirectUV layer[maxLayers];
         unsigned count;
-        float inner, outer, pad;
+        float inner, outer;
+        unsigned systemOnly;
         float origin[2], encodedTexel[2];
         float sourceExtent[2], reserved[2];
         float detailRect[4];
@@ -45,7 +47,7 @@ class DirectComposite {
     static_assert(sizeof(Parameters)==80*maxLayers+64);
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps[3], quadPs[3];
+    ComPtr<ID3D11PixelShader> ps[3], quadPs[3], bandPs[3];
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> cb;
     ComPtr<ID3D11Buffer> grid,indices;
@@ -193,7 +195,7 @@ public:
             struct Map { float4 u,v,w,bounds,limit; };
             cbuffer Params {
                 Map map[16];
-                uint count; float inner, outer, pad;
+                uint count; float inner, outer; uint systemOnly;
                 float2 origin, encodedTexel;
                 float2 sourceExtent, reserved;
                 #ifdef QUAD_DETAIL
@@ -275,6 +277,15 @@ public:
             #endif
             float4 pixel(Vertex p):SV_Target {
                 float2 uv=p.uv;
+                #ifdef COVERAGE
+                // Never interpret game alpha as coverage. A standalone system
+                // layer supplies its own alpha without darkening its RGB.
+                float4 color=0;
+                #if LAYERS==1
+                [branch] if (systemOnly!=0)
+                    color.a=saturate(image[0].SampleLevel(linearClamp,texcoord(map[0],uv),0).a);
+                #endif
+                #else
                 float4 color;
                 #if AADT
                 // Interpolate the same 31x31 mesh the receiver uses. Select
@@ -320,6 +331,7 @@ public:
                 }
                 #endif
                 color.a=1;
+                #endif
                 #if LAYERS>1
                 float3 ray=float3(uv,1);
                 [unroll] for (uint i=1;i<LAYERS;++i) {
@@ -335,9 +347,15 @@ public:
                     }
                 }
                 #endif
+                #ifdef COVERAGE
+                // Neutral white is the normal encoder canvas. Do not apply
+                // the sRGB transfer curve to the linear coverage signal.
+                return float4((1-color.a).xxx,1);
+                #else
                 float3 c=saturate(color.rgb);
                 float3 rgb=c<=.0031308 ? 12.92*c : 1.055*pow(c,1./2.4)-.055;
                 return float4(rgb,color.a);
+                #endif
             }
         )";
         ComPtr<ID3DBlob> v;
@@ -350,17 +368,18 @@ public:
         // with respect to layer count, even on a 7680x3552 output surface.
         const char *variants[]={"1","2","16"};
         const bool downsample=video.render_width>video.video_width/2 || video.render_height>video.video_height;
-        // The normal shaders are unchanged. Compile the extra variants only
-        // in an opted-in session, then select them only on a four-view match.
-        for (int pass=0;pass<(enableQuad && video.dynamic()?2:1);++pass) {
-            auto& target=pass?quadPs:ps;
+        // Tall AADT surfaces need the coverage pass. Other layouts can
+        // opt into the detail variants for a four-view match.
+        const bool band=video.aadt() && video.video_height>video.video_width;
+        for (int pass=0;pass<(band || (enableQuad && video.dynamic())?2:1);++pass) {
+            auto& target=pass?(band?bandPs:quadPs):ps;
             for (int i=0;i<3;++i) {
                 const D3D_SHADER_MACRO defs[]={
                     {"LAYERS",variants[i]},{"PACKED",video.dynamic()?"1":"0"},
                     {"NARROW",video.narrow()?"1":"0"},
                     {"AADT",video.aadt()?"1":"0"},
                     {"FILTER_SOURCE",(video.dynamic() || downsample)?"1":"0"},
-                    {pass?"QUAD_DETAIL":nullptr,pass?"1":nullptr},{nullptr,nullptr}};
+                    {pass?(band?"COVERAGE":"QUAD_DETAIL"):nullptr,pass?"1":nullptr},{nullptr,nullptr}};
                 ComPtr<ID3DBlob> f;
                 hr=D3DCompile(shader,sizeof(shader)-1,nullptr,defs,nullptr,"pixel","ps_5_0",0,0,&f,nullptr);
                 if (FAILED(hr)) return hr;
@@ -392,8 +411,15 @@ public:
         return dev->CreateBuffer(&d,nullptr,&cb);
     }
 
+    enum class Band { Skip, White, Coverage };
+    static Band selectBand(const std::vector<DirectLayer>& layers,bool requested,bool hasCoverage) {
+        if (requested && (layers.size()>1 || (layers.size()==1 && layers.front().systemOnly)))
+            return Band::Coverage;
+        return hasCoverage ? Band::White : Band::Skip;
+    }
+
     HRESULT draw(ID3D11DeviceContext *ctx,const std::vector<DirectLayer> &layers,ID3D11Texture2D *target,
-                 const Focus& focus={},ID3D11Texture2D *right=nullptr) {
+                 const Focus& focus={},ID3D11Texture2D *right=nullptr,Band band=Band::Skip) {
         if (!ctx || !target || !cb || layers.empty() || layers.size()>maxLayers) return E_INVALIDARG;
         D3D11_TEXTURE2D_DESC out{};
         target->GetDesc(&out);
@@ -414,6 +440,7 @@ public:
             if (FAILED(hr=device->CreateRenderTargetView(right,nullptr,&rtv[1]))) return hr;
         } else if (right) return E_INVALIDARG;
         const unsigned count=unsigned(layers.size());
+        if (band!=Band::Skip && (!video.aadt() || out.Height<=out.Width || !bandPs[0])) return E_INVALIDARG;
         const bool quad=layers.front().quad;
         auto& shader=(quad?quadPs:ps)[std::min(count,3u)-1];
         if (!shader) return E_INVALIDARG;
@@ -423,6 +450,8 @@ public:
         for (int e=0;e<2;++e) {
             auto& p=params[e];
             p.count=count;
+            // White uses the single-layer shader, even when switching scenes.
+            p.systemOnly=band==Band::Coverage && count==1 && layers.front().systemOnly;
             if (video.aadt()) {
                 // Colour pixels per unit of the fixed curve. Its central
                 // slope is 3/2, so both tier families reconstruct 1:1 here.
@@ -504,6 +533,14 @@ public:
                 const D3D11_VIEWPORT viewport{0,0,float(tier.color),float(tier.color),0,1};
                 ctx->RSSetViewports(1,&viewport);
                 ctx->DrawIndexed(30*30*6,0,0);
+                if (band!=Band::Skip) {
+                    const unsigned variant=band==Band::White ? 0u : std::min(count,3u)-1;
+                    ctx->PSSetShader(bandPs[variant].Get(),nullptr,0);
+                    const D3D11_VIEWPORT strip{0,float(tier.color),float(tier.color),float((tier.color+2)/3),0,1};
+                    ctx->RSSetViewports(1,&strip);
+                    ctx->DrawIndexed(30*30*6,0,0);
+                    ctx->PSSetShader(shader.Get(),nullptr,0);
+                }
             } else {
                 D3D11_VIEWPORT viewport{e*out.Width*.5f,0,out.Width*.5f,float(out.Height),0,1};
                 ctx->RSSetViewports(1,&viewport);

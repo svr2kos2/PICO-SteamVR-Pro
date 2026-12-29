@@ -1,0 +1,503 @@
+//! One XHI1 subscription and one acknowledged XHC1 command per video socket.
+//! Only the video writer applies fresh, coalesced deltas to the shared CTL1.
+use super::setup::Target;
+use crate::gestures::Environment;
+use crate::settings::{Capture, Dial, Passthrough};
+use serde::Serialize;
+use std::{
+    io::{self, Read},
+    time::{Duration, Instant},
+};
+
+const ACTIVE: Duration = Duration::from_millis(250);
+const IDLE: Duration = Duration::from_millis(800);
+const RETRY: Duration = Duration::from_millis(500);
+const TIMEOUT: Duration = Duration::from_secs(3);
+const PAUSE: u8 = 32;
+const RESUME: u8 = 33;
+const HOME_OFF: u8 = 34;
+const HOME_ON: u8 = 35;
+const ROTATION: u8 = 16;
+const CROWN: u8 = 2;
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(super) struct Status {
+    extended: bool,
+    allow_input: bool,
+    accessibility: Option<bool>,
+    service_bound: Option<bool>,
+    can_open_by_app: Option<bool>,
+    mask_enabled: Option<bool>,
+    passthrough: Option<bool>,
+    arm_supported: bool,
+    arm_active: bool,
+    arm_unavailable: bool,
+    home: bool,
+    live: bool,
+    settings: u8,
+    paused: bool,
+    pending: bool,
+    failed: bool,
+    focused: bool,
+    authorized: bool,
+    bound: bool,
+    navigation: bool,
+    rotating: bool,
+    intercept: u8,
+    held: u8,
+    events: u64,
+    presses: u32,
+}
+
+/// Only the APK can report device state. A missing or unreadable setting is
+/// distinct from a confirmed "no", including when the desired value is zero.
+#[derive(Clone, Copy, Debug, Default)]
+struct Extra {
+    bits: u32,
+    nonce: [u8; 16],
+}
+
+impl Extra {
+    fn check(self, shift: u32) -> Option<bool> {
+        match (self.bits >> shift) & 3 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+    fn home(self) -> bool {
+        self.bits & (1 << 11) != 0
+    }
+    fn arm_supported(self) -> bool {
+        self.bits & (1 << 12) != 0
+    }
+    fn arm_unavailable(self) -> bool {
+        self.bits & (1 << 14) != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Sample {
+    flags: u32,
+    seq: u32,
+    epoch: u32,
+    total: i64,
+    events: u64,
+    presses: [u32; 4],
+    report: u32,
+    extra: Option<Extra>,
+}
+
+impl Sample {
+    pub(super) fn extended(self) -> bool {
+        self.extra.is_some()
+    }
+    pub(super) fn read(input: &mut impl Read, extended: bool) -> io::Result<Self> {
+        let mut raw = [0; 48];
+        input.read_exact(&mut raw)?;
+        let word = |i: usize| u32::from_be_bytes(raw[i..i + 4].try_into().unwrap());
+        let sample = Self {
+            flags: word(0),
+            seq: word(4),
+            epoch: word(8),
+            total: i64::from_be_bytes(raw[12..20].try_into().unwrap()),
+            events: u64::from_be_bytes(raw[20..28].try_into().unwrap()),
+            presses: std::array::from_fn(|i| word(28 + i * 4)),
+            report: word(44),
+            extra: if extended {
+                let mut bits = [0; 4];
+                let mut nonce = [0; 16];
+                input.read_exact(&mut bits)?;
+                input.read_exact(&mut nonce)?;
+                Some(Extra {
+                    bits: u32::from_be_bytes(bits),
+                    nonce,
+                })
+            } else {
+                None
+            },
+        };
+        let flags = sample.flags;
+        if sample.seq == 0
+            || sample.epoch == 0
+            || sample.report & 0x80fc != 0x8000
+            || flags & !0xff7 != 0
+            || !matches!(flags & 7, 0 | 4..=7)
+            || flags & 1 == 0 && sample.events != 0
+            || sample.events == 0 && sample.total != 0
+            || flags & 2 == 0 && flags & 0xff0 != 0
+            || sample.held() & !sample.intercept() != 0
+            || sample
+                .presses
+                .iter()
+                .enumerate()
+                .any(|(i, n)| *n != 0 && sample.intercept() & (1 << i) == 0)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid XHI1"));
+        }
+        Ok(sample)
+    }
+
+    fn ack(self) -> u16 {
+        (self.report >> 16) as u16
+    }
+    fn settings(self) -> u8 {
+        (self.report >> 8) as u8 & 31
+    }
+    fn paused(self) -> bool {
+        self.report & 0x2000 != 0
+    }
+    fn authorized(self) -> bool {
+        self.report & 1 != 0 && self.extra.is_none_or(|x| x.bits & 1 != 0)
+    }
+    fn held(self) -> u8 {
+        (self.flags >> 4) as u8 & 15
+    }
+    fn intercept(self) -> u8 {
+        (self.flags >> 8) as u8 & 15
+    }
+    fn active(self) -> u8 {
+        if self.paused() || self.flags & 4 == 0 || self.report & 3 != 3 {
+            return 0;
+        }
+        let rotation = if self.flags & 1 != 0 { ROTATION } else { 0 };
+        self.settings() & (self.intercept() | rotation)
+    }
+
+    fn follows(self, prev: Self) -> bool {
+        self.seq > prev.seq
+            && self.extra.map(|x| x.nonce) == prev.extra.map(|x| x.nonce)
+            && self.ack() >= prev.ack()
+            && (self.epoch > prev.epoch
+                || self.epoch == prev.epoch
+                    && (prev.flags ^ self.flags) & !0xf0 == 0
+                    && (self.events > prev.events
+                        || self.events == prev.events && self.total == prev.total)
+                    && self
+                        .presses
+                        .iter()
+                        .zip(prev.presses)
+                        .all(|(n, old)| *n >= old))
+    }
+}
+
+struct Request {
+    action: u8,
+    started: Instant,
+    sent: Option<Instant>,
+}
+
+type Adjustment = (Dial, i64, bool);
+
+fn command(serial: u16, action: u8, extended: bool) -> [u8; 8] {
+    let mut bytes = *b"XHC1\0\0\0\0";
+    if extended {
+        bytes[3] = b'2';
+    }
+    bytes[4..].copy_from_slice(&((u32::from(serial) << 6) | u32::from(action)).to_be_bytes());
+    bytes
+}
+
+#[derive(Default)]
+pub(super) struct Link {
+    mapping: Dial,
+    desired: Option<Capture>,
+    last: Option<(Instant, Sample)>,
+    serial: u16,
+    request: Option<Request>,
+    failure: Option<u8>,
+    armed: bool,
+    motion: Option<(Instant, i64, bool)>,
+}
+
+impl Link {
+    pub(super) fn configure(&mut self, capture: Option<Capture>) {
+        if self.desired != capture {
+            self.release();
+        }
+        self.desired = capture;
+        self.failure = None;
+    }
+
+    // Never infer an all-off choice from a pre-authorization placeholder.
+    pub(super) fn inherit(&mut self) -> Option<Capture> {
+        let (_, s) = self.last?;
+        if self.desired.is_some() || !s.authorized() {
+            return None;
+        }
+        self.desired = Some(Capture {
+            settings: s.settings(),
+            home: s.extra.is_some_and(Extra::home),
+        });
+        self.desired
+    }
+
+    pub(super) fn remap(&mut self, mapping: Dial) {
+        if self.mapping != mapping {
+            self.mapping = mapping;
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        self.armed = false;
+        self.motion = None;
+    }
+
+    fn live(&self, now: Instant) -> Option<Sample> {
+        let (when, s) = self.last?;
+        let age = if s.flags & 3 != 0 || s.report & 0x4000 != 0 {
+            ACTIVE
+        } else {
+            IDLE
+        };
+        (now.duration_since(when) < age).then_some(s)
+    }
+
+    pub(super) fn environment(&self, pass: Passthrough, now: Instant) -> Environment {
+        // CTL1 extension support belongs to this connection. Only the mask
+        // flags expire with the heartbeat. Bit 14 reports an APK layer fault,
+        // which the APK handles without changing the room's opacity.
+        let extended = self
+            .last
+            .and_then(|(_, s)| s.extra)
+            .is_some_and(Extra::arm_supported);
+        let mask_ready = self
+            .live(now)
+            .and_then(|s| s.extra)
+            .is_some_and(|x| x.check(5) == Some(true) && x.check(7) == Some(true));
+        Environment::new(pass, extended, mask_ready)
+    }
+
+    pub(super) fn target(&self, arms: Option<bool>, now: Instant) -> Option<Target> {
+        use crate::adb::{ACCESSIBILITY, CAN_OPEN, MASK_OFF, MASK_ON};
+        let x = self.live(now)?.extra?;
+        if x.nonce == [0; 16] {
+            return None;
+        }
+        let arms = arms.filter(|_| x.arm_supported());
+        let can_open_by_app = x.check(5).map(|zero| !zero);
+        let mask_enabled = x.check(7);
+        let mut missing = if x.check(1) == Some(true) {
+            0
+        } else {
+            ACCESSIBILITY
+        };
+        if let Some(enabled) = arms {
+            if (enabled || mask_enabled == Some(true)) && can_open_by_app != Some(false) {
+                missing |= CAN_OPEN;
+            }
+            if enabled && mask_enabled != Some(true) {
+                missing |= MASK_ON;
+            } else if !enabled && mask_enabled == Some(true) {
+                missing |= MASK_OFF;
+            }
+        }
+        Some(Target {
+            nonce: x.nonce,
+            missing,
+            arms,
+            can_open_by_app,
+            mask_enabled,
+        })
+    }
+
+    pub(super) fn receive(&mut self, next: Sample, now: Instant) -> io::Result<()> {
+        if next.ack() > self.serial || self.last.is_some_and(|(_, prev)| !next.follows(prev)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid XHI1 sequence",
+            ));
+        }
+        if let Some(request) = &self.request
+            && next.ack() == self.serial
+        {
+            let failed = match request.action {
+                PAUSE => !next.paused(),
+                RESUME => next.paused(),
+                HOME_OFF | HOME_ON => next
+                    .extra
+                    .is_none_or(|x| x.home() != (request.action == HOME_ON)),
+                mask => next.settings() != mask,
+            };
+            self.failure = failed.then_some(request.action);
+            self.request = None;
+        }
+        let previous = self.live(now);
+        self.last = Some((now, next));
+        if !next.authorized() && !self.request.as_ref().is_some_and(|r| r.action == PAUSE) {
+            // Reconcile with a new serial when authorization returns.
+            self.request = None;
+            self.failure = None;
+        }
+        let mask = self.desired.map_or(31, |c| c.settings);
+        let active = next.active() & mask;
+        let Some(prev) = previous.filter(|p| {
+            self.mapping.enabled
+                && active != 0
+                && active == p.active() & mask
+                && p.epoch == next.epoch
+                && !self.request.as_ref().is_some_and(|r| r.action == PAUSE)
+        }) else {
+            // First packet, new subscription, lost focus or expired heartbeat.
+            // Baseline only, even when the first sample already has a held key.
+            self.release();
+            return Ok(());
+        };
+        let turns = if active & ROTATION != 0 {
+            next.total.saturating_sub(prev.total)
+        } else {
+            0
+        };
+        let mut toggle = false;
+        if active & CROWN != 0 {
+            // A complete tap can fit between heartbeats. Wait for UP, so the
+            // three-second emergency pause cancels the press before it fires.
+            let starts = u64::from(next.presses[1] - prev.presses[1]) + u64::from(self.armed);
+            self.armed = starts > 0 && next.held() & CROWN != 0;
+            toggle = (starts - u64::from(self.armed)) % 2 != 0;
+        }
+        if turns != 0 || toggle {
+            let (_, old, press) = self
+                .motion
+                .take()
+                .filter(|(at, ..)| now.duration_since(*at) < ACTIVE)
+                .unwrap_or((now, 0, false));
+            self.motion = Some((now, old.saturating_add(turns), press ^ toggle));
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.live(now).is_none() {
+            self.release();
+        }
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|r| now.duration_since(r.started) >= TIMEOUT)
+        {
+            self.failure = self.request.take().map(|r| r.action);
+        }
+    }
+
+    pub(super) fn status(&mut self, now: Instant) -> Status {
+        self.expire(now);
+        let current = self.live(now);
+        let s = current.unwrap_or_default();
+        let x = s.extra.unwrap_or_default();
+        Status {
+            extended: self.last.is_some_and(|(_, s)| s.extra.is_some()),
+            allow_input: s.extra.map_or(s.report & 1 != 0, |e| e.bits & 1 != 0),
+            accessibility: x.check(1),
+            service_bound: x.check(3),
+            can_open_by_app: x.check(5).map(|zero| !zero),
+            mask_enabled: x.check(7),
+            passthrough: x.check(9),
+            arm_supported: x.arm_supported(),
+            arm_active: x.bits & (1 << 13) != 0,
+            arm_unavailable: x.arm_unavailable(),
+            home: x.home(),
+            live: current.is_some(),
+            settings: s.settings(),
+            paused: s.paused(),
+            pending: self.request.is_some(),
+            failed: self.failure.is_some(),
+            focused: s.flags & 4 != 0,
+            authorized: s.report & 1 != 0,
+            bound: s.report & 2 != 0,
+            navigation: s.report & 0x4000 != 0,
+            rotating: s.active() & ROTATION != 0,
+            intercept: s.active() & 15,
+            held: s.held() & s.active(),
+            events: s.events,
+            presses: s.presses[1],
+        }
+    }
+
+    pub(super) fn request(&mut self, action: u8, now: Instant) -> Result<(), String> {
+        if action > RESUME {
+            return Err("无法识别头显输入命令。".into());
+        }
+        self.queue(action, now)
+    }
+
+    fn sync_capture(&mut self, now: Instant) {
+        // Never synthesize PAUSE/RESUME. The APK's escape latch is independent
+        // of its saved key mask and remains set while we reconcile both fields.
+        let (Some(desired), Some(s)) = (self.desired, self.live(now)) else {
+            return;
+        };
+        if self.request.is_some() || !s.authorized() {
+            return;
+        }
+        let action = if desired.settings != s.settings() {
+            desired.settings
+        } else if s.extra.is_some_and(|x| x.home() != desired.home) {
+            if desired.home { HOME_ON } else { HOME_OFF }
+        } else {
+            if !matches!(self.failure, Some(PAUSE | RESUME)) {
+                self.failure = None;
+            }
+            return;
+        };
+        // One bounded retry window per edit. A new preference supersedes a
+        // failed older one, and a user can explicitly reapply the same value.
+        if self.failure != Some(action) && self.queue(action, now).is_err() {
+            self.failure = Some(action);
+        }
+    }
+
+    fn queue(&mut self, action: u8, now: Instant) -> Result<(), String> {
+        let status = self.status(now);
+        if !status.live {
+            return Err("尚未收到头显输入状态。".into());
+        }
+        if action != PAUSE {
+            if status.pending {
+                return Err("请等待头显确认上一次设置。".into());
+            }
+            if !status.authorized || !status.allow_input {
+                return Err("请从头显连接电脑，并在设置页确认无障碍服务已授权。".into());
+            }
+        }
+        self.serial = self.serial.checked_add(1).ok_or("请重新连接头显。")?;
+        if action == PAUSE {
+            // Discard even the tap queued for the next frame. No round trip
+            // to the headset is needed to suspend the local mapping.
+            self.release();
+        }
+        self.request = Some(Request {
+            action,
+            started: now,
+            sent: None,
+        });
+        self.failure = None;
+        Ok(())
+    }
+
+    pub(super) fn outbound(&mut self, now: Instant) -> (Option<[u8; 8]>, Option<Adjustment>) {
+        self.expire(now);
+        self.sync_capture(now);
+        let request = self.request.as_mut().and_then(|r| {
+            if r.sent.is_some_and(|sent| now.duration_since(sent) < RETRY) {
+                return None;
+            }
+            r.sent = Some(now);
+            Some(command(
+                self.serial,
+                r.action,
+                self.last.is_some_and(|(_, s)| s.extra.is_some()),
+            ))
+        });
+        let motion = self
+            .motion
+            .take()
+            .filter(|(at, ..)| now.duration_since(*at) < ACTIVE)
+            .map(|(_, turns, pressed)| (self.mapping, turns, pressed));
+        (request, motion)
+    }
+}
+
+#[cfg(test)]
+mod tests;

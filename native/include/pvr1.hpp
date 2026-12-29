@@ -168,7 +168,8 @@ struct Layout {
     VideoControl video_control;
     u32 quit_pid;
     u32 fusion_sources; // HMD reports the actual source, low byte left, next byte right.
-    byte extensions[4096 - 624];
+    u32 overlay_band; // Host requests inverse SteamVR overlay coverage in the VID4 alpha band.
+    byte extensions[4096 - 628];
     byte aux[aux_bytes];
 };
 
@@ -202,6 +203,7 @@ static_assert(offsetof(Layout, previous_pose_words) == trailer + 524);
 static_assert(offsetof(Layout, video_control) == trailer + 580 && sizeof(VideoControl) == 36);
 static_assert(offsetof(Layout, quit_pid) == trailer + 616);
 static_assert(offsetof(Layout, fusion_sources) == trailer + 620);
+static_assert(offsetof(Layout, overlay_band) == trailer + 624);
 static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, render_size)==8 &&
               offsetof(VideoControl, mbps)==12 && offsetof(VideoControl, reply_id)==16 &&
               offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24 &&

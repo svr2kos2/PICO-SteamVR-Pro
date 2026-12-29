@@ -62,7 +62,13 @@ try {
         $flags += '-Clink-arg=/PDBALTPATH:%_PDB%'
         $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
         npm.cmd run tauri -- build --no-bundle -- --locked
-        cargo build --locked --manifest-path "$PSScriptRoot\Cargo.toml" -p psvrp-core --release
+        # cc-rs doesn't define NDEBUG for optimized C dependencies. MSVC's
+        # debug assertions in libusb otherwise embed the local Cargo path.
+        $oldCFlags = $env:CFLAGS
+        try {
+            $env:CFLAGS = "$oldCFlags -DNDEBUG".Trim()
+            cargo build --locked --manifest-path "$PSScriptRoot\Cargo.toml" -p psvrp-core --release
+        } finally { $env:CFLAGS = $oldCFlags }
         $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
         if ($Full) {
             cargo test --locked --manifest-path src-tauri/Cargo.toml

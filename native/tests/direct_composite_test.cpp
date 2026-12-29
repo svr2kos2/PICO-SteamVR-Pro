@@ -350,6 +350,69 @@ int main() {
             }
             ctx->Unmap(cpu.Get(),0);
         }
+        if (r==aadt_profile::sizes[0]) {
+            // The game colour and inverse UI coverage use the same eyes.
+            // Check accumulation, per-eye independence and clearing a reused slot.
+            const uint32_t transparent=0;
+            auto panel=layer();
+            panel.color[0]=texture(1,1,srgb,read,&blue);
+            panel.color[1]=texture(1,1,srgb,read,&transparent);
+            using Band=DirectComposite::Band;
+            auto bandSample=[&](int e,int expected,bool checkColor=false) {
+                ctx->CopyResource(cpu.Get(),e?right.Get():left.Get());
+                D3D11_MAPPED_SUBRESOURCE data{};
+                check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
+                auto* sample=static_cast<unsigned char*>(data.pData)+
+                    data.RowPitch*(tier.color+tier.color/6)+4*(tier.color/2);
+                for (int k=0;k<3;++k) assert(abs(int(sample[k])-expected)<=1);
+                assert(sample[3]==255);
+                if (checkColor) {
+                    auto* pixel=static_cast<unsigned char*>(data.pData)+
+                        data.RowPitch*(tier.color/2)+4*(tier.color/2);
+                    assert(pixel[e]==255 && pixel[!e]==0 && pixel[2]==0 && pixel[3]==255);
+                }
+                ctx->Unmap(cpu.Get(),0);
+            };
+            // A standalone system atlas provides coverage but its colour must
+            // not be multiplied by alpha. Reuse the same slot across changes.
+            const uint32_t menuAtlas[]={0x400000ffu,0xc000ff00u};
+            auto menu=layer();
+            menu.color[0]=menu.color[1]=texture(2,1,srgb,read,menuAtlas);
+            menu.eye[0].bounds={0,0,.5f,1};
+            menu.eye[1].bounds={.5f,0,1,1};
+            menu.systemOnly=true;
+            assert(DirectComposite::selectBand({menu},true,false)==Band::Coverage);
+            check(composite.draw(ctx.Get(),{menu},left.Get(),focus,right.Get(),Band::Coverage));
+            bandSample(0,191,true);
+            bandSample(1,63,true);
+            assert(DirectComposite::selectBand({menu},false,true)==Band::White);
+            check(composite.draw(ctx.Get(),{menu},left.Get(),focus,right.Get(),Band::White));
+            bandSample(0,255,true);
+            bandSample(1,255,true);
+            // The same texture as a game must never protect the background,
+            // even on an explicit coverage pass or with a stale system flag
+            // on layer zero of a multi-layer frame.
+            auto game=menu;
+            game.systemOnly=false;
+            assert(DirectComposite::selectBand({game},true,false)==Band::Skip);
+            assert(DirectComposite::selectBand({game},true,true)==Band::White);
+            check(composite.draw(ctx.Get(),{game},left.Get(),focus,right.Get(),Band::Coverage));
+            bandSample(0,255,true);
+            bandSample(1,255,true);
+            assert(DirectComposite::selectBand({menu,panel},true,false)==Band::Coverage);
+            check(composite.draw(ctx.Get(),{menu,panel},left.Get(),focus,right.Get(),Band::Coverage));
+            bandSample(0,127);
+            bandSample(1,255);
+            check(composite.draw(ctx.Get(),{base,panel},left.Get(),focus,right.Get(),Band::Coverage));
+            bandSample(0,127);
+            bandSample(1,255);
+            check(composite.draw(ctx.Get(),{base,panel,panel},left.Get(),focus,right.Get(),Band::Coverage));
+            bandSample(0,63);
+            bandSample(1,255);
+            check(composite.draw(ctx.Get(),{base,panel},left.Get(),focus,right.Get(),Band::White));
+            bandSample(0,255);
+            bandSample(1,255);
+        }
     }
     std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, narrow and all AADT tiers, quad insets, FP16, overlay, stereo fallback)");
 }

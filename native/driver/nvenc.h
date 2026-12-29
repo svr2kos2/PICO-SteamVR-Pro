@@ -245,6 +245,7 @@ public:
 class DirectVideo {
     struct Slot {
         ComPtr<ID3D11Texture2D> target[2];
+        bool hasCoverage=false;
         Submission timing{};
     };
     using Slots=std::array<Slot,2>;
@@ -546,8 +547,14 @@ public:
         const bool quad=!layers.empty() && layers.front().quad;
         const Focus focus=quad ? layers.front().frameFocus : composite.snapshot(channel->header,source);
         slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad};
-        auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get());
+        // The band is part of each encoder surface. Clear each reused slot
+        // once when overlays disappear, the setting changes or a peer leaves.
+        const bool requested=streams==2 && config.video_height>config.video_width &&
+            pvr1::Atomic(channel->overlay_band).load(std::memory_order_acquire)==1;
+        const auto band=DirectComposite::selectBand(layers,requested,slot.hasCoverage);
+        auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get(),band);
         if (FAILED(hr)) return hr;
+        slot.hasCoverage=band==DirectComposite::Band::Coverage;
         context->Flush();
         pending=index;
         ready.notify_one();

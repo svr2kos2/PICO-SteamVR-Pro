@@ -15,6 +15,9 @@ struct HeadsetFixture {
         return hmd;
     }
     static PublishedPose current(Headset& hmd) { return hmd.latest(); }
+    static bool systemLayer(Headset& hmd,bool compositor) {
+        return hmd.direct.standaloneSystem(compositor);
+    }
 };
 } // namespace pvr
 
@@ -557,7 +560,16 @@ void checkNarrowPublication() {
 constexpr pvr1::VideoConfig aadtProfile{5184,5184,2176,3136,1000,400,1,11};
 
 void checkStandby(pvr1::VideoConfig profile) {
-    Host host;
+    struct SceneHost final : Host {
+        VREvent_t pending{};
+        bool PollNextEvent(VREvent_t* event,uint32_t bytes) override {
+            if (!pending.eventType) return false;
+            require(bytes==sizeof(*event),"event size");
+            *event=pending;
+            pending={};
+            return true;
+        }
+    } host;
     Mapping mapping(profile);
     auto& o=mapping.slot->request;
     o.eyes[0]={-1.2f,1,1.1f,-.9f,-.032f,0,0,0,0,0,1};
@@ -570,6 +582,23 @@ void checkStandby(pvr1::VideoConfig profile) {
     provider.RunFrame();
     require(!provider.ShouldBlockStandbyMode() && host.pose.deviceIsConnected && !host.pose.poseIsValid &&
             host.proximityAdvertised && host.proximityReports==1 && !host.present,"initial idle HMD");
+    // This host has no hand reader. Dashboard and scene events must still
+    // reach Direct Mode, including after returning to an empty space.
+    const auto system=[&](bool owned){return pvr::HeadsetFixture::systemLayer(device,owned);};
+    require(system(true) && !system(false),"idle system layer");
+    host.pending.eventType=VREvent_SceneApplicationChanged;
+    host.pending.data.process.pid=GetCurrentProcessId();
+    provider.RunFrame();
+    require(!system(true) && !system(false),"game alpha is not UI");
+    host.pending.eventType=VREvent_DashboardActivated;
+    provider.RunFrame();
+    require(system(true) && !system(false),"dashboard ownership");
+    host.pending.eventType=VREvent_DashboardDeactivated;
+    provider.RunFrame();
+    require(!system(true),"dashboard closed in game");
+    host.pending.eventType=VREvent_SceneApplicationChanged;
+    provider.RunFrame();
+    require(system(true) && !system(false),"game exited");
     mapping.pose(7,.25f);
     mapping.gaze(1,0);
     if (profile.aadt()) device.update(100); // Simulate the last PostPresent before SteamVR pauses.

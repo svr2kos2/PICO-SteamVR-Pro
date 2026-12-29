@@ -62,9 +62,16 @@ static_assert(sizeof(Push)==96 && offsetof(Push,optics)==32 && offsetof(Push,set
 struct VideoMix {
     float passthrough=0.f;
     float brightness=1.f;
+    bool arms=false;
+    bool protectOverlay=false;
+    bool extended=false;
     void apply(Push& vid4) const {
         vid4.settings.x=brightness;
         vid4.settings.z*=1.f-passthrough;
+        // Keep the separate RG8 mask (mode 1) and legacy video (mode 0).
+        // Mode 2 uses inverse UI coverage. Mode 3 ignores a retiring band.
+        if (extended && vid4.settings.w==0.f)
+            vid4.settings.w=protectOverlay && passthrough>0 ? 2.f : 3.f;
     }
 };
 

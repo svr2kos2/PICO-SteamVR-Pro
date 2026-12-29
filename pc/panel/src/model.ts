@@ -58,6 +58,142 @@ export type GestureChange =
   | { command: "remove_gesture"; args: { id: string } }
   | { command: "bind_gesture"; args: { id: string; output: string; targets: string[] } };
 
+export type Dial = {
+  enabled: true;
+  rotation: "passthrough" | "volume" | "brightness";
+  press: "off" | "passthrough_toggle";
+};
+export type DialChange =
+  | { command: "set_dial"; args: { settings: Dial } }
+  | { command: "headset_control"; args: { action: number } }
+  | { command: "set_home_capture"; args: { enabled: boolean } }
+  | { command: "configure_headset"; args?: never };
+
+export type Capture = { settings: number; home: boolean };
+export type Passthrough = { enabled: boolean; arms: boolean; protect_overlay: boolean };
+
+export type HeadsetSetup = {
+  can_configure: boolean;
+  busy: boolean;
+  arm_sync_busy?: boolean;
+  arm_sync_pending?: boolean;
+  message: string | null;
+  error: string | null;
+  arm_sync_error?: string | null;
+};
+
+export type HeadsetChange = { command: "set_passthrough"; args: Passthrough };
+
+export type HeadsetInput = {
+  live: boolean;
+  settings: number;
+  paused: boolean;
+  pending: boolean;
+  failed: boolean;
+  focused: boolean;
+  authorized: boolean;
+  bound: boolean;
+  navigation: boolean;
+  rotating: boolean;
+  intercept: number;
+  held: number;
+  events: number;
+  presses: number;
+  extended: boolean;
+  allow_input: boolean;
+  accessibility: boolean | null;
+  service_bound: boolean | null;
+  can_open_by_app: boolean | null;
+  mask_enabled: boolean | null;
+  home: boolean;
+  passthrough: boolean | null;
+  arm_supported: boolean;
+  arm_active: boolean;
+  arm_unavailable: boolean;
+};
+
+// Disabling segmentation only requires enable=0.
+export function armFlagRequirements(arms: boolean) {
+  const mask = { key: "debug.pxr.seg.mask.enable", field: "mask_enabled", expected: arms } as const;
+  return arms ? [
+    { key: "debug.pxr.seg.mask.canopenbyapp", field: "can_open_by_app", expected: false },
+    mask,
+  ] as const : [mask] as const;
+}
+
+export const armFlags = armFlagRequirements(true);
+
+export function missingSession(setup?: HeadsetSetup) {
+  return setup?.can_configure === false && !setup.busy;
+}
+
+const armWarnings = {
+  unknown: "头显未回报完整的手臂透视配置，暂时无法确认。",
+  flags: "手臂透视的控制标志不符，请连接 ADB 自动配置。",
+  enable: "头显的手臂分割未开启，请连接 ADB 自动开启。",
+  disable: "头显的手臂分割仍开启，请连接 ADB 自动关闭。",
+  unmatched: "无法匹配头显，手臂透视配置未同步。请重新连接串流。",
+  runtime: "当前头显无法使用手臂透视，仍可使用全景透视。",
+  unsupported: "当前头显应用不支持手臂透视，请更新后重新连接。",
+  waiting: "暂未收到头显回报，无法确认手臂透视是否可用。",
+} as const;
+
+export function headsetReport(snapshot: Snapshot) {
+  const online = snapshot.phase === "streaming";
+  const stream = online ? snapshot.stream : null;
+  const input = stream?.headset_input;
+  const report = input?.live && input.extended ? input : null;
+  const setup = snapshot.headset_setup;
+  const supported = stream?.passthrough_supported;
+  // Older peers may receive CTL1 without reporting picture state or
+  // supporting segmented passthrough and overlay protection.
+  const legacy = input ? input.live && !input.extended : supported != null;
+  const extensionUnsupported = legacy || (!!report && !report.arm_supported);
+  const wantArms = !!snapshot.passthrough?.arms;
+  const flags = armFlagRequirements(wantArms);
+  const flagsReady = !!report && flags.every(f => report[f.field] === f.expected);
+  let armIssue: keyof typeof armWarnings | "error" | null = null;
+  let armStatus = "";
+  if (online && snapshot.passthrough?.enabled) {
+    if (setup?.arm_sync_error) armIssue = "error";
+    else if (extensionUnsupported) armIssue = wantArms ? "unsupported" : null;
+    else if (setup?.arm_sync_busy) armStatus = "正在通过 ADB 应用手臂透视设置…";
+    else if (setup?.arm_sync_pending) armStatus = "手臂透视设置已发送，等待头显确认…";
+    else if (!report) armIssue = wantArms ? "waiting" : null;
+    else if (wantArms ? !flagsReady : report.mask_enabled === true) {
+      if (missingSession(setup)) armIssue = "unmatched";
+      else if (!wantArms) armIssue = "disable";
+      else if (report.mask_enabled === false) armIssue = "enable";
+      else if (report.can_open_by_app === true) armIssue = "flags";
+      else armIssue = "unknown";
+    } else if (wantArms && report.arm_unavailable) armIssue = "runtime";
+    else if (!wantArms && report.mask_enabled == null) armStatus = "头显尚未确认手臂分割是否关闭。";
+  }
+  // A failed restore can still be relevant after the master switch is off.
+  const armError = setup?.arm_sync_error ?? null;
+  const armAlert = armIssue === "error" ? armError : armIssue && armWarnings[armIssue];
+  return { report, flags, flagsReady, armIssue, armError, armAlert, armStatus, active: report?.passthrough ?? null,
+    legacy, supported, extensionUnsupported };
+}
+
+// The PC owns saved preferences. Live subscriptions may lag after a reconnect or while paused.
+export const captureOptions = [
+  { bit: 16, name: "旋转控制" }, { bit: 1, name: "拦截 AI 键" },
+  { bit: 2, name: "拦截旋钮按下" }, { bit: 4, name: "拦截音量 +" }, { bit: 8, name: "拦截音量 −" },
+] as const;
+
+export function captureStatus(input: HeadsetInput | null | undefined, streaming: boolean) {
+  if (!streaming) return "等待头显连接";
+  if (!input) return "未连接头显输入";
+  if (!input.live) return "头显输入已中断";
+  if (input.paused) return "本次接管已暂停";
+  if (!input.authorized) return "等待无障碍授权";
+  if (!input.bound) return "等待输入服务";
+  if (!input.focused) return "等待串流回到前台";
+  if (!input.rotating && !input.intercept && !input.navigation) return input.settings || input.home ? "等待接管" : "由系统控制";
+  return input.navigation ? "已拦截系统菜单" : "系统菜单可用";
+}
+
 export const alignmentPhases = {
   disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
   creating: "正在创建锚点", measuring: "正在读取校准", applying: "正在接管",
@@ -268,6 +404,10 @@ export type Snapshot = Audio & {
   sharing_error: string | null;
   alignment?: Alignment;
   gestures?: Gestures;
+  dial?: Dial;
+  capture?: Capture;
+  passthrough?: Passthrough;
+  headset_setup?: HeadsetSetup;
   stream?: {
     address: string | null;
     private_steamvr?: boolean | null;
@@ -275,6 +415,8 @@ export type Snapshot = Audio & {
     index_fusion?: [FusionState, FusionState] | null;
     fusion_preset?: string | null;
     fusion_sources?: [number | null, number | null] | null;
+    headset_input?: HeadsetInput | null;
+    passthrough_supported?: boolean;
     active_video: Video | null;
     hfov_deg: number | null;
     gaze_active: boolean;

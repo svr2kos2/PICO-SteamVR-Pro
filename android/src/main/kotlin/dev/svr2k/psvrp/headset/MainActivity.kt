@@ -129,6 +129,7 @@ class MainActivity : Activity() {
         startActivity(Intent(this, StreamActivity::class.java)
             .putExtra("host", ip).putExtra("port", number)
             .putExtra("anchorConsent", AnchorConsent.grant(ip, number))
+            .putExtra("crownConsent", CrownConsent.grant(ip, number))
             .putExtra("micConsent", MicConsent.grant(ip, number)))
     }
 
@@ -244,6 +245,7 @@ class MainActivity : Activity() {
 
 internal val MicConsent = SessionConsent()
 internal val AnchorConsent = SessionConsent()
+internal val CrownConsent = SessionConsent()
 
 /** A direct launch or a restored intent cannot reuse the previous session's permission. */
 internal class SessionConsent {

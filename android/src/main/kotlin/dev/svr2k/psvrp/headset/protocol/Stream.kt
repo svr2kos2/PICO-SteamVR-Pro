@@ -13,6 +13,8 @@ private const val PVS9 = 0x50565339
 private const val FRM9 = 0x46524d39
 private const val CFG1 = 0x43464731
 private const val CTL1 = 0x43544c31
+private const val XHC1 = 0x58484331
+private const val XHC2 = 0x58484332
 private const val XAS1 = 0x58415331
 private const val XAC1 = 0x58414331
 private const val XAD1 = 0x58414431
@@ -223,11 +225,16 @@ internal class Stream private constructor(
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
     enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
-                       val controls: Boolean = false, val spatialOptions: Boolean = false) {
+                       val controls: Boolean = false, val spatialOptions: Boolean = false,
+                       val crown: Boolean = false, val setup: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
-        PSPH(dualHevc = true, hands = true, controls = true, spatialOptions = true);
+        PSPH(dualHevc = true, hands = true, controls = true, spatialOptions = true),
+        PSPI(hands = true, controls = true, spatialOptions = true, crown = true),
+        PSPJ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true),
+        PSPK(hands = true, controls = true, spatialOptions = true, crown = true, setup = true),
+        PSPL(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -284,6 +291,14 @@ internal class Stream private constructor(
 
     private var lastHandsActive: Boolean? = null
 
+    @Synchronized fun sendCrown(snapshot: ByteArray) {
+        check(version?.crown == true && lastPose != 0L)
+        if (version.setup) require(snapshot.size == 72 && ByteBuffer.wrap(snapshot).int == 0x58484932)
+        else require(snapshot.size == 52 && ByteBuffer.wrap(snapshot).int == 0x58484931)
+        output.write(snapshot)
+        output.flush()
+    }
+
     @Synchronized fun sendCatalog(catalog: ByteArray) {
         check(anchors && lastPose != 0L && !catalogSent)
         output.write(catalog)
@@ -303,13 +318,17 @@ internal class Stream private constructor(
         output.flush()
     }
 
-    @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null) {
+    @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null,
+                               initial: ByteArray? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
+        require((initial != null) == (lastPose == 0L && version?.setup == true)) { "Expected initial XHI2 only on PSPK/L" }
+        if (initial != null) require(initial.size == 72 && ByteBuffer.wrap(initial).int == 0x58484932)
         // Preserve the exact first POS1+EYE1 handshake. Decide whether to send a release
         // here, after dropping superseded XR samples, and never interleave RDY1.
         val sample = hands?.takeIf { lastPose != 0L && handsEnabled &&
             (it.active || lastHandsActive != false) }
         output.write(pose.packet(eyeTracking, gaze, sample))
+        if (initial != null) output.write(initial)
         output.flush()
         if (sample != null) lastHandsActive = sample.active
         lastPose = pose.id
@@ -323,8 +342,9 @@ internal class Stream private constructor(
     /** The live client reads only mask, never the reusable auxiliary bytes. */
     fun readLiveFrame(controls: ((Controls) -> Unit)? = null, onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
                       onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
+                      onCrown: ((Int) -> Unit)? = null,
                       resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
-        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite)
+        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
@@ -348,11 +368,21 @@ internal class Stream private constructor(
                           update: ((Config, VideoLayout) -> Unit)? = null,
                           controls: ((Controls) -> Unit)? = null,
                           onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
-                          onAnchorWrite: ((AnchorWrite) -> Unit)? = null): Frame = with(input) {
+                          onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
+                          onCrown: ((Int) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
-        while (type == CFG1 || type == CTL1 || type == XAC1 || type == XAD1 || type == XAW1) {
-            if (type == XAW1) {
+        while (type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
+            type == XAC1 || type == XAD1 || type == XAW1) {
+            if (type == XHC1 || type == XHC2) {
+                require(version?.crown == true && version.setup == (type == XHC2) && onCrown != null) {
+                    "Unnegotiated headset command"
+                }
+                val command = readInt()
+                val last = if (type == XHC2) 35 else 33
+                require(command ushr 6 in 1..65535 && command and 63 <= last) { "Invalid headset command" }
+                onCrown(command)
+            } else if (type == XAW1) {
                 require(catalogSent && onAnchorWrite != null) { "Unnegotiated anchor write" }
                 val command = AnchorWrite.read(input)
                 if (anchorWrites.add(command.request)) {
@@ -370,7 +400,7 @@ internal class Stream private constructor(
                 }
             } else if (type == CTL1) {
                 require(version?.controls == true && controls != null) { "Unnegotiated CTL1" }
-                controls(Controls.read(input))
+                controls(Controls.read(input, version.setup))
             } else {
                 resize(update)
                 resized = true

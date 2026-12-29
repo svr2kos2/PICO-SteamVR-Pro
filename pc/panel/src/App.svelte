@@ -1,22 +1,26 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
-    ArrowRight, Box, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
+    ArrowLeft, ArrowRight, Box, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
     Hand, Mic, Monitor, PanelBottom, RefreshCw, Scan, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
-    applyingVideo, canApply, changed, direction, phases, preferences, steamVrExitReminder, steamVrMode,
-    validVideo, videoChanged, type AlignmentChange, type Audio, type GestureChange, type Snapshot, type Video,
+    applyingVideo, canApply, changed, direction, headsetReport, phases, preferences, steamVrExitReminder, steamVrMode,
+    validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type GestureChange, type HeadsetChange, type Snapshot, type Video,
   } from "./model";
   import AlignmentSettings from "./AlignmentSettings.svelte";
   import AudioSettings from "./AudioSettings.svelte";
   import Headset from "./Headset.svelte";
   import InputSettings from "./InputSettings.svelte";
+  import PassthroughSettings from "./PassthroughSettings.svelte";
   import VideoSettings from "./VideoSettings.svelte";
   import mark from "../app-icon.svg";
 
-  let page = $state<"overview" | "audio" | "video" | "input" | "environment" | "settings">("overview");
+  type Page = "overview" | "audio" | "video" | "input" | "environment" | "settings";
+  type Section = "passthrough" | "anchors";
+  let page = $state<Page>("overview");
+  const trail = $state<{ page: Page; top: number; focus: string }[]>([]);
   let core = $state.raw<Snapshot | null>(null);
   let audio = $state<Audio>({
     downlink: false, uplink: false, device_id: null, output_id: null, mic_source: "UNPROCESSED",
@@ -48,6 +52,10 @@
     return warning && state.applied ? "对齐仍生效。" + warning : warning;
   });
   let gestureError = $state("");
+  let dialError = $state("");
+  let passthroughError = $state("");
+  const headset = $derived(core ? headsetReport(core) : null);
+  const armAlert = $derived(headset?.armAlert);
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
   let restartError = "";
@@ -67,6 +75,7 @@
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
     if (core?.index_fusion !== value.index_fusion || core?.fusion_preset !== value.fusion_preset) settingErrors.index_fusion = "";
     if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
+    if (core?.phase !== value.phase) dialError = passthroughError = "";
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
@@ -89,6 +98,7 @@
       settingErrors = { share_inputs: "", private_steamvr: "", index_fusion: "" };
       alignmentError = "";
       gestureError = "";
+      dialError = passthroughError = "";
     }
     try {
       if (!isTauri()) throw "请使用桌面面板连接本机串流核心。";
@@ -150,12 +160,18 @@
     }
   }
 
-  async function editGesture({ command, args }: GestureChange) {
-    if (saving || switching || !core?.gestures) return false;
+  async function editInput({ command, args }: GestureChange | DialChange) {
+    const dial = command === "set_dial" || command === "headset_control" ||
+      command === "set_home_capture" || command === "configure_headset";
+    const ready = command === "configure_headset" ? core?.headset_setup
+      : command === "set_home_capture" ? core?.capture
+      : dial ? core?.dial : core?.gestures;
+    if (saving || switching || !ready) return false;
     switching = true;
     ++ticket;
     loading = false;
-    gestureError = "";
+    if (dial) dialError = "";
+    else gestureError = "";
     try {
       // Cancelling the native file picker leaves the confirmed state intact.
       const updated = await invoke<Snapshot | null>(command, args);
@@ -165,8 +181,52 @@
       }
       return !!updated;
     } catch (error) {
-      gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
+      if (dial) dialError = typeof error === "string" ? error : "头显按键设置未更新，请刷新状态。";
+      else gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
       return false;
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function navigate(next: Page, section?: Section) {
+    if (next !== page) {
+      trail.push({ page, top: window.scrollY, focus: document.activeElement?.id ?? "" });
+      page = next;
+    }
+    await tick();
+    if (!section) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    document.getElementById(section + "-title")?.focus({ preventScroll: true });
+    document.getElementById(section + "-settings")?.scrollIntoView({ block: "start" });
+  }
+
+  function showSection(section: Section) {
+    return navigate("environment", section);
+  }
+
+  async function goBack() {
+    const last = trail.pop();
+    if (!last) return;
+    page = last.page;
+    await tick();
+    window.scrollTo(0, last.top);
+    if (last.focus) document.getElementById(last.focus)?.focus({ preventScroll: true });
+  }
+
+  async function editHeadset({ command, args }: HeadsetChange) {
+    if (saving || switching || !core?.passthrough) return;
+    switching = true;
+    ++ticket;
+    loading = false;
+    passthroughError = "";
+    try {
+      applySnapshot(await invoke<Snapshot>(command, args));
+      stamp();
+    } catch (error) {
+      passthroughError = typeof error === "string" ? error : "无法确认头显设置，请刷新状态。";
     } finally {
       switching = false;
     }
@@ -294,18 +354,21 @@
     };
   });
 
-  // Read the core's short-lived gesture indicators only on the active tab.
+  // Read the core's short-lived gesture indicators and ADB setup status on the input tab.
   $effect(() => {
-    if (page !== "input" || core?.phase !== "streaming") return;
+    if (page !== "input" || (core?.phase !== "streaming" && !core?.headset_setup?.busy)) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 300);
     return () => window.clearInterval(timer);
   });
 
-  // SteamVR can keep reporting stations while the headset is on standby.
+  // Track APK confirmations and anchor states on the environment tab.
   $effect(() => {
-    if (page !== "environment" || !core?.alignment || !steamVrRunning) return;
+    const stations = page === "environment" && core?.alignment && steamVrRunning;
+    const headset = page === "environment" && core?.headset_setup &&
+      (core.phase === "streaming" || core.headset_setup.arm_sync_busy);
+    if (!stations && !headset) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 750);
@@ -316,29 +379,32 @@
 <header>
   <div class="bar">
     <div class="brand">
+      <button class="back" aria-label="返回" title="返回" disabled={!trail.length} onclick={goBack}>
+        <ArrowLeft size={18} /><span>返回</span>
+      </button>
       <img src={mark} alt="" width="35" height="35" />
       PICO SteamVR Pro
     </div>
     <nav aria-label="控制面板">
-      <button aria-current={page === "overview" ? "page" : undefined} onclick={() => page = "overview"}>
+      <button aria-current={page === "overview" ? "page" : undefined} onclick={() => navigate("overview")}>
         <LayoutDashboard size={17} />概览
       </button>
-      <button aria-current={page === "video" ? "page" : undefined} onclick={() => page = "video"}>
+      <button aria-current={page === "video" ? "page" : undefined} onclick={() => navigate("video")}>
         <Monitor size={17} />画面
         {#if videoError || core?.stream?.video_error}<span class="pending" aria-label="画面设置异常"></span>{/if}
       </button>
-      <button aria-current={page === "audio" ? "page" : undefined} onclick={() => page = "audio"}>
+      <button aria-current={page === "audio" ? "page" : undefined} onclick={() => navigate("audio")}>
         <SlidersHorizontal size={17} />音频
         {#if dirty}<span class="pending" aria-label="有未保存的音频设置"></span>{/if}
       </button>
-      <button aria-current={page === "input" ? "page" : undefined} onclick={() => page = "input"}>
+      <button aria-current={page === "input" ? "page" : undefined} onclick={() => navigate("input")}>
         <Hand size={17} />输入
       </button>
-      <button aria-current={page === "environment" ? "page" : undefined} onclick={() => page = "environment"}>
+      <button aria-current={page === "environment" ? "page" : undefined} onclick={() => navigate("environment")}>
         <Scan size={17} />环境
-        {#if alignmentAlert}<span class="pending warning" aria-label="空间对齐提醒"></span>{/if}
+        {#if alignmentAlert || armAlert}<span class="pending warning" aria-label={alignmentAlert ? "空间对齐提醒" : "手臂透视提醒"}></span>{/if}
       </button>
-      <button aria-current={page === "settings" ? "page" : undefined} onclick={() => page = "settings"}>
+      <button aria-current={page === "settings" ? "page" : undefined} onclick={() => navigate("settings")}>
         <Settings size={17} />设置
       </button>
     </nav>
@@ -354,7 +420,13 @@
     {#if alignmentAlert}
       <div class="notice alignment-alert" role="alert">
         <CircleAlert size={17}/>{alignmentAlert}
-        <button class="link" onclick={() => page = "environment"}>查看锚点 <ArrowRight size={15}/></button>
+        <button id="overview-anchors-link" class="link" onclick={() => showSection("anchors")}>查看锚点 <ArrowRight size={15}/></button>
+      </div>
+    {/if}
+    {#if armAlert}
+      <div class="notice arm-alert" role="alert">
+        <CircleAlert size={17}/><span>{armAlert}</span>
+        <button id="overview-arms-link" class="link" onclick={() => showSection("passthrough")}>查看透视设置 <ArrowRight size={15}/></button>
       </div>
     {/if}
     <section class="hero" aria-labelledby="session-title">
@@ -402,7 +474,7 @@
 
     <div class="section-title">
       <h2>双向音频</h2>
-      <button class="link" onclick={() => page = "audio"}>音频设置 <ArrowRight size={16} /></button>
+      <button class="link" onclick={() => navigate("audio")}>音频设置 <ArrowRight size={16} /></button>
     </div>
     <div class="routes">
       {#each [true, false] as output}
@@ -456,7 +528,8 @@
         </button>
       </div>
       {#if core}
-        <InputSettings {core} error={gestureError} busy={saving || switching} edit={editGesture}
+        <InputSettings {core} error={gestureError} {dialError} busy={saving || switching} edit={editInput}
+          {showSection}
           fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取输入设置。"}</div>
@@ -471,6 +544,11 @@
           {core ? "刷新状态" : "重新连接"}
         </button>
       </div>
+      {#if core?.passthrough && headset}
+        <PassthroughSettings settings={core.passthrough} {headset}
+          streaming={core.phase === "streaming"}
+          busy={saving || switching} error={passthroughError} edit={editHeadset}/>
+      {/if}
       {#if !core}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取环境设置。"}</div>
       {:else if core.alignment}

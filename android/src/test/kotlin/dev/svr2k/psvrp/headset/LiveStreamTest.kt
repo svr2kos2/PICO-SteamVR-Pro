@@ -374,6 +374,120 @@ class LiveStreamTest {
     }
 
     private fun spatial(flag: Int) = ByteBuffer.allocate(8).put("XAS1".toByteArray()).putInt(flag).array()
+
+    @Test fun crownUsesSharedWireExamplesOnlyAfterTheFirstPose() {
+        for (modern in listOf(false, true)) for (dual in listOf(false, true)) {
+            val command = fixture(if (modern) "xhc2" else "xhc1")
+            val report = fixture(if (modern) "xhi2" else "xhi1")
+            val idr = if (dual) stereoPayload(hevcLeft, hevcRight) else stereoPayload(avcLeft, avcLeft)
+            val peer = Peer(vid4(flags = if (dual) 3 else 1) + spatial(1) + eyes + command + command +
+                stereoFrame(1, idr))
+            Startup(request) { peer }.use { startup ->
+                val offer = startup.negotiate(hevc = dual, anchors = true, crown = true, setup = modern)
+                val version = if (modern) (if (dual) "PSPL" else "PSPK") else if (dual) "PSPJ" else "PSPI"
+                assertEquals(version, offer.version?.name)
+                assertTrue(offer.anchors)
+                val stream = startup.accept(Probe.optics, handsReady = true)
+                assertThrows(IllegalStateException::class.java) { stream.sendCrown(report) }
+                val state = CrownState(if (modern) 19 else 0)
+                val setup = SetupSnapshot(true, true, 10)
+                val nonce = ByteArray(16) { (it + 1).toByte() }
+                state.configure(false, false)
+                val initial = if (modern) setup.packet(state, false, null, nonce) else null
+                if (modern) assertThrows(IllegalArgumentException::class.java) { stream.sendPose(Probe.pose) }
+                stream.sendPose(Probe.pose, initial = initial)
+                val catalog = AnchorCatalog(UUID.randomUUID(), emptyMap()).bytes()
+                stream.sendCatalog(catalog)
+                var accepted = 0
+                stream.readLiveFrame(onCrown = { word ->
+                    assertEquals((7 shl 6) or (if (modern) 35 else 19), word)
+                    if (state.accepts(word, true)) {
+                        accepted++
+                        state.accept(word)
+                    }
+                })
+                assertEquals(1, accepted)
+                state.configure(true, false)
+                state.configure(true, true, navigating = modern)
+                repeat(if (modern) 9 else 10) { state.packet(true, true, true) }
+                repeat(41) { state.turn(-30) }
+                state.turn(-27)
+                for (scan in listOf(212, 172)) {
+                    state.key(scan, true, false, 0)
+                    state.key(scan, false, false, 1)
+                }
+                state.key(172, true, false, 2)
+                stream.sendCrown(if (modern) setup.packet(state, true, PassthroughReport(true, true, false), nonce)
+                    else state.packet(true, true, true))
+                val hello = (version + "XRH0").toByteArray()
+                assertArrayEquals(hello + eyes.copyOfRange(4, 92) + Probe.pose.packet(true) +
+                    (initial ?: byteArrayOf()) + catalog + report,
+                    peer.sent.toByteArray())
+            }
+        }
+    }
+
+    @Test fun setupFallsBackToTheLegacyInputVersionWithoutSendingExtendedPackets() {
+        for (dual in listOf(false, true)) {
+            val old = Peer(byteArrayOf())
+            val next = Peer(vid4() + spatial(0) + eyes + fixture("xhc2"))
+            val peers = ArrayDeque(listOf(old, next))
+            Startup(request) { peers.removeFirst() }.use { startup ->
+                val offer = startup.negotiate(hevc = dual, anchors = true, crown = true, setup = true)
+                assertEquals(if (dual) "PSPL" else "PSPK", old.sent.toString())
+                assertEquals(if (dual) "PSPJ" else "PSPI", offer.version?.name)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose)
+                assertThrows(IllegalArgumentException::class.java) { stream.sendCrown(fixture("xhi2")) }
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame(onCrown = { fail() }) }
+            }
+        }
+    }
+
+    @Test fun setupRejectsOldAndUnrecognizedCommandsEvenWhenInputIsAllowed() {
+        for (invalid in listOf(fixture("xhc1"), ByteBuffer.wrap(fixture("xhc2")).putInt(4, 64 + 36).array())) {
+            val peer = Peer(vid4() + spatial(0) + eyes + invalid)
+            Startup(request) { peer }.use { startup ->
+                startup.negotiate(anchors = true, setup = true)
+                val stream = startup.accept(Probe.optics)
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame(onCrown = { fail() }) }
+            }
+        }
+    }
+
+    @Test fun crownFallsBackInPairsWithoutSendingOrAcceptingInput() {
+        for (dual in listOf(false, true)) for (spatial in listOf(false, true)) {
+            val first = Peer(byteArrayOf())
+            val video = vid4() + (if (spatial) spatial(1) else byteArrayOf()) + eyes + fixture("xhc1")
+            val second = Peer(if (spatial) video else byteArrayOf())
+            val peers = ArrayDeque(listOf(first, second, Peer(video)))
+            Startup(request) { peers.removeFirst() }.use { startup ->
+                val offer = startup.negotiate(hevc = dual, anchors = true, crown = true)
+                assertEquals(if (dual) "PSPJ" else "PSPI", first.sent.toString())
+                assertEquals(if (dual) "PSPH" else "PSPG", second.sent.toString())
+                assertEquals(spatial, offer.anchors)
+                if (!spatial) assertEquals(if (dual) Stream.Version.PSP9 else Stream.Version.PSP8, offer.version)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose)
+                assertThrows(IllegalStateException::class.java) { stream.sendCrown(fixture("xhi1")) }
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame(onCrown = { fail() }) }
+            }
+        }
+    }
+
+    @Test fun crownRejectsTruncatedReservedOrUnnegotiatedCommands() {
+        val valid = fixture("xhc1")
+        fun read(command: ByteArray, receiver: ((Int) -> Unit)? = { fail() }) {
+            val bytes = vid4() + spatial(0) + eyes + command
+            val offer = request.negotiate(DataInputStream(bytes.inputStream()), output, Stream.Version.PSPI)
+            offer.accept(Probe.optics).readLiveFrame(onCrown = receiver)
+        }
+        assertThrows(EOFException::class.java) { read(valid.copyOf(7)) }
+        assertThrows(IllegalArgumentException::class.java) { read(valid, null) }
+        for (bad in listOf(0, 19, 64 + 34, 65536 shl 6, -1)) {
+            assertThrows(IllegalArgumentException::class.java) { read(ByteBuffer.wrap(valid).putInt(4, bad).array()) }
+        }
+    }
     private fun create(id: Int) = ByteBuffer.allocate(8).put("XAC1".toByteArray()).putInt(id).array()
     private fun remove(id: Int, uid: UUID) = ByteBuffer.allocate(24).put("XAD1".toByteArray()).putInt(id)
         .putLong(uid.mostSignificantBits).putLong(uid.leastSignificantBits).array()
@@ -552,6 +666,45 @@ class LiveStreamTest {
         assertThrows(IllegalArgumentException::class.java) { stream(ctl(1)).readLiveFrame() }
     }
 
+    @Test fun armAndOverlayOptionsRequireSetupAndAnExplicitExtendedUpdate() {
+        fun stream(version: Stream.Version, body: ByteArray): Stream {
+            val bytes = vid4() + spatial(0) + eyes + body + stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+            return request.negotiate(DataInputStream(bytes.inputStream()), output, version).accept(Probe.optics)
+        }
+        for (version in listOf(Stream.Version.PSPK, Stream.Version.PSPL)) {
+            val mix = VideoMix()
+            val changes = mutableListOf<FloatArray>()
+            val commands = ctl(0xe3, alpha = 0f) + ctl(8, brightness = .7f) + ctl(1, pass = 0f) +
+                ctl(2, alpha = .25f) + ctl(1, pass = 1f) + ctl(0x60) + ctl(0xa0) + ctl(0x20)
+            assertEquals(1L, stream(version, commands).readLiveFrame({
+                mix.apply(it)
+                changes.add(checkNotNull(mix.take()))
+            }).id)
+            val expected = listOf(
+                floatArrayOf(0f, 1f, 1f, 1f),   // Arms alone over the virtual scene.
+                floatArrayOf(0f, .7f, 1f, 1f),
+                floatArrayOf(0f, .7f, 0f, 1f),  // Master off suppresses both layers.
+                floatArrayOf(0f, .7f, 0f, 1f),
+                floatArrayOf(.25f, .7f, 1f, 1f),
+                floatArrayOf(.25f, .7f, 1f, 0f),
+                floatArrayOf(.25f, .7f, 0f, 1f),
+                floatArrayOf(.25f, .7f, 0f, 0f),
+            )
+            assertEquals(expected.size, changes.size)
+            expected.indices.forEach { assertArrayEquals(expected[it], changes[it], 0f) }
+            for (invalid in listOf(0, 0x40, 0x83, 0xc0, 0x120, -1)) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    stream(version, ctl(invalid)).readLiveFrame({ fail() })
+                }
+            }
+        }
+        for (legacy in listOf(Stream.Version.PSPI, Stream.Version.PSPJ)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                stream(legacy, ctl(0xe3)).readLiveFrame({ fail() })
+            }
+        }
+    }
+
     @Test fun visualControlsMergeChangesWithoutResettingAnUnrelatedSettingOrAnotherSession() {
         val mix = VideoMix()
         fun update(visible: Boolean? = null, opacity: Float? = null, brightness: Float? = null) =
@@ -560,18 +713,18 @@ class LiveStreamTest {
         update()
         assertNull(mix.take())
         update(brightness = .5f)
-        assertArrayEquals(floatArrayOf(0f, .5f), mix.take(), 0f)
+        assertArrayEquals(floatArrayOf(0f, .5f, 0f, 0f), mix.take(), 0f)
         update(opacity = .25f)
-        assertArrayEquals(floatArrayOf(.25f, .5f), mix.take(), 0f)
+        assertArrayEquals(floatArrayOf(.25f, .5f, 0f, 0f), mix.take(), 0f)
         update(false)
         update(opacity = .7f)
-        assertArrayEquals(floatArrayOf(0f, .5f), mix.take(), 0f)
+        assertArrayEquals(floatArrayOf(0f, .5f, 0f, 0f), mix.take(), 0f)
         update(true)
-        assertArrayEquals(floatArrayOf(.7f, .5f), mix.take(), 0f)
+        assertArrayEquals(floatArrayOf(.7f, .5f, 0f, 0f), mix.take(), 0f)
         assertNull(mix.take())
         val clean = VideoMix()
         clean.apply(Controls(true, null, null, null, null))
-        assertArrayEquals(floatArrayOf(1f, 1f), clean.take(), 0f)
+        assertArrayEquals(floatArrayOf(1f, 1f, 0f, 0f), clean.take(), 0f)
     }
 
     @Test fun handsFollowMatchingPoseAfterHandshakeAndClearOnceWhenTrackingIsLost() {

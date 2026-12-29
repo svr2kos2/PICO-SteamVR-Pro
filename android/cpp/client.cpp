@@ -2,10 +2,13 @@
 #include "gaze.hpp"
 #include "hands.hpp"
 #include "passthrough.hpp"
+#include "arm_layer.hpp"
+#include "arm_runtime.hpp"
 #include "spatial_anchor.hpp"
 #include <android/native_window_jni.h>
 #include <cmath>
 #include <cstdio>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 namespace {
@@ -13,6 +16,7 @@ struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
     jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
+    jmethodID passthroughShown,supportArms;
     jfloatArray meta,sample,joints;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
@@ -39,6 +43,8 @@ struct Bridge final : Receiver {
         eyePermission=method("eyePermission","()Z");
         handPermission=method("handPermission","()Z");
         xrFocus=method("xrFocus","(Z)V");
+        supportArms=method("supportArmPassthrough","()Z");
+        passthroughShown=method("passthroughShown","(ZZZ)V");
         meta=env->NewFloatArray(metaCount);
         sample=env->NewFloatArray(11);
         joints=env->NewFloatArray(2*HandSample::stride);
@@ -70,11 +76,12 @@ struct Bridge final : Receiver {
         auto pair=static_cast<jfloatArray>(env->CallObjectMethod(activity,mix));
         check();
         if (!pair) return;
-        float n[2];
-        env->GetFloatArrayRegion(pair,0,2,n);
+        require(env->GetArrayLength(pair)==4,"Invalid presentation controls");
+        float n[4];
+        env->GetFloatArrayRegion(pair,0,4,n);
         env->DeleteLocalRef(pair);
         check();
-        current={n[0],n[1]};
+        current={n[0],n[1],n[2]!=0,n[3]!=0,current.extended};
     }
     bool nextVideo(VideoLayout& video) {
         auto dims=static_cast<jintArray>(env->CallObjectMethod(activity,resize));
@@ -185,6 +192,10 @@ struct Client {
     Hands hands;
     SpatialAnchors anchors;
     Passthrough passthrough;
+    ArmLayer arms;
+    size_t armGate=0;
+    bool armFailed=false, allowClearMask=true;
+    int64_t retryArmStop=0;
     VideoMix mix;
     bool controls=false,alphaBlend=false;
     XrEnvironmentBlendMode passthroughBlend{};
@@ -196,6 +207,7 @@ struct Client {
     bool running=false,focused=false,refresh=false,localFloor=false,handsReady=false;
     Client(JNIEnv* env,jobject activity):bridge(env,activity) {}
     ~Client() {
+        arms.disable();
         anchors.close();
         passthrough.close();
         bridge.close();
@@ -205,6 +217,47 @@ struct Client {
         if (world) xrDestroySpace(world);
         renderer.close(session);
         if (xr) xrDestroyInstance(xr);
+    }
+    void updatePassthrough() {
+        const auto previous=mix;
+        bridge.nextMix(mix);
+        if (previous.arms!=mix.arms || previous.protectOverlay!=mix.protectOverlay ||
+            (previous.passthrough>0)!=(mix.passthrough>0))
+            INFO("XR mix arms=%d protectOverlay=%d room=%.3f",mix.arms,mix.protectOverlay,mix.passthrough);
+        const bool prior=passthrough.active();
+        const bool request=focused && mix.arms && !armFailed;
+        if (request && !arms.available()) {
+            try {
+                require(armGate!=0,"No verified arm extension");
+                auto status=proc<ArmLayer::Status>(xr,"xrSetArmSegmentStatusPICO");
+                auto notify=proc<ArmLayer::Notify>(xr,"xrArmSegNotifyAlgEventPICO");
+                arm_runtime::checkSession(session,armGate);
+                arms.bind(session,status,notify);
+            } catch (const std::exception& error) {
+                WARN("XR arm composition unavailable: %s",error.what());
+                armFailed=true;
+            }
+        }
+        if (request) retryArmStop=0;
+        else if (!retryArmStop || nowNs()>=retryArmStop) {
+            const bool stopping=arms.active() || retryArmStop!=0;
+            const auto result=arms.stop();
+            if (stopping && !retryArmStop) INFO("XR arm stop result=%d",int(result));
+            retryArmStop=XR_FAILED(result)?nowNs()+1'000'000'000:0;
+        }
+        const bool room=focused && mix.passthrough>0;
+        const auto result=passthrough.update(xr,session,world,room || (request && arms.available()));
+        if (XR_FAILED(result)) WARN("XR passthrough unavailable result=%d, continuing video",int(result));
+        if (request && !armFailed) {
+            arms.tick(passthrough.active(),nowNs());
+            if (!arms.active()) {
+                WARN("XR arm composition failed, keeping background control independent");
+                armFailed=true;
+                arms.disable();
+                if (!room) passthrough.update(xr,session,world,false);
+            }
+        }
+        if (passthrough.active()!=prior) INFO("XR passthrough active=%d",passthrough.active());
     }
     void attachInputs() {
         // OpenXR permits one successful attachment per session. A rejected
@@ -237,6 +290,19 @@ struct Client {
             reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loader)));
         uint32_t n=0;
         CHECK(xrEnumerateInstanceExtensionProperties(nullptr,0,&n,nullptr));
+        mix.extended=controls && bridge.env->CallBooleanMethod(bridge.activity,bridge.supportArms);
+        bridge.check();
+        if (mix.extended) {
+            // Lab's verified XRRuntime profiles. Extension selection must
+            // precede xrCreateInstance, but activation waits for the dial.
+            try {
+                armGate=arm_runtime::prepare();
+                CHECK(xrEnumerateInstanceExtensionProperties(nullptr,0,&n,nullptr));
+            } catch (const std::exception& error) {
+                WARN("XR arm extension unavailable: %s",error.what());
+                armGate=0;
+            }
+        }
         std::vector<XrExtensionProperties> list(n,{XR_TYPE_EXTENSION_PROPERTIES});
         CHECK(xrEnumerateInstanceExtensionProperties(nullptr,n,&n,list.data()));
         std::vector<const char*> extensions{
@@ -271,18 +337,40 @@ struct Client {
         if (passExtension && alphaBlend) extensions.push_back(XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME);
         const auto baseExtensions=extensions.size();
         bool anchorSupport=anchors.configure(bridge.env,bridge.activity,list,extensions);
+        const auto withoutArms=extensions.size();
+        auto listed=[&](const char* name) {
+            for (const auto& ext:list) if (!strcmp(ext.extensionName,name)) return true;
+            return false;
+        };
+        constexpr auto armName="XR_PICO_arm_seethrough_effect";
+        constexpr auto maskName="XR_BD_composition_layer_vst_mask";
+        if (armGate && passExtension && listed(armName) && listed(maskName)) {
+            extensions.push_back(armName);
+            extensions.push_back(maskName);
+        } else armGate=0;
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO,&android};
         strcpy(ci.applicationInfo.applicationName,"PICO SteamVR Pro");
         ci.applicationInfo.apiVersion=XR_MAKE_VERSION(1,0,34);
         ci.enabledExtensionCount=extensions.size();
         ci.enabledExtensionNames=extensions.data();
-        XrResult result=xrCreateInstance(&ci,&xr);
+        auto create=[&]() {
+            XrResult value{};
+            for (int attempt=0;attempt<3;++attempt) {
+                xr=XR_NULL_HANDLE;
+                value=xrCreateInstance(&ci,&xr);
+                if (value!=XR_ERROR_EXTENSION_NOT_PRESENT) break;
+            }
+            return value;
+        };
         // PICO's first pass can return EXTENSION_NOT_PRESENT even for
         // enumerated extensions. Retry the complete list before dropping BD.
-        for (int attempt=1;anchorSupport && result==XR_ERROR_EXTENSION_NOT_PRESENT && attempt<3;++attempt) {
-            xr=XR_NULL_HANDLE;
-            result=xrCreateInstance(&ci,&xr);
+        XrResult result=create();
+        if (armGate && XR_FAILED(result)) {
+            WARN("XR rejected arms result=%d, retrying with normal video and anchors",result);
+            armGate=0;
+            ci.enabledExtensionCount=withoutArms;
+            result=create();
         }
         if (anchorSupport && XR_FAILED(result)) {
             WARN("XR rejected anchors result=%d, continuing without spatial data",result);
@@ -386,6 +474,7 @@ struct Client {
                 CHECK(xrBeginSession(session,&begin));
                 running=true;
             } else if (state==XR_SESSION_STATE_STOPPING && running) {
+                arms.stop();
                 passthrough.close();
                 CHECK(xrEndSession(session));
                 running=false;
@@ -483,15 +572,10 @@ struct Client {
         }
         int freshCount=0,videoCount=0,dualCount=0;
         bool pending=false,opticsSent=false,displayed=false;
+        int previousPassthrough=-1;
         while (!bridge.stopping() && events(videoCount>0)) {
             if (!running) { usleep(5000); continue; }
-            if (controls) {
-                bridge.nextMix(mix);
-                const bool prior=passthrough.active();
-                const auto status=passthrough.update(xr,session,world,focused && mix.passthrough>0);
-                if (XR_FAILED(status)) WARN("XR passthrough unavailable result=%d, continuing video",int(status));
-                if (passthrough.active()!=prior) INFO("XR passthrough active=%d",passthrough.active());
-            }
+            if (controls) updatePassthrough();
             VideoLayout replacement{};
             if (legend && bridge.nextVideo(replacement)) {
                 renderer.setup(xr,system,session,bridge,replacement,3000,probe);
@@ -533,7 +617,7 @@ struct Client {
                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION,nullptr,XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                  XR_NULL_HANDLE,2,projections[1]}
             };
-            const XrCompositionLayerBaseHeader* headers[]{
+            const XrCompositionLayerBaseHeader* headers[4]{
                 passthrough.header(),
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layers[0]),
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layers[1])
@@ -579,6 +663,8 @@ struct Client {
                             end.environmentBlendMode=passthroughBlend;
                             end.layers=headers;
                             ++end.layerCount;
+                            if (arms.active() || (armGate && allowClearMask && !armFailed))
+                                headers[end.layerCount++]=arms.header(nowNs());
                         }
                     }
                     renderer.release();
@@ -591,8 +677,31 @@ struct Client {
             }
             const int64_t drawn=trace?nowNs():0;
             auto result=xrEndFrame(session,&end);
+            // Report accepted submissions, not the requested mix or merely a created layer.
+            const bool shown=focused && result==XR_SUCCESS && end.layerCount && end.layers==headers;
+            const bool armShown=shown && arms.active();
+            const int report=int(shown) | (int(armShown)<<1) | (int(armFailed)<<2);
+            if (previousPassthrough!=report) {
+                INFO("XR presentation shown=%d arms=%d clearMask=%d result=%d",shown,armShown,
+                     shown && !armShown && armGate && allowClearMask && !armFailed,int(result));
+                bridge.env->CallVoidMethod(bridge.activity,bridge.passthroughShown,jboolean(shown),
+                                           jboolean(armShown),jboolean(armFailed));
+                bridge.check();
+                previousPassthrough=report;
+            }
             if (end.layers==headers && XR_FAILED(result) &&
                 result!=XR_ERROR_SESSION_LOST && result!=XR_ERROR_INSTANCE_LOST) {
+                if (arms.active()) {
+                    WARN("XR rejected arm hint result=%d, continuing without segmentation",int(result));
+                    arms.disable();
+                    armFailed=true;
+                    continue;
+                }
+                if (armGate && allowClearMask && !armFailed) {
+                    WARN("XR rejected arm clear hint result=%d, retrying ordinary passthrough",int(result));
+                    allowClearMask=false;
+                    continue;
+                }
                 WARN("XR rejected passthrough result=%d, continuing video",int(result));
                 passthrough.disable();
                 continue;
@@ -691,4 +800,20 @@ Java_dev_svr2k_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,
         WARN("XR failed: %s",e.what());
         if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());
     }
+}
+
+// Only these two vendor flags are exposed. Missing, inaccessible and empty all mean unknown.
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_svr2k_psvrp_headset_HeadsetSetup_maskStatus(JNIEnv*,jobject) {
+    auto match=[](const char* key,char expected) {
+        const auto* info=__system_property_find(key);
+        if (!info) return 0;
+        struct Probe { char expected; int status; } probe{expected,0};
+        __system_property_read_callback(info,[](void* cookie,const char*,const char* value,uint32_t) {
+            auto& p=*static_cast<Probe*>(cookie);
+            if (value[0]) p.status=value[0]==p.expected && !value[1]?2:1;
+        },&probe);
+        return probe.status;
+    };
+    return match("debug.pxr.seg.mask.canopenbyapp",'0') | match("debug.pxr.seg.mask.enable",'1')<<2;
 }
