@@ -762,6 +762,18 @@ struct Client {
         INFO("XR exit video=%d fresh=%d",videoCount,freshCount);
     }
 };
+
+// XHI2 reserves zero for an unavailable reading. An empty value after
+// session rollback is readable, but neither an explicit '0' nor '1'.
+constexpr int armFlagStatus(const char* value,char expected) {
+    if (!value) return 0;
+    if ((value[0]!='0' && value[0]!='1') || value[1]) return 3;
+    return value[0]==expected?2:1;
+}
+static_assert(armFlagStatus(nullptr,'0')==0 && armFlagStatus("",'0')==3);
+static_assert(armFlagStatus("2",'1')==3 && armFlagStatus("10",'1')==3);
+static_assert(armFlagStatus("0",'0')==2 && armFlagStatus("1",'0')==1);
+static_assert(armFlagStatus("1",'1')==2 && armFlagStatus("0",'1')==1);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -802,7 +814,7 @@ Java_dev_svr2k_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,
     }
 }
 
-// Only these two vendor flags are exposed. Missing, inaccessible and empty all mean unknown.
+// Only the two status codes leave the headset.
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_svr2k_psvrp_headset_HeadsetSetup_maskStatus(JNIEnv*,jobject) {
     auto match=[](const char* key,char expected) {
@@ -811,7 +823,7 @@ Java_dev_svr2k_psvrp_headset_HeadsetSetup_maskStatus(JNIEnv*,jobject) {
         struct Probe { char expected; int status; } probe{expected,0};
         __system_property_read_callback(info,[](void* cookie,const char*,const char* value,uint32_t) {
             auto& p=*static_cast<Probe*>(cookie);
-            if (value[0]) p.status=value[0]==p.expected && !value[1]?2:1;
+            p.status=armFlagStatus(value,p.expected);
         },&probe);
         return probe.status;
     };

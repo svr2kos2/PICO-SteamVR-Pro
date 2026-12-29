@@ -188,30 +188,38 @@ test("only two current APK flags gate arms, independently of accessibility and r
   assert.equal(read({}).flagsReady, true);
   assert.equal(read({}).armIssue, null);
   assert.equal(read({ accessibility: null }).armIssue, null);
+  const needsAdb = { arm_sync_needs_adb: true };
+  assert.equal(read({}, true, needsAdb).armAlert, null);
   for (const [key, required] of [["can_open_by_app", false], ["mask_enabled", true]]) {
     for (const value of [!required, null, undefined]) {
       const current = read({ [key]: value });
       assert.equal(current.flagsReady, false);
-      assert.equal(current.armIssue, value == null ? "unknown" : key === "mask_enabled" ? "enable" : "flags");
+      assert.equal(current.armAlert, null);
+      assert.match(current.armStatus, value == null ? /尚未确认/ : /正在同步/);
       assert.equal(current.active, true);
     }
+    assert.equal(read({ [key]: !required }, true, needsAdb).armIssue, "adb");
+    // Empty values share null with unreadable fields in the display model,
+    // but the core can detect an explicit empty value from the APK status code.
+    assert.equal(read({ [key]: null }, true, needsAdb).armIssue, "adb");
   }
   for (const can_open_by_app of [true, false, null]) {
     assert.equal(read({ can_open_by_app, mask_enabled: false }, false).flagsReady, true);
-    assert.equal(read({ can_open_by_app, mask_enabled: false }, false).armIssue, null);
-    assert.equal(read({ can_open_by_app, mask_enabled: true }, false).armIssue, "disable");
+    assert.equal(read({ can_open_by_app, mask_enabled: false }, false, needsAdb).armIssue, null);
+    assert.equal(read({ can_open_by_app, mask_enabled: true }, false).armIssue, null);
+    assert.equal(read({ can_open_by_app, mask_enabled: true }, false, needsAdb).armIssue, "adb");
   }
   const unknown = read({ can_open_by_app: null, mask_enabled: null }, false);
   assert(!unknown.flagsReady && !unknown.armAlert);
   assert.match(unknown.armStatus, /尚未确认/);
   assert.equal(read({ passthrough: null }).active, null);
-  assert.equal(read({ live: false }).armIssue, "waiting");
+  assert.equal(read({ live: false }, true, needsAdb).armAlert, null);
   assert.equal(read({ extended: false }).armIssue, "unsupported");
   assert.equal(read({ arm_supported: false }).armIssue, "unsupported");
   assert.equal(read({ arm_unavailable: true }).armIssue, "runtime");
   const mismatch = { mask_enabled: false };
   assert.equal(read(mismatch, true, { can_configure: false }).armIssue, "unmatched");
-  assert.equal(read(mismatch, true, { can_configure: false, busy: true }).armIssue, "enable");
+  assert.equal(read(mismatch, true, { can_configure: false, busy: true }).armIssue, null);
   assert.equal(read({}, true, { can_configure: false }).armIssue, null);
   const pending = { arm_sync_pending: true };
   assert.match(read(mismatch, true, pending).armStatus, /等待头显确认/);
@@ -221,7 +229,7 @@ test("only two current APK flags gate arms, independently of accessibility and r
   assert.match(read(mismatch, true, busy).armStatus, /正在通过 ADB/);
   const failure = { arm_sync_error: "手臂设置未确认" };
   assert.equal(read(mismatch, true, { ...failure, ...busy, ...pending }).armAlert, failure.arm_sync_error);
-  for (const setup of [{}, pending, busy, failure]) {
+  for (const setup of [{}, pending, busy, failure, needsAdb]) {
     const off = read(mismatch, true, setup, false);
     assert(!off.armIssue && !off.armStatus && !off.armAlert);
     assert.equal(off.armError, setup.arm_sync_error ?? null);
@@ -246,7 +254,7 @@ test("PC projection selection and driver acknowledgment are independent of heads
 
 test("known legacy clients, no heartbeat, and missing status are distinct", () => {
   const read = stream => headsetReport({ ...base, phase: "streaming", passthrough: { enabled: true, arms: true }, stream });
-  assert.equal(read({}).armIssue, "waiting");
+  assert.match(read({}).armStatus, /等待头显回报/);
   for (const supported of [false, true]) {
     const client = read({ passthrough_supported: supported });
     assert.equal(client.supported, supported);
@@ -254,7 +262,8 @@ test("known legacy clients, no heartbeat, and missing status are distinct", () =
   }
   assert(read({ headset_input: { live: true, extended: false } }).extensionUnsupported);
   const interrupted = read({ passthrough_supported: true, headset_input: { live: false, extended: true } });
-  assert.equal(interrupted.armIssue, "waiting");
+  assert.equal(interrupted.armAlert, null);
+  assert.match(interrupted.armStatus, /等待头显回报/);
   assert(!interrupted.legacy && !interrupted.extensionUnsupported);
 });
 

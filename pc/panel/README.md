@@ -251,7 +251,7 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 `set_passthrough` 始终提交 `enabled`、`arms`、`protect_overlay` 和 `projection_correction`，已保存的选择从顶层 `passthrough` 读取。旧偏好缺少 `projection_correction` 时默认关闭。`stream.projection_mode` 来自 PC 驱动，`native` 表示头显原始投影，`calibrated` 表示标定投影，`unavailable` 表示标定投影不可用，驱动使用头显原始投影。值为 `null` 或缺失时等待驱动回报。
 
-`headset_setup.arm_sync_busy` 表示正在应用手臂设置，`arm_sync_pending` 表示已发送并等待 APK 确认，`arm_sync_error` 报告配置或恢复失败。配置是否就绪只看 `stream.headset_input` 中的 `can_open_by_app` 和 `mask_enabled`，支持情况和图层提交结果分别见 `arm_supported`、`passthrough`、`arm_active` 和 `arm_unavailable`。
+`headset_setup.arm_sync_busy` 表示正在应用手臂设置，`arm_sync_pending` 表示已发送并等待 APK 确认，`arm_sync_error` 报告配置或恢复失败。仅在本次会话的 APK 回报与设置不符且核心未找到匹配的 ADB 设备时，`arm_sync_needs_adb` 才为真。单凭 `can_configure` 或空值无法判断 ADB 是否已连接。配置是否就绪只看 `stream.headset_input` 中的 `can_open_by_app` 和 `mask_enabled`，支持情况和图层提交结果分别见 `arm_supported`、`passthrough`、`arm_active` 和 `arm_unavailable`。
 
 手势命令包括 `import_gesture`、`enable_gesture`、`bind_gesture`、`remove_gesture` 和 `reset_gestures`。WebView 只请求打开系统文件选择窗口，Tauri 将用户选择的绝对路径交给核心。取消选择时不发送命令。`bind_gesture` 传入模块 `id`、输出 `output` 和完整的 `targets` 列表。面板读取 `gestures.modules` 中的模块描述、绑定、触发状态和错误，从 `gestures.destinations` 取可选目标，按 `gestures.restart_required` 提醒重启。面板不读取手部关节或视线坐标。
 

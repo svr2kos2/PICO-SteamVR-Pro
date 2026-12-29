@@ -156,8 +156,11 @@ fn arm_target_is_separate_from_manual_accessibility_and_requires_extension() {
         (ready ^ (3 << 1), 1),
         (ready ^ (3 << 5), 2),
         (ready ^ (3 << 7), 4),
-        (ready ^ (2 << 5), 2),
-        (0, 7),
+        (ready ^ (2 << 5), 0), // unreadable
+        (ready ^ (2 << 7), 0),
+        (ready | (1 << 5), 2), // read successfully, not a binary value
+        (ready | (1 << 7), 4),
+        (0, 1),
     ] {
         let mut link = Link::default();
         let extra = Some(Extra {
@@ -187,6 +190,7 @@ fn arm_target_is_separate_from_manual_accessibility_and_requires_extension() {
         (ready, 8),                         // enable=1 -> MASK_OFF
         ((ready ^ (3 << 7)), 0),            // enable=0 -> clean
         ((ready ^ (2 << 7)), 0),            // Unknown, don't write blindly.
+        ((ready | (1 << 7)), 8),            // Empty is not a confirmed 0.
         ((ready ^ (3 << 5)), 10),           // canopenbyapp=1, enable=1 -> CAN_OPEN | MASK_OFF
         ((ready ^ (3 << 1)) ^ (3 << 7), 1), // accessibility missing, enable=0 -> ACCESSIBILITY only
     ] {

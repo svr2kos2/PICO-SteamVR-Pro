@@ -14,7 +14,6 @@ const PROBE_NO_DEVICE_COOLDOWN: Duration = Duration::from_secs(2);
 const PROBE_ERROR_COOLDOWN: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u8 = 3;
 const UNCONFIRMED: &str = "头显尚未确认手臂透视设置，请检查头显回报和 ADB 连接后重试。";
-const UNREADABLE: &str = "头显未能读取手臂透视状态，暂时无法确认是否已关闭。";
 
 #[derive(Clone, Copy)]
 pub(super) struct Target {
@@ -27,6 +26,11 @@ pub(super) struct Target {
 }
 
 impl Target {
+    // Only differences actually reported by the APK count for the ADB warning.
+    fn arm_changes(self) -> u8 {
+        self.missing & (adb::CAN_OPEN | adb::MASK_ON | adb::MASK_OFF)
+    }
+
     // Only the user's input setup action can request a persistent power
     // exception. Older APKs cannot report it, so check it during a new grant.
     fn input_flags(self) -> u8 {
@@ -68,6 +72,7 @@ struct Arms {
     sent: Option<Instant>,
     attempts: u8,
     next_probe: Option<Instant>,
+    no_device: bool,
     error: Option<String>,
 }
 
@@ -75,6 +80,7 @@ impl Arms {
     fn reset_retries(&mut self) {
         self.attempts = 0;
         self.next_probe = None;
+        self.no_device = false;
         self.error = None;
     }
 
@@ -135,16 +141,18 @@ impl Arms {
             return;
         }
 
-        let mut flags = target.missing & (adb::CAN_OPEN | adb::MASK_ON | adb::MASK_OFF);
-        if !enabled && target.mask_enabled.is_none() && !self.may_be_on && !self.compensate {
-            self.error = Some(UNREADABLE.into());
-            self.queued = None;
-            return;
+        let mut flags = target.arm_changes();
+        // A property may not exist yet on a fresh boot. Keep initializing
+        // requested flags when ADB is available, without inferring their value.
+        if enabled {
+            if target.can_open_by_app.is_none() {
+                flags |= adb::CAN_OPEN;
+            }
+            if target.mask_enabled.is_none() {
+                flags |= adb::MASK_ON;
+            }
         }
-        if self.error.as_deref() == Some(UNREADABLE) {
-            self.error = None;
-        }
-        if self.compensate || (!enabled && target.mask_enabled.is_none()) {
+        if self.compensate || (!enabled && self.may_be_on && target.mask_enabled.is_none()) {
             // A restore can change both properties behind a cached XHI2 sample.
             flags |= if enabled {
                 adb::CAN_OPEN | adb::MASK_ON
@@ -152,7 +160,9 @@ impl Arms {
                 adb::MASK_OFF
             };
         }
-        if flags != 0 {
+        if flags == 0 {
+            self.queued = None;
+        } else {
             self.queued = Some(ArmJob {
                 desired: target.arms,
                 flags,
@@ -186,6 +196,7 @@ impl Arms {
             }
             return;
         }
+        self.no_device = matches!(result, Err(Failure::NoDevice(_)));
         match result {
             Ok(()) if job.desired.is_none() => {
                 // The device keeps the original values and never sends them back.
@@ -204,7 +215,8 @@ impl Arms {
             Err(failure) => {
                 // An unplugged headset is not a failed write. Keep watching
                 // heartbeats so plugging in ADB can complete the current intent.
-                if matches!(failure, Failure::NoDevice(_)) {
+                if self.no_device {
+                    self.error = None;
                     self.next_probe = Some(now + PROBE_NO_DEVICE_COOLDOWN);
                 } else {
                     self.attempts += 1;
@@ -265,6 +277,7 @@ pub(crate) struct Status {
     busy: bool,
     arm_sync_busy: bool,
     arm_sync_pending: bool,
+    arm_sync_needs_adb: bool,
     error: Option<String>,
     arm_sync_error: Option<String>,
     message: Option<&'static str>,
@@ -317,7 +330,11 @@ impl Control {
         let arms = &state.arms;
         let current = target.is_none_or(|t| t.nonce == state.nonce && t.arms == arms.desired);
         let expired = arms.sent.is_some_and(|sent| sent.elapsed() >= CONFIRMATION);
-        let arm_sync_error = if !current {
+        let arm_sync_needs_adb = current
+            && arms.no_device
+            && target.is_some_and(|t| t.arms.is_some() && t.arm_changes() != 0);
+        // A later device lookup supersedes the previous attempt's timeout.
+        let arm_sync_error = if !current || arm_sync_needs_adb {
             None
         } else if expired {
             Some(UNCONFIRMED.into())
@@ -333,6 +350,7 @@ impl Control {
                     .flatten()
                     .any(|j| j.show_busy && j.desired == arms.desired),
             arm_sync_pending: current && arms.sent.is_some() && !expired,
+            arm_sync_needs_adb,
             error,
             arm_sync_error,
             message,

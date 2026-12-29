@@ -1646,23 +1646,30 @@ async function checkHeadsetSetup(page, text) {
   assert.equal(await text("环境").getAttribute("aria-current"), "page");
   await arms.click();
   assert(await arms.isChecked());
-  assert.match(await mismatch.innerText(), /控制标志不符/);
+  assert.match(await mismatch.innerText(), /正在同步/);
   await report({ can_open_by_app: null });
-  assert.match(await mismatch.innerText(), /未回报完整/);
+  assert.match(await mismatch.innerText(), /尚未确认/);
+  assert.equal(await page.locator("#arms-requirements.warning").count(), 0);
+  assert.equal(await page.getByLabel("手臂透视提醒").count(), 0);
   await report({ can_open_by_app: false, mask_enabled: false });
-  assert.match(await mismatch.innerText(), /手臂分割未开启/);
+  assert.match(await mismatch.innerText(), /正在同步/);
+  await page.evaluate(() => { window.testState.headset_setup.arm_sync_needs_adb = true; });
+  await refresh();
+  assert.match(await mismatch.innerText(), /与电脑设置不一致.*ADB.*无法修改/);
   await page.getByText(/断开连接或关闭透视总开关后，自动恢复/).waitFor();
   assert.equal(await page.getByText(/debug\.pxr\.seg\.mask/).count(), 0);
   assert.equal(await page.getByRole("button", { name: /立即应用|前往头显配置/ }).count(), 0);
   await text("概览").click();
-  assert.match(await armWarning.innerText(), /手臂分割未开启/);
+  assert.match(await armWarning.innerText(), /与电脑设置不一致.*ADB.*无法修改/);
   await jump.click();
   await mismatch.waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.id), "passthrough-title");
   await back.click();
   assert.equal(await text("概览").getAttribute("aria-current"), "page");
   await back.click();
-  await page.evaluate(() => { window.testState.headset_setup.can_configure = false; });
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    can_configure: false, arm_sync_needs_adb: false,
+  }));
   await refresh();
   assert.match(await mismatch.innerText(), /无法匹配头显.*重新连接串流/);
   await text("输入").click();
@@ -1827,6 +1834,7 @@ async function checkHeadsetSetup(page, text) {
     ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
   ]);
   await page.evaluate(() => { window.testState.phase = "streaming"; });
+  await page.evaluate(() => { window.testState.headset_setup.arm_sync_needs_adb = true; });
   await report({ extended: true, arm_supported: true, arm_unavailable: false, mask_enabled: false });
   await armWarning.waitFor();
   await report({ extended: true, mask_enabled: true, allow_input: true, accessibility: true, authorized: true,
@@ -1836,10 +1844,12 @@ async function checkHeadsetSetup(page, text) {
   await text("环境").click();
   await arms.click();
   assert(!(await arms.isChecked()));
-  assert.match(await mismatch.innerText(), /手臂分割仍开启/);
+  assert.match(await mismatch.innerText(), /ADB.*无法修改/);
   await text("概览").click();
-  assert.match(await armWarning.innerText(), /手臂分割仍开启/);
-  await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_busy: true, arm_sync_error: null }));
+  assert.match(await armWarning.innerText(), /ADB.*无法修改/);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    arm_sync_busy: true, arm_sync_error: null, arm_sync_needs_adb: false,
+  }));
   await refresh();
   await armWarning.waitFor({ state: "detached" });
   await text("环境").click();

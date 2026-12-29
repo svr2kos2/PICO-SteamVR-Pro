@@ -293,6 +293,7 @@ fn reverse_after_success_before_apk_confirmation_in_both_directions() {
 #[test]
 fn missing_report_is_not_confirmation_and_retries_are_bounded() {
     let target = Target {
+        missing: adb::ACCESSIBILITY,
         mask_enabled: None,
         can_open_by_app: None,
         ..TARGET
@@ -328,6 +329,93 @@ fn missing_report_is_not_confirmation_and_retries_are_bounded() {
     let confirmed = wait_idle(&control, ON);
     assert!(!confirmed.arm_sync_pending && confirmed.arm_sync_error.is_none());
     assert_eq!(control.state.lock().unwrap().arms.attempts, 0);
+}
+
+#[test]
+fn adb_reminder_requires_a_current_difference_and_a_failed_device_lookup() {
+    let unknown = Target {
+        missing: adb::ACCESSIBILITY,
+        can_open_by_app: None,
+        mask_enabled: None,
+        ..ON
+    };
+    let empty_mask = Target {
+        missing: adb::MASK_ON,
+        mask_enabled: None,
+        ..ON
+    };
+    let disable = Target {
+        missing: adb::MASK_OFF,
+        mask_enabled: Some(true),
+        ..OFF
+    };
+    for (target, needs_adb) in [
+        (TARGET, true),
+        (empty_mask, true),
+        (unknown, false),
+        (disable, true),
+    ] {
+        let control = Arc::new(Control::default());
+        assert!(!control.status(Some(target)).arm_sync_needs_adb);
+        control.poll_arms_with(target, |_, _| Err(Failure::NoDevice("missing".into())));
+        let status = wait_idle(&control, target);
+        assert_eq!(status.arm_sync_needs_adb, needs_adb);
+        assert!(status.arm_sync_error.is_none() && !status.arm_sync_pending);
+        for other in [
+            None,
+            Some(ON),
+            Some(OFF),
+            Some(unknown),
+            Some(DISABLED),
+            Some(Target {
+                nonce: [8; 16],
+                ..target
+            }),
+        ] {
+            assert!(!control.status(other).arm_sync_needs_adb);
+        }
+        control.state.lock().unwrap().arms.next_probe = Some(Instant::now());
+        control.poll_arms_with(target, |_, _| Ok(()));
+        let sent = wait_idle(&control, target);
+        assert!(sent.arm_sync_pending && !sent.arm_sync_needs_adb);
+        control.disconnect();
+        assert!(!control.status(Some(target)).arm_sync_needs_adb);
+    }
+}
+
+#[test]
+fn matching_apk_report_clears_missing_device_without_adb() {
+    let control = Arc::new(Control::default());
+    control.poll_arms_with(ON, |_, _| unreachable!());
+    assert!(!wait_idle(&control, ON).arm_sync_needs_adb);
+    control.poll_arms_with(TARGET, |_, _| Err(Failure::NoDevice("missing".into())));
+    assert!(wait_idle(&control, TARGET).arm_sync_needs_adb);
+    control.poll_arms_with(ON, |_, _| unreachable!());
+    assert!(!wait_idle(&control, ON).arm_sync_needs_adb);
+    control.poll_arms_with(TARGET, |_, _| Err(Failure::Auth("unauthorized".into())));
+    let auth = wait_idle(&control, TARGET);
+    assert!(!auth.arm_sync_needs_adb);
+    assert_eq!(auth.arm_sync_error.as_deref(), Some("unauthorized"));
+}
+
+#[test]
+fn latest_device_lookup_supersedes_an_earlier_auth_or_confirmation_error() {
+    for previous in [Err(Failure::Auth("unauthorized".into())), Ok(())] {
+        let control = Arc::new(Control::default());
+        control.poll_arms_with(TARGET, move |_, _| previous.clone());
+        wait_idle(&control, TARGET);
+        {
+            let mut state = control.state.lock().unwrap();
+            if state.arms.sent.is_some() {
+                state.arms.sent = Some(Instant::now() - PROBE_ERROR_COOLDOWN);
+            }
+            state.arms.next_probe = Some(Instant::now());
+        }
+        assert!(control.status(Some(TARGET)).arm_sync_error.is_some());
+        control.poll_arms_with(TARGET, |_, _| Err(Failure::NoDevice("unplugged".into())));
+        let status = wait_idle(&control, TARGET);
+        assert!(status.arm_sync_needs_adb && status.arm_sync_error.is_none());
+    }
 }
 
 #[test]
@@ -373,7 +461,7 @@ fn off_unknown_does_not_write_until_previously_enabled() {
     };
     arms.update(unknown_off, Some(true), now);
     assert!(arms.queued.is_none());
-    assert_eq!(arms.error.as_deref(), Some(UNREADABLE));
+    assert!(arms.error.is_none());
     arms.update(OFF, None, now);
     assert!(arms.error.is_none() && arms.queued.is_none());
     arms.update(TARGET, Some(true), now);

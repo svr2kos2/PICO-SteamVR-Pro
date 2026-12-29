@@ -253,6 +253,8 @@ struct HeadsetSetup {
     arm_sync_busy: bool,
     #[serde(default)]
     arm_sync_pending: bool,
+    #[serde(default)]
+    arm_sync_needs_adb: bool,
     error: Option<String>,
     #[serde(default)]
     arm_sync_error: Option<String>,
@@ -1221,6 +1223,10 @@ mod tests {
             "busy":false, "arm_sync_busy":false, "arm_sync_pending":true, "can_configure":true,
             "error":null, "arm_sync_error":null, "message":"等待头显应用确认"
         });
+        let legacy: HeadsetSetup = serde_json::from_value(status["headset_setup"].clone()).unwrap();
+        assert!(!legacy.arm_sync_needs_adb);
+        status["headset_setup"]["arm_sync_pending"] = json!(false);
+        status["headset_setup"]["arm_sync_needs_adb"] = json!(true);
         status["stream"]["headset_input"]
             .as_object_mut()
             .unwrap()

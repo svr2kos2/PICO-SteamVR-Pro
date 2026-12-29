@@ -405,7 +405,7 @@ mod tests {
             r["status"]["headset_setup"],
             json!({
                 "busy":false,"arm_sync_busy":false,"arm_sync_pending":false,"can_configure":false,
-                "message":null,"error":null,"arm_sync_error":null
+                "message":null,"error":null,"arm_sync_error":null,"arm_sync_needs_adb":false
             })
         );
         assert_eq!(r["status"]["stream"]["passthrough_supported"], false);

@@ -82,6 +82,7 @@ export type HeadsetSetup = {
   busy: boolean;
   arm_sync_busy?: boolean;
   arm_sync_pending?: boolean;
+  arm_sync_needs_adb?: boolean;
   message: string | null;
   error: string | null;
   arm_sync_error?: string | null;
@@ -134,14 +135,10 @@ export function missingSession(setup?: HeadsetSetup) {
 }
 
 const armWarnings = {
-  unknown: "头显未回报完整的手臂透视配置，暂时无法确认。",
-  flags: "手臂透视的控制标志不符，请连接 ADB 自动配置。",
-  enable: "头显的手臂分割未开启，请连接 ADB 自动开启。",
-  disable: "头显的手臂分割仍开启，请连接 ADB 自动关闭。",
+  adb: "手臂透视配置与电脑设置不一致。未通过 ADB 连接这台头显，无法修改。连接后会自动同步。",
   unmatched: "无法匹配头显，手臂透视配置未同步。请重新连接串流。",
   runtime: "当前头显无法使用手臂透视，仍可使用全景透视。",
   unsupported: "当前头显应用不支持手臂透视，请更新后重新连接。",
-  waiting: "暂未收到头显回报，无法确认手臂透视是否可用。",
 } as const;
 
 export function headsetReport(snapshot: Snapshot) {
@@ -165,15 +162,16 @@ export function headsetReport(snapshot: Snapshot) {
     else if (extensionUnsupported) armIssue = wantArms ? "unsupported" : null;
     else if (setup?.arm_sync_busy) armStatus = "正在通过 ADB 应用手臂透视设置…";
     else if (setup?.arm_sync_pending) armStatus = "手臂透视设置已发送，等待头显确认…";
-    else if (!report) armIssue = wantArms ? "waiting" : null;
-    else if (wantArms ? !flagsReady : report.mask_enabled === true) {
-      if (missingSession(setup)) armIssue = "unmatched";
-      else if (!wantArms) armIssue = "disable";
-      else if (report.mask_enabled === false) armIssue = "enable";
-      else if (report.can_open_by_app === true) armIssue = "flags";
-      else armIssue = "unknown";
+    else if (!report) armStatus = wantArms ? "等待头显回报手臂透视状态…" : "";
+    else if (!flagsReady) {
+      // Only the core knows whether the matching ADB transport was absent.
+      // A null field alone cannot distinguish an unreadable key from an empty value.
+      if (setup?.arm_sync_needs_adb) armIssue = "adb";
+      else if (flags.some(f => report[f.field] != null && report[f.field] !== f.expected)) {
+        if (missingSession(setup)) armIssue = "unmatched";
+        else armStatus = "正在同步手臂透视设置…";
+      } else armStatus = "头显尚未确认手臂透视设置。";
     } else if (wantArms && report.arm_unavailable) armIssue = "runtime";
-    else if (!wantArms && report.mask_enabled == null) armStatus = "头显尚未确认手臂分割是否关闭。";
   }
   // A failed restore can still be relevant after the master switch is off.
   const armError = setup?.arm_sync_error ?? null;

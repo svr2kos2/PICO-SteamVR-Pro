@@ -132,7 +132,10 @@ fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::
     let result = drive(&mut pending, None, |_| false)?.unwrap();
     assert_eq!(result.first.pose.id, 1);
     let link = pending.headset.as_ref().unwrap();
-    assert_eq!(link.target(Some(true), Instant::now()).unwrap().missing, 7);
+    let target = link.target(Some(true), Instant::now()).unwrap();
+    // No reported arm values yet. The first heartbeat is not a mismatch.
+    assert_eq!(target.missing, crate::adb::ACCESSIBILITY);
+    assert_eq!((target.can_open_by_app, target.mask_enabled), (None, None));
     assert!(matches!(
         HeadsetPacket::read(&mut pending.socket)?,
         HeadsetPacket::Ready(1728)

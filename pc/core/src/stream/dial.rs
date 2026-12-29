@@ -59,6 +59,14 @@ struct Extra {
 }
 
 impl Extra {
+    // The APK distinguishes a failed read (0) from a value it actually
+    // read that was neither "0" nor "1" (3). Only the latter differs
+    // from both binary targets, and neither is a confirmed "off".
+    fn arm_differs(self, shift: u32, expected: bool) -> bool {
+        let code = (self.bits >> shift) & 3;
+        code != 0 && self.check(shift) != Some(expected)
+    }
+
     fn check(self, shift: u32) -> Option<bool> {
         match (self.bits >> shift) & 3 {
             1 => Some(false),
@@ -285,13 +293,11 @@ impl Link {
             ACCESSIBILITY
         };
         if let Some(enabled) = arms {
-            if (enabled || mask_enabled == Some(true)) && can_open_by_app != Some(false) {
+            if (enabled || mask_enabled == Some(true)) && x.arm_differs(5, true) {
                 missing |= CAN_OPEN;
             }
-            if enabled && mask_enabled != Some(true) {
-                missing |= MASK_ON;
-            } else if !enabled && mask_enabled == Some(true) {
-                missing |= MASK_OFF;
+            if x.arm_differs(7, enabled) {
+                missing |= if enabled { MASK_ON } else { MASK_OFF };
             }
         }
         Some(Target {
