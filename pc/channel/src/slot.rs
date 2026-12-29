@@ -37,6 +37,8 @@ const VIDEO_CODEC: usize = TRAILER + 612;
 const QUIT_PID: usize = TRAILER + 616;
 const FUSION_SOURCES: usize = TRAILER + 620;
 const OVERLAY_BAND: usize = TRAILER + 624;
+const PROJECTION_REQUEST: usize = TRAILER + 628;
+const PROJECTION_MODE: usize = TRAILER + 632;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -79,6 +81,15 @@ impl<'a> Shared<'a> {
 
     pub(super) fn set_overlay(self, enabled: bool) {
         self.word(OVERLAY_BAND).store(u32::from(enabled), Release);
+    }
+
+    pub(super) fn set_projection_correction(self, calibrated: bool) {
+        self.word(PROJECTION_REQUEST)
+            .store(u32::from(calibrated), Release);
+    }
+
+    pub(super) fn projection_mode(self) -> u32 {
+        self.word(PROJECTION_MODE).load(Acquire)
     }
 
     fn copy(self, at: usize, len: usize) -> Vec<u8> {

@@ -74,6 +74,7 @@ pub struct Status {
     hevc_supported: bool,
     video_error: Option<String>,
     hfov_deg: Option<f32>,
+    projection_mode: Option<&'static str>,
     gaze_active: bool,
     hands_enabled: bool,
     hands_active: [bool; 2],
@@ -89,6 +90,15 @@ pub struct Status {
 }
 
 impl Status {
+    fn observe_projection(&mut self, mode: u32) {
+        self.projection_mode = match mode {
+            1 => Some("native"),
+            2 => Some("calibrated"),
+            3 => Some("unavailable"),
+            _ => None,
+        };
+    }
+
     fn refresh_steamvr(&mut self, probe: impl FnOnce() -> io::Result<bool>) {
         // An active or sleeping session owns its own SteamVR process tree.
         self.steamvr_running = if self.phase == "listening" {
@@ -133,6 +143,7 @@ struct Shared {
     setup: Arc<setup::Control>,
     video: Mutex<Video>,
     video_changed: AtomicBool,
+    projection_changed: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
 }
 impl Shared {
@@ -238,6 +249,16 @@ impl Shared {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn take_projection_change(&self) -> Option<bool> {
+        // The stream worker is the sole consumer. Clear before reading so a
+        // racing edit either enters this snapshot or schedules another poll.
+        if !self.projection_changed.load(Acquire) {
+            return None;
+        }
+        self.projection_changed.store(false, Relaxed);
+        Some(self.preferences().passthrough.projection_correction)
+    }
+
     fn listening(&self, failure: Option<&io::Error>) {
         // The next poll reports whether SteamVR is still blocking startup.
         // Never keep a stale PID or hide unrelated launch/stream failures.
@@ -305,6 +326,7 @@ impl Shared {
         self.update(|s| {
             s.phase = "reconnecting";
             s.fusion_sources = None;
+            s.projection_mode = None;
             s.active_video = Some(video);
             s.quad_mode = QuadMode::Stereo;
             s.fps = 0.;
@@ -422,6 +444,9 @@ impl Controller {
     pub fn set_passthrough(&mut self, next: Passthrough) -> Result<(), String> {
         let previous = self.shared.preferences().passthrough;
         self.save_preferences(|p| p.passthrough = next)?;
+        if next.projection_correction != previous.projection_correction {
+            self.shared.projection_changed.store(true, Release);
+        }
         if next.enabled != previous.enabled || (next.enabled && next.arms != previous.arms) {
             let link = self.shared.headset();
             if let Some(target) = self.shared.setup_target(link.as_ref()) {
@@ -565,6 +590,7 @@ impl Controller {
         }
         if !matches!(current.phase, "connected" | "streaming") {
             current.passthrough_supported = false;
+            current.projection_mode = None;
             current.hands_enabled = false;
             current.hands_active = [false; 2];
         } else {
@@ -1129,6 +1155,7 @@ impl Live {
             first,
         } = *negotiated;
         let mut host = Host::create(MAPPING_NAME, video.config()?)?;
+        host.set_projection_correction(prefs.passthrough.projection_correction);
         host.set_optics(optics.0).map_err(io::Error::other)?;
         first.publish(&mut host, first.pose.id)?;
         let hands = pipeline.and_then(|pipeline| {
@@ -1168,6 +1195,11 @@ impl Live {
     // A request belongs to the driver mapping. It can outlive the socket
     // that initiated it, in which case the next offer must use its result.
     fn poll_change(&mut self, shared: &Shared) -> bool {
+        // The PC projection can change during encoder reconfiguration or
+        // while waiting for the headset to wake. No CTL1 support is required.
+        if let Some(calibrated) = shared.take_projection_change() {
+            self.host.set_projection_correction(calibrated);
+        }
         let Some(result) = self.host.video_reply() else {
             return false;
         };
@@ -1341,6 +1373,8 @@ fn serve(
                 }
                 run.peer = peer;
                 run.host.reset();
+                run.host
+                    .set_projection_correction(prefs.passthrough.projection_correction);
                 run
             }
             None => {
@@ -1393,6 +1427,7 @@ fn serve(
             s.hand_at = [None; 2];
             s.hands_enabled = false;
             s.passthrough_supported = false;
+            s.projection_mode = None;
             s.fusion_sources = None;
             s.rotation_supported = false;
             s.vrs_supported = false;
@@ -1706,7 +1741,11 @@ fn pump(
                     }
                     if ready {
                         let sources = run.host.fusion_sources();
-                        shared.update(|s| s.observe_fusion(sources));
+                        let mode = run.host.projection_mode();
+                        shared.update(|s| {
+                            s.observe_fusion(sources);
+                            s.observe_projection(mode);
+                        });
                     }
                     if can_change {
                         run.request_change(shared, caps);
@@ -1890,6 +1929,43 @@ mod tests {
         assert!(core.private_steamvr());
         fs::remove_file(path)?;
         fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn projection_mode_is_a_driver_receipt_for_the_current_connection() {
+        let shared = Shared::default();
+        let connect = |retained| {
+            shared.connected(
+                Ipv4Addr::LOCALHOST.into(),
+                Video::default(),
+                Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.])),
+                Capabilities::default(),
+                retained,
+            )
+        };
+        let mode = || shared.snapshot.lock().unwrap().projection_mode;
+        shared.preferences().passthrough.projection_correction = true;
+        let first = connect(None);
+        assert!(!first.passthrough.enabled && first.passthrough.projection_correction);
+        assert_eq!(mode(), None);
+        for (reply, expected) in [
+            (1, Some("native")),
+            (3, Some("unavailable")),
+            (0, None),
+            (4, None),
+            (2, Some("calibrated")),
+        ] {
+            shared.update(|s| s.observe_projection(reply));
+            assert_eq!(mode(), expected);
+        }
+        shared.reconnecting(Video::default());
+        assert_eq!(mode(), None);
+        let resumed = connect(Some(first.private_steamvr));
+        assert!(resumed.passthrough.projection_correction);
+        assert_eq!(mode(), None);
+        shared.update(|s| s.observe_projection(2));
+        shared.listening(None);
+        assert_eq!(mode(), None);
     }
 
     #[test]

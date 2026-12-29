@@ -115,7 +115,13 @@ enum Request {
     SetHomeCapture {
         enabled: bool,
     },
-    SetPassthrough(crate::settings::Passthrough),
+    SetPassthrough {
+        enabled: bool,
+        arms: bool,
+        protect_overlay: bool,
+        // A legacy panel changing opacity options must not switch projection.
+        projection_correction: Option<bool>,
+    },
     HeadsetControl {
         action: u8,
     },
@@ -184,7 +190,18 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::SetDial(next) => stream.save_dial(next),
         Request::ConfigureHeadset {} => stream.configure_headset(),
         Request::SetHomeCapture { enabled } => stream.set_home_capture(enabled),
-        Request::SetPassthrough(next) => stream.set_passthrough(next),
+        Request::SetPassthrough {
+            enabled,
+            arms,
+            protect_overlay,
+            projection_correction,
+        } => stream.set_passthrough(crate::settings::Passthrough {
+            enabled,
+            arms,
+            protect_overlay,
+            projection_correction: projection_correction
+                .unwrap_or_else(|| stream.passthrough().projection_correction),
+        }),
         Request::HeadsetControl { action } => stream.headset_control(action),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
@@ -374,7 +391,7 @@ mod tests {
         assert_eq!(r["status"]["capture"], json!({"settings":0,"home":false}));
         assert_eq!(
             r["status"]["passthrough"],
-            json!({"enabled":false,"arms":false,"protect_overlay":false})
+            json!({"enabled":false,"arms":false,"protect_overlay":false,"projection_correction":false})
         );
         assert_eq!(
             r["status"]["stream"].get("headset_input"),
@@ -388,6 +405,10 @@ mod tests {
             })
         );
         assert_eq!(r["status"]["stream"]["passthrough_supported"], false);
+        assert_eq!(
+            r["status"]["stream"].get("projection_mode"),
+            Some(&Value::Null)
+        );
         assert_eq!(r["status"]["uplink_active"], false);
         assert_eq!(r["status"]["downlink"], true);
         assert!(r["status"]["outputs"].is_array());
@@ -447,6 +468,7 @@ mod tests {
             r#"{"op":"set_passthrough","enabled":true}"#,
             r#"{"op":"set_passthrough","enabled":false}"#,
             r#"{"op":"set_passthrough","enabled":true,"arms":true,"protect_overlay":1}"#,
+            r#"{"op":"set_passthrough","enabled":true,"arms":true,"protect_overlay":true,"projection_correction":1}"#,
             r#"{"op":"headset_control","action":32}"#,
             r#"{"op":"headset_control","action":33}"#,
             r#"{"op":"headset_control","action":34}"#,
@@ -495,9 +517,18 @@ mod tests {
             json!({"settings":18,"home":true})
         );
         assert_eq!(json!(saved().capture()), home["status"]["capture"]);
-        for (enabled, arms) in [(true, false), (false, true), (true, true)] {
-            let pass = json!({"enabled":enabled,"arms":arms,"protect_overlay":true});
+        for (enabled, arms, correction, expected) in [
+            (true, false, None, false),
+            (false, true, Some(true), true),
+            (true, true, None, true),
+            (true, true, Some(false), false),
+        ] {
+            let mut pass = json!({"enabled":enabled,"arms":arms,"protect_overlay":true});
             let mut request = pass.clone();
+            if let Some(value) = correction {
+                request["projection_correction"] = json!(value);
+            }
+            pass["projection_correction"] = json!(expected);
             request["op"] = json!("set_passthrough");
             let response = exchange(&name, format!("{request}\n").as_bytes()).await?;
             assert_eq!(response["status"]["passthrough"], pass);

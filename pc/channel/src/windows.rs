@@ -120,8 +120,8 @@ impl Host {
     }
 
     /// Set signed L/R/U/D tangents, translation and xyzw for each eye.
-    /// Call once before launching the native producer. Changing these values
-    /// requires a new mapping because the driver caches the projection.
+    /// Publish the unmodified headset parameters once before launching the
+    /// native producer. The render projection is selected independently.
     pub fn set_optics(&mut self, eyes: [[f32; 11]; 2]) -> Result<(), Error> {
         self.mapping.shared().set_optics(eyes)
     }
@@ -140,6 +140,16 @@ impl Host {
     /// Keep the coverage band opt-in, including when reusing a live encoder.
     pub fn set_overlay(&self, enabled: bool) {
         self.mapping.shared().set_overlay(enabled);
+    }
+
+    /// Driver request, retained across socket resets. Does not alter XRF1.
+    pub fn set_projection_correction(&self, calibrated: bool) {
+        self.mapping.shared().set_projection_correction(calibrated);
+    }
+
+    /// Driver receipt: 0 pending/legacy, 1 native, 2 calibrated, 3 unavailable.
+    pub fn projection_mode(&self) -> u32 {
+        self.mapping.shared().projection_mode()
     }
 
     /// Publish xyz, xyzw and IPD. Uses the same PC time base as the driver.

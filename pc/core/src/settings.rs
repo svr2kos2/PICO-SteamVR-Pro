@@ -73,6 +73,8 @@ pub struct Passthrough {
     pub enabled: bool,
     pub arms: bool,
     pub protect_overlay: bool,
+    #[serde(default)]
+    pub projection_correction: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -286,6 +288,15 @@ mod tests {
         assert_eq!(p.passthrough, Passthrough::default());
         assert_eq!(fs::read(&path)?, raw);
         fs::remove_file(path)
+    }
+
+    #[test]
+    fn legacy_passthrough_settings_keep_all_choices_with_correction_off() -> io::Result<()> {
+        let old = br#"{"share_inputs":true,"passthrough":{"enabled":true,"arms":true,"protect_overlay":true}}"#;
+        let p: Preferences = serde_json::from_slice(old)?;
+        assert!(p.share_inputs && p.passthrough.enabled && p.passthrough.arms);
+        assert!(p.passthrough.protect_overlay && !p.passthrough.projection_correction);
+        Ok(())
     }
 
     #[test]

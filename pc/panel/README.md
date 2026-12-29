@@ -82,10 +82,11 @@ VRChat 的默认绑定用「左手掌摇杆」移动（`Move`），用「右手�
 
 ### 透视
 
-「环境 → 透视」的三个开关都能离线保存。打开总开关后，用旋钮或手势调节强度才会显示实景。总开关关闭时仍能修改子选项，电脑保留选择，暂停同步手臂分割。普通透视和浮窗保护无需 ADB。
+「环境 → 透视」的四个开关都能离线保存。打开总开关后，用旋钮或手势调节强度才会显示实景。总开关关闭时仍能修改子选项，电脑保留选择，暂停同步手臂分割。普通透视、浮窗保护和标定投影无需 ADB。
 
 - **手臂透视** 从关闭位置逆时针旋转，前 5% 保持全虚拟画面，接下来 10% 仅显示真实手臂，再往后逐渐显示周围实景。手臂分割未就绪或不可用时，前 15% 保持全虚拟，后段照常调节全景透视。
 - **不透视 Overlay** 在全景透视时保留 SteamVR 单独合成的浮窗与菜单的原有可见度。游戏画面内嵌的界面会随背景淡出。
+- **标定投影** 仅适用于 B3110，默认关闭。开启后，PC 驱动按 Lab 的 B3110 标定值直接渲染。关闭后使用头显原始投影。可在 SteamVR 默认空间切换，建议进入游戏前选好。透视总开关、旋钮和头显应用版本不影响此项。开关表示电脑保存的选择，实际投影以驱动回报为准。
 
 **配置提示。** 透视总开关已开启、头显在线并支持扩展回报、能匹配当前会话时，电脑会按需通过 ADB 同步手臂分割。只需连接正在串流的头显，无需点「通过 ADB 开启」。主 APK 回报配置结果，面板单独显示当前提交的画面状态。点击概览中的「查看透视设置」可以定位到提示，点「返回」回到原处。
 
@@ -219,7 +220,9 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 `configure_headset` 无参数，手动开启无障碍服务。进度和诊断见 `headset_setup` 的 `can_configure`、`busy`、`message`、`error`。`set_home_capture` 接受 `enabled`。
 
-`set_passthrough` 始终提交 `enabled`、`arms`、`protect_overlay`，已保存的选择从顶层 `passthrough` 读取。`headset_setup.arm_sync_busy` 表示正在应用手臂设置，`arm_sync_pending` 表示已发送并等待 APK 确认，`arm_sync_error` 报告配置或恢复失败。配置是否就绪只看 `stream.headset_input` 中的 `can_open_by_app` 和 `mask_enabled`，支持情况和图层提交结果分别见 `arm_supported`、`passthrough`、`arm_active` 和 `arm_unavailable`。
+`set_passthrough` 始终提交 `enabled`、`arms`、`protect_overlay` 和 `projection_correction`，已保存的选择从顶层 `passthrough` 读取。旧偏好缺少 `projection_correction` 时默认关闭。`stream.projection_mode` 来自 PC 驱动，`native` 表示头显原始投影，`calibrated` 表示标定投影，`unavailable` 表示标定投影不可用，驱动使用头显原始投影。值为 `null` 或缺失时等待驱动回报。
+
+`headset_setup.arm_sync_busy` 表示正在应用手臂设置，`arm_sync_pending` 表示已发送并等待 APK 确认，`arm_sync_error` 报告配置或恢复失败。配置是否就绪只看 `stream.headset_input` 中的 `can_open_by_app` 和 `mask_enabled`，支持情况和图层提交结果分别见 `arm_supported`、`passthrough`、`arm_active` 和 `arm_unavailable`。
 
 手势命令包括 `import_gesture`、`enable_gesture`、`bind_gesture`、`remove_gesture` 和 `reset_gestures`。WebView 只请求打开系统文件选择窗口，Tauri 将用户选择的绝对路径交给核心。取消选择时不发送命令。`bind_gesture` 传入模块 `id`、输出 `output` 和完整的 `targets` 列表。面板读取 `gestures.modules` 中的模块描述、绑定、触发状态和错误，从 `gestures.destinations` 取可选目标，按 `gestures.restart_required` 提醒重启。面板不读取手部关节或视线坐标。
 

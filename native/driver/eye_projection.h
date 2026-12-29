@@ -27,6 +27,10 @@ struct EyeProjection {
         *l=left; *r=right; *t=down; *b=up;
     }
 
+    vr::HmdRect2_t rawRect() const {
+        return {{left,down},{right,up}};
+    }
+
     vr::HmdMatrix34_t eyeToHead() const {
         const float k=2.f/(x*x+y*y+z*z+w*w);
         return {{{1-k*(y*y+z*z), k*(x*y-w*z), k*(x*z+w*y), tx},
@@ -50,4 +54,37 @@ struct StereoProjection {
     }
 };
 static_assert(sizeof(EyeProjection)==44);
+
+// Lab ViewProbe, B3110 / PICO OS 6.3.1. This is the direct-render camera
+// from renderEye(), not an image warp. The fitted centres are in each eye's
+// local axes. Preserve the eye rotations and the head's tracking origin.
+inline std::optional<StereoProjection> calibratedProjection(const StereoProjection& native) {
+    struct Model { float sx,sy,ox,oy,centre[3]; };
+    static constexpr Model models[2]{
+        {.962685565f,.963200513f, .008416151f,-.000468857f,{ .008533956f,-.001276519f,-.052117201f}},
+        {.963148062f,.963987157f,-.004041030f,-.001257750f,{-.009393210f,-.001727617f,-.050732470f}},
+    };
+    if (!native.measured()) return {};
+    auto out=native;
+    for (int side=0;side<2;++side) {
+        auto& e=out.eyes[side];
+        const auto& c=models[side];
+        const auto transform=e.eyeToHead();
+        auto shift=[&](int i) {
+            const auto& r=transform.m[i];
+            return r[0]*c.centre[0]+r[1]*c.centre[1]+r[2]*c.centre[2];
+        };
+        e.left=(e.left-c.ox)/c.sx;
+        e.right=(e.right-c.ox)/c.sx;
+        e.up=(e.up-c.oy)/c.sy;
+        e.down=(e.down-c.oy)/c.sy;
+        e.tx+=shift(0);
+        e.ty+=shift(1);
+        e.tz+=shift(2);
+        if (!e.valid()) return {};
+    }
+    const float separation=out.eyes[1].tx-out.eyes[0].tx;
+    if (!(separation>=.04f && separation<=.09f)) return {};
+    return out;
+}
 } // namespace pvr

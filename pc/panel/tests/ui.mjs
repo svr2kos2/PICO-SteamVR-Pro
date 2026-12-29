@@ -1461,6 +1461,7 @@ async function checkHeadsetSetup(page, text) {
   const passthrough = switchFor("透视");
   const arms = switchFor("手臂透视");
   const overlay = switchFor("不透视 Overlay");
+  const projection = switchFor("标定投影");
   const home = switchFor("接管返回主菜单");
   const back = page.getByRole("button", { name: "返回", exact: true });
   const armWarning = page.locator(".arm-alert");
@@ -1523,8 +1524,8 @@ async function checkHeadsetSetup(page, text) {
   await configure.waitFor();
   assert(await home.isEnabled());
   assert.deepEqual(await changes(), [
-    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false, projection_correction: false }],
   ]);
   await configure.click();
   await text("正在开启…").waitFor();
@@ -1616,16 +1617,16 @@ async function checkHeadsetSetup(page, text) {
   await text("概览").click();
   assert.equal(await armWarning.count(), 0);
   assert.deepEqual((await changes()).slice(3), [
-    ["set_passthrough", { enabled: false, arms: true, protect_overlay: false }],
-    ["set_passthrough", { enabled: false, arms: true, protect_overlay: true }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false }],
-    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false }],
-    ["set_passthrough", { enabled: false, arms: false, protect_overlay: false }],
-    ["set_passthrough", { enabled: false, arms: false, protect_overlay: true }],
-    ["set_passthrough", { enabled: true, arms: false, protect_overlay: true }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true }],
+    ["set_passthrough", { enabled: false, arms: true, protect_overlay: false, projection_correction: false }],
+    ["set_passthrough", { enabled: false, arms: true, protect_overlay: true, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false }],
+    ["set_passthrough", { enabled: false, arms: false, protect_overlay: false, projection_correction: false }],
+    ["set_passthrough", { enabled: false, arms: false, protect_overlay: true, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: true, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
   ]);
   await page.evaluate(() => { window.testState.phase = "streaming"; });
   await report({ extended: true, arm_supported: true, arm_unavailable: false, mask_enabled: false });
@@ -1655,6 +1656,42 @@ async function checkHeadsetSetup(page, text) {
   await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_pending: false, arm_sync_error: null }));
   await report({ mask_enabled: false });
   assert.equal(await mismatch.count(), 0);
+  // Projection is manual even with passthrough off and an old or absent headset.
+  const driver = async mode => {
+    await page.evaluate(value => { window.testState.stream.projection_mode = value; }, mode);
+    await refresh();
+  };
+  assert(!(await projection.isChecked()));
+  await page.getByText(/仅适用于 B3110.*SteamVR 默认空间.*进入游戏前选好/).waitFor();
+  await passthrough.click();
+  await page.evaluate(() => { window.testState.phase = "reconnecting"; });
+  await driver(null);
+  await projection.click();
+  assert(await projection.isChecked());
+  assert.deepEqual((await changes()).at(-1), ["set_passthrough", {
+    enabled: false, arms: false, protect_overlay: true, projection_correction: true,
+  }]);
+  await text("已选标定投影，等待驱动回报。").waitFor();
+  await page.evaluate(() => { window.testState.phase = "streaming"; });
+  await report({ live: false, extended: false });
+  await driver("native");
+  await text("已选标定投影，驱动正在使用头显原始投影。").waitFor();
+  await driver("unavailable");
+  await text("标定投影不可用，驱动正在使用头显原始投影。").waitFor();
+  assert(await projection.isChecked());
+  await driver("calibrated");
+  await text("驱动正在使用标定投影。").waitFor();
+  await passthrough.click();
+  await report({ live: true, extended: true, passthrough: true });
+  assert(await projection.isChecked());
+  await report({ passthrough: false });
+  await text("驱动正在使用标定投影。").waitFor();
+  await projection.click();
+  await text("已选头显原始投影，驱动正在使用标定投影。").waitFor();
+  await driver("native");
+  await text("驱动正在使用头显原始投影。").waitFor();
+  assert(await overlay.isChecked());
+  assert(!(await arms.isChecked()));
   await text("输入").click();
   await page.getByText(/返回主菜单弹窗.*主菜单图标.*长按旋钮 3 秒/).waitFor();
   await home.click();
@@ -1697,7 +1734,7 @@ async function checkDial(page, text) {
     Object.assign(window.testState, {
       phase: "idle", stream: null, dial: { enabled: true, rotation: "passthrough", press: "off" },
       capture: { settings: 0, home: false },
-      passthrough: { enabled: false, arms: false, protect_overlay: false },
+      passthrough: { enabled: false, arms: false, protect_overlay: false, projection_correction: false },
       headset_setup: { can_configure: false, busy: false, arm_sync_busy: false, error: null, arm_sync_error: null, message: null },
     });
   });

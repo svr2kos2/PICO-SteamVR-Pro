@@ -6,7 +6,7 @@
     Hand, Mic, Monitor, PanelBottom, RefreshCw, Scan, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
-    applyingVideo, canApply, changed, direction, headsetReport, phases, preferences, steamVrExitReminder, steamVrMode,
+    applyingVideo, canApply, changed, direction, headsetReport, phases, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
     validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type GestureChange, type HeadsetChange, type Snapshot, type Video,
   } from "./model";
   import AlignmentSettings from "./AlignmentSettings.svelte";
@@ -545,7 +545,7 @@
         </button>
       </div>
       {#if core?.passthrough && headset}
-        <PassthroughSettings settings={core.passthrough} {headset}
+        <PassthroughSettings settings={core.passthrough} {headset} projection={projectionStatus(core)}
           streaming={core.phase === "streaming"}
           busy={saving || switching} error={passthroughError} edit={editHeadset}/>
       {/if}

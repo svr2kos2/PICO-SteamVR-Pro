@@ -162,6 +162,11 @@ public:
     DirectPoseHistory history;
     uint64_t refreshTick() const { return clock.count(); }
     uint32_t currentRenderSide() const noexcept { return video.currentRenderSide(); }
+    // Present snapshots gaze and maps all layers for both eyes under this lock.
+    void selectProjection(const StereoProjection& next) {
+        std::lock_guard guard(mutex);
+        if (composite) composite->selectProjection(next);
+    }
     // Headset::publisher serializes samples with start/stop. Never wait
     // here for Present or a GPU query just to update the current ray.
     void publishQuadGaze(const HeadGaze& ray) noexcept {

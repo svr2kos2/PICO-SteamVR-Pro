@@ -484,7 +484,7 @@ fn passthrough_feature_gates_all_inputs_without_replaying_the_held_axis() {
     let enabled = Passthrough {
         enabled: true,
         arms: true,
-        protect_overlay: false,
+        ..Default::default()
     };
     c.environment(Environment::new(enabled, true, true));
     c.update(held, [true; 6]);
@@ -523,7 +523,7 @@ fn disabling_arm_only_keeps_the_background_virtual() {
     let mut policy = Passthrough {
         enabled: true,
         arms: true,
-        protect_overlay: false,
+        ..Default::default()
     };
     c.environment(Environment::new(policy, true, true));
     c.dial(Dial::default(), -503, false);
@@ -554,7 +554,7 @@ fn arm_only_is_reversible_and_a_press_in_the_closed_detent_opens_the_view() {
         Passthrough {
             enabled: true,
             arms: true,
-            protect_overlay: false,
+            ..Default::default()
         },
         true,
         true,

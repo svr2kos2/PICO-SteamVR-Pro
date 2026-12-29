@@ -559,6 +559,94 @@ void checkNarrowPublication() {
 
 constexpr pvr1::VideoConfig aadtProfile{5184,5184,2176,3136,1000,400,1,11};
 
+void checkProjectionSwitch() {
+    struct ProjectionHost final : Host {
+        HmdRect2_t frustum[2]{};
+        HmdMatrix34_t eye[2]{};
+        unsigned updates{},rects{},refreshes{};
+        float ipd{};
+        void SetDisplayEyeToHead(uint32_t id,const HmdMatrix34_t& l,const HmdMatrix34_t& r) override {
+            require(id==0,"projection device");
+            eye[0]=l;
+            eye[1]=r;
+            ++updates;
+        }
+        void SetDisplayProjectionRaw(uint32_t id,const HmdRect2_t& l,const HmdRect2_t& r) override {
+            require(id==0,"frustum device");
+            frustum[0]=l;
+            frustum[1]=r;
+            ++rects;
+        }
+        void VendorSpecificEvent(uint32_t id,EVREventType type,const VREvent_Data_t&,double) override {
+            require(id==0 && type==VREvent_LensDistortionChanged &&
+                    updates==refreshes+1 && rects==updates,"refresh before both render cameras are ready");
+            ++refreshes;
+        }
+        ETrackedPropertyError WritePropertyBatch(PropertyContainerHandle_t h,PropertyWrite_t* v,uint32_t n) override {
+            for (uint32_t i=0;i<n;++i) if (v[i].prop==Prop_UserIpdMeters_Float)
+                ipd=*static_cast<float*>(v[i].pvBuffer);
+            return Host::WritePropertyBatch(h,v,n);
+        }
+    } host;
+    Mapping mapping(aadtProfile);
+    auto& slot=*mapping.slot;
+    constexpr float x=1.09125505f,y=.932472875f,s=.043619387f,w=.99904822f;
+    slot.request.eyes[0]={-x,x,y,-y,-.035345f,0,0,0,s,0,w};
+    slot.request.eyes[1]={-x,x,y,-y, .035345f,0,0,0,-s,0,w};
+    const auto original=slot.request.eyes;
+    pvr1::Atomic(slot.request.tag).store(pvr1::xrf1);
+    pvr1::Atomic(slot.projection_request).store(1);
+    pvr::Provider provider(mapping.name.c_str());
+    require(provider.Init(&host)==VRInitError_None && host.hmd,"projection registration");
+    auto& device=pvr::HeadsetFixture::activateInputs(host.hmd);
+    const auto read=[&](int side) {
+        std::array<float,4> raw{};
+        device.GetProjectionRaw(side ? Eye_Right : Eye_Left,&raw[0],&raw[1],&raw[2],&raw[3]);
+        return raw;
+    };
+    // Fixed Lab renderEye results for 95 x 86 degrees and opposite 5-degree
+    // cant. Swapping signs or applying the fitted offset in head space fails.
+    constexpr float reference[2][7]{
+        {-1.14229531f,1.12481057f,-.96761163f,.96858517f,-.03138583f,-.00127652f,-.05266266f},
+        {-1.12881297f,1.13720427f,-.96600366f,.96861314f, .03040916f,-.00172762f,-.05135809f},
+    };
+    auto check=[&](bool corrected,bool notify) {
+        for (int i=0;i<2;++i) {
+            const auto f=read(i);
+            const std::array<float,4> native{-x,x,-y,y};
+            for (int j=0;j<4;++j)
+                require(corrected ? std::abs(f[j]-reference[i][j])<1e-6f : f[j]==native[j],"render frustum");
+            if (!notify) continue;
+            const auto& rect=host.frustum[i];
+            require(rect.vTopLeft.v[0]==f[0] && rect.vTopLeft.v[1]==f[2] &&
+                    rect.vBottomRight.v[0]==f[1] && rect.vBottomRight.v[1]==f[3],"frustum notification");
+            for (int j=0;j<3;++j)
+                require(std::abs(host.eye[i].m[j][3]-(corrected ? reference[i][4+j] : original[i][4+j]))<1e-6f,
+                        "calibrated centre");
+            require(std::abs(host.eye[i].m[0][2]-(i ? -1.f : 1.f)*2*s*w)<1e-6f,"eye cant preserved");
+        }
+        require(slot.request.eyes==original,"mutated native optics");
+    };
+    check(true,false); // Saved preference before the first GetProjectionRaw.
+    unsigned reports=0;
+    for (const uint32_t request:{0u,1u,0u,1u,7u,0u}) {
+        pvr1::Atomic(slot.projection_request).store(request);
+        device.update(100); // PostPresent must not send SteamVR notifications.
+        require(host.updates==reports && host.rects==reports,"projection update outside RunFrame");
+        provider.RunFrame();
+        provider.RunFrame();
+        ++reports;
+        require(host.updates==reports && host.rects==reports && host.refreshes==reports,
+                "duplicate or missing projection update");
+        require(pvr1::Atomic(slot.projection_mode).load()==(request>1 ? 3 : request+1),"projection receipt");
+        check(request==1,true);
+        require(std::abs(host.ipd-(request==1 ? .06181f : .07069f))<.00001f,"effective separation");
+    }
+    provider.Cleanup();
+    require(!pvr1::Atomic(slot.projection_mode).load(),"stale projection after cleanup");
+    std::puts("PASS B3110 direct projection, canted eyes, cold selection, live changes and native restore");
+}
+
 void checkStandby(pvr1::VideoConfig profile) {
     struct SceneHost final : Host {
         VREvent_t pending{};
@@ -1163,6 +1251,7 @@ int wmain(int argc,wchar_t** argv) {
         for (const auto key:psvrp::controllers::profileKeys) SetEnvironmentVariableW(key,nullptr);
         checkHands();
         checkHands(true);
+        checkProjectionSwitch();
         checkStandby(aadtProfile);
         checkStandby({960,888,720,336,750,250,1,3});
         checkQuadPublication();

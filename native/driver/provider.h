@@ -48,7 +48,12 @@ private:
     uint64_t lastPulse=0, epoch=0;
     unsigned reads{}, publications{}, repeated{}, skipped{}, missedPulse{};
     pvr1::Layout *channel=nullptr;
+    // Both profiles are immutable after prepare(). SteamVR may ask for a
+    // frustum while handling a notification, so GetProjectionRaw never locks.
     StereoProjection optics;
+    std::optional<StereoProjection> calibrated;
+    enum ProjectionMode : uint32_t { Native=1, Calibrated=2, Unavailable=3 };
+    std::atomic<ProjectionMode> projectionMode{Native};
     pvr1::VideoConfig video=pvr1::default_video;
     uint32_t notifiedRender=0;
     const std::function<void()> publishHands;
@@ -136,6 +141,40 @@ private:
         }
     }
 
+    ProjectionMode requestedProjection() const {
+        const auto value=pvr1::Atomic(channel->projection_request).load(std::memory_order_acquire);
+        if (!value) return Native;
+        return value==1 && calibrated ? Calibrated : Unavailable;
+    }
+    const StereoProjection& renderProjection() const {
+        return projectionMode.load()==Calibrated ? *calibrated : optics;
+    }
+    void publishProjection(uint32_t id,bool changed) {
+        const auto& render=renderProjection();
+        auto* host=VRServerDriverHost();
+        VRProperties()->SetFloatProperty(VRProperties()->TrackedDeviceToPropertyContainer(id),
+                                         Prop_UserIpdMeters_Float,render.separation());
+        host->SetDisplayEyeToHead(id,render.eyes[0].eyeToHead(),render.eyes[1].eyeToHead());
+        if (changed) {
+            host->SetDisplayProjectionRaw(id,render.eyes[0].rawRect(),render.eyes[1].rawRect());
+            // vrserver updates the API readback immediately, but the default
+            // space keeps the startup frusta until the compositor is notified.
+            host->VendorSpecificEvent(id,VREvent_LensDistortionChanged,{},0.);
+        }
+        char line[160];
+        sprintf_s(line,"psvrp_pro: render projection=%s separation=%.3f mm",
+                  projectionMode.load()==Calibrated ? "B3110" : "native",render.separation()*1000.f);
+        VRDriverLog()->Log(line);
+    }
+    void updateProjection() {
+        const auto next=requestedProjection();
+        if (next==projectionMode.load()) return;
+        projectionMode.store(next);
+        direct.selectProjection(renderProjection());
+        publishProjection(index,true);
+        pvr1::Atomic(channel->projection_mode).store(next,std::memory_order_release);
+    }
+
     HRESULT configure(uint32_t id) {
         auto *v=VRProperties();
         const auto props=v->TrackedDeviceToPropertyContainer(id);
@@ -155,10 +194,9 @@ private:
         v->SetBoolProperty(props,Prop_IsOnDesktop_Bool,false);
         v->SetBoolProperty(props,Prop_HasDisplayComponent_Bool,true);
 
-        auto hr=direct.start(*channel,optics,channel->header.tan_half,props,[this]{return latest();});
+        auto hr=direct.start(*channel,renderProjection(),channel->header.tan_half,props,[this]{return latest();});
         if (FAILED(hr)) return hr;
-        v->SetFloatProperty(props,Prop_UserIpdMeters_Float,optics.separation());
-        VRServerDriverHost()->SetDisplayEyeToHead(id,optics.eyes[0].eyeToHead(),optics.eyes[1].eyeToHead());
+        publishProjection(id,false);
         // Only acknowledge after activation and successful encoder startup.
         const auto projection=pvr1::requested_optics(*channel);
         const auto pid=GetCurrentProcessId();
@@ -182,6 +220,8 @@ public:
         channel=&slot;
         video=pvr1::video_config(slot);
         optics=StereoProjection::from(*request);
+        calibrated=video.aadt() ? calibratedProjection(optics) : std::nullopt;
+        projectionMode.store(requestedProjection());
         return true;
     }
 
@@ -198,6 +238,7 @@ public:
             return VRInitError_Driver_Failed;
         }
         index=id;
+        pvr1::Atomic(channel->projection_mode).store(projectionMode.load(),std::memory_order_release);
         if (id==k_unTrackedDeviceIndex_Hmd) alignment.open(true);
         notifiedRender=video.render_width;
         if (video.aadt()) pvr1::Atomic(channel->video_control.capability).store(3,std::memory_order_release);
@@ -218,6 +259,8 @@ public:
     void Deactivate() override {
         std::lock_guard guard(publisher);
         alignment.close();
+        if (index!=k_unTrackedDeviceIndexInvalid)
+            pvr1::Atomic(channel->projection_mode).store(0,std::memory_order_release);
         if (index!=k_unTrackedDeviceIndexInvalid && video.aadt())
             pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
         index=k_unTrackedDeviceIndexInvalid;
@@ -250,6 +293,7 @@ public:
         if (present && !video.aadt()) return;
         // Notify from RunFrame, outside the NVENC and Direct Mode locks.
         if (!present && video.aadt()) {
+            updateProjection();
             const auto render=direct.currentRenderSide();
             if (render && render!=notifiedRender) {
                 notifiedRender=render;
@@ -348,7 +392,7 @@ public:
         *y = 0;
     }
     void GetProjectionRaw(EVREye eye, float *l, float *r, float *t, float *b) override {
-        optics.eyes[eye==Eye_Right].raw(l,r,t,b);
+        renderProjection().eyes[eye==Eye_Right].raw(l,r,t,b);
     }
     DistortionCoordinates_t ComputeDistortion(EVREye, float u, float v) override {
         return {{u,v},{u,v},{u,v}};

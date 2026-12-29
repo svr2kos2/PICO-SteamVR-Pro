@@ -233,6 +233,8 @@ struct Passthrough {
     enabled: bool,
     arms: bool,
     protect_overlay: bool,
+    #[serde(default)]
+    projection_correction: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -299,6 +301,7 @@ struct Stream {
     headset_input: Option<HeadsetInput>,
     #[serde(default)]
     passthrough_supported: bool,
+    projection_mode: Option<String>,
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -711,6 +714,7 @@ pub async fn set_passthrough(
     enabled: bool,
     arms: bool,
     protect_overlay: bool,
+    projection_correction: bool,
 ) -> Result<Status, String> {
     send(
         core.pid(false)?,
@@ -718,6 +722,7 @@ pub async fn set_passthrough(
             enabled,
             arms,
             protect_overlay,
+            projection_correction,
         }),
     )
     .await
@@ -1154,6 +1159,12 @@ mod tests {
         status["stream"]["passthrough_supported"] = json!(true);
         status["capture"] = json!({"settings":5, "home":false});
         status["passthrough"] = json!({"enabled":true, "arms":false, "protect_overlay":true});
+        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
+        let saved = legacy.passthrough.unwrap();
+        assert!(
+            saved.enabled && !saved.arms && saved.protect_overlay && !saved.projection_correction
+        );
+        status["passthrough"]["projection_correction"] = json!(true);
         status["headset_setup"] = json!({
             "busy":false, "arm_sync_busy":false, "arm_sync_pending":true, "can_configure":true,
             "error":null, "arm_sync_error":null, "message":"等待头显应用确认"
@@ -1202,6 +1213,36 @@ mod tests {
     }
 
     #[test]
+    fn driver_projection_is_independent_of_headset_and_passthrough() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        status["stream"] = json!({
+            "frames":0, "dropped":0, "fps":0.0, "encode_us":0, "gaze_active":false,
+            "vrs_supported":false, "dynamic_supported":false, "hevc_supported":false
+        });
+        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(legacy.stream.unwrap().projection_mode.is_none());
+        for saved in [false, true] {
+            status["passthrough"] = json!({
+                "enabled":false, "arms":false, "protect_overlay":true, "projection_correction":saved
+            });
+            for mode in [
+                None,
+                Some("native"),
+                Some("calibrated"),
+                Some("unavailable"),
+            ] {
+                status["stream"]["projection_mode"] = json!(mode);
+                let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+                let result = serde_json::to_value(&parsed).unwrap();
+                assert_eq!(result["stream"]["projection_mode"], json!(mode));
+                assert_eq!(result["passthrough"], status["passthrough"]);
+            }
+        }
+    }
+
+    #[test]
     fn headset_commands_separate_one_time_setup_and_independent_switches() {
         use serde_json::{json, to_value};
         assert_eq!(
@@ -1215,15 +1256,21 @@ mod tests {
             );
             for arms in [false, true] {
                 for protect_overlay in [false, true] {
-                    assert_eq!(
-                        to_value(Request::SetPassthrough(Passthrough {
-                            enabled,
-                            arms,
-                            protect_overlay
-                        }))
-                        .unwrap(),
-                        json!({"op":"set_passthrough","enabled":enabled,"arms":arms,"protect_overlay":protect_overlay})
-                    );
+                    for projection_correction in [false, true] {
+                        assert_eq!(
+                            to_value(Request::SetPassthrough(Passthrough {
+                                enabled,
+                                arms,
+                                protect_overlay,
+                                projection_correction,
+                            }))
+                            .unwrap(),
+                            json!({
+                                "op":"set_passthrough", "enabled":enabled, "arms":arms,
+                                "protect_overlay":protect_overlay, "projection_correction":projection_correction
+                            })
+                        );
+                    }
                 }
             }
         }

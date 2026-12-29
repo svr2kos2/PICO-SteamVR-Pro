@@ -1,10 +1,11 @@
 <script lang="ts">
   import { CircleAlert, Eye } from "@lucide/svelte";
-  import type { HeadsetChange, Passthrough, headsetReport } from "./model";
+  import type { HeadsetChange, Passthrough, headsetReport, projectionStatus } from "./model";
 
-  let { settings, headset, streaming, busy, error, edit }: {
+  let { settings, headset, projection, streaming, busy, error, edit }: {
     settings: Passthrough;
     headset: ReturnType<typeof headsetReport>;
+    projection: ReturnType<typeof projectionStatus>;
     streaming: boolean;
     busy: boolean;
     error: string;
@@ -63,6 +64,15 @@
     </div>
     <button class="switch" role="switch" aria-labelledby="overlay-title" aria-describedby="overlay-note"
       aria-checked={settings.protect_overlay} disabled={busy} onclick={() => toggle("protect_overlay")}></button>
+  </div>
+  <div class="option sub">
+    <div>
+      <h3 id="projection-title">标定投影</h3>
+      <p id="projection-note">仅适用于 B3110。开启后按标定值直接渲染，关闭时使用头显原始投影。可在 SteamVR 默认空间切换，建议进入游戏前选好。透视开关和旋钮不影响此选项。</p>
+      <p id="projection-status" role="status" class={{ warning: projection.warning }}>{projection.text}</p>
+    </div>
+    <button class="switch" role="switch" aria-labelledby="projection-title" aria-describedby="projection-note projection-status"
+      aria-checked={settings.projection_correction} disabled={busy} onclick={() => toggle("projection_correction")}></button>
   </div>
   {#if error}<div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>{/if}
 </section>

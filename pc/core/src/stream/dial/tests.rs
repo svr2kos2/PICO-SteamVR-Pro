@@ -223,6 +223,7 @@ fn only_segmentation_requires_both_fresh_mask_flags() {
         enabled: true,
         arms: true,
         protect_overlay: true,
+        projection_correction: false,
     };
     shared.preferences().passthrough = all;
     let legacy = Environment::new(all, false, false);
@@ -296,6 +297,7 @@ fn ctl1_keeps_the_arm_interval_private_and_resumes_at_the_same_position() {
         enabled: true,
         arms: true,
         protect_overlay: true,
+        projection_correction: false,
     };
     let mut c = Controls::default();
     link.receive(input, now).unwrap();
@@ -334,6 +336,7 @@ fn legacy_ctl1_never_uses_extension_bits_and_keeps_ordinary_passthrough() {
         enabled: true,
         arms: false,
         protect_overlay: true,
+        projection_correction: true,
     };
     c.environment(shared.environment());
     assert!(c.take().is_none());
@@ -369,17 +372,27 @@ fn offline_environment_can_be_enabled_edited_and_reactivated() {
         enabled: true,
         arms: true,
         protect_overlay: true,
+        projection_correction: true,
     };
     controller.set_passthrough(pass).unwrap();
     assert_eq!(Preferences::load(&path).passthrough, pass);
+    assert_eq!(controller.shared.take_projection_change(), Some(true));
     assert_eq!(
         controller.shared.environment(),
         Environment::new(pass, false, false)
     );
     pass.enabled = false;
     controller.set_passthrough(pass).unwrap();
+    assert_eq!(controller.shared.take_projection_change(), None);
+    pass.projection_correction = false;
+    controller.set_passthrough(pass).unwrap();
+    assert_eq!(controller.shared.take_projection_change(), Some(false));
+    pass.projection_correction = true;
+    controller.set_passthrough(pass).unwrap();
     pass.enabled = true;
     controller.set_passthrough(pass).unwrap();
+    assert_eq!(controller.shared.take_projection_change(), Some(true));
+    assert_eq!(controller.shared.take_projection_change(), None);
     assert_eq!(controller.passthrough(), pass);
     assert_eq!(Preferences::load(&path).passthrough, pass);
     drop(controller);

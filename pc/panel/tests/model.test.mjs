@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   applyingVideo, armFlagRequirements, canApply, captureOptions, captureStatus, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
-  headsetReport, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
+  headsetReport, projectionStatus, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -226,6 +226,22 @@ test("only two current APK flags gate arms, independently of accessibility and r
     assert(!off.armIssue && !off.armStatus && !off.armAlert);
     assert.equal(off.armError, setup.arm_sync_error ?? null);
   }
+});
+
+test("PC projection selection and driver acknowledgment are independent of headset and passthrough", () => {
+  const read = (selected, mode, extra = {}) => projectionStatus({
+    ...base, passthrough: { enabled: false, projection_correction: selected },
+    stream: { projection_mode: mode, ...extra },
+  });
+  assert.match(projectionStatus(base).text, /已选头显原始投影.*等待驱动回报/);
+  assert.match(read(true, null).text, /已选标定投影.*等待驱动回报/);
+  assert.match(read(false, "calibrated").text, /已选头显原始投影.*驱动正在使用标定投影/);
+  assert.match(read(true, "native").text, /已选标定投影.*驱动正在使用头显原始投影/);
+  assert.equal(read(false, "native").text, "驱动正在使用头显原始投影。");
+  const legacy = { passthrough_supported: false, headset_input: { live: false, extended: false } };
+  assert.deepEqual(read(true, "calibrated", legacy), { warning: false, text: "驱动正在使用标定投影。" });
+  assert(read(true, "unavailable").warning);
+  assert.match(read(true, "unavailable").text, /标定投影不可用.*头显原始投影/);
 });
 
 test("known legacy clients, no heartbeat, and missing status are distinct", () => {

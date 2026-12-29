@@ -30,6 +30,40 @@ fn overlay_request_does_not_survive_another_connection() {
 }
 
 #[test]
+fn projection_request_and_receipt_are_independent_of_optics_and_socket_reset() {
+    fixture(|mem, mut reader| {
+        let eyes = [-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]);
+        assert_eq!(mem.get(TRAILER + 628), 0);
+        assert_eq!(mem.projection_mode(), 0);
+        mem.set_projection_correction(true);
+        mem.set_optics(eyes).unwrap();
+        assert_eq!(mem.get(TRAILER + 628), 1);
+        assert_eq!(mem.projection_mode(), 0);
+        for i in 1..=22 {
+            mem.word(APPLIED + i * 4)
+                .store(mem.get(REQUEST + i * 4), Relaxed);
+        }
+        mem.word(OWNER).store(67, Relaxed);
+        mem.word(APPLIED).store(XRF1, Release);
+        mem.word(TRAILER + 632).store(2, Release);
+        reader.reset(mem, 200);
+        assert_eq!(mem.get(TRAILER + 628), 1);
+        assert_eq!(mem.projection_mode(), 2);
+        mem.set_overlay(true);
+        mem.set_projection_correction(false);
+        assert_eq!(mem.get(TRAILER + 624), 1);
+        assert_eq!(mem.get(TRAILER + 628), 0);
+        assert_eq!(mem.projection_mode(), 2);
+        for reply in [1, 3, 0] {
+            mem.word(TRAILER + 632).store(reply, Release);
+            assert_eq!(mem.projection_mode(), reply);
+            assert_eq!(mem.applied_optics(), Some((67, eyes)));
+            assert_eq!(mem.set_optics(eyes), Err(Error::OpticsAlreadySet));
+        }
+    });
+}
+
+#[test]
 fn fusion_sources_share_one_word_after_the_shutdown_request() {
     fixture(|mem, _| {
         assert_eq!(mem.fusion_sources(), [0, 0]);

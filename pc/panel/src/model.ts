@@ -70,7 +70,12 @@ export type DialChange =
   | { command: "configure_headset"; args?: never };
 
 export type Capture = { settings: number; home: boolean };
-export type Passthrough = { enabled: boolean; arms: boolean; protect_overlay: boolean };
+export type Passthrough = {
+  enabled: boolean;
+  arms: boolean;
+  protect_overlay: boolean;
+  projection_correction: boolean;
+};
 
 export type HeadsetSetup = {
   can_configure: boolean;
@@ -174,6 +179,17 @@ export function headsetReport(snapshot: Snapshot) {
   const armAlert = armIssue === "error" ? armError : armIssue && armWarnings[armIssue];
   return { report, flags, flagsReady, armIssue, armError, armAlert, armStatus, active: report?.passthrough ?? null,
     legacy, supported, extensionUnsupported };
+}
+
+// Projection is selected on the PC and reported by the driver, even without headset input.
+export function projectionStatus(snapshot: Snapshot) {
+  const mode = snapshot.stream?.projection_mode;
+  const selected = snapshot.passthrough?.projection_correction ? "标定投影" : "头显原始投影";
+  if (mode === "unavailable") return { warning: true, text: "标定投影不可用，驱动正在使用头显原始投影。" };
+  if (mode !== "native" && mode !== "calibrated") return { warning: false, text: `已选${selected}，等待驱动回报。` };
+  const active = mode === "calibrated" ? "标定投影" : "头显原始投影";
+  const prefix = active === selected ? "" : `已选${selected}，`;
+  return { warning: false, text: `${prefix}驱动正在使用${active}。` };
 }
 
 // The PC owns saved preferences. Live subscriptions may lag after a reconnect or while paused.
@@ -417,6 +433,7 @@ export type Snapshot = Audio & {
     fusion_sources?: [number | null, number | null] | null;
     headset_input?: HeadsetInput | null;
     passthrough_supported?: boolean;
+    projection_mode?: "native" | "calibrated" | "unavailable" | null;
     active_video: Video | null;
     hfov_deg: number | null;
     gaze_active: boolean;

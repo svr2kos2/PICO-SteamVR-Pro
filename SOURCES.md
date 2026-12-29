@@ -13,6 +13,7 @@
 | 手追、骨骼和 Dashboard | Lab `streaming/client/`、`streaming/driver/{hand_sample.h,stream_hand.h,stream_*.json}`、`driver/{hand_models.ps1,native_laser.h}`、`streaming/desktop_input.py`、`hand_geometry.py`、`swipe.py`、`native_laser.py` | OpenXR 双手采集、HND1 与 PHN1、Rust/Wasm 手势模块、PRT1 动态设备组件和 SteamVR 默认绑定。运行不依赖 Lab 或 Python |
 | OpenXR、Vulkan 与 MediaCodec | Lab `streaming/client/` 中的原生渲染、解码和投影逻辑，见[头显说明](android/README.md) | 引入全虚拟双眼路径和独立调试探针 |
 | 分段透视 | Lab `streaming/host/desk_wire.py` 的 DesktopOpacity 和 `streaming/client/cpp/passthrough.{cpp,hpp}` | 复用旋钮阈值、回差、B3110 运行时版本匹配和手臂分割调用。通过新驱动的 VID4 灰度带传输独立浮窗覆盖率 |
+| B3110 标定直渲 | Lab `299b801` 的 `streaming/client/cpp/geometry.hpp` 逐眼标定系数和 `streaming/evidence/psp-projection-20261223.md` 的直渲实验 | 在 PC 端用每眼原始视锥和眼到头旋转计算两套渲染相机。通过 OpenVR 驱动更新，保留头显显示投影，不读取标定样本或使用深度重投影。 |
 | PSP2 至 PSP9 / CTL1 / VID1、VID2、VID3、VID4 / AUD1 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原及旋转模式切换 |
 | PVS9 / XRF2 / POS1 / FRM9 | `streaming/host/server.py`、`streaming/host/desk_wire.py`、头显 `StreamProtocol.kt` | Rust 编解码、Kotlin 客户端、人工构造位姿与双眼参考帧 |
 | PICO 虚拟麦克风 | Lab `streaming/host/pico_mic.cpp`，版本 `4288d05f17bc529b4419bcc4d3e290eb2549d9fe` | `native/audio/pico_mic.cpp` 依据录音端点 ID 查找父设备和 KS 引脚，静态链接进 PC 核心 |

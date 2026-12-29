@@ -122,6 +122,8 @@ class DirectComposite {
     }
 
 public:
+    void selectProjection(const StereoProjection& next) noexcept { projection=next; }
+
     // All VID4 variants share the shaders, grid topology and source scratch
     // textures. Called under DirectVideo's context lock, before taking gaze.
     void selectTier(const pvr1::VideoConfig& next) noexcept {
