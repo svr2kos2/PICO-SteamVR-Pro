@@ -239,11 +239,31 @@ export type Video = {
   mbps: number;
 };
 
+const fusionLabels = {
+  off: "未开启",
+  private: "私有实例不支持融合",
+  no_hands: "启动时手追不可用",
+  missing: "未找到可用的手柄配置",
+  ambiguous: "配置冲突，已跳过",
+  proxy_unavailable: "Lighthouse 代理缺失或与当前驱动设置冲突",
+  stock_profile: "已匹配，沿用手柄原版配置，未合并手势绑定",
+  matched: "已启用 Index 1.0 内置配置",
+  preset: "已启用手柄预设",
+  unavailable: "预设已不可用，保留普通输入",
+  learning: "正在学习手柄输入，保留普通输入",
+  learned: "已启用学习配置",
+  incompatible: "学习配置与本机资源不兼容，保留普通输入",
+};
+type FusionState = keyof typeof fusionLabels;
+
 export type Snapshot = Audio & {
   phase: string;
   peer: string | null;
   video: Video;
   private_steamvr?: boolean;
+  index_fusion?: boolean;
+  fusion_preset?: string;
+  fusion_presets?: Device[];
   share_inputs: boolean;
   sharing_error: string | null;
   alignment?: Alignment;
@@ -251,6 +271,9 @@ export type Snapshot = Audio & {
   stream?: {
     address: string | null;
     private_steamvr?: boolean | null;
+    index_fusion?: [FusionState, FusionState] | null;
+    fusion_preset?: string | null;
+    fusion_sources?: [number | null, number | null] | null;
     active_video: Video | null;
     hfov_deg: number | null;
     gaze_active: boolean;
@@ -281,6 +304,54 @@ export function steamVrMode(snapshot: Snapshot | null) {
   // SteamVR has started and which environment it actually loaded.
   const active = snapshot?.stream?.private_steamvr ?? null;
   return { saved, active, pending: active !== null && active !== saved };
+}
+
+export function fusionOptions(snapshot: Snapshot) {
+  // Only the core knows which controller profiles exist on this machine.
+  const names = new Map([["off", "关闭"], ["auto", "自动识别"]]);
+  for (const { id, name } of snapshot.fusion_presets ?? []) {
+    if (id && name && !names.has(id)) names.set(id, name);
+  }
+  const saved = snapshot.fusion_preset;
+  const unavailable = saved !== undefined && !names.has(saved);
+  if (unavailable) names.set(saved, `不可用（${saved}）`);
+  return { names, unavailable };
+}
+
+export function fusionNote(snapshot: Snapshot) {
+  const sides = snapshot.stream?.index_fusion;
+  const [left, right] = sides?.map(s => fusionLabels[s] ?? "请更新桌面程序") ?? [];
+  const result = left === right ? left : `左手${left}，右手${right}`;
+  const saved = snapshot.fusion_preset;
+  if (saved !== undefined) {
+    const active = snapshot.stream?.fusion_preset;
+    if (active == null || (active === "off" && saved === "off")) return "";
+    const { names, unavailable } = fusionOptions(snapshot);
+    const current = names.get(active) ?? active;
+    const note = `本次启动 · ${current}${result && active !== "off" ? " · " + result : ""}。`;
+    if (active === saved || unavailable) return note;
+    return note + (saved === "off" ? "下次启动将关闭融合。" : `下次启动将使用「${names.get(saved)}」。`);
+  }
+  if (!sides || (!snapshot.index_fusion && sides.every(s => s === "off"))) return "";
+  const pending = (sides[0] !== "off") !== snapshot.index_fusion;
+  return `本次启动 · ${result}。` + (pending ? `下次启动将${snapshot.index_fusion ? "开启" : "关闭"}融合。` : "");
+}
+
+// PVR1 fusion_sources is independent of the raw PICO hand tracking badges.
+const sourceLabels = [
+  "融合未激活", "PICO 手追", "实体手柄", "暂无有效追踪",
+  "实体手柄已接管输入，位姿无效", "注册失败，已回退普通手追",
+];
+
+export function currentFusionSources(snapshot: Snapshot) {
+  const stream = snapshot.stream;
+  if (snapshot.phase !== "streaming" || !stream?.fusion_sources) return [];
+  return stream.fusion_sources.flatMap((code, i) => {
+    const state = stream.index_fusion?.[i];
+    if (code === null || (state !== "matched" && state !== "preset" && state !== "learned" && state !== "stock_profile")) return [];
+    const source = sourceLabels[code] ?? "未知来源";
+    return [{ hand: i === 0 ? "左手" : "右手", source, tracked: code === 1 || code === 2 }];
+  });
 }
 
 export const minMbps = 20;

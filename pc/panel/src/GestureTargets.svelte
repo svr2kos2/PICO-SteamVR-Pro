@@ -24,8 +24,14 @@
   const changed = $derived(targets.length !== output.targets.length ||
     targets.some(t => !output.targets.includes(t)));
   const isSteam = (id: string) => id.startsWith("steamvr.");
-  const scrollHint = $derived(module.id === "psvrp.middle" &&
-    (output.id === "pinch" || output.id === "movement"));
+  const scrollHint = $derived.by(() => {
+    if (module.id !== "psvrp.middle") return null;
+    if (output.id === "left_pinch" || output.id === "left_movement")
+      return { hand: "左手", action: "移动（Move）" };
+    if (output.id === "pinch" || output.id === "movement")
+      return { hand: "右手", action: "转向（Turn，动作名 Rotate）" };
+    return null;
+  });
   const groups = $derived.by(() => {
     const groups = new Map([
       ["SteamVR 设备", [] as Gestures["destinations"]],
@@ -71,7 +77,7 @@
   </div>
   <div class="options">
     {#if scrollHint}
-      <p id="scroll-hint">将中指捏合和右手掌摇杆都发往右手，Dashboard 默认锁定光标并按自然方向连续滚动。摇杆默认绑定 VRChat 的 Move，可在 SteamVR Input 中改绑。</p>
+      <p id="scroll-hint">将「{scrollHint.hand}中指捏合」和「{scrollHint.hand}掌摇杆」都发给 SteamVR {scrollHint.hand}，可在 Dashboard 锁定光标并按自然方向连续滚动。VRChat 默认用这只手{scrollHint.action}。可在 SteamVR Input 中改绑。</p>
     {/if}
     {#each groups as [section, group] (section)}
       <fieldset>

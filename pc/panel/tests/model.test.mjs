@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyingVideo, canApply, direction, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
+  applyingVideo, canApply, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
   qualityLevels, stationSource, stationUncertainty, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
@@ -24,6 +24,86 @@ const base = {
 test("an unavailable core cannot receive settings", () => {
   assert.equal(direction(null, "uplink"), "状态未知");
   assert.equal(canApply(null, preferences(base)), false);
+});
+
+test("controller fusion reports launch results separately from the saved preference", () => {
+  const note = (enabled, left, right = left) => fusionNote({
+    index_fusion: enabled, phase: "reconnecting", stream: { index_fusion: [left, right] },
+  });
+  assert.equal(fusionNote(base), "");
+  assert.equal(note(false, "off"), "");
+  assert.match(note(true, "off"), /未开启.*下次启动将开启/);
+  assert.match(note(false, "matched"), /已启用 Index 1.0 内置配置.*下次启动将关闭/);
+  assert.match(note(true, "matched", "missing"), /左手已启用 Index 1.0 内置配置.*右手未找到/);
+  assert.match(note(true, "ambiguous", "stock_profile"), /配置冲突.*手柄原版配置/);
+  assert.match(note(true, "learning", "incompatible"), /左手正在学习手柄输入，保留普通输入.*右手学习配置与本机资源不兼容，保留普通输入/);
+  assert.match(note(false, "learned"), /已启用学习配置.*下次启动将关闭/);
+  assert.match(note(true, "private"), /私有实例/);
+  assert.match(note(true, "no_hands"), /手追不可用/);
+  assert.match(note(true, "proxy_unavailable"), /代理缺失/);
+});
+
+test("fusion sources follow the active driver and clear during standby", () => {
+  const read = (sources, sides = ["matched", "stock_profile"], phase = "streaming") =>
+    currentFusionSources({ phase, index_fusion: false,
+      stream: { index_fusion: sides, fusion_sources: sources, hands_active: [false, true] } });
+  assert.deepEqual(read([1, 2]), [
+    { hand: "左手", source: "PICO 手追", tracked: true },
+    { hand: "右手", source: "实体手柄", tracked: true },
+  ]);
+  assert.deepEqual(read([0, 3]), [
+    { hand: "左手", source: "融合未激活", tracked: false },
+    { hand: "右手", source: "暂无有效追踪", tracked: false },
+  ]);
+  assert.deepEqual(read([4, 5]), [
+    { hand: "左手", source: "实体手柄已接管输入，位姿无效", tracked: false },
+    { hand: "右手", source: "注册失败，已回退普通手追", tracked: false },
+  ]);
+  assert.deepEqual(read([1, 2], ["missing", "off"]), []);
+  assert.deepEqual(read([1, 2], ["learning", "incompatible"]), []);
+  assert.deepEqual(read([1, 2], ["unavailable", "preset"]), [
+    { hand: "右手", source: "实体手柄", tracked: true },
+  ]);
+  assert.deepEqual(read([2, 1], ["learned", "learning"]), [
+    { hand: "左手", source: "实体手柄", tracked: true },
+  ]);
+  assert.deepEqual(read([2, 1], ["learned", "learned"]), read([2, 1]));
+  assert.deepEqual(read([null, 7]), [{ hand: "右手", source: "未知来源", tracked: false }]);
+  assert.deepEqual(read(undefined), []);
+  for (const phase of ["idle", "connected", "reconnecting", "stopping"]) {
+    assert.deepEqual(read([2, 1], undefined, phase), []);
+  }
+});
+
+test("fusion presets reflect only the local catalog and never replace a saved selection", () => {
+  const snapshot = { index_fusion: false, fusion_preset: "off", fusion_presets: [] };
+  assert.deepEqual([...fusionOptions(snapshot).names.values()], ["关闭", "自动识别"]);
+  snapshot.fusion_presets.push({ id: "fixture", name: "本机手柄" });
+  assert.deepEqual([...fusionOptions(snapshot).names.values()], ["关闭", "自动识别", "本机手柄"]);
+  assert.equal(snapshot.fusion_preset, "off");
+  snapshot.fusion_preset = "removed";
+  const options = fusionOptions(snapshot);
+  assert(options.unavailable);
+  assert.equal(options.names.get("removed"), "不可用（removed）");
+  assert.equal(snapshot.fusion_preset, "removed");
+  snapshot.fusion_presets.push({ id: "removed", name: "重新安装的手柄" });
+  assert(!fusionOptions(snapshot).unavailable);
+});
+
+test("preset changes compare the saved id to the actual SteamVR launch id", () => {
+  const note = (saved, active, state = "preset") => fusionNote({
+    index_fusion: saved !== "off", fusion_preset: saved,
+    fusion_presets: [{ id: "demo", name: "演示手柄" }],
+    stream: { fusion_preset: active, index_fusion: [state, state] },
+  });
+  assert.equal(note("demo", null), "");
+  assert.equal(note("off", "off", "off"), "");
+  assert.match(note("auto", "off", "off"), /本次启动 · 关闭.*下次启动将使用「自动识别」/);
+  assert.match(note("demo", "auto"), /自动识别.*下次启动将使用「演示手柄」/);
+  assert.match(note("auto", "demo"), /演示手柄.*下次启动将使用「自动识别」/);
+  assert.match(note("off", "demo"), /演示手柄.*下次启动将关闭融合/);
+  assert.equal(note("demo", "demo"), "本次启动 · 演示手柄 · 已启用手柄预设。");
+  assert.match(note("missing", "missing", "unavailable"), /预设已不可用，保留普通输入/);
 });
 
 test("one uncertainty source per room, including old cores and genuine zeros", () => {

@@ -29,8 +29,10 @@
   let videoTimer: number | undefined;
   let switching = $state(false);
   let streamError = $state("");
-  const settingCommands = { share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr" };
-  let settingErrors = $state({ share_inputs: "", private_steamvr: "" });
+  const settingCommands = {
+    share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr", index_fusion: "set_index_fusion",
+  };
+  let settingErrors = $state({ share_inputs: "", private_steamvr: "", index_fusion: "" });
   const steamVr = $derived(steamVrMode(core));
   const steamVrRunning = $derived(steamVr.active !== null || !!core?.stream?.server_pid ||
     core?.phase === "streaming" || core?.phase === "reconnecting");
@@ -62,6 +64,7 @@
     if (core && videoChanged(core.video, value.video)) videoError = "";
     if (core?.share_inputs !== value.share_inputs) settingErrors.share_inputs = "";
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
+    if (core?.index_fusion !== value.index_fusion || core?.fusion_preset !== value.fusion_preset) settingErrors.index_fusion = "";
     if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
     core = value;
     if (sync) audio = preferences(value);
@@ -82,7 +85,7 @@
     if (manual) {
       clearMessage();
       streamError = "";
-      settingErrors = { share_inputs: "", private_steamvr: "" };
+      settingErrors = { share_inputs: "", private_steamvr: "", index_fusion: "" };
       alignmentError = "";
       gestureError = "";
     }
@@ -126,7 +129,7 @@
     }
   }
 
-  async function toggleSetting(key: keyof typeof settingCommands) {
+  async function saveSetting(key: keyof typeof settingCommands, preset?: string) {
     if (saving || switching || !core) return;
     switching = true;
     ++ticket;
@@ -134,7 +137,10 @@
     settingErrors[key] = "";
     try {
       // Keep the last confirmed value until the core has persisted the change.
-      applySnapshot(await invoke<Snapshot>(settingCommands[key], { enabled: !core[key] }));
+      const updated = preset === undefined
+        ? await invoke<Snapshot>(settingCommands[key], { enabled: !core[key] })
+        : await invoke<Snapshot>("set_fusion_preset", { preset });
+      applySnapshot(updated);
       stamp();
     } catch (error) {
       settingErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
@@ -449,7 +455,8 @@
         </button>
       </div>
       {#if core}
-        <InputSettings {core} error={gestureError} busy={saving || switching} edit={editGesture} />
+        <InputSettings {core} error={gestureError} busy={saving || switching} edit={editGesture}
+          fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取输入设置。"}</div>
       {/if}
@@ -507,7 +514,7 @@
             </div>
             <button class="switch" role="switch" aria-labelledby="steamvr-label"
               aria-describedby="steamvr-note" aria-checked={steamVr.saved}
-              disabled={saving || switching} onclick={() => toggleSetting("private_steamvr")}></button>
+              disabled={saving || switching} onclick={() => saveSetting("private_steamvr")}></button>
           </div>
           {#if settingErrors.private_steamvr}
             <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.private_steamvr}</div>
@@ -527,7 +534,7 @@
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"
               aria-describedby="sharing-note" aria-checked={core.share_inputs}
-              disabled={saving || switching} onclick={() => toggleSetting("share_inputs")}></button>
+              disabled={saving || switching} onclick={() => saveSetting("share_inputs")}></button>
           </div>
           {#if settingErrors.share_inputs || core.sharing_error}
             <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.share_inputs || core.sharing_error}</div>

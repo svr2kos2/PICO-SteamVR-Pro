@@ -17,6 +17,12 @@ pub struct Status {
     video: Video,
     #[serde(default)]
     private_steamvr: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index_fusion: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fusion_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fusion_presets: Option<Vec<Device>>,
     share_inputs: bool,
     sharing_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +195,11 @@ impl AlignmentAction {
 struct Stream {
     address: Option<String>,
     private_steamvr: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index_fusion: Option<[String; 2]>,
+    fusion_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fusion_sources: Option<[Option<u8>; 2]>,
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -278,6 +289,12 @@ enum Request {
     },
     SetPrivateSteamvr {
         enabled: bool,
+    },
+    SetIndexFusion {
+        enabled: bool,
+    },
+    SetFusionPreset {
+        preset: String,
     },
     SetAlignment {
         enabled: bool,
@@ -520,6 +537,22 @@ pub async fn set_private_steamvr(
     enabled: bool,
 ) -> Result<Status, String> {
     send(core.pid(false)?, Request::SetPrivateSteamvr { enabled }).await
+}
+
+#[tauri::command]
+pub async fn set_index_fusion(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetIndexFusion { enabled }).await
+}
+
+#[tauri::command]
+pub async fn set_fusion_preset(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    preset: String,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetFusionPreset { preset }).await
 }
 
 #[tauri::command]
@@ -849,9 +882,18 @@ mod tests {
         });
         let legacy: Status = serde_json::from_value(status.clone()).unwrap();
         assert!(!legacy.private_steamvr);
+        assert!(legacy.index_fusion.is_none());
+        assert!(legacy.fusion_preset.is_none() && legacy.fusion_presets.is_none());
         assert_eq!(legacy.stream.unwrap().private_steamvr, None);
 
         for enabled in [true, false] {
+            assert_eq!(
+                serde_json::to_value(Request::SetIndexFusion { enabled }).unwrap(),
+                serde_json::json!({"op":"set_index_fusion","enabled":enabled})
+            );
+            status["index_fusion"] = enabled.into();
+            status["stream"]["index_fusion"] = serde_json::json!(["matched", "ambiguous"]);
+            status["stream"]["fusion_sources"] = serde_json::json!([4, null]);
             assert_eq!(
                 serde_json::to_value(Request::SetPrivateSteamvr { enabled }).unwrap(),
                 serde_json::json!({"op":"set_private_steamvr","enabled":enabled})
@@ -863,10 +905,55 @@ mod tests {
                 assert_eq!(parsed.private_steamvr, enabled);
                 assert_eq!(parsed.stream.as_ref().unwrap().private_steamvr, active);
                 let result = serde_json::to_value(parsed).unwrap();
+                assert_eq!(result["index_fusion"], enabled);
+                assert_eq!(
+                    result["stream"]["fusion_sources"],
+                    serde_json::json!([4, null])
+                );
+                assert_eq!(
+                    result["stream"]["index_fusion"],
+                    status["stream"]["index_fusion"]
+                );
                 assert_eq!(result["private_steamvr"], enabled);
                 assert_eq!(
                     result["stream"]["private_steamvr"],
                     serde_json::json!(active)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fusion_presets_forward_the_local_catalog_and_keep_the_launch_selection() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        status["fusion_presets"] = json!([{"id":"test_wand","name":"本地手柄"}]);
+        status["stream"] = json!({
+            "frames":0,"dropped":0,"fps":0.0,"encode_us":0,"gaze_active":false,
+            "vrs_supported":false,"dynamic_supported":false,"hevc_supported":false,
+            "index_fusion":["preset","unavailable"]
+        });
+        for preset in ["off", "auto", "test_wand", "removed"] {
+            let request = Request::SetFusionPreset {
+                preset: preset.into(),
+            };
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                json!({"op":"set_fusion_preset","preset":preset})
+            );
+            status["index_fusion"] = json!(preset != "off");
+            status["fusion_preset"] = json!(preset);
+            for active in [None, Some("test_wand")] {
+                status["stream"]["fusion_preset"] = json!(active);
+                let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+                let value = serde_json::to_value(parsed).unwrap();
+                assert_eq!(value["fusion_preset"], preset);
+                assert_eq!(value["fusion_presets"], status["fusion_presets"]);
+                assert_eq!(value["stream"]["fusion_preset"], json!(active));
+                assert_eq!(
+                    value["stream"]["index_fusion"],
+                    status["stream"]["index_fusion"]
                 );
             }
         }

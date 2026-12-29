@@ -24,7 +24,7 @@ pub fn persist(value: &impl Serialize, path: &Path) -> io::Result<()> {
     result
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub share_inputs: bool,
@@ -33,10 +33,25 @@ pub struct Preferences {
     #[serde(default)]
     pub private_steamvr: bool,
     #[serde(default)]
+    pub index_fusion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fusion_preset: Option<String>,
+    #[serde(default)]
     pub alignment: bool,
 }
 
 impl Preferences {
+    pub fn fusion_preset(&self) -> &str {
+        self.fusion_preset
+            .as_deref()
+            .unwrap_or(if self.index_fusion { "auto" } else { "off" })
+    }
+
+    pub fn select_fusion(&mut self, preset: String) {
+        self.index_fusion = preset != "off";
+        self.fusion_preset = Some(preset);
+    }
+
     pub fn load(path: &Path) -> Self {
         match fs::read(path).and_then(|bytes| {
             // VRS now follows the headset capability. Ignore either legacy
@@ -45,7 +60,11 @@ impl Preferences {
             if let Some(fields) = stored.as_object_mut() {
                 fields.remove("peripheral_vrs");
             }
-            Ok(serde_json::from_value(stored)?)
+            let mut saved: Self = serde_json::from_value(stored)?;
+            // Retain a previously selected family even if its resources are
+            // missing now. Falling back to auto could claim another device.
+            saved.index_fusion = saved.fusion_preset() != "off";
+            Ok(saved)
         }) {
             Ok(saved) => saved,
             Err(err) => {
@@ -191,6 +210,36 @@ impl Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_fusion_switch_and_saved_family_survive_reload() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("psvrp-fusion-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("settings-v1.json");
+        for (enabled, preset) in [(false, "off"), (true, "auto")] {
+            let old =
+                serde_json::json!({"share_inputs":true,"index_fusion":enabled,"alignment":true});
+            let bytes = serde_json::to_vec(&old)?;
+            fs::write(&path, &bytes)?;
+            let mut saved = Preferences::load(&path);
+            assert_eq!(saved.fusion_preset(), preset);
+            assert_eq!(saved.index_fusion, enabled);
+            assert_eq!(fs::read(&path)?, bytes);
+            saved.select_fusion("fixture_pad".into());
+            persist(&saved, &path)?;
+            let reloaded = Preferences::load(&path);
+            assert_eq!(reloaded.fusion_preset(), "fixture_pad");
+            assert!(reloaded.index_fusion && reloaded.share_inputs && reloaded.alignment);
+        }
+        for (preset, enabled) in [("off", false), ("auto", true), ("fixture_pad", true)] {
+            let settings = serde_json::json!({"share_inputs":true,"index_fusion":!enabled,"fusion_preset":preset});
+            fs::write(&path, serde_json::to_vec(&settings)?)?;
+            assert_eq!(Preferences::load(&path).index_fusion, enabled);
+        }
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)
+    }
 
     #[test]
     fn aadt_is_the_default_and_roundtrips() -> io::Result<()> {

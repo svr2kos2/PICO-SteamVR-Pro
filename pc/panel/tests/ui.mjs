@@ -116,6 +116,13 @@ try {
           if (window.pauseMode) await new Promise(resolve => { window.releaseMode = resolve; });
           // Keep the currently running SteamVR instance intact.
           window.testState.private_steamvr = args.enabled;
+        } else if (command === "set_index_fusion") {
+          if (window.rejectFusion) throw "无法保存融合设置。";
+          window.testState.index_fusion = args.enabled;
+        } else if (command === "set_fusion_preset") {
+          if (window.rejectFusion) throw "无法保存手柄预设。";
+          window.testState.fusion_preset = args.preset;
+          window.testState.index_fusion = args.preset !== "off";
         } else if (command === "alignment_details") {
           const result = structuredClone(window.testState);
           const item = result.alignment.anchors.find(a => a.target === args.target);
@@ -1325,9 +1332,144 @@ async function checkAnchorDetails(page, room) {
   await page.evaluate(() => { window.mismatchedTarget = false; });
 }
 
+async function checkFusionPresets(page, text) {
+  const select = page.getByRole("combobox", { name: "手柄自动融合" });
+  const refresh = () => text("刷新状态").click();
+  // A previously disabled user opens the panel before starting SteamVR.
+  await page.evaluate(() => {
+    window.testState.index_fusion = false;
+    window.testState.fusion_preset = "off";
+    window.testState.fusion_presets = [
+      { id: "fixture", name: "本机手柄" }, { id: "wand", name: "另一种手柄" },
+    ];
+    window.testState.stream.fusion_preset = null;
+    window.testState.stream.index_fusion = null;
+  });
+  await refresh();
+  await select.waitFor();
+  assert.equal(await page.getByRole("switch", { name: "手柄自动融合" }).count(), 0);
+  assert.deepEqual(await select.locator("option").allTextContents(), ["关闭", "自动识别", "本机手柄", "另一种手柄"]);
+  assert.equal(await select.inputValue(), "off");
+  assert.equal(await page.evaluate(() => window.calls.includes("set_fusion_preset")), false);
+  await page.getByText(/首次打开.*只匹配该型号.*自动识别.*学习未知手柄/).waitFor();
+  await page.evaluate(() => { window.rejectFusion = true; });
+  await select.selectOption("wand");
+  await text("无法保存手柄预设。").waitFor();
+  assert.equal(await select.inputValue(), "off");
+  await page.evaluate(() => { window.rejectFusion = false; });
+  await select.selectOption("fixture");
+  await text("无法保存手柄预设。").waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => window.testState.fusion_preset), "fixture");
+  await page.evaluate(() => {
+    window.testState.stream.fusion_preset = "fixture";
+    window.testState.stream.index_fusion = ["preset", "unavailable"];
+    window.testState.stream.fusion_sources = [2, 1];
+  });
+  await refresh();
+  await page.getByText(/本次启动 · 本机手柄.*左手已启用手柄预设.*右手预设已不可用/).waitFor();
+  const live = page.getByRole("status", { name: "当前输入来源" });
+  await live.getByText("左手 · 实体手柄").waitFor();
+  assert.equal(await live.getByText(/右手/).count(), 0);
+  await select.selectOption("wand");
+  await page.getByText(/本次启动 · 本机手柄.*下次启动将使用「另一种手柄」/).waitFor();
+  assert.equal(await select.inputValue(), "wand");
+  await page.evaluate(() => { window.testState.fusion_presets = []; });
+  await refresh();
+  await page.getByText(/已保存的预设在本机不可用/).waitFor();
+  assert.equal(await select.inputValue(), "wand");
+  assert(await select.locator("option[value=wand]").isDisabled());
+  assert.deepEqual(await select.locator("option").allTextContents(), ["关闭", "自动识别", "不可用（wand）"]);
+  await select.selectOption("auto");
+  await page.getByText(/下次启动将使用「自动识别」/).waitFor();
+  assert.equal(await select.inputValue(), "auto");
+  assert(await select.evaluate(el => el.getBoundingClientRect().right <= innerWidth));
+  await page.evaluate(() => { window.testState.private_steamvr = true; });
+  await refresh();
+  await page.getByText(/请先在「设置」关闭私有/).waitFor();
+  assert(await select.locator("option[value=auto]").isDisabled());
+  await select.selectOption("off");
+  await page.getByText(/下次启动将关闭融合/).waitFor();
+  assert(await select.isDisabled());
+  assert.equal(await page.evaluate(() => window.testState.index_fusion), false);
+  await page.evaluate(() => { window.testState.private_steamvr = false; });
+  await refresh();
+}
+
 async function checkGestures(page, text) {
   await text("输入").click();
   await text("当前核心不支持手势模块，请更新桌面程序。").waitFor();
+  const fusion = page.getByRole("switch", { name: "手柄自动融合" });
+  assert.equal(await fusion.count(), 0); // Older core
+  await page.evaluate(() => {
+    window.testState.index_fusion = false;
+    window.testState.private_steamvr = true;
+    window.testState.stream.index_fusion = ["off", "off"];
+  });
+  await text("刷新状态").click();
+  await page.getByText(/请先在「设置」关闭私有/).waitFor();
+  await page.getByText(/个人环境.*手追.*Lighthouse.*只支持一种手柄型号/).waitFor();
+  await page.getByText(/Index 1.0 优先使用内置配置.*首次正常注册.*学习.*下次启动 SteamVR.*部分型号不兼容/).waitFor();
+  assert(await fusion.isDisabled());
+  await page.evaluate(() => {
+    window.testState.private_steamvr = false;
+    window.rejectFusion = true;
+  });
+  await text("刷新状态").click();
+  await fusion.click();
+  await text("无法保存融合设置。").waitFor();
+  assert(!(await fusion.isChecked()));
+  const before = await page.evaluate(() => {
+    window.rejectFusion = false;
+    return structuredClone(window.testState);
+  });
+  await fusion.click();
+  await page.getByText(/下次启动将开启融合/).waitFor();
+  assert(await fusion.isChecked());
+  assert.deepEqual(await page.evaluate(() => window.testState), { ...before, index_fusion: true });
+  await page.evaluate(() => {
+    window.testState.stream.index_fusion = ["matched", "ambiguous"];
+    window.testState.stream.fusion_sources = [1, 2];
+  });
+  await text("刷新状态").click();
+  await page.getByText(/左手已启用 Index 1.0 内置配置.*右手配置冲突/).waitFor();
+  const live = page.getByRole("status", { name: "当前输入来源" });
+  await live.getByText("左手 · PICO 手追").waitFor();
+  assert.equal(await live.getByText(/右手/).count(), 0);
+  await page.evaluate(() => {
+    window.testState.stream.index_fusion = ["matched", "stock_profile"];
+    window.testState.stream.fusion_sources = [2, 4];
+  });
+  await live.getByText("左手 · 实体手柄").waitFor();
+  await live.getByText("右手 · 实体手柄已接管输入，位姿无效").waitFor();
+  await page.evaluate(() => {
+    window.testState.stream.index_fusion = ["learning", "incompatible"];
+  });
+  await text("刷新状态").click();
+  await page.getByText(/左手正在学习手柄输入.*右手学习配置与本机资源不兼容，保留普通输入/).waitFor();
+  await live.waitFor({ state: "detached" });
+  await page.evaluate(() => {
+    window.testState.stream.index_fusion = ["learned", "learned"];
+    window.testState.stream.fusion_sources = [2, 1];
+  });
+  await text("刷新状态").click();
+  await page.getByText(/本次启动 · 已启用学习配置/).waitFor();
+  await live.getByText("左手 · 实体手柄").waitFor();
+  await live.getByText("右手 · PICO 手追").waitFor();
+  await fusion.click();
+  await page.getByText(/下次启动将关闭融合/).waitFor();
+  assert(await live.isVisible());
+  await page.evaluate(() => { window.testState.phase = "reconnecting"; });
+  await text("刷新状态").click();
+  await live.waitFor({ state: "detached" });
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    window.testState.stream.fusion_sources = [5, 3];
+  });
+  await text("刷新状态").click();
+  await live.getByText("左手 · 注册失败，已回退普通手追").waitFor();
+  await live.getByText("右手 · 暂无有效追踪").waitFor();
+  assert(await fusion.evaluate(button => button.getBoundingClientRect().right <= innerWidth));
+  await checkFusionPresets(page, text);
   await page.evaluate(() => {
     const output = (id, name, kind, device) => ({ id, name, kind, targets: ["steamvr." + device], active: false, value: 0 });
     const builtin = (id, name, outputs) => ({ id, name, outputs, inputs: [], builtin: true, enabled: true, error: null });
@@ -1337,9 +1479,11 @@ async function checkGestures(page, text) {
       ]),
       builtin("psvrp.middle", "中指捏合", [
         output("pinch", "右手中指捏合", "button", "right"), output("movement", "右手掌摇杆", "joystick", "right"),
+        output("left_pinch", "左手中指捏合", "button", "left"), output("left_movement", "左手掌摇杆", "joystick", "left"),
       ]),
       builtin("psvrp.index", "食指捏合", [
         output("pinch", "右手食指捏合", "button", "right"), output("strength", "右手食指力度", "trigger", "right"),
+        output("left_pinch", "左手食指捏合", "button", "left"), output("left_strength", "左手食指力度", "trigger", "left"),
       ]),
     ];
     const steam = (id, name) => ({ id: "steamvr." + id, name: "SteamVR · " + name,
@@ -1368,11 +1512,18 @@ async function checkGestures(page, text) {
   const target = name => dialog.getByRole("checkbox", { name });
   const apply = dialog.getByRole("button", { name: "应用" });
   assert.equal(await down.innerText(), "SteamVR · 左手");
-  const rightHandDefaults = ["食指捏合 · 右手食指捏合", "食指捏合 · 右手食指力度",
-    "中指捏合 · 右手中指捏合", "中指捏合 · 右手掌摇杆"];
-  for (const name of rightHandDefaults) assert.equal(await route(name).innerText(), "SteamVR · 右手");
-  assert(await page.getByText(/默认由虚拟右手控制光标/).isVisible());
-  assert(await page.getByText(/Dashboard 锁定光标并连续滚动，在 VRChat 控制移动（Move）/).isVisible());
+  const checkHandDefaults = async () => {
+    for (const hand of ["右手", "左手"]) {
+      for (const name of [`食指捏合 · ${hand}食指捏合`, `食指捏合 · ${hand}食指力度`,
+        `中指捏合 · ${hand}中指捏合`, `中指捏合 · ${hand}掌摇杆`]) {
+        assert.equal(await route(name).innerText(), "SteamVR · " + hand);
+      }
+    }
+  };
+  await checkHandDefaults();
+  assert(await page.getByText(/Dashboard 看向目标，左右手.*点击.*拖动/).isVisible());
+  assert(await page.getByText(/左右手各有一个虚拟摇杆.*Dashboard.*锁定光标.*连续滚动/).isVisible());
+  assert(await page.getByText(/VRChat.*左手移动（Move）.*右手转向（Turn，动作名 Rotate）.*实体手柄/).isVisible());
   assert(await page.getByText(/下移或前伸为前推，上移或后收为后拉，左右同向，松手回中/).isVisible());
   assert.equal(await page.getByRole("button", { name: /移除/ }).count(), 0);
   await page.evaluate(() => {
@@ -1439,17 +1590,17 @@ async function checkGestures(page, text) {
   assert.equal(await target("PSVRP · 切换全屏透视").count(), 0);
   await target("PSVRP · 串流音量").check();
   await apply.click();
-  const scrollHint = page.getByText(/中指捏合和右手掌摇杆都发往右手/);
+  const scrollHint = dialog.locator("#scroll-hint");
   assert.equal(await scrollHint.count(), 0);
   await route("中指捏合 · 右手中指捏合").click();
   assert(await scrollHint.isVisible());
-  assert.match(await scrollHint.innerText(), /自然方向连续滚动.*默认绑定 VRChat 的 Move.*SteamVR Input/);
+  assert.match(await scrollHint.innerText(), /右手中指捏合.*右手掌摇杆.*SteamVR 右手.*自然方向连续滚动.*VRChat.*转向.*Rotate.*SteamVR Input/);
   await text("取消").click();
   await route("中指捏合 · 右手掌摇杆").click();
   assert(await text("中指捏合 · 右手掌摇杆 · 摇杆").isVisible());
   assert(await target("手掌滚动 · 摇杆输入").isEnabled());
   assert.equal(await target("手掌滚动 · 触控输入").count(), 0);
-  // The right hand owns the gaze cursor, but routing to the HMD is still allowed.
+  // A custom destination on one hand must survive edits to the other hand.
   await target("SteamVR · 右手").uncheck();
   await target("SteamVR · 头显").check();
   assert(await scrollHint.isVisible());
@@ -1457,6 +1608,28 @@ async function checkGestures(page, text) {
   assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)),
     { command: "bind_gesture", args: { id: "psvrp.middle", output: "movement", targets: ["steamvr.hmd"] } });
   assert.equal(await route("中指捏合 · 右手掌摇杆").innerText(), "SteamVR · 头显");
+  await route("中指捏合 · 左手中指捏合").click();
+  assert.match(await scrollHint.innerText(), /左手中指捏合.*左手掌摇杆.*SteamVR 左手.*连续滚动.*VRChat.*移动（Move）/);
+  await text("取消").click();
+  await route("中指捏合 · 左手掌摇杆").click();
+  assert(await scrollHint.isVisible());
+  assert(await target("SteamVR · 左手").isChecked());
+  await target("手掌滚动 · 摇杆输入").check();
+  await apply.click();
+  assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)), {
+    command: "bind_gesture", args: { id: "psvrp.middle", output: "left_movement",
+      targets: ["steamvr.left", "module:example.scroll:stick"] },
+  });
+  assert.equal(await route("中指捏合 · 右手掌摇杆").innerText(), "SteamVR · 头显");
+  await route("食指捏合 · 左手食指力度").click();
+  assert(!(await target("PSVRP · 串流音量").isChecked()));
+  await target("PSVRP · 串流亮度").check();
+  await apply.click();
+  assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)), {
+    command: "bind_gesture", args: { id: "psvrp.index", output: "left_strength",
+      targets: ["steamvr.left", "psvrp.brightness"] },
+  });
+  assert.match(await route("食指捏合 · 右手食指力度").innerText(), /串流音量/);
   assert.equal(await scrollHint.count(), 0);
   assert(await text("输出 · 触控板").isVisible());
   for (const control of [route("手掌滚动 · 手掌朝向"), route("手掌滚动 · 触摸位置"), rate]) {
@@ -1491,7 +1664,7 @@ async function checkGestures(page, text) {
   await text("恢复默认").click();
   await text("确认恢复").click();
   assert.equal(await down.innerText(), "SteamVR · 左手");
-  for (const name of rightHandDefaults) assert.equal(await route(name).innerText(), "SteamVR · 右手");
+  await checkHandDefaults();
   assert.equal(await rate.innerText(), "未绑定");
   assert(!(await toggle("手掌滚动").isChecked()));
   await page.getByRole("button", { name: "移除手掌滚动" }).click();
@@ -1511,14 +1684,17 @@ async function checkGestures(page, text) {
     const ports = inputs.map(p => ({ id: "module:demo.0:" + p.id, name: p.name, kinds: [p.kind] }));
     g.destinations.push(...ports);
     g.modules[0].outputs[0].targets.push(...ports.slice(0, 11).map(p => p.id));
-    // Six built-in destinations plus 30 outputs on all three SteamVR devices.
+    // Fill the remaining SteamVR slots after counting both hands' defaults.
+    const devices = ["steamvr.left", "steamvr.right", "steamvr.hmd"];
+    const used = g.modules.flatMap(m => m.outputs.flatMap(o => o.targets)).filter(t => devices.includes(t)).length;
+    const slots = Array.from({ length: 96 - used }, (_, i) => devices[i % devices.length]);
     for (let i = 0; i < 3; i++) {
       g.modules.push({
         id: "demo." + i, name: "演示 " + i, inputs: i === 0 ? inputs : [],
         enabled: true, builtin: false, error: null,
         outputs: Array.from({ length: 10 }, (_, j) => ({
           id: "o" + j, name: "按键 " + j, kind: "button", active: false, value: 0,
-          targets: ["steamvr.left", "steamvr.right", "steamvr.hmd"],
+          targets: slots.splice(0, devices.length),
         })),
       });
     }

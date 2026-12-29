@@ -116,6 +116,12 @@ enum Request {
     SetPrivateSteamvr {
         enabled: bool,
     },
+    SetIndexFusion {
+        enabled: bool,
+    },
+    SetFusionPreset {
+        preset: String,
+    },
     SetAlignment {
         enabled: bool,
     },
@@ -168,6 +174,8 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
+        Request::SetIndexFusion { enabled } => stream.save_index_fusion(enabled),
+        Request::SetFusionPreset { preset } => stream.save_fusion_preset(preset),
         Request::SetAlignment { enabled } => stream.save_alignment(enabled),
         Request::AlignmentDetails { target } => stream
             .alignment_snapshot(&target)
@@ -206,6 +214,9 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
         "private_steamvr":stream.private_steamvr(),
+        "index_fusion":stream.index_fusion(),
+        "fusion_preset":stream.fusion_preset(),
+        "fusion_presets":stream.fusion_presets(),
         "alignment":alignment.unwrap_or_else(||stream.alignment_status()),
         "share_inputs":stream.share_inputs(),"sharing_error":stream.sharing_error(),
         "downlink":audio.downlink,"uplink":audio.uplink,"device_id":audio.device_id,
@@ -361,6 +372,20 @@ mod tests {
         assert_eq!(r["status"]["share_inputs"], false);
         assert_eq!(r["status"]["openxr_rotation"], true);
         assert_eq!(r["status"]["private_steamvr"], false);
+        assert_eq!(r["status"]["index_fusion"], false);
+        assert_eq!(r["status"]["fusion_preset"], "off");
+        assert_eq!(
+            r["status"]["stream"].get("fusion_preset"),
+            Some(&Value::Null)
+        );
+        for preset in r["status"]["fusion_presets"].as_array().unwrap() {
+            assert!(preset["name"].is_string());
+            assert!(!matches!(
+                preset["id"].as_str().unwrap(),
+                "" | "auto" | "off"
+            ));
+        }
+        assert_eq!(r["status"]["stream"]["index_fusion"], Value::Null);
         assert_eq!(
             r["status"]["stream"].get("private_steamvr"),
             Some(&Value::Null)
@@ -375,7 +400,15 @@ mod tests {
             |enabled: bool| format!("{{\"op\":\"set_input_sharing\",\"enabled\":{enabled}}}\n");
         let private =
             |enabled: bool| format!("{{\"op\":\"set_private_steamvr\",\"enabled\":{enabled}}}\n");
+        let fusion =
+            |enabled: bool| format!("{{\"op\":\"set_index_fusion\",\"enabled\":{enabled}}}\n");
+        let preset = |id: &str| format!("{{\"op\":\"set_fusion_preset\",\"preset\":\"{id}\"}}\n");
         for invalid in [
+            r#"{"op":"set_index_fusion","enabled":true,"left":"LHR-00000001"}"#,
+            r#"{"op":"set_fusion_preset","preset":"auto","enabled":true}"#,
+            r#"{"op":"set_fusion_preset","preset":true}"#,
+            r#"{"op":"set_fusion_preset"}"#,
+            r#"{"op":"set_fusion_preset","preset":"../unknown"}"#,
             r#"{"op":"set_private_steamvr"}"#,
             r#"{"op":"set_private_steamvr","enabled":1}"#,
             r#"{"op":"set_private_steamvr","enabled":true,"restart":true}"#,
@@ -396,7 +429,33 @@ mod tests {
         assert!(enabled["status"]["sharing_error"].is_null());
         let saved = || Controller::new(dir.join("video-v1.json"), false, Audio::default());
         assert!(saved().share_inputs());
+        let matched = exchange(&name, fusion(true).as_bytes()).await?;
+        assert_eq!(matched["status"]["index_fusion"], true);
+        assert_eq!(matched["status"]["fusion_preset"], "auto");
+        assert_eq!(matched["status"]["alignment"]["enabled"], false);
+        assert_eq!(matched["status"]["stream"]["index_fusion"], Value::Null);
+        assert!(saved().index_fusion());
+        let off = exchange(&name, preset("off").as_bytes()).await?;
+        assert_eq!(off["status"]["index_fusion"], false);
+        assert_eq!(off["status"]["fusion_preset"], "off");
+        assert_eq!(saved().fusion_preset(), "off");
+        let auto = exchange(&name, preset("auto").as_bytes()).await?;
+        assert_eq!(auto["status"]["index_fusion"], true);
+        assert_eq!(auto["status"]["fusion_preset"], "auto");
+        assert_eq!(
+            auto["status"]["fusion_presets"],
+            r["status"]["fusion_presets"]
+        );
         let selected = exchange(&name, private(true).as_bytes()).await?;
+        assert_eq!(selected["status"]["index_fusion"], true);
+        assert_eq!(exchange(&name, fusion(false).as_bytes()).await?["ok"], true);
+        assert_eq!(exchange(&name, fusion(true).as_bytes()).await?["ok"], false);
+        assert_eq!(
+            exchange(&name, preset("auto").as_bytes()).await?["ok"],
+            false
+        );
+        assert!(!saved().index_fusion());
+        assert_eq!(saved().fusion_preset(), "off");
         assert_eq!(selected["ok"], true);
         assert_eq!(selected["status"]["private_steamvr"], true);
         assert_eq!(
@@ -498,6 +557,7 @@ mod tests {
             let mut controller = saved();
             assert!(controller.share_inputs());
             assert!(!controller.private_steamvr());
+            assert!(!controller.index_fusion());
             assert_eq!(std::fs::read_to_string(&prefs)?, old);
             controller.save_sharing(false).unwrap();
             let stored: Value = serde_json::from_slice(&std::fs::read(&prefs)?)?;
@@ -515,6 +575,13 @@ mod tests {
         assert!(!saved().share_inputs());
         std::fs::remove_file(&prefs)?;
         std::fs::create_dir(&prefs)?;
+        assert_eq!(
+            exchange(&name, preset("auto").as_bytes()).await?["ok"],
+            false
+        );
+        let unchanged = exchange(&name, b"{\"op\":\"status\"}\n").await?;
+        assert_eq!(unchanged["status"]["fusion_preset"], "off");
+        assert_eq!(unchanged["status"]["index_fusion"], false);
         assert_eq!(
             exchange(&name, private(true).as_bytes()).await?["ok"],
             false

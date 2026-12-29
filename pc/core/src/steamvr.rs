@@ -1,11 +1,41 @@
 //! Only our SteamVR process tree sees the PSVRP driver. Private mode also
 //! isolates settings, bindings and the room from the user’s SteamVR environment.
 
+mod controllers;
+mod fusion;
+mod fusion_profile;
 mod inputs;
+mod learn_assets;
+mod learning;
 mod lighthouse;
 mod process;
 mod quad;
 
+pub use fusion::FusionState;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FusionPreset {
+    pub id: String,
+    pub name: String,
+}
+
+/// Resolve the current user's OpenVR installation at runtime. No device
+/// list, copied bindings or paths from the build machine are packaged.
+pub fn fusion_presets() -> Vec<FusionPreset> {
+    let Some(local) = env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let Ok((runtime, paths)) = read_registry(Path::new(&local)) else {
+        return Vec::new();
+    };
+    // The catalogue also works before pairing or creating a personal config.
+    let config = paths["config"][0]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(&runtime);
+    learn_assets::presets(&runtime, config)
+}
 use process::{Child, Job, running};
 use serde_json::{Value, json};
 use std::{
@@ -122,11 +152,21 @@ fn user_session(user: &Value, driver: &Path, logs: &Path) -> io::Result<(PathBuf
     Ok((local_path(config)?, paths))
 }
 
+#[derive(Clone, Copy)]
+struct Proxy<'a> {
+    module: &'a Path,
+    alignment: bool,
+    index_fusion: bool,
+    fusion_preset: &'a str,
+}
+
 struct Launch {
     bin: PathBuf,
     directory: PathBuf,
     environment: Vec<u16>,
     alignment: Option<(PathBuf, PathBuf)>,
+    index_fusion: [FusionState; 2],
+    learning: Option<(PathBuf, PathBuf, String)>,
 }
 
 impl Launch {
@@ -137,7 +177,7 @@ impl Launch {
         quad: bool,
         hands: bool,
         user_paths: Option<&Value>,
-        proxy: Option<(&Path, bool)>,
+        proxy: Option<Proxy<'_>>,
     ) -> io::Result<Self> {
         // Keep the registry and logs private to this run. SteamVR needs a stable
         // config root for local binding files and per-application selections.
@@ -161,12 +201,106 @@ impl Launch {
             });
             (config, paths)
         };
+        let requested = proxy
+            .filter(|p| p.index_fusion)
+            .map_or("off", |p| p.fusion_preset);
+        let active = hands && user_paths.is_some() && requested != "off";
+        // Explicit selection must never reserve an unrelated built-in, even
+        // when a previous pair of Index controllers is still remembered.
+        let mut fusion = if active && requested != "auto" {
+            fusion::Selection::skip(FusionState::Missing)
+        } else {
+            fusion::Selection::detect(requested != "off", user_paths.is_some(), hands, &config)
+        };
+        // First connection needs a transparent observer even before a
+        // serial has been paired. Never collect in private or hands-off sessions.
+        let cache = root.join("controller-learning-v1");
+        let plan = if !active || fusion.states.contains(&FusionState::Ambiguous) {
+            None
+        } else if let Some(known) = fusion.profile {
+            // Preserve automatic selection of a verified family, while taking
+            // controls, geometry and Dashboard from this user's installation.
+            // Keep the previous built-in for older incomplete installations.
+            let mut states = [FusionState::Missing; 2];
+            let local =
+                learning::prepare(&cache, runtime, &config, known.controller_type, &mut states);
+            if let Some(plan) = local.filter(|p| fusion.covered_by(p)) {
+                fusion = fusion::Selection::skip(FusionState::Missing);
+                Some(plan)
+            } else {
+                None
+            }
+        } else {
+            learning::prepare(&cache, runtime, &config, requested, &mut fusion.states)
+        };
+        let learned = plan.as_ref().map(learning::Plan::profile);
+        let mut layouts = [None, None];
+        if let (Some(plan), Some(profile)) = (&plan, &learned)
+            && fusion.profile.is_none()
+            && !fusion.states.contains(&FusionState::Ambiguous)
+        {
+            match plan.stage(&directory) {
+                Ok(sides) => {
+                    fusion.apply_layout(
+                        profile,
+                        sides
+                            .each_ref()
+                            .map(|item| item.as_ref().map(|(s, _)| s.clone())),
+                        plan.presets,
+                    );
+                    layouts = sides.map(|item| item.map(|(_, path)| path));
+                }
+                Err(e) => eprintln!("Skipping learned controller layout: {e}"),
+            }
+        }
+        // No observer is needed once both identities are known. A missing
+        // side may still be a newly connected controller with no role hint.
+        let learning = (active
+            && fusion.states.iter().any(|s| {
+                matches!(
+                    s,
+                    FusionState::Missing | FusionState::Learning | FusionState::Incompatible
+                )
+            }))
+        .then_some(cache)
+        .filter(|path| fs::create_dir_all(path).is_ok());
         let proxy_enabled = user_paths.is_some()
-            && proxy.is_some_and(|(dir, _)| {
-                lighthouse::prepare(runtime, &config, &mut paths, dir)
+            && proxy.is_some_and(|p| {
+                if p.index_fusion && !p.alignment && fusion.profile.is_none() && learning.is_none()
+                {
+                    return false;
+                }
+                lighthouse::prepare(runtime, &config, &mut paths, p.module)
                     .inspect_err(|e| eprintln!("Skipping Lighthouse proxy: {e}"))
                     .is_ok()
             });
+        fusion.require_proxy(proxy_enabled);
+        let routes = fusion.profile.is_some_and(|profile| {
+            fusion_profile::stage(
+                runtime,
+                driver,
+                profile,
+                fusion.states.map(|s| {
+                    matches!(
+                        s,
+                        FusionState::Matched | FusionState::Learned | FusionState::Preset
+                    )
+                }),
+            )
+            .inspect_err(|e| eprintln!("Using stock {} profile: {e}", profile.id))
+            .is_ok()
+        });
+        if !routes && fusion.profile.is_some_and(|p| p.id == "learned") {
+            // A new profile may require extra compositor sources or pose
+            // anchors. Keep the physical registration intact on failure.
+            fusion.reject_learned();
+        } else if !routes {
+            for state in &mut fusion.states {
+                if *state == FusionState::Matched {
+                    *state = FusionState::StockProfile;
+                }
+            }
+        }
         fs::write(&registry, serde_json::to_vec_pretty(&paths)?)?;
         // Shared configuration does not imply shared physical coordinates.
         // Keep existing rooms intact and let the HMD describe its own space.
@@ -176,15 +310,18 @@ impl Launch {
             String::new()
         };
         let alignment = proxy
-            .filter(|(_, apply)| *apply && proxy_enabled)
-            .map(|(dir, _)| (dir.to_path_buf(), config.clone()));
+            .filter(|p| p.alignment && proxy_enabled)
+            .map(|p| (p.module.to_path_buf(), config.clone()));
         let room_env = if alignment.is_some() {
             lighthouse::room_overrides(root, runtime)?
         } else {
             Vec::new()
         };
-        let probe =
-            alignment.is_some() || env::var_os("PSVRP_ALIGNMENT_PROBE").is_some_and(|v| v == "1");
+        // A fusion-only session must not start the alignment probe, even
+        // when the parent shell still has diagnostic flags set.
+        let probe = alignment.is_some()
+            || (proxy.is_some_and(|p| !p.index_fusion)
+                && env::var_os("PSVRP_ALIGNMENT_PROBE").is_some_and(|v| v == "1"));
         let mut overrides: Vec<(&str, &Path)> = vec![
             ("VR_PATHREG_OVERRIDE", &registry),
             ("VR_CONFIG_PATH", &config),
@@ -220,12 +357,32 @@ impl Launch {
             ("PSVRP_QUAD_VIEWS", Path::new(if quad { "1" } else { "0" })),
         ];
         overrides.extend(room_env.iter().map(|(key, value)| (*key, value.as_path())));
+        overrides.extend(fusion.environment());
+        if proxy_enabled && let Some(path) = &learning {
+            overrides.push(("PSVRP_FUSION_LEARN", path));
+            overrides.push(("PSVRP_FUSION_UNMATCHED_ONLY", Path::new("1")));
+        }
+        if routes {
+            for (key, file) in ["PSVRP_FUSION_LEFT_LAYOUT", "PSVRP_FUSION_RIGHT_LAYOUT"]
+                .into_iter()
+                .zip(&layouts)
+            {
+                if let Some(layout) = file {
+                    overrides.push((key, layout));
+                }
+            }
+            overrides.push(("PSVRP_FUSION_ROUTES", Path::new("1")));
+        }
         let environment = process::environment(&overrides);
         Ok(Self {
             bin: runtime.join(r"bin\win64"),
             directory,
             environment,
             alignment,
+            index_fusion: fusion.states,
+            learning: learning
+                .filter(|_| proxy_enabled)
+                .map(|dir| (dir, config, requested.to_owned())),
         })
     }
 
@@ -327,6 +484,8 @@ impl Runtime {
         sources: Option<&[crate::gestures::Source]>,
         private_steamvr: bool,
         alignment: bool,
+        index_fusion: bool,
+        fusion_preset: &str,
     ) -> io::Result<Self> {
         require_stopped()?;
         let driver = local_path(driver)?;
@@ -346,12 +505,23 @@ impl Runtime {
         let root = local.join(r"PSVRP-Pro\steamvr");
         let module = driver.with_file_name(lighthouse::NAME);
         let diagnostic = env::var_os("PSVRP_LIGHTHOUSE_PROXY").map(PathBuf::from);
-        let proxy = if alignment {
-            (module.join("alignment-agent.exe").is_file()
-                && module.join("openvr_api.dll").is_file())
-            .then_some((module.as_path(), true))
+        let proxy = if alignment || index_fusion {
+            let alignment = alignment
+                && module.join("alignment-agent.exe").is_file()
+                && module.join("openvr_api.dll").is_file();
+            (alignment || index_fusion).then_some(Proxy {
+                module: &module,
+                alignment,
+                index_fusion,
+                fusion_preset,
+            })
         } else {
-            diagnostic.as_deref().map(|dir| (dir, false))
+            diagnostic.as_deref().map(|module| Proxy {
+                module,
+                alignment: false,
+                index_fusion: false,
+                fusion_preset: "off",
+            })
         };
         let prepared = if let Some(layout) = sources {
             inputs::stage(&root, &driver, layout)?
@@ -400,6 +570,10 @@ impl Runtime {
             runtime: self.launch.bin.parent()?.parent()?.to_path_buf(),
             session: self.launch.directory.clone(),
         })
+    }
+
+    pub fn index_fusion(&self) -> [FusionState; 2] {
+        self.launch.index_fusion
     }
 
     pub fn enable_views(&mut self, video: &crate::settings::Video) -> io::Result<()> {
@@ -471,6 +645,17 @@ impl Runtime {
         {
             let _ = self.server.wait(3500);
         }
+        if let Some((dir, config, requested)) = self.launch.learning.take()
+            && let Some(runtime) = self.launch.bin.parent()
+        {
+            learning::prepare(
+                &dir,
+                runtime,
+                &config,
+                &requested,
+                &mut [FusionState::Off; 2],
+            );
+        }
     }
 }
 
@@ -483,7 +668,7 @@ mod tests {
         Ok(serde_json::from_slice(&fs::read(file)?)?)
     }
 
-    fn with_user_fixture(test: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn with_user_fixture(test: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
         // Concurrent tests can receive the same Windows system clock tick.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -549,6 +734,161 @@ mod tests {
     }
 
     #[test]
+    fn fusion_reserves_only_unique_index_sides_and_keeps_alignment_independent() -> io::Result<()> {
+        use FusionState::*;
+        with_user_fixture(|root| {
+            let config = root.join("config");
+            let runtime = root.join("SteamVR");
+            let driver = root.join(DRIVER);
+            let module = root.join(lighthouse::NAME);
+            fs::create_dir(&config)?;
+            proxy_fixture(&runtime, &module, b"\0openhouse-version:1.0.5;\0")?;
+            let registry = json!({"config":[config], "external_drivers":[]});
+            let settings = config.join("steamvr.vrsettings");
+            fs::write(&settings, b"{}")?;
+            let launch = |personal: bool, hands: bool, alignment: bool, index_fusion: bool| {
+                Launch::prepare(
+                    root,
+                    &runtime,
+                    &driver,
+                    false,
+                    hands,
+                    personal.then_some(&registry),
+                    (alignment || index_fusion).then_some(Proxy {
+                        module: &module,
+                        alignment,
+                        index_fusion,
+                        fusion_preset: "auto",
+                    }),
+                )
+            };
+            let check = |run: &Launch, states, left: Option<&str>, right: Option<&str>| {
+                assert_eq!(run.index_fusion, states);
+                assert_eq!(optional_env(run, "PSVRP_FUSION_LEFT").as_deref(), left);
+                assert_eq!(optional_env(run, "PSVRP_FUSION_RIGHT").as_deref(), right);
+                assert_eq!(
+                    optional_env(run, "PSVRP_FUSION_LEFT_PROFILE").as_deref(),
+                    left.map(|_| "index")
+                );
+                assert_eq!(
+                    optional_env(run, "PSVRP_FUSION_RIGHT_PROFILE").as_deref(),
+                    right.map(|_| "index")
+                );
+                assert_eq!(optional_env(run, "PSVRP_FUSION_ROUTES"), None);
+            };
+            let device = |name: &str, data: Value| -> io::Result<()> {
+                let folder = config.join("lighthouse").join(name);
+                fs::create_dir_all(&folder)?;
+                fs::write(folder.join("config.json"), data.to_string())
+            };
+            let left = json!({
+                "device_class":"controller", "manufacturer":"Valve",
+                "model_number":"Knuckles Left", "tracked_controller_role":"left_hand",
+                "render_model":"{knuckles}valve_controller_knu_1_0_left",
+                "device_serial_number":"LHR-12AB3456"
+            });
+            let mut right = json!({
+                "device_class":"controller", "manufacturer":"Valve",
+                "model_number":"Knuckles Right", "tracked_controller_role":"right_hand",
+                "render_model":"{knuckles}valve_controller_knu_1_0_right",
+                "device_serial_number":"LHR-4567ABCD"
+            });
+            for (field, invalid) in [
+                ("device_class", "tracker"),
+                ("manufacturer", "Other"),
+                ("model_number", "Knuckles Right"),
+                ("tracked_controller_role", "right_hand"),
+                ("render_model", "{knuckles}valve_controller_knu_2_0_left"),
+                ("device_serial_number", "LHR-1234567G"),
+                ("device_serial_number", "LHR-12345678\n"),
+            ] {
+                let mut other = left.clone();
+                other[field] = json!(invalid);
+                device(invalid.trim(), other)?;
+            }
+            let none = launch(true, true, false, true)?;
+            check(&none, [Missing; 2], None, None);
+            assert_eq!(launch_env(&none, "PSVRP_LIGHTHOUSE_SESSION"), "1");
+            assert!(optional_env(&none, "PSVRP_FUSION_LEARN").is_some());
+            device("one", left.clone())?;
+            let mut duplicate = left.clone();
+            duplicate["device_serial_number"] = json!("LHR-12ab3456");
+            device("copy", duplicate)?;
+            let l = Some("LHR-12AB3456");
+            let r = Some("LHR-4567ABCD");
+            // No stock profile in the fixture. Only the routes flag must be
+            // absent, the driver can still use the installed Index bindings.
+            let single = launch(true, true, false, true)?;
+            check(&single, [StockProfile, Missing], l, None);
+            assert_eq!(launch_env(&single, "PSVRP_LIGHTHOUSE_SESSION"), "1");
+            assert_eq!(launch_env(&single, "PSVRP_ALIGNMENT_APPLY"), "0");
+            assert_eq!(launch_env(&single, "PSVRP_ALIGNMENT_PROBE"), "0");
+            assert_eq!(launch_env(&single, "PSVRP_ALIGNMENT_ORIGIN"), "0");
+            assert!(single.alignment.is_none());
+            assert_user_room_environment(&single);
+            assert!(!root.join("openhouse").exists());
+            device("two", right.clone())?;
+            let both = launch(true, true, true, true)?;
+            check(&both, [StockProfile; 2], l, r);
+            assert_eq!(launch_env(&both, "PSVRP_OPENHOUSE_ROOM"), "1");
+            assert!(both.alignment.is_some());
+            check(&launch(true, true, false, false)?, [Off; 2], None, None);
+            check(&launch(true, true, true, false)?, [Off; 2], None, None);
+            check(&launch(false, true, true, true)?, [Private; 2], None, None);
+            let no_hands = launch(true, false, false, true)?;
+            check(&no_hands, [NoHands; 2], None, None);
+            assert_eq!(launch_env(&no_hands, "PSVRP_LIGHTHOUSE_SESSION"), "0");
+            let align_only = launch(true, false, true, true)?;
+            check(&align_only, [NoHands; 2], None, None);
+            assert!(align_only.alignment.is_some());
+            fs::write(&settings, br#"{"driver_lighthouse":{"enable":true}}"#)?;
+            check(
+                &launch(true, true, true, true)?,
+                [ProxyUnavailable; 2],
+                None,
+                None,
+            );
+            fs::write(&settings, b"{}")?;
+            let mut other = left.clone();
+            other["device_serial_number"] = json!("LHR-AAAAAAAA");
+            device("third", other)?;
+            check(
+                &launch(true, true, false, true)?,
+                [Ambiguous, StockProfile],
+                None,
+                r,
+            );
+            fusion_profile::fixture(&runtime, &driver)?;
+            let routed = launch(true, true, false, true)?;
+            assert_eq!(routed.index_fusion, [Ambiguous, Matched]);
+            assert_eq!(optional_env(&routed, "PSVRP_FUSION_LEFT"), None);
+            assert_eq!(optional_env(&routed, "PSVRP_FUSION_RIGHT").as_deref(), r);
+            assert_eq!(optional_env(&routed, "PSVRP_FUSION_LEFT_PROFILE"), None);
+            assert_eq!(launch_env(&routed, "PSVRP_FUSION_RIGHT_PROFILE"), "index");
+            assert_eq!(launch_env(&routed, "PSVRP_FUSION_ROUTES"), "1");
+            assert_user_room_environment(&routed);
+            fs::remove_file(module.join(r"bin\win64\driver_psvrp_lighthouse.dll"))?;
+            check(
+                &launch(true, true, false, true)?,
+                [Ambiguous, ProxyUnavailable],
+                None,
+                None,
+            );
+            right["device_serial_number"] = left["device_serial_number"].clone();
+            device("two", right)?;
+            check(
+                &launch(true, true, false, true)?,
+                [Ambiguous; 2],
+                None,
+                None,
+            );
+            assert_eq!(load(config.join("lighthouse/one/config.json"))?, left);
+            assert_eq!(fs::read(settings)?, b"{}");
+            Ok(())
+        })
+    }
+
+    #[test]
     fn proxy_is_session_only_and_conflicts_leave_native_drivers_alone() -> io::Result<()> {
         with_user_fixture(|root| {
             let config = root.join("config");
@@ -572,7 +912,12 @@ mod tests {
                     false,
                     false,
                     (!private).then_some(&registry),
-                    opt_in.then_some((&module, true)),
+                    opt_in.then_some(Proxy {
+                        module: &module,
+                        alignment: true,
+                        index_fusion: false,
+                        fusion_preset: "off",
+                    }),
                 )?;
                 let paths = load(launch.directory.join("openvrpaths.vrpath"))?;
                 let drivers = if private {
@@ -646,7 +991,12 @@ mod tests {
                     false,
                     false,
                     personal.then_some(&registry),
-                    apply.map(|enabled| (module.as_path(), enabled)),
+                    apply.map(|alignment| Proxy {
+                        module: &module,
+                        alignment,
+                        index_fusion: false,
+                        fusion_preset: "off",
+                    }),
                 )
             };
             fs::write(&settings, br#"{"driver_lighthouse":{"enable":true}}"#)?;

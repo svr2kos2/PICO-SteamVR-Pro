@@ -7,7 +7,7 @@ use crate::{
     gestures::{HandWorker, Library, Pipeline},
     session::{Outcome, Output, Session},
     settings::{self, Preferences, Video},
-    steamvr::Runtime,
+    steamvr::{FusionPreset, FusionState, Runtime},
 };
 use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
 use psvrp_protocol::{AadtProfile, Codec, Gaze, Hands, Optics, Pose};
@@ -60,6 +60,10 @@ pub struct Status {
     encode_us: u32,
     server_pid: Option<u32>,
     private_steamvr: Option<bool>,
+    index_fusion: Option<[FusionState; 2]>,
+    fusion_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fusion_sources: Option<[Option<u8>; 2]>,
     active_video: Option<Video>,
     dynamic_supported: bool,
     hevc_supported: bool,
@@ -75,6 +79,29 @@ pub struct Status {
     quad_mode: QuadMode,
     #[serde(skip)]
     gaze_at: Option<Instant>,
+}
+
+impl Status {
+    fn observe_fusion(&mut self, sources: [u8; 2]) {
+        // The preference may already have changed for the next launch.
+        // Source 0 is a real diagnostic for a matched but inactive side.
+        self.fusion_sources = self
+            .index_fusion
+            .filter(|_| self.phase == "streaming")
+            .map(|states| {
+                std::array::from_fn(|i| {
+                    matches!(
+                        states[i],
+                        FusionState::Matched
+                            | FusionState::Learned
+                            | FusionState::StockProfile
+                            | FusionState::Preset
+                    )
+                    .then_some(sources[i])
+                })
+            })
+            .filter(|sides| sides.iter().any(Option::is_some));
+    }
 }
 
 #[derive(Default)]
@@ -114,8 +141,8 @@ impl Shared {
     fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
     }
-    fn preferences(&self) -> Preferences {
-        *self.preferences.lock().unwrap_or_else(|e| e.into_inner())
+    fn preferences(&self) -> std::sync::MutexGuard<'_, Preferences> {
+        self.preferences.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn video(&self) -> Video {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
@@ -139,11 +166,19 @@ impl Shared {
         optics: Optics,
         caps: Capabilities,
         retained_mode: Option<bool>,
-    ) -> bool {
+    ) -> Preferences {
         // The launch decision is fixed before reporting "connected". A
         // reconnect reuses that decision even if the preference has changed.
-        let private_steamvr = retained_mode.unwrap_or_else(|| self.preferences().private_steamvr);
+        let mut prefs = self.preferences().clone();
+        if let Some(mode) = retained_mode {
+            prefs.private_steamvr = mode;
+        }
         self.update(|s| {
+            if retained_mode.is_some()
+                && let Some(preset) = s.fusion_preset.take()
+            {
+                prefs.select_fusion(preset);
+            }
             *s = Status {
                 phase: "connected",
                 address: s.address,
@@ -153,17 +188,20 @@ impl Shared {
                 dynamic_supported: caps.dynamic,
                 hevc_supported: caps.hevc,
                 hfov_deg: Some(horizontal_fov(optics)),
-                private_steamvr: Some(private_steamvr),
+                private_steamvr: Some(prefs.private_steamvr),
+                index_fusion: retained_mode.and(s.index_fusion),
+                fusion_preset: Some(prefs.fusion_preset().to_owned()),
                 active_video: Some(video),
                 ..Status::default()
             };
         });
-        private_steamvr
+        prefs
     }
 
     fn reconnecting(&self, video: Video) {
         self.update(|s| {
             s.phase = "reconnecting";
+            s.fusion_sources = None;
             s.active_video = Some(video);
             s.quad_mode = QuadMode::Stereo;
             s.fps = 0.;
@@ -173,6 +211,7 @@ impl Shared {
 
 pub struct Controller {
     pub gestures: Library,
+    fusion_presets: Vec<FusionPreset>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
     path: PathBuf,
@@ -182,6 +221,10 @@ impl Controller {
     pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
+            fusion_presets: crate::steamvr::fusion_presets()
+                .into_iter()
+                .filter(|p| !matches!(p.id.as_str(), "" | "off" | "auto"))
+                .collect(),
             worker: None,
             shared: Arc::new(Shared {
                 alignment: Arc::new(alignment::Control::new(
@@ -220,6 +263,15 @@ impl Controller {
     pub fn private_steamvr(&self) -> bool {
         self.shared.preferences().private_steamvr
     }
+    pub fn index_fusion(&self) -> bool {
+        self.shared.preferences().index_fusion
+    }
+    pub fn fusion_preset(&self) -> String {
+        self.shared.preferences().fusion_preset().to_owned()
+    }
+    pub fn fusion_presets(&self) -> &[FusionPreset] {
+        &self.fusion_presets
+    }
     pub fn alignment_status(&self) -> alignment::Status {
         self.shared
             .alignment
@@ -252,10 +304,7 @@ impl Controller {
         if enabled && self.private_steamvr() {
             return Err("请先关闭私有 SteamVR 实例。".into());
         }
-        self.save_preferences(Preferences {
-            alignment: enabled,
-            ..self.shared.preferences()
-        })
+        self.save_preferences(|prefs| prefs.alignment = enabled)
     }
     pub fn openxr_rotation(&self) -> bool {
         // VID4 always sends FRM9 bit 3. Ignore previously saved rotation choices.
@@ -268,27 +317,33 @@ impl Controller {
         (self.share_inputs() && self.running() && self.shared.inputs().is_none())
             .then_some("无法创建共享内存，请检查是否有其他实例占用，再重新开启共享。")
     }
-    fn save_preferences(&mut self, next: Preferences) -> Result<(), String> {
+    fn save_preferences(&mut self, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
+        let mut next = self.shared.preferences().clone();
+        update(&mut next);
         settings::persist(&next, &self.path.with_file_name("settings-v1.json"))
             .map_err(|_| "无法保存设置，请检查配置目录。".to_string())?;
-        *self
-            .shared
-            .preferences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = next;
+        *self.shared.preferences() = next;
         Ok(())
     }
     pub fn save_private_steamvr(&mut self, enabled: bool) -> Result<(), String> {
-        self.save_preferences(Preferences {
-            private_steamvr: enabled,
-            ..self.shared.preferences()
-        })
+        self.save_preferences(|prefs| prefs.private_steamvr = enabled)
+    }
+    pub fn save_index_fusion(&mut self, enabled: bool) -> Result<(), String> {
+        self.save_fusion_preset(if enabled { "auto" } else { "off" }.to_owned())
+    }
+    pub fn save_fusion_preset(&mut self, preset: String) -> Result<(), String> {
+        if preset != "off" && self.private_steamvr() {
+            return Err("请先关闭私有 SteamVR 实例。".into());
+        }
+        if !matches!(preset.as_str(), "off" | "auto")
+            && !self.fusion_presets.iter().any(|p| p.id == preset)
+        {
+            return Err("未找到所选手柄预设，请检查 SteamVR 资源。".into());
+        }
+        self.save_preferences(|prefs| prefs.select_fusion(preset))
     }
     pub fn save_sharing(&mut self, enabled: bool) -> Result<(), String> {
-        self.save_preferences(Preferences {
-            share_inputs: enabled,
-            ..self.shared.preferences()
-        })?;
+        self.save_preferences(|prefs| prefs.share_inputs = enabled)?;
         self.shared.set_sharing(enabled && self.running());
         Ok(())
     }
@@ -325,6 +380,8 @@ impl Controller {
             };
             current.peer = None;
             current.private_steamvr = None;
+            current.index_fusion = None;
+            current.fusion_preset = None;
             current.active_video = None;
             current.video_error = None;
             current.dynamic_supported = false;
@@ -345,6 +402,9 @@ impl Controller {
             current.hands_enabled = false;
             current.hands_active = [false; 2];
         }
+        if current.phase != "streaming" {
+            current.fusion_sources = None;
+        }
         current
     }
 
@@ -364,7 +424,7 @@ impl Controller {
             alignment: Arc::clone(&self.shared.alignment),
             pipeline: Arc::clone(&self.gestures.pipeline),
             audio: Arc::clone(&self.shared.audio),
-            preferences: Mutex::new(self.shared.preferences()),
+            preferences: Mutex::new(self.shared.preferences().clone()),
             video: Mutex::new(self.video()),
             ..Default::default()
         });
@@ -868,6 +928,8 @@ impl Live {
             hands.as_ref().map(|h| h.sources.as_slice()),
             prefs.private_steamvr,
             prefs.alignment && caps.anchor_management,
+            prefs.index_fusion,
+            prefs.fusion_preset(),
         )?;
         Ok(Self {
             runtime,
@@ -1045,7 +1107,7 @@ fn serve(
             optics,
             first,
         } = negotiated;
-        let private_steamvr = shared.connected(
+        let prefs = shared.connected(
             peer.ip,
             video,
             optics,
@@ -1069,10 +1131,7 @@ fn serve(
                     &negotiated,
                     client.caps,
                     client.caps.hands.then(|| Arc::clone(&shared.pipeline)),
-                    Preferences {
-                        private_steamvr,
-                        ..shared.preferences()
-                    },
+                    prefs,
                 ) {
                     Ok(run) => live.insert(run),
                     Err(e) => {
@@ -1082,7 +1141,10 @@ fn serve(
                 }
             }
         };
-        shared.update(|s| s.hands_enabled = run.hands.is_some() && client.caps.hands);
+        shared.update(|s| {
+            s.hands_enabled = run.hands.is_some() && client.caps.hands;
+            s.index_fusion = Some(run.runtime.index_fusion());
+        });
         let sound = shared.audio.start(client.audio, run.peer.ip);
         // Include changes saved during negotiation or a previous legacy connection.
         shared.video_changed.store(true, Release);
@@ -1107,6 +1169,7 @@ fn serve(
             s.gaze_at = None;
             s.hand_at = [None; 2];
             s.hands_enabled = false;
+            s.fusion_sources = None;
             s.rotation_supported = false;
             s.vrs_supported = false;
             s.dynamic_supported = false;
@@ -1383,6 +1446,10 @@ fn pump(
                         ready = true;
                         shared.update(|s| s.server_pid = Some(pid));
                     }
+                    if ready {
+                        let sources = run.host.fusion_sources();
+                        shared.update(|s| s.observe_fusion(sources));
+                    }
                     if can_change {
                         run.request_change(shared, caps);
                     }
@@ -1498,9 +1565,76 @@ mod resume_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn private_steamvr_changes_only_on_a_new_runtime() {
+    fn fusion_selection_uses_discovered_families_and_preserves_saved_choices() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("psvrp-fusion-choice-{}", std::process::id()));
+        let path = dir.join("settings-v1.json");
+        let mut core = Controller::new(dir.join("video-v1.json"), false, Audio::default());
+        core.fusion_presets = vec![FusionPreset {
+            id: "fixture_pad".into(),
+            name: "Test controller".into(),
+        }];
+        assert!(core.save_fusion_preset("fixture_pad".into()).is_ok());
+        assert_eq!(core.fusion_preset(), "fixture_pad");
+        assert!(core.index_fusion());
+        assert_eq!(core.status().fusion_preset, None);
+        let saved = fs::read(&path)?;
+        core.fusion_presets.clear();
+        for invalid in ["fixture_pad", "../unknown", "", "other"] {
+            assert!(core.save_fusion_preset(invalid.into()).is_err());
+            assert_eq!(fs::read(&path)?, saved);
+            assert_eq!(core.fusion_preset(), "fixture_pad");
+        }
+        core.save_private_steamvr(true).unwrap();
+        assert!(core.save_fusion_preset("auto".into()).is_err());
+        assert_eq!(Preferences::load(&path).fusion_preset(), "fixture_pad");
+        core.save_fusion_preset("off".into()).unwrap();
+        assert!(!core.index_fusion());
+        assert!(core.private_steamvr());
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn fusion_reports_only_matched_sides_in_the_current_stream() {
+        use FusionState::*;
+        let shared = Shared::default();
+        shared.update(|s| {
+            s.phase = "connected";
+            s.index_fusion = Some([Matched, Ambiguous]);
+            s.observe_fusion([1, 2]);
+            assert_eq!(s.fusion_sources, None);
+            s.phase = "streaming";
+            s.observe_fusion([0, 2]);
+            assert_eq!(s.fusion_sources, Some([Some(0), None]));
+            s.index_fusion = Some([Missing, StockProfile]);
+            s.observe_fusion([1, 5]);
+            assert_eq!(s.fusion_sources, Some([None, Some(5)]));
+            s.index_fusion = Some([Preset, Unavailable]);
+            s.observe_fusion([2, 3]);
+            assert_eq!(s.fusion_sources, Some([Some(2), None]));
+            s.index_fusion = Some([Off; 2]);
+            s.observe_fusion([1, 2]);
+            assert_eq!(s.fusion_sources, None);
+            s.index_fusion = Some([Matched; 2]);
+            s.observe_fusion([1, 2]);
+            assert_eq!(s.fusion_sources, Some([Some(1), Some(2)]));
+            s.observe_fusion([4, 3]);
+            assert_eq!(s.fusion_sources, Some([Some(4), Some(3)]));
+        });
+        shared.reconnecting(Video::default());
+        shared.update(|s| {
+            assert_eq!(s.index_fusion, Some([Matched; 2]));
+            assert_eq!(s.fusion_sources, None);
+            s.observe_fusion([2, 1]);
+            assert_eq!(s.fusion_sources, None);
+        });
+    }
+
+    #[test]
+    fn steamvr_mode_and_index_fusion_change_only_on_a_new_runtime() {
         let shared = Shared::default();
         let video = Video::default();
         let connect = |retained| {
@@ -1513,24 +1647,53 @@ mod tests {
             )
         };
         let active = || shared.snapshot.lock().unwrap().private_steamvr;
+        let fusion = || shared.snapshot.lock().unwrap().index_fusion;
+        let preset = || shared.snapshot.lock().unwrap().fusion_preset.clone();
         shared.listening(None);
         for mode in [false, true] {
             assert_eq!(active(), None);
+            assert_eq!(fusion(), None);
+            assert_eq!(preset(), None);
             let launched = connect(None);
-            assert_eq!(launched, mode);
+            assert_eq!(launched.private_steamvr, mode);
+            assert_eq!(launched.index_fusion, mode);
+            assert_eq!(
+                launched.fusion_preset(),
+                if mode { "fixture_pad" } else { "off" }
+            );
             assert_eq!(active(), Some(mode));
             shared.preferences.lock().unwrap().private_steamvr = !mode;
-            shared.update(|s| s.phase = "streaming");
+            shared
+                .preferences()
+                .select_fusion(if mode { "off" } else { "fixture_pad" }.into());
+            let states = [if mode {
+                FusionState::Private
+            } else {
+                FusionState::Off
+            }; 2];
+            shared.update(|s| {
+                s.phase = "streaming";
+                s.index_fusion = Some(states);
+            });
             assert_eq!(active(), Some(mode));
             shared.reconnecting(video);
             assert_eq!(active(), Some(mode));
-            assert_eq!(connect(Some(launched)), mode);
+            assert_eq!(fusion(), Some(states));
+            assert_eq!(preset().as_deref(), Some(launched.fusion_preset()));
+            let resumed = connect(Some(launched.private_steamvr));
+            assert_eq!(resumed.private_steamvr, mode);
+            assert_eq!(resumed.fusion_preset(), launched.fusion_preset());
+            assert_eq!(preset().as_deref(), Some(launched.fusion_preset()));
             assert_eq!(active(), Some(mode));
+            assert_eq!(fusion(), Some(states));
             shared.listening(None);
         }
-        assert!(!connect(None));
+        let next = connect(None);
+        assert!(!next.private_steamvr);
+        assert!(!next.index_fusion);
         shared.listening(Some("launch failed".into()));
         assert_eq!(active(), None);
+        assert_eq!(preset(), None);
     }
 
     #[test]

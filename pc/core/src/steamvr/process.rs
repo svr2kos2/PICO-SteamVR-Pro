@@ -84,7 +84,14 @@ pub(super) fn running() -> io::Result<Vec<(u32, String)>> {
 /// Build the double-NUL-terminated Unicode environment locally. The core
 /// and every unrelated program keep their own unmodified environment.
 pub(super) fn environment(overrides: &[(&str, &Path)]) -> Vec<u16> {
-    let mut variables: Vec<_> = std::env::vars_os()
+    environment_from(std::env::vars_os(), overrides)
+}
+
+fn environment_from(
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+    overrides: &[(&str, &Path)],
+) -> Vec<u16> {
+    let mut variables: Vec<_> = inherited
         .filter(|(key, _)| {
             // A parent test harness can otherwise force a different driver
             // or settings file even when the registry and config are correct.
@@ -92,6 +99,9 @@ pub(super) fn environment(overrides: &[(&str, &Path)]) -> Vec<u16> {
                 && !key.eq_ignore_ascii_case("VR_SETTINGS_FILE")
                 // Only an explicitly isolated OpenHouse launch may set this.
                 && !key.eq_ignore_ascii_case("PSVRP_OPENHOUSE_ROOM")
+                // Serial, adapter and routing flags must all come from this
+                // session, including when a single hand has been selected.
+                && !key.to_ascii_uppercase().as_encoded_bytes().starts_with(b"PSVRP_FUSION_")
                 && !overrides
                     .iter()
                     .any(|(name, _)| key.eq_ignore_ascii_case(name))
@@ -110,6 +120,31 @@ pub(super) fn environment(overrides: &[(&str, &Path)]) -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+#[test]
+fn fusion_environment_replaces_inherited_serials_profiles_and_routes() {
+    let inherited = [
+        "PSVRP_FUSION_LEFT",
+        "psvrp_fusion_left_profile",
+        "PSVRP_FUSION_RIGHT",
+        "PSVRP_FUSION_RIGHT_PROFILE",
+        "Psvrp_Fusion_Routes",
+        "PSVRP_KEEP",
+    ]
+    .into_iter()
+    .map(|name| (OsString::from(name), OsString::from("old")));
+    let block = environment_from(
+        inherited,
+        &[
+            ("PSVRP_FUSION_LEFT", Path::new("LHR-A1B2C3D4")),
+            ("PSVRP_FUSION_LEFT_PROFILE", Path::new("index")),
+        ],
+    );
+    assert_eq!(
+        String::from_utf16(&block).unwrap(),
+        "PSVRP_FUSION_LEFT=LHR-A1B2C3D4\0PSVRP_FUSION_LEFT_PROFILE=index\0PSVRP_KEEP=old\0\0"
+    );
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
