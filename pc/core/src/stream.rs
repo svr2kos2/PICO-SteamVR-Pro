@@ -1,6 +1,7 @@
 //! A trusted-LAN listener owned by the desktop core. The panel can stop the
 //! listener without exiting the application. Only validated tracking starts VR.
 mod dial;
+mod floor;
 mod setup;
 
 use crate::{
@@ -75,6 +76,7 @@ pub struct Status {
     video_error: Option<String>,
     hfov_deg: Option<f32>,
     projection_mode: Option<&'static str>,
+    encoder_active: Option<settings::Encoder>,
     gaze_active: bool,
     hands_enabled: bool,
     hands_active: [bool; 2],
@@ -444,6 +446,14 @@ impl Controller {
             .ok_or("请连接支持无障碍检测的头显客户端。")?;
         self.shared.setup.configure_accessibility(target)
     }
+    pub fn rebind_headset(&self) -> Result<(), String> {
+        let link = self.shared.headset();
+        let target = self
+            .shared
+            .setup_target(link.as_ref())
+            .ok_or("请让头显串流回到前台，确认正在使用新版输入组件。")?;
+        self.shared.setup.rebind(target)
+    }
     pub fn set_home_capture(&mut self, enabled: bool) -> Result<(), String> {
         self.edit_capture(|c| c.home = enabled)
     }
@@ -595,6 +605,7 @@ impl Controller {
             current.index_fusion = None;
             current.fusion_preset = None;
             current.active_video = None;
+            current.encoder_active = None;
             current.video_error = None;
             current.dynamic_supported = false;
             current.hevc_supported = false;
@@ -759,6 +770,7 @@ impl Tracking {
 }
 
 enum HeadsetPacket {
+    Floor(floor::Floor),
     Face(Option<face::Frame>),
     Dial(dial::Sample),
     SpatialAck(bool),
@@ -775,6 +787,7 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XFL1" => floor::Floor::read(input).map(Self::Floor),
             b"XFC2" => face::Frame::read(input).map(Self::Face),
             b"XAT1" => {
                 let mut ack = [0; 4];
@@ -875,6 +888,7 @@ struct Negotiated {
 
 #[derive(Clone, Copy, Default)]
 struct Capabilities {
+    floor: bool,
     // None for legacy peers. Some(false) still permits a live capture request.
     face: Option<bool>,
     anchors: bool,
@@ -905,10 +919,11 @@ impl Capabilities {
             // vrserver. Keep them unchanged across live edits and standby.
             self.compatible_video(Video {
                 quad_views: active.quad_views,
+                encoder: active.encoder,
                 ..desired
             })
         } else {
-            // Changing the NVENC preset and bitrate never needs a new decoder.
+            // Changing the encoder preset or bitrate never needs a new decoder.
             Video {
                 mbps: desired.mbps,
                 preset: desired.preset,
@@ -1069,6 +1084,8 @@ impl Pending {
                             | b"PSPT"
                             | b"PSPU"
                             | b"PSPV"
+                            | b"PSPW"
+                            | b"PSPX"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1091,8 +1108,11 @@ impl Pending {
                             | b"PSPR"
                             | b"PSPT"
                             | b"PSPV"
+                            | b"PSPX"
                     );
-                    self.caps.face = matches!(input, b"PSPU" | b"PSPV").then_some(face_enabled);
+                    self.caps.floor = matches!(input, b"PSPW" | b"PSPX");
+                    self.caps.face = (self.caps.floor || matches!(input, b"PSPU" | b"PSPV"))
+                        .then_some(face_enabled);
                     let switchable = self.caps.face.is_some()
                         || matches!(input, b"PSPQ" | b"PSPR" | b"PSPS" | b"PSPT");
                     let preview =
@@ -1236,6 +1256,7 @@ impl Live {
             first,
         } = *negotiated;
         let mut host = Host::create(MAPPING_NAME, video.config()?)?;
+        host.set_encoder(video.encoder as u32);
         host.set_projection_correction(prefs.passthrough.projection_correction);
         host.set_optics(optics.0).map_err(io::Error::other)?;
         first.publish(&mut host, first.pose.id)?;
@@ -1574,6 +1595,7 @@ fn pump(
     let mut reader = stream.try_clone()?;
     let mut writer = stream.try_clone()?;
     let base = run.pose_base;
+    let personal = !run.private_steamvr;
     let mut profile = AadtProfile::new(run.video.render_size)?.with_codec(run.video.codec);
     let _face_session = shared.face.connect(caps.face.is_some());
     thread::scope(|scope| {
@@ -1583,8 +1605,24 @@ fn pump(
             let mut for_hands = None;
             let mut for_face = None;
             let mut last_face = 0;
+            let mut floor = floor::Floor::default();
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Floor(mut next) => {
+                        if !caps.floor {
+                            break;
+                        }
+                        if next.source == 0 {
+                            next.y = floor.y;
+                        }
+                        let dy = next.y - floor.y;
+                        last_head[1] += dy;
+                        if personal {
+                            shared.alignment.floor_update(next.generation, next.y);
+                        }
+                        floor = next;
+                        continue;
+                    }
                     HeadsetPacket::Face(frame) => {
                         if caps.face.is_none() {
                             break;
@@ -1640,11 +1678,12 @@ fn pump(
                         }
                         continue;
                     }
-                    HeadsetPacket::Hands(hands) => {
+                    HeadsetPacket::Hands(mut hands) => {
                         if !caps.hands {
                             break;
                         }
                         if let Some(sample) = match_hands(&mut for_hands, &hands) {
+                            floor.hands(&mut hands);
                             last.lock().unwrap().hands = Some((sample, hands));
                         }
                         continue;
@@ -1655,7 +1694,10 @@ fn pump(
                         }
                         continue;
                     }
-                    HeadsetPacket::Sample(sample) => sample,
+                    HeadsetPacket::Sample(mut sample) => {
+                        sample.pose.values[1] += floor.y;
+                        sample
+                    }
                 };
                 let pose = sample.pose;
                 if pose.id <= id || shared.stopped() {
@@ -1846,6 +1888,10 @@ fn pump(
                     }
                 }
                 if check.is_none_or(|when: Instant| when.elapsed() >= Duration::from_millis(100)) {
+                    let encoder = run
+                        .host
+                        .encoder_status()
+                        .map_err(|hr| run.video.encoder.failure(hr))?;
                     run.runtime.check()?;
                     // Reject other headsets while busy.
                     if let Ok((other, _)) = tcp.accept() {
@@ -1871,6 +1917,11 @@ fn pump(
                         shared.update(|s| {
                             s.observe_fusion(sources);
                             s.observe_projection(mode);
+                            s.encoder_active = match encoder {
+                                1 => Some(settings::Encoder::Nvenc),
+                                2 => Some(settings::Encoder::Amf),
+                                _ => None,
+                            };
                         });
                     }
                     if can_change {
@@ -1913,7 +1964,7 @@ fn pump(
                     // The compositor can pause before the headset closes
                     // its socket. Reconnect to the still-running driver.
                     shared.update(|s| s.error = Some(
-                        "未收到可发送的画面，请重新连接头显或检查 SteamVR 合成器和 NVENC 日志。".into(),
+                        "未收到可发送的画面，请重新连接头显或检查 SteamVR 合成器和硬件编码日志。".into(),
                     ));
                     break;
                 }
@@ -2278,6 +2329,7 @@ mod tests {
             };
             let requested = Video {
                 quad_views: !quad_views,
+                encoder: settings::Encoder::Amf,
                 render_size: 1920,
                 outer: 60,
                 mbps: 210,
@@ -2295,6 +2347,7 @@ mod tests {
                 dynamic.live_target(active, requested),
                 Video {
                     quad_views,
+                    encoder: active.encoder,
                     ..requested
                 }
             );
@@ -2781,8 +2834,8 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn vid4_requires_psp4_or_psp5() -> io::Result<()> {
-        for version in [b"JUNK", b"PSP2", b"PSP3", b"PSPX"] {
+    fn vid4_rejects_legacy_and_unknown_handshakes() -> io::Result<()> {
+        for version in [b"JUNK", b"PSP2", b"PSP3", b"PSP!"] {
             reject_version(version)?;
         }
         Ok(())
@@ -2794,7 +2847,12 @@ mod tests {
         client.write_all(version)?;
         let (stream, src) = tcp.accept()?;
         let mut p = Pending::new(stream, src.ip())?;
+        let started = Instant::now();
         loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "unexpectedly accepted {version:?}"
+            );
             match p.advance(
                 Video::default(),
                 None,

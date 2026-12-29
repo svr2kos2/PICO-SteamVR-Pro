@@ -69,6 +69,9 @@ class StreamActivity : Activity() {
     private var screenRegistered = false
     @Volatile private var generation = 0L
     private var projected = false
+    // UI thread only. Keep this across wake reconnects and anchor previews.
+    private var launcherTicket: String? = null
+    private var launcherClosed = false
     private var timeout = false
     private var resuming = false
     private val screen = object : BroadcastReceiver() {
@@ -118,6 +121,7 @@ class StreamActivity : Activity() {
             }
             return
         }
+        launcherTicket = intent.getStringExtra(LAUNCHER_TICKET)
         try {
             connection = Connection(
                 intent.getStringExtra("host").orEmpty(),
@@ -240,9 +244,21 @@ class StreamActivity : Activity() {
                 if (problem != null) Log.e(TAG, "XR session failed", problem)
                 runOnUiThread {
                     if (!isDestroyed) {
+                        releaseLauncher()
                         if (problem != null && !closed) {
                             Toast.makeText(this, getString(R.string.xr_failed,
                                 problem.message ?: problem.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                        }
+                        if (launcherClosed && !closed && !isFinishing && wake.active()) {
+                            // Only return after the entire stream ends in the foreground.
+                            // Never reopen the page during sleep, retry or a preview.
+                            try {
+                                startActivity(Intent.makeMainActivity(
+                                    android.content.ComponentName(this, MainActivity::class.java)
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            } catch (error: RuntimeException) {
+                                Log.w(TAG, "Cannot return to launcher", error)
+                            }
                         }
                         finish()
                     }
@@ -346,6 +362,7 @@ class StreamActivity : Activity() {
             anchorPreviews.reject(id)
             return
         }
+        launcherHandoff.take(intent.getStringExtra(LAUNCHER_TICKET))?.resumeLauncher()
         Log.w(TAG, "A stream is already active")
     }
 
@@ -411,6 +428,7 @@ class StreamActivity : Activity() {
         Face.DENIED
     }
     private fun anchorMode() = anchorMode
+    private fun floorPlanesAllowed() = client?.canCheckFloor == true && anchorAllowed()
     private fun anchorAllowed() = try {
         checkSelfPermission(SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
     } catch (_: SecurityException) {
@@ -532,6 +550,11 @@ class StreamActivity : Activity() {
     }
 
     private fun nextVideo(): IntArray? = client?.nextVideo()
+    private fun floorUpdate(generation: Int, source: Int, shiftY: Float) {
+        if (client?.onFloor(generation, source, shiftY) == true && source == 0) runOnUiThread {
+            if (!closed) Toast.makeText(this, R.string.floor_unavailable, Toast.LENGTH_LONG).show()
+        }
+    }
     private fun nextMix(): FloatArray? = client?.mix?.take()
 
     private fun supportArmPassthrough() = client?.handshake != null
@@ -561,6 +584,21 @@ class StreamActivity : Activity() {
         projected = true
         deadline = if (seconds > 0) System.nanoTime() + seconds * 1_000_000_000L else 0L
         Log.i(TAG, "FIRST id=$currentFrame pose=$currentPose renderer=Vulkan")
+        runOnUiThread {
+            if (closed || isFinishing || isDestroyed) return@runOnUiThread
+            val launcher = launcherHandoff.take(launcherTicket) ?: return@runOnUiThread
+            launcherTicket = null
+            if (!launcher.isFinishing && !launcher.isDestroyed && launcher.taskId != taskId) {
+                Log.i(TAG, "First XR video submitted, closing launcher task=${launcher.taskId} stream=$taskId")
+                launcher.finishAndRemoveTask()
+                launcherClosed = true
+            }
+        }
+    }
+
+    private fun releaseLauncher() {
+        launcherHandoff.take(launcherTicket)?.resumeLauncher()
+        launcherTicket = null
     }
 
     private fun stopping(): Boolean {
@@ -587,6 +625,7 @@ class StreamActivity : Activity() {
 
     override fun onDestroy() {
         closed = true
+        releaseLauncher()
         crown?.stop()
         wake.close()
         if (screenRegistered) unregisterReceiver(screen)

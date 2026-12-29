@@ -1,6 +1,6 @@
 #Requires -Version 7.3
 [CmdletBinding()]
-param([switch]$Offline, [switch]$TestGpu, [string]$SdkDirectory)
+param([switch]$Offline, [switch]$TestGpu, [switch]$TestAmf, [string]$SdkDirectory)
 $ErrorActionPreference='Stop'
 $base=Join-Path (Split-Path -Parent $PSScriptRoot) 'target\native'
 $build=Join-Path $base 'driver-build'
@@ -41,6 +41,7 @@ foreach ($name in $files.Keys) {
     }
 }
 
+& "$PSScriptRoot\amf-sdk.ps1" -Directory (Join-Path $sdk 'AMF') -Offline:$Offline
 cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DPSVRP_DRIVER_SDK=$sdk" "-DPSVRP_OPENVR_SDK=$clientSdk"
 if ($LASTEXITCODE) { throw 'Driver configuration failed.' }
 cmake --build $build --config Release --parallel 4
@@ -58,6 +59,14 @@ if ($TestGpu) {
     & $runtimeTest $dll (Join-Path $build 'stereo-test.h265')
 } else { & $runtimeTest $dll }
 if ($LASTEXITCODE) { throw 'Driver runtime test failed.' }
+if ($TestAmf) {
+    $samples = Join-Path $build 'amf'
+    [IO.Directory]::CreateDirectory($samples) | Out-Null
+    & (Join-Path $release 'amf_smoke.exe') $samples
+    if ($LASTEXITCODE) { throw 'AMD hardware encoder test failed.' }
+    & $runtimeTest $dll (Join-Path $samples 'stereo-test.h265') --amf
+    if ($LASTEXITCODE) { throw 'AMF Direct Mode test failed.' }
+}
 $bin=Join-Path $out 'bin\win64'
 $settings=Join-Path $out 'resources\settings'
 $profiles=Join-Path $out 'resources\input'
@@ -93,6 +102,7 @@ map_Kd hidden.png
 '@)
 [IO.File]::WriteAllBytes("$model\hidden.png",[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII='))
 Copy-Item -LiteralPath (Join-Path $sdk 'OpenVR-LICENSE.txt') -Destination $out -Force
+Copy-Item -LiteralPath (Join-Path $sdk 'AMF\LICENSE.txt') -Destination "$out\AMF-header-LICENSE.txt" -Force
 $header=[IO.File]::ReadAllText((Join-Path $sdk 'nvEncodeAPI.h'))
 [IO.File]::WriteAllText((Join-Path $out 'NVENC-header-LICENSE.txt'), $header.Substring(0,$header.IndexOf('*/')+2)+[char]10)
 Copy-Item -LiteralPath (Join-Path $release 'driver_psvrp_pro.dll') -Destination $bin -Force

@@ -36,7 +36,11 @@ fn never_write_without_matching_connection_and_valid_mask() {
         Err(Failure::Other(_))
     ));
     for invalid in [
-        64,
+        128,
+        REBIND | ACCESSIBILITY,
+        REBIND | RESTORE,
+        REBIND | MASK_ON,
+        REBIND | POWER_ALLOWLIST,
         RESTORE | MASK_ON,
         RESTORE | ACCESSIBILITY,
         RESTORE | POWER_ALLOWLIST,
@@ -95,11 +99,38 @@ fn missing_companion_explains_how_to_fix_both_actions() {
     }
     for flags in [
         ACCESSIBILITY,
+        REBIND,
         POWER_ALLOWLIST,
         ACCESSIBILITY | POWER_ALLOWLIST,
     ] {
         assert_eq!(target(flags).apply(&Missing).unwrap_err(), NO_INPUT);
     }
+}
+
+#[test]
+fn rebind_is_one_guarded_request_and_does_not_enable_other_features() {
+    struct Reply(&'static str);
+    impl Shell for Reply {
+        fn run(&self, cmd: &str) -> Result<String, String> {
+            assert!(cmd.starts_with(&target(REBIND).input_command("")));
+            assert!(cmd.contains("dumpsys accessibility"));
+            assert!(!cmd.contains("deviceidle") && !cmd.contains("setprop "));
+            assert!(cmd.len() + "shell:".len() < 4096);
+            assert!(!cmd.contains(['@', '\r']));
+            Ok(self.0.into())
+        }
+    }
+    for reply in [
+        "",
+        "PSVRP_SENT",
+        "PSVRP_GRANT",
+        "PSVRP_NOT_STOPPED",
+        "other/.Private",
+    ] {
+        let error = target(REBIND).apply(&Reply(reply)).unwrap_err();
+        assert!(!error.contains("Private"));
+    }
+    target(REBIND).apply(&Reply("PSVRP_REBIND\r\n")).unwrap();
 }
 
 #[test]
@@ -166,6 +197,103 @@ fn mock_input_command(action: &str) -> std::process::Command {
         .env("INPUT_ID", "current")
         .env("SESSION", "current");
     process
+}
+
+#[test]
+#[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
+fn rebind_script_checks_the_current_user_and_crash_then_restores_only_our_grant() {
+    // Run the detached body in a subshell. No Android commands or device access.
+    let script = r#"
+setsid() {
+    [ "$1" = /system/bin/sh ] && [ "$2" = -c ] || exit 1
+    code=$3
+    shift 4
+    eval "$code"
+}
+settings() {
+    case "$*" in
+        '--user 10 get secure enabled_accessibility_services') echo "$SERVICES" ;;
+        '--user 10 put secure enabled_accessibility_services '*)
+            echo "write=$6" >&3
+            SERVICES=$6 ;;
+        *) echo "unexpected settings command" >&3; return 1 ;;
+    esac
+}
+sleep() {
+    if [ "$1" = 1 ]; then
+        SESSION=gone
+        if [ -n "$CHANGE" ]; then SERVICES=$CHANGE; fi
+    fi
+    return 0
+}
+dumpsys() {
+    [ "$*" = accessibility ] || return 1
+    echo "currentUserId=$CURRENT
+User state[
+    attributes:{id=10, other=false}
+    Binding services:{$BINDING}
+    Crashed services:{other/.Foo, $CRASHED}
+User state[
+    attributes:{id=0, other=false}
+    Crashed services:{$FOUND}"
+}
+"#
+    .to_string()
+        + REBIND_SERVICE
+        + "\nwait\n";
+    let ours = "moe.svr.psvrp.input/.CrownService";
+    let full = "moe.svr.psvrp.input/moe.svr.psvrp.input.CrownService";
+    let old = format!("other/.A:{ours}:other/.B");
+    let check = |services: &str, vars: &[(&str, &str)], expected: &str| {
+        let out = mock_input_command(&script)
+            .env("SERVICES", services)
+            .env("CURRENT", "10")
+            .env("CRASHED", full)
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().replace('\r', ""),
+            expected,
+            "{vars:?}"
+        );
+        assert!(!String::from_utf8(out.stdout).unwrap().contains("other/"));
+    };
+    for (key, value) in [
+        ("CURRENT", "0"),
+        ("INPUT_ID", "old"),
+        ("SESSION", "old"),
+        ("FOUND", "other/.Foo"),
+        ("BINDING", ours),
+        ("CRASHED", ""),
+        ("CRASHED", "moe.svr.psvrp.input/.CrownServiceExtra"),
+    ] {
+        check(&old, &[(key, value)], "");
+    }
+    for invalid in [
+        "null",
+        "other/.A",
+        "Permission denied",
+        &format!("{ours}:{full}"),
+    ] {
+        check(invalid, &[], "");
+    }
+    check(
+        &old,
+        &[],
+        &format!("write=other/.A:other/.B\nwrite={old}\n"),
+    );
+    check(
+        full,
+        &[("CRASHED", ours)],
+        &format!("write=\nwrite={full}\n"),
+    );
+    check(
+        &old,
+        &[("CHANGE", "other/.C")],
+        &format!("write=other/.A:other/.B\nwrite=other/.C:{ours}\n"),
+    );
+    check(&old, &[("CHANGE", full)], "write=other/.A:other/.B\n");
 }
 
 #[test]

@@ -114,6 +114,38 @@ fn extended_vectors_and_independent_home_ack() {
 }
 
 #[test]
+fn binding_target_requires_matching_grant_and_service_bits() {
+    let now = Instant::now();
+    for (report, bits, expected) in [
+        (1, 0x0d, Some(false)),
+        (3, 0x15, Some(true)),
+        (1, 0x15, None),
+        (3, 0x0d, None),
+        (0, 0x0d, None),
+        (1, 0x0c, None),
+        (1, 0x0b, None),
+        (1, 0x05, None),
+    ] {
+        let mut link = Link::default();
+        link.receive(
+            Sample {
+                flags: 4,
+                report: 0x8000 | report,
+                extra: Some(Extra {
+                    bits,
+                    nonce: [1; 16],
+                }),
+                ..packet(1)
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(link.target(None, now).unwrap().service_bound, expected);
+        assert!(link.target(None, now + IDLE).is_none());
+    }
+}
+
+#[test]
 fn extended_power_state_survives_framing_without_changing_binding_or_session() {
     let mut wire = fixture(include_str!("../../../../../protocol/fixtures/xhi2.hex"));
     let base = u32::from_be_bytes(wire[52..56].try_into().unwrap());

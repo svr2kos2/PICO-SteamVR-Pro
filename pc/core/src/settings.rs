@@ -141,6 +141,32 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[repr(u32)]
+pub enum Encoder {
+    #[default]
+    Auto = 0,
+    Nvenc = 1,
+    Amf = 2,
+}
+
+impl Encoder {
+    pub fn failure(self, hr: u32) -> io::Error {
+        let name = match self {
+            Self::Auto => "自动选择编码器",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Amf => "AMD AMF",
+        };
+        let hint = match hr {
+            0x887a0002 => "未找到匹配的显卡，请改为自动选择或检查显卡驱动",
+            0x8007007e | 0x8007007f => "未找到可用的硬件编码运行库，请更新显卡驱动",
+            _ => "请降低画质或码率，切换 AVC / HEVC，或在画面设置中更换编码器",
+        };
+        io::Error::other(format!("{name}启动失败（0x{hr:08X}）。{hint}。"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
@@ -149,6 +175,8 @@ pub struct Video {
     pub foveated: bool,
     #[serde(default)]
     pub quad_views: bool,
+    #[serde(default)]
+    pub encoder: Encoder,
     #[serde(default)]
     pub legend_plus: bool,
     /// Per-eye VID4 reference side. Older AADT saves only had the top tier.
@@ -172,6 +200,7 @@ impl Default for Video {
             scale: 200,
             foveated: true,
             quad_views: false,
+            encoder: Encoder::Auto,
             legend_plus: true,
             render_size: default_render_size(),
             outer: 40,
@@ -235,6 +264,7 @@ impl Video {
             outer: layout.outer / 10,
             // Quad Views changes the OpenXR source, never the VID4 layout.
             quad_views: self.quad_views,
+            encoder: self.encoder,
             mbps: self.mbps,
             codec: self.codec,
             preset: self.preset,
@@ -408,8 +438,24 @@ mod tests {
         };
         let mut old = serde_json::to_value(expected)?;
         old.as_object_mut().unwrap().remove("render_size");
+        old.as_object_mut().unwrap().remove("encoder");
         old.as_object_mut().unwrap().remove("codec");
         assert_eq!(Video::decode(&serde_json::to_vec(&old)?)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_preference_is_strict_and_independent_of_video_layout() -> io::Result<()> {
+        let base = Video::default();
+        let mut saved = serde_json::to_value(base)?;
+        for name in ["amf", "nvenc", "auto"] {
+            saved["encoder"] = name.into();
+            let v = Video::decode(&serde_json::to_vec(&saved)?)?;
+            assert_eq!(v.layout()?, base.layout()?);
+            assert_eq!(serde_json::to_value(v)?, saved);
+        }
+        saved["encoder"] = "unknown".into();
+        assert!(Video::decode(&serde_json::to_vec(&saved)?).is_err());
         Ok(())
     }
 

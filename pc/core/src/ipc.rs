@@ -1,5 +1,7 @@
 //! One newline-terminated JSON command per connection. The pipe is a local
 //! control surface only. Never route media through the UI.
+mod owner;
+
 use crate::{audio::Audio, endpoints, stream::Controller};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -106,6 +108,10 @@ fn instance(name: &str, acl: &[u16], first: bool) -> io::Result<NamedPipeServer>
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PanelOwner {
+        nonce: String,
+        action: owner::Action,
+    },
     Status,
     StartStream,
     StopStream,
@@ -114,6 +120,7 @@ enum Request {
     SetFace(crate::face::Settings),
     FacePreview,
     ConfigureHeadset {},
+    RebindHeadset {},
     SetHomeCapture {
         enabled: bool,
     },
@@ -175,10 +182,25 @@ enum Request {
     SetAudio(Audio),
 }
 
-fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller) -> Value {
+fn dispatch(
+    data: &[u8],
+    audio: &mut Audio,
+    path: &Path,
+    stream: &mut Controller,
+    panel: Option<&mut owner::Panel>,
+) -> Value {
     let Ok(req) = serde_json::from_slice::<Request>(data) else {
         return json!({"ok":false,"error":"无法识别控制面板命令。"});
     };
+    if let Request::PanelOwner { nonce, action } = req {
+        return match panel
+            .ok_or("此核心不支持控制面板交接。")
+            .and_then(|owner| owner.command(&nonce, action))
+        {
+            Ok(()) => json!({"ok":true}),
+            Err(error) => json!({"ok":false,"error":error}),
+        };
+    }
     // Don't enumerate audio endpoints on each frame of an open preview.
     if matches!(req, Request::FacePreview) {
         return json!({"ok":true,"status":stream.face().preview()});
@@ -198,8 +220,9 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetDial(next) => stream.save_dial(next),
         Request::SetFace(next) => stream.save_face(next),
-        Request::FacePreview => unreachable!(),
+        Request::PanelOwner { .. } | Request::FacePreview => unreachable!(),
         Request::ConfigureHeadset {} => stream.configure_headset(),
+        Request::RebindHeadset {} => stream.rebind_headset(),
         Request::SetHomeCapture { enabled } => stream.set_home_capture(enabled),
         Request::SetPassthrough {
             enabled,
@@ -277,6 +300,7 @@ async fn respond(
     audio: &mut Audio,
     path: &Path,
     stream: &mut Controller,
+    panel: Option<&mut owner::Panel>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
     BufReader::new((&mut pipe).take(LIMIT))
@@ -285,7 +309,7 @@ async fn respond(
     if !line.ends_with(b"\n") {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut bytes = serde_json::to_vec(&dispatch(&line, audio, path, stream))?;
+    let mut bytes = serde_json::to_vec(&dispatch(&line, audio, path, stream, panel))?;
     bytes.push(b'\n');
     pipe.write_all(&bytes).await?;
     pipe.flush().await?;
@@ -297,7 +321,12 @@ async fn respond(
     Ok(())
 }
 
-async fn listen(name: &str, path: &Path, managed: bool) -> io::Result<()> {
+async fn listen(
+    name: &str,
+    path: &Path,
+    managed: bool,
+    mut panel: Option<owner::Panel>,
+) -> io::Result<()> {
     let acl = local_acl()?;
     let mut pending = instance(name, &acl, true)?;
     let mut audio = Audio::load(path)?;
@@ -308,7 +337,7 @@ async fn listen(name: &str, path: &Path, managed: bool) -> io::Result<()> {
         let pipe = std::mem::replace(&mut pending, instance(name, &acl, false)?);
         match timeout(
             Duration::from_secs(1),
-            respond(pipe, &mut audio, path, &mut stream),
+            respond(pipe, &mut audio, path, &mut stream, panel.as_mut()),
         )
         .await
         {
@@ -316,32 +345,12 @@ async fn listen(name: &str, path: &Path, managed: bool) -> io::Result<()> {
             Ok(Err(e)) => eprintln!("panel disconnected: {e}"),
             Err(_) => eprintln!("panel request timed out"),
         }
+        // Once accepted, stop even if the client disconnected before reading
+        // the reply. Drop the stream and join its worker before the job handle.
+        if panel.as_ref().is_some_and(|owner| owner.stopping) {
+            return Ok(());
+        }
     }
-}
-
-/// A managed child must not start listening until its owner has attached the
-/// Windows job. Closing the private input pipe requests an orderly shutdown.
-fn owner_signal(
-    mut input: impl io::Read + Send + 'static,
-) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
-    let mut token = [0_u8; 1];
-    input.read_exact(&mut token)?;
-    if token != [1] {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid owner handshake",
-        ));
-    }
-    let (stop, signal) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("core-owner".into())
-        .spawn(move || {
-            // There are no commands on this channel after the startup byte.
-            // EOF, a broken writer or any further input ends this process.
-            let _ = input.read(&mut token);
-            let _ = stop.send(());
-        })?;
-    Ok(signal)
 }
 
 pub fn serve(state_dir: Option<PathBuf>, managed: bool) -> io::Result<()> {
@@ -353,17 +362,21 @@ pub fn serve(state_dir: Option<PathBuf>, managed: bool) -> io::Result<()> {
         .enable_all()
         .build()?;
     if !managed {
-        return runtime.block_on(listen(NAME, &path, false));
+        return runtime.block_on(listen(NAME, &path, false, None));
     }
-    let stop = owner_signal(io::stdin())?;
     let pipe_name = format!("{NAME}.{}", std::process::id());
-    runtime.block_on(async {
-        tokio::select! {
-            biased;
-            _ = stop => Ok(()),
-            result = listen(&pipe_name, &path,true) => result,
+    match owner::grant(io::stdin())? {
+        owner::Grant::Legacy(stop) => runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop => Ok(()),
+                result = listen(&pipe_name, &path, true, None) => result,
+            }
+        }),
+        owner::Grant::Named(panel) => {
+            runtime.block_on(listen(&pipe_name, &path, true, Some(panel)))
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -371,14 +384,7 @@ mod tests {
     use super::*;
     use tokio::net::windows::named_pipe::ClientOptions;
 
-    #[test]
-    fn managed_core_requires_a_grant_and_stops_at_eof() {
-        assert!(owner_signal(io::empty()).is_err());
-        assert!(owner_signal(&[0_u8][..]).is_err());
-        let stop = owner_signal(&[1_u8][..]).unwrap();
-        stop.blocking_recv().unwrap();
-    }
-    async fn exchange(name: &str, data: &[u8]) -> io::Result<Value> {
+    pub(super) async fn exchange(name: &str, data: &[u8]) -> io::Result<Value> {
         let mut client = ClientOptions::new().open(name)?;
         client.write_all(data).await?;
         let mut line = Vec::new();
@@ -393,9 +399,15 @@ mod tests {
         assert!(!path.exists());
         let n = name.clone();
         let p = path.clone();
-        let job = tokio::spawn(async move { listen(&n, &p, false).await });
+        let job = tokio::spawn(async move { listen(&n, &p, false, None).await });
         tokio::task::yield_now().await;
         assert!(instance(&name, &local_acl()?, true).is_err());
+        for action in ["attach", "detach", "stop"] {
+            let command = json!({"op":"panel_owner","action":action,"nonce":"00".repeat(16)});
+            let reply = exchange(&name, format!("{command}\n").as_bytes()).await?;
+            assert_eq!(reply["ok"], false);
+            assert!(reply["error"].is_string());
+        }
         let r = exchange(&name, b"{\"op\":\"status\"}\n").await?;
         assert_eq!(
             r["status"]["dial"],
@@ -413,7 +425,7 @@ mod tests {
         assert_eq!(
             r["status"]["headset_setup"],
             json!({
-                "busy":false,"arm_sync_busy":false,"arm_sync_pending":false,"can_configure":false,
+                "busy":false,"rebind":false,"arm_sync_busy":false,"arm_sync_pending":false,"can_configure":false,
                 "message":null,"error":null,"arm_sync_error":null,"arm_sync_needs_adb":false
             })
         );
@@ -500,6 +512,8 @@ mod tests {
         let preset = |id: &str| format!("{{\"op\":\"set_fusion_preset\",\"preset\":\"{id}\"}}\n");
         for invalid in [
             r#"{"op":"configure_headset"}"#,
+            r#"{"op":"rebind_headset"}"#,
+            r#"{"op":"rebind_headset","auto":true}"#,
             r#"{"op":"set_headset_setup","auto":true}"#,
             r#"{"op":"set_home_capture","enabled":1}"#,
             r#"{"op":"set_passthrough","enabled":true}"#,

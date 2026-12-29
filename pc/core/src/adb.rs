@@ -14,6 +14,8 @@ pub(crate) const MASK_ON: u8 = 4;
 pub(crate) const MASK_OFF: u8 = 8;
 pub(crate) const RESTORE: u8 = 16;
 pub(crate) const POWER_ALLOWLIST: u8 = 32;
+pub(crate) const REBIND: u8 = 64;
+const REBIND_SERVICE: &str = include_str!("adb/rebind.sh");
 const ARM_SESSION: &str = include_str!("adb/arm-session.sh");
 const MATCH: &str = r#"session=/sdcard/Android/data/moe.svr.psvrp.headset/files/psvrp-session-id
 [ "$(getprop ro.product.model)" = B3110 ] || exit 1
@@ -21,7 +23,7 @@ const MATCH: &str = r#"session=/sdcard/Android/data/moe.svr.psvrp.headset/files/
 "#;
 
 // The main APK publishes the second nonce only after checking the companion's
-// signature. Require it for both actions, including power-only repairs.
+// signature. Require it for all input actions, including power-only repairs.
 const INPUT_SERVICE: &str = r#"[ "$(cat "${session%/*}/psvrp-input-id" 2>/dev/null)" = '@nonce@' ] || { echo PSVRP_NO_INPUT; exit 0; }
 user=$(am get-current-user) || exit 1
 case "$user" in ''|*[!0-9]*) exit 1;; esac
@@ -130,6 +132,21 @@ impl Target {
     }
 
     fn apply(&self, shell: &impl Shell) -> Result<(), String> {
+        if self.missing == REBIND {
+            let cmd = self.input_command(REBIND_SERVICE);
+            return match shell.run(&cmd)?.trim() {
+                "PSVRP_REBIND" => Ok(()),
+                "PSVRP_NO_INPUT" => Err(NO_INPUT.into()),
+                "PSVRP_GRANT" => {
+                    Err("无障碍授权已变化。请等待头显回报，授权已关闭时可重新开启。".into())
+                }
+                "PSVRP_NOT_STOPPED" => Err(
+                    "系统未确认输入服务已停止，未更改授权。请让串流回到前台或从头显重新连接。"
+                        .into(),
+                ),
+                _ => Err("无法请求重新绑定。请检查头显的 USB 调试连接和无障碍授权后重试。".into()),
+            };
+        }
         if self.missing & !POWER_ALLOWLIST != 0 {
             self.apply_settings(shell)?;
         }
@@ -195,7 +212,7 @@ pub(crate) fn configure(nonce: [u8; 16], missing: u8) -> Result<(), Failure> {
         ACCESSIBILITY | CAN_OPEN | MASK_ON | MASK_OFF
     };
     if nonce == [0; 16]
-        || (missing != RESTORE && missing & !allowed != 0)
+        || (!matches!(missing, RESTORE | REBIND) && missing & !allowed != 0)
         || (missing & (MASK_ON | MASK_OFF)) == (MASK_ON | MASK_OFF)
     {
         return Err(Failure::Other("请从头显连接页重新连接电脑。".into()));

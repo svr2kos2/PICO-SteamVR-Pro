@@ -144,6 +144,11 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 impl Report {
+    pub(super) fn lift(&mut self, dy: f64) {
+        for (_, pose) in &mut self.visible {
+            pose.0[7] += dy;
+        }
+    }
     pub(super) fn get(&self, key: Key) -> Option<Rigid> {
         self.visible
             .iter()

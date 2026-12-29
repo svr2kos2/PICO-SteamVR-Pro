@@ -39,6 +39,9 @@ const FUSION_SOURCES: usize = TRAILER + 620;
 const OVERLAY_BAND: usize = TRAILER + 624;
 const PROJECTION_REQUEST: usize = TRAILER + 628;
 const PROJECTION_MODE: usize = TRAILER + 632;
+const ENCODER_REQUEST: usize = TRAILER + 636;
+const ENCODER_ACTIVE: usize = TRAILER + 640;
+const ENCODER_ERROR: usize = TRAILER + 644;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -90,6 +93,17 @@ impl<'a> Shared<'a> {
 
     pub(super) fn projection_mode(self) -> u32 {
         self.word(PROJECTION_MODE).load(Acquire)
+    }
+
+    pub(super) fn set_encoder(self, backend: u32) {
+        self.word(ENCODER_REQUEST).store(backend, Release);
+    }
+
+    pub(super) fn encoder_status(self) -> Result<u32, u32> {
+        match self.word(ENCODER_ERROR).load(Acquire) {
+            0 => Ok(self.word(ENCODER_ACTIVE).load(Acquire)),
+            hr => Err(hr),
+        }
     }
 
     fn copy(self, at: usize, len: usize) -> Vec<u8> {

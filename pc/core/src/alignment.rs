@@ -189,6 +189,10 @@ struct State {
     disconnected: bool,
     last: Option<(Report, Instant)>,
     head_m: Option<[f64; 3]>,
+    floor_generation: Option<u32>,
+    floor_y: f64,
+    pending_y: f64,
+    worker: Option<thread::Thread>,
     epoch: u64,
     permit: Option<Permit>,
     status: Status,
@@ -220,6 +224,7 @@ impl State {
     }
     fn invalidate(&mut self) {
         self.revoke();
+        self.pending_y = 0.;
         self.epoch = self.epoch.wrapping_add(1);
         self.outbound = None;
         self.creating = None;
@@ -542,11 +547,50 @@ impl Control {
         b[4..].copy_from_slice(&s.outbound.take()?.to_be_bytes());
         Some(b.to_vec())
     }
-    pub fn report_at(&self, report: Report, position: [f32; 3]) {
+    // The wire's LOCAL origin never gets rewritten for a floor adjustment.
+    // Keep committed transforms and live observations in the same PC frame.
+    pub fn floor_update(&self, generation: u32, y: f32) {
         let mut state = self.state.lock().unwrap();
-        if !state.sync.receiving() || state.disconnected {
+        if state.disconnected {
             return;
         }
+        let dy = f64::from(y) - state.floor_y;
+        state.floor_y = f64::from(y);
+        if state.floor_generation.replace(generation).unwrap_or(1) != generation {
+            state.invalidate();
+            state.last = None;
+            state.head_m = None;
+        } else if dy != 0. {
+            if let Some((r, _)) = &mut state.last {
+                r.lift(dy);
+            }
+            if let Some(head) = &mut state.head_m {
+                head[1] += dy;
+            }
+            state.pending_y += dy;
+            // Do not mix samples taken across a change of reference. Discard
+            // only a live edit, then roll its preview back to the shifted commit.
+            state.manual = None;
+            state.status.can_manual = false;
+            state.status.can_add = false;
+        } else {
+            return;
+        }
+        if let Some(worker) = &state.worker {
+            worker.unpark();
+        }
+    }
+    pub fn report_at(&self, mut report: Report, position: [f32; 3]) {
+        let mut state = self.state.lock().unwrap();
+        if !state.sync.receiving()
+            || state.disconnected
+            || state
+                .floor_generation
+                .is_some_and(|g| g != report.generation)
+        {
+            return;
+        }
+        report.lift(state.floor_y);
         state.head_m = position
             .iter()
             .all(|v| v.is_finite())
@@ -618,6 +662,7 @@ impl Control {
                 Ok(handle) => {
                     state.manage_anchors = managed;
                     state.preview_supported = preview;
+                    state.worker = Some(handle.thread().clone());
                     session.thread = Some(handle)
                 }
                 Err(_) => state.status.set("error", "无法启动空间对齐线程。"),

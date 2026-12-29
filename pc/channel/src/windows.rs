@@ -152,6 +152,16 @@ impl Host {
         self.mapping.shared().projection_mode()
     }
 
+    /// Set only before driver launch. 0 = automatic, 1 = NVENC, 2 = AMF.
+    pub fn set_encoder(&mut self, backend: u32) {
+        self.mapping.shared().set_encoder(backend);
+    }
+
+    /// A zero receipt is pending or a legacy driver. Errors are HRESULTs.
+    pub fn encoder_status(&self) -> Result<u32, u32> {
+        self.mapping.shared().encoder_status()
+    }
+
     /// Publish xyz, xyzw and IPD. Uses the same PC time base as the driver.
     pub fn publish_pose(&mut self, id: u64, values: [f32; 8]) -> Result<(), Error> {
         let mut arrival = 0;

@@ -67,7 +67,7 @@ export type DialChange =
   | { command: "set_dial"; args: { settings: Dial } }
   | { command: "headset_control"; args: { action: number } }
   | { command: "set_home_capture"; args: { enabled: boolean } }
-  | { command: "configure_headset"; args?: never };
+  | { command: "configure_headset" | "rebind_headset"; args?: never };
 
 export type FaceSettings = {
   enabled: boolean;
@@ -135,6 +135,7 @@ export type Passthrough = {
 export type HeadsetSetup = {
   can_configure: boolean;
   busy: boolean;
+  rebind?: boolean;
   arm_sync_busy?: boolean;
   arm_sync_pending?: boolean;
   arm_sync_needs_adb?: boolean;
@@ -487,6 +488,7 @@ export type Video = {
   scale: number;
   foveated: boolean;
   quad_views: boolean;
+  encoder?: "auto" | "nvenc" | "amf";
   legend_plus: boolean;
   outer: number;
   inner: number;
@@ -540,6 +542,7 @@ export type Snapshot = Audio & {
     headset_input?: HeadsetInput | null;
     passthrough_supported?: boolean;
     projection_mode?: "native" | "calibrated" | "unavailable" | null;
+    encoder_active?: "nvenc" | "amf" | null;
     active_video: Video | null;
     quad_mode: "stereo" | "fixed" | "gaze";
     hfov_deg: number | null;
@@ -649,6 +652,7 @@ export function validBitrate(mbps: number): boolean {
 
 export function validVideo(v: Video): boolean {
   return v.legend_plus && v.foveated && typeof v.quad_views === "boolean"
+    && (v.encoder === undefined || ["auto", "nvenc", "amf"].includes(v.encoder))
     && v.scale === 200 && v.inner === 100
     && codecs.some(codec => codec.value === v.codec)
     && encoderPresets.some(preset => preset.value === v.preset)
@@ -657,7 +661,8 @@ export function validVideo(v: Video): boolean {
 }
 
 export function videoChanged(a: Video, b: Video): boolean {
-  return a.render_size !== b.render_size || a.mbps !== b.mbps ||
+  return (a.encoder ?? "auto") !== (b.encoder ?? "auto") ||
+    a.render_size !== b.render_size || a.mbps !== b.mbps ||
     a.codec !== b.codec || a.preset !== b.preset || a.quad_views !== b.quad_views;
 }
 

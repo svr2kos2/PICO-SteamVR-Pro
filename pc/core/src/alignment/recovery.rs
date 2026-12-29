@@ -18,6 +18,16 @@ enum Basis {
     Local { imported: bool, outside: Rigid },
 }
 impl Basis {
+    // The external tool, if active, runs *after* our driver. Rebase the
+    // whole result E*T to Y*E*T, then express it in the driver's frame.
+    fn lift(self, dy: f64) -> Rigid {
+        let mut shift = rooms::ID;
+        shift.0[7] = dy;
+        match self {
+            Self::Anchor(_) => shift,
+            Self::Local { outside, .. } => outside.inverse().compose(shift).compose(outside),
+        }
+    }
     fn key(self) -> Option<Key> {
         match self {
             Self::Anchor(key) => Some(key),
@@ -228,7 +238,7 @@ impl Recovery<'_> {
     }
     fn publish(&self, view: Status) {
         let mut s = self.control.state.lock().unwrap();
-        if s.epoch == self.epoch && s.action.is_none() {
+        if s.epoch == self.epoch && s.action.is_none() && s.pending_y == 0. {
             s.status = view;
         }
     }
@@ -257,10 +267,14 @@ impl Recovery<'_> {
         Ok(())
     }
     fn tick(&mut self, agent: &mut impl Driver) -> io::Result<()> {
-        let (report, epoch, cmd, manual, enabled) = {
+        let (report, epoch, cmd, manual, enabled, dy) = {
             let mut state = self.control.state.lock().unwrap();
             let epoch = state.epoch;
-            let cmd = state.action.take();
+            let cmd = if state.pending_y == 0. {
+                state.action.take()
+            } else {
+                None
+            };
             (
                 state
                     .current()
@@ -270,6 +284,7 @@ impl Recovery<'_> {
                 cmd,
                 state.manual.as_ref().map(|m| m.serial.clone()),
                 state.live(epoch),
+                std::mem::take(&mut state.pending_y),
             )
         };
         let action = cmd.and_then(|(a, key, e)| (e == epoch).then_some((a, key)));
@@ -281,6 +296,24 @@ impl Recovery<'_> {
         if let Some((a @ (Action::Pause | Action::Resume), _)) = action {
             self.reset(agent, a == Action::Pause)?;
         }
+        let lift = if dy != 0. {
+            // A pending snapshot and the anchor it will be paired with
+            // must move together. Never write Y into stored anchor data.
+            if let Some(pending) = &mut self.mode.pending {
+                pending.transform.0[7] += dy;
+            }
+            self.mode.active.as_mut().map(|active| {
+                let shift = active.basis.lift(dy);
+                active.delta = shift.compose(active.delta);
+                active.pending_fit = None;
+                if let Some(preview) = &mut self.mode.preview {
+                    preview.before = shift.compose(preview.before);
+                }
+                shift
+            })
+        } else {
+            None
+        };
         if matches!(action, Some((Action::Cancel, _)))
             || report.is_none() && self.mode.pending.is_some()
         {
@@ -395,6 +428,14 @@ impl Recovery<'_> {
         }
         if self.mode.preview.is_some() {
             return self.restore_preview(agent, &space, &reply);
+        }
+        if let Some(shift) = lift.filter(|_| self.mode.active.is_some()) {
+            let effective = reply
+                .effective
+                .filter(|v| v.valid())
+                .ok_or_else(|| io::Error::other("地面变化时无法核对当前变换。"))?;
+            self.send_correction(agent, &space, shift.compose(effective))?;
+            return Ok(());
         }
         // Read back the effective transform exactly once per poll. Every
         // consumer, including a pending anchor capture, uses this value.
@@ -690,7 +731,7 @@ impl Recovery<'_> {
         }
         let id = request_id();
         let mut state = self.control.state.lock().unwrap();
-        if !state.accepts(self.epoch) || state.manual.is_some() {
+        if !state.accepts(self.epoch) || state.manual.is_some() || state.pending_y != 0. {
             return Ok(());
         }
         state.outbound = Some(id);
@@ -743,7 +784,7 @@ impl Recovery<'_> {
         state.creating = None;
         state.outbound = None;
         state.status.can_cancel = false;
-        if !state.accepts(self.epoch) || state.manual.is_some() {
+        if !state.accepts(self.epoch) || state.manual.is_some() || state.pending_y != 0. {
             return Ok(());
         }
         let Some(anchor) = r

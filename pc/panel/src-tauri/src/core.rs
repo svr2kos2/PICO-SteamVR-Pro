@@ -259,6 +259,8 @@ struct Passthrough {
 struct HeadsetSetup {
     can_configure: bool,
     busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rebind: Option<bool>,
     #[serde(default)]
     arm_sync_busy: bool,
     #[serde(default)]
@@ -323,6 +325,7 @@ struct Stream {
     #[serde(default)]
     passthrough_supported: bool,
     projection_mode: Option<String>,
+    encoder_active: Option<Encoder>,
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -360,6 +363,15 @@ enum Codec {
     Hevc,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Encoder {
+    #[default]
+    Auto,
+    Nvenc,
+    Amf,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
@@ -367,6 +379,8 @@ pub struct Video {
     scale: u16,
     foveated: bool,
     quad_views: bool,
+    #[serde(default)]
+    encoder: Encoder,
     legend_plus: bool,
     outer: u8,
     inner: u8,
@@ -436,6 +450,7 @@ enum Request {
         action: u8,
     },
     ConfigureHeadset,
+    RebindHeadset,
     SetHomeCapture {
         enabled: bool,
     },
@@ -524,7 +539,7 @@ async fn response<T: Payload>(reader: impl AsyncRead + Unpin) -> Result<T, Strin
 }
 
 #[cfg(windows)]
-mod pipe {
+pub(super) mod pipe {
     use std::{
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::null_mut,
@@ -672,10 +687,20 @@ pub async fn stop_stream(core: tauri::State<'_, crate::lifecycle::Core>) -> Resu
 }
 
 #[tauri::command]
-pub async fn restart_core(
-    core: tauri::State<'_, crate::lifecycle::Core>,
-) -> Result<Status, String> {
-    send(core.pid(true)?, Request::Status).await
+pub async fn restart_core(app: tauri::AppHandle) -> Result<Status, String> {
+    use tauri::Manager;
+    let pid = tauri::async_runtime::spawn_blocking(move || {
+        let core = app.state::<crate::lifecycle::Core>();
+        let pid = core.pid(true)?;
+        let _ = app
+            .state::<crate::DetachItem>()
+            .0
+            .set_enabled(core.independent()?);
+        Ok::<_, String>(pid)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    send(pid, Request::Status).await
 }
 
 #[tauri::command]
@@ -753,6 +778,13 @@ pub async fn configure_headset(
     core: tauri::State<'_, crate::lifecycle::Core>,
 ) -> Result<Status, String> {
     send(core.pid(false)?, Request::ConfigureHeadset).await
+}
+
+#[tauri::command]
+pub async fn rebind_headset(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::RebindHeadset).await
 }
 
 #[tauri::command]
@@ -876,6 +908,7 @@ mod tests {
         let mut value = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
         let status = &mut value["status"];
         status["private_steamvr"] = false.into();
+        status["video"]["encoder"] = "auto".into();
         status["outputs"] = serde_json::json!([{"id":"speakers","name":"Speakers"}]);
         status["active_audio"] = serde_json::json!({
             "downlink":true, "uplink":true, "device_id":"virtual-1",
@@ -1276,6 +1309,8 @@ mod tests {
         });
         let legacy: HeadsetSetup = serde_json::from_value(status["headset_setup"].clone()).unwrap();
         assert!(!legacy.arm_sync_needs_adb);
+        assert!(legacy.rebind.is_none());
+        status["headset_setup"]["rebind"] = json!(true);
         status["headset_setup"]["arm_sync_pending"] = json!(false);
         status["headset_setup"]["arm_sync_needs_adb"] = json!(true);
         status["stream"]["headset_input"]
@@ -1363,6 +1398,10 @@ mod tests {
         assert_eq!(
             to_value(Request::ConfigureHeadset).unwrap(),
             json!({"op":"configure_headset"})
+        );
+        assert_eq!(
+            to_value(Request::RebindHeadset).unwrap(),
+            json!({"op":"rebind_headset"})
         );
         for enabled in [false, true] {
             assert_eq!(
@@ -1478,6 +1517,8 @@ mod tests {
             .status
             .unwrap()
             .video;
+        assert_eq!(video.encoder, Encoder::Auto);
+        video.encoder = Encoder::Amf;
         video.mbps = 750;
         video.codec = Codec::Hevc;
         video.preset = 5;
@@ -1488,7 +1529,7 @@ mod tests {
         assert_eq!(
             request,
             serde_json::json!({
-                "op":"set_video", "scale":200, "foveated":true, "quad_views":true,
+                "op":"set_video", "scale":200, "foveated":true, "quad_views":true, "encoder":"amf",
                 "legend_plus":true, "outer":60, "inner":100, "codec":"hevc", "preset":5, "render_size":2592, "mbps":750
             })
         );

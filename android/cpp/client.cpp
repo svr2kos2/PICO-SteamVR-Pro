@@ -6,6 +6,8 @@
 #include "arm_layer.hpp"
 #include "arm_runtime.hpp"
 #include "spatial_anchor.hpp"
+#include "floor.hpp"
+#include "floor_plane.hpp"
 #include <android/native_window_jni.h>
 #include <cmath>
 #include <cstdio>
@@ -17,7 +19,7 @@ struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
     jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
-    jmethodID passthroughShown,supportArms,faceEpoch,faceStatus;
+    jmethodID passthroughShown,supportArms,faceEpoch,faceStatus,floorUpdate,floorPlanesAllowed;
     jfloatArray meta,sample,joints,expressions;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
@@ -46,6 +48,8 @@ struct Bridge final : Receiver {
         faceEpoch=method("faceEpoch","()I");
         faceStatus=method("faceStatus","()I");
         xrFocus=method("xrFocus","(Z)V");
+        floorUpdate=method("floorUpdate","(IIF)V");
+        floorPlanesAllowed=method("floorPlanesAllowed","()Z");
         supportArms=method("supportArmPassthrough","()Z");
         passthroughShown=method("passthroughShown","(ZZZ)V");
         meta=env->NewFloatArray(metaCount);
@@ -203,6 +207,10 @@ struct Client {
     bool faceNegotiated=false;
     Hands hands;
     SpatialAnchors anchors;
+    Floor floor;
+    FloorPlanes floorPlanes;
+    bool planeSupport=false,planeAccess=false,checkingPlanes=false;
+    XrTime nextPlanePermission{};
     Passthrough passthrough;
     ArmLayer arms;
     size_t armGate=0;
@@ -221,7 +229,9 @@ struct Client {
     ~Client() {
         face.stop();
         arms.disable();
+        floorPlanes.close();
         anchors.close();
+        floor.close();
         passthrough.close();
         bridge.close();
         hands.close();
@@ -364,6 +374,8 @@ struct Client {
         } else armGate=0;
         bool faceExtension=faceNegotiated && listed(XR_BD_FACIAL_SIMULATION_EXTENSION_NAME);
         if (faceExtension) extensions.push_back(XR_BD_FACIAL_SIMULATION_EXTENSION_NAME);
+        const auto withoutPlanes=extensions.size();
+        planeSupport=floorPlanes.configure(list,extensions);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO,&android};
         strcpy(ci.applicationInfo.applicationName,"PICO SteamVR Pro");
@@ -382,6 +394,12 @@ struct Client {
         // PICO's first pass can return EXTENSION_NOT_PRESENT even for
         // enumerated extensions. Retry the complete list before dropping BD.
         XrResult result=create();
+        if (planeSupport && XR_FAILED(result)) {
+            WARN("XR rejected floor planes result=%d, keeping other extensions",result);
+            planeSupport=false;
+            ci.enabledExtensionCount=withoutPlanes;
+            result=create();
+        }
         if (faceExtension && XR_FAILED(result)) {
             WARN("XR rejected face extension result=%d, preserving other extensions",result);
             faceExtension=false;
@@ -446,42 +464,73 @@ struct Client {
         si.systemId=system;
         CHECK(xrCreateSession(xr,&si,&session));
         anchors.init(xr,session,anchorSupport);
+        floorPlanes.init(xr,system,session,planeSupport);
         XrReferenceSpaceCreateInfo space{XR_TYPE_REFERENCE_SPACE_CREATE_INFO,nullptr,XR_REFERENCE_SPACE_TYPE_LOCAL,identity};
         CHECK(xrCreateReferenceSpace(session,&space,&world));
+        floor.init(session,localFloor);
         space.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
         CHECK(xrCreateReferenceSpace(session,&space,&head));
+        floor.observe(head,[](const Floor::Diagnostic& d) {
+            INFO("XR floor diagnostic time=%lld generation=%d source=%d initialY=%.4f shiftY=%.4f "
+                 "base=LOCAL localFloorValid=%d localFloorY=%.4f localFloorFlags=0x%llx "
+                 "stageValid=%d stageY=%.4f stageFlags=0x%llx "
+                 "headValid=%d headY=%.4f headFlags=0x%llx headAboveLocalFloor=%.4f headAboveStage=%.4f",
+                 static_cast<long long>(d.time),d.generation,d.source,d.initialY,d.shift,
+                 d.localFloor.valid(),d.localFloor.y,static_cast<unsigned long long>(d.localFloor.flags),
+                 d.stage.valid(),d.stage.y,static_cast<unsigned long long>(d.stage.flags),
+                 d.head.valid(),d.head.y,static_cast<unsigned long long>(d.head.flags),
+                 d.head.y-d.localFloor.y,d.head.y-d.stage.y);
+        });
         if (gazeExtension && bridge.eyeAllowed()) gaze.init(xr,system);
         if (handExtension && bridge.handsAllowed()) hands.init(xr,system,session,interaction);
         attachInputs();
         renderer.setup(xr,system,session,bridge,video,3000,probe);
         INFO("XR ready LOCAL stereo %dx%d blend=%d gaze=%d hands=%d",video.width,video.height,blend,gaze.active(),hands.active());
     }
-    // Take only the vertical origin from PICO. Keep LOCAL's heading and X/Z,
-    // and use the identical space for every sent pose and every rendered view.
-    // Choose once before POS1 so outstanding video never changes coordinate systems.
-    void selectFloor(XrTime time) {
-        for (const auto type:{XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT,XR_REFERENCE_SPACE_TYPE_STAGE}) {
-            if (type==XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT && !localFloor) continue;
-            XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO,nullptr,type,identity};
-            XrSpace source{};
-            if (xrCreateReferenceSpace(session,&info,&source)!=XR_SUCCESS) continue;
-            XrSpaceLocation sample{XR_TYPE_SPACE_LOCATION};
-            const auto result=xrLocateSpace(source,world,time,&sample);
-            xrDestroySpace(source);
-            const auto& q=sample.pose.orientation;
-            const float y=sample.pose.position.y;
-            if (result!=XR_SUCCESS || !valid(sample.locationFlags) ||
-                !std::isfinite(y) || std::abs(y)>100.f || !(q.x*q.x+q.z*q.z<.0004f)) continue;
-            info.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_LOCAL;
-            info.poseInReferenceSpace.position.y=y;
-            XrSpace shifted{};
-            if (xrCreateReferenceSpace(session,&info,&shifted)!=XR_SUCCESS) continue;
-            xrDestroySpace(world);
-            world=shifted;
-            INFO("XR floor source=%s localY=%.3f",type==XR_REFERENCE_SPACE_TYPE_STAGE?"STAGE":"LOCAL_FLOOR",y);
+    void stopFloorCheck() {
+        floor.pausePlanes();
+        if (checkingPlanes) floorPlanes.tick(world,0,false);
+        checkingPlanes=false;
+        nextPlanePermission=0;
+    }
+    void checkFloor(XrTime t) {
+        if (!planeSupport) return;
+        if (t>=nextPlanePermission) {
+            const bool allowed=bridge.env->CallBooleanMethod(bridge.activity,bridge.floorPlanesAllowed);
+            bridge.check();
+            if (planeAccess && !allowed) {
+                stopFloorCheck();
+                floor.discardPlanes();
+            }
+            planeAccess=allowed;
+            nextPlanePermission=t+(allowed && floor.wantsPlanes(t)?100000000LL:1000000000LL);
+        }
+        if (!planeAccess) return;
+        if (!floor.wantsPlanes(t)) {
+            if (checkingPlanes) stopFloorCheck();
             return;
         }
-        WARN("XR floor unavailable, retaining LOCAL origin");
+        if (!checkingPlanes) {
+            checkingPlanes=true;
+            INFO("XR floor plane check started");
+        }
+        floor.beginPlanes(t);
+        if (auto planes=floorPlanes.tick(floor.planeSpace(world),t,true)) {
+            if (auto result=floor.planes(*planes,t)) {
+                INFO("XR floor plane verified localY=%.4f worldY=%.4f referenceY=%.4f difference=%.4f effectiveY=%.4f",
+                     result->local,result->plane,result->reference,result->plane-result->reference,result->effective);
+            } else if (!planes->empty()) {
+                const auto& p=planes->front();
+                INFO("XR floor plane check candidates=%zu firstLocalY=%.4f extent=%.2fx%.2f",
+                     planes->size(),p.y,p.width,p.height);
+            } else INFO("XR floor plane check candidates=0");
+        }
+    }
+    void reportFloor() {
+        const auto& s=floor.current;
+        INFO("XR floor generation=%d source=%d shiftY=%.4f",s.generation,s.source,s.shift);
+        bridge.env->CallVoidMethod(bridge.activity,bridge.floorUpdate,jint(s.generation),jint(s.source),jfloat(s.shift));
+        bridge.check();
     }
     bool events(bool projected) {
         for (;;) {
@@ -492,13 +541,19 @@ struct Client {
             if (event.type==XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) return false;
             if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
                 const auto& change=*reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                if (change.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) stopFloorCheck();
+                if (floor.changed(change)) reportFloor();
                 anchors.invalidate(&change);
                 continue;
             }
             if (event.type!=XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
             auto state=reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state;
             INFO("XR state=%d",state);
-            if (focused && state!=XR_SESSION_STATE_FOCUSED) anchors.invalidate();
+            if (focused && state!=XR_SESSION_STATE_FOCUSED) {
+                anchors.invalidate();
+                stopFloorCheck();
+            }
+            if (focused!=(state==XR_SESSION_STATE_FOCUSED)) floor.refresh();
             focused=state==XR_SESSION_STATE_FOCUSED;
             if (!focused) face.stop();
             bridge.env->CallVoidMethod(bridge.activity,bridge.xrFocus,jboolean(focused));
@@ -627,7 +682,7 @@ struct Client {
         int previousPassthrough=-1;
         while (!bridge.stopping() && events(videoCount>0)) {
             if (!running) { usleep(5000); continue; }
-            if (controls) updatePassthrough();
+            if (controls && opticsSent) updatePassthrough();
             VideoLayout replacement{};
             if (legend && bridge.nextVideo(replacement)) {
                 renderer.setup(xr,system,session,bridge,replacement,3000,probe);
@@ -679,7 +734,8 @@ struct Client {
                     // VIEW produces the eye-to-head pose without the world-space transform.
                     XrView eyes[2]{{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
                     if (locate(head,fs.predictedDisplayTime,eyes)) {
-                        selectFloor(fs.predictedDisplayTime);
+                        if (floor.initial(session,world,fs.predictedDisplayTime)) reportFloor();
+                        else WARN("XR floor unavailable, retaining LOCAL origin and retrying");
                         handsReady=hands.active() && bridge.handsAllowed();
                         bridge.publishOptics(eyes,legend && renderer.peripheralVrsSupported(),handsReady);
                         opticsSent=true;
@@ -687,6 +743,8 @@ struct Client {
                 }
                 layers[0].space=layers[1].space=world;
                 if (opticsSent) {
+                    if (focused && floor.poll(world,fs.predictedDisplayTime)) reportFloor();
+                    if (focused) checkFloor(fs.predictedDisplayTime);
                     anchors.tick(world,head,fs.predictedDisplayTime,focused);
                     pose(predictionMs,fs.predictedDisplayTime);
                 }

@@ -19,7 +19,7 @@ foreach ($name in 'psvrp_pro_hidden.obj','hidden.mtl','hidden.png') {
 foreach ($name in 'psvrp_quad.dll','psvrp_quad.json') {
     $previewFiles["psvrp_pro\openxr\$name"]="target\native\psvrp_pro\openxr\$name"
 }
-foreach ($name in 'driver.vrdrivermanifest','resources\settings\default.vrsettings','bin\win64\driver_psvrp_pro.dll','OpenVR-LICENSE.txt','NVENC-header-LICENSE.txt') {
+foreach ($name in 'driver.vrdrivermanifest','resources\settings\default.vrsettings','bin\win64\driver_psvrp_pro.dll','OpenVR-LICENSE.txt','NVENC-header-LICENSE.txt','AMF-header-LICENSE.txt') {
     $previewFiles["psvrp_pro\$name"]="target\native\psvrp_pro\$name"
 }
 

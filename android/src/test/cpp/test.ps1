@@ -26,7 +26,10 @@ $pass = Join-Path $out 'passthrough-tests.exe'
 $tracking = Join-Path $out 'anchor-tracking-tests.exe'
 & $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "-I$android/../native/include" "$PSScriptRoot\anchor_tracking.cpp" -o $tracking
 & $tracking
+$floor = Join-Path $out 'floor-tests.exe'
+& $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "$PSScriptRoot\floor.cpp" -o $floor
+& $floor
 $face = Join-Path $out 'face-tests.exe'
 & $Compiler -std=c++20 -Wall -Wextra -Werror -O2 "-I$out/$headers" "$PSScriptRoot\face.cpp" -o $face
 & $face
-Write-Host 'Passed OpenXR face and hand samples, anchor tracking and deletion, projection geometry, passthrough and layer sizing tests.'
+Write-Host 'Passed OpenXR floor sync, face and hand samples, anchor tracking and deletion, projection geometry, passthrough and layer sizing tests.'

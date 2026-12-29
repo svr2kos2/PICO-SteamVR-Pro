@@ -5,7 +5,7 @@ mod lifecycle;
 
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
-    menu::MenuBuilder,
+    menu::{MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
@@ -33,17 +33,50 @@ fn reopen(app: &AppHandle) {
     });
 }
 
+struct DetachItem(MenuItem<tauri::Wry>);
+
+#[tauri::command]
+fn core_independent(core: tauri::State<'_, lifecycle::Core>) -> Result<bool, String> {
+    core.independent()
+}
+
+#[tauri::command]
+async fn set_core_independent(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = app.state::<lifecycle::Core>().change(enabled)?;
+        if let Err(e) = app.state::<DetachItem>().0.set_enabled(value) {
+            eprintln!("无法刷新托盘菜单。{e}");
+        }
+        Ok(value)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn detach(app: &AppHandle) {
+    if app
+        .try_state::<lifecycle::Core>()
+        .is_some_and(|core| core.detach())
+    {
+        app.exit(0);
+    }
+}
+
 fn main() -> tauri::Result<()> {
     let app = tauri::Builder::default()
         // Register before setup so secondary invocations never spawn a child.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().skip(1).any(|arg| arg == "--quit") {
                 app.exit(0);
+            } else if args.iter().skip(1).any(|arg| arg == "--panel-only-quit") {
+                detach(app);
             } else if !args.iter().skip(1).any(|arg| arg == "--tray") {
                 reopen(app);
             }
         }))
         .invoke_handler(tauri::generate_handler![
+            core_independent,
+            set_core_independent,
             core::status,
             core::start_stream,
             core::stop_stream,
@@ -58,6 +91,7 @@ fn main() -> tauri::Result<()> {
             core::face::face_preview,
             core::headset_control,
             core::configure_headset,
+            core::rebind_headset,
             core::set_home_capture,
             core::set_passthrough,
             core::set_alignment,
@@ -73,15 +107,37 @@ fn main() -> tauri::Result<()> {
         ])
         .setup(|app| {
             if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
+                if let Err(e) = lifecycle::Core::quit_background() {
+                    eprintln!("无法结束后台核心。{e}");
+                    app.handle().exit(1);
+                    return Ok(());
+                }
                 app.handle().exit(0);
                 return Ok(());
             }
-            app.manage(lifecycle::Core::start());
+            if std::env::args_os()
+                .skip(1)
+                .any(|arg| arg == "--panel-only-quit")
+            {
+                app.handle().exit(0);
+                return Ok(());
+            }
+            let core = lifecycle::Core::start()?;
+            let panel_only = MenuItem::with_id(
+                app,
+                "detach",
+                "仅退出控制面板",
+                core.independent().unwrap_or(false),
+                None::<&str>,
+            )?;
+            app.manage(core);
             let menu = MenuBuilder::new(app)
                 .text("show", "打开控制面板")
                 .separator()
+                .item(&panel_only)
                 .text("quit", "退出 PSVRP")
                 .build()?;
+            app.manage(DetachItem(panel_only));
             let icon = app.default_window_icon().expect("panel icon").clone();
             TrayIconBuilder::new()
                 .icon(icon)
@@ -90,6 +146,7 @@ fn main() -> tauri::Result<()> {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => reopen(app),
+                    "detach" => detach(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })

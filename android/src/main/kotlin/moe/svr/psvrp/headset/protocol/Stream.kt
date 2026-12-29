@@ -18,6 +18,7 @@ private const val XHC2 = 0x58484332
 private const val XAS1 = 0x58415331
 private const val XAT1 = 0x58415431
 private const val XFS1 = 0x58465331
+private const val XFL1 = 0x58464c31
 private const val XAC1 = 0x58414331
 private const val XAD1 = 0x58414431
 private const val XAW1 = 0x58415731
@@ -240,7 +241,7 @@ internal class Stream private constructor(
     enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
                        val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
-                       val liveAnchors: Boolean = false, val face: Boolean = false) {
+                       val liveAnchors: Boolean = false, val face: Boolean = false, val floor: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -258,7 +259,9 @@ internal class Stream private constructor(
         PSPS(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
         PSPT(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
         PSPU(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
-        PSPV(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true);
+        PSPV(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
+        PSPW(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
+        PSPX(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -317,6 +320,13 @@ internal class Stream private constructor(
     }
 
     private var lastHandsActive: Boolean? = null
+
+    @Synchronized fun sendFloor(generation: Int, source: Int, shiftY: Float) {
+        check(version?.floor == true && lastPose != 0L)
+        require(generation > 0 && source in 0..2 && shiftY in -100f..100f)
+        output.write(ByteBuffer.allocate(16).putInt(XFL1).putInt(generation).putInt(source).putFloat(shiftY).array())
+        output.flush()
+    }
 
     @Synchronized fun sendCrown(snapshot: ByteArray) {
         check(version?.crown == true && lastPose != 0L)

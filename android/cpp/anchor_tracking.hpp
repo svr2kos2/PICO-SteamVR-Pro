@@ -72,7 +72,7 @@ struct AnchorReports {
         return true;
     }
     // Focus loss or a sync pause only invalidates the visible set. The
-    // floor sample is taken once, so STAGE changes do not move our world.
+    // XR world is fixed after startup. XFL1 updates only the PC translation.
     bool invalidate(const XrEventDataReferenceSpaceChangePending* change=nullptr) {
         if (change) {
             if (change->referenceSpaceType!=XR_REFERENCE_SPACE_TYPE_LOCAL) return false;

@@ -151,6 +151,82 @@ fn fit(worker: &mut Recovery<'_>, d: &mut FakeDriver, offset: [f64; 3]) {
 }
 
 #[test]
+fn floor_change_preserves_committed_calibration_without_spatial_permission() {
+    let c = Control::default();
+    let mut worker = fixture(&c);
+    let mut d = FakeDriver::new();
+    pump(&mut worker, &mut d, 1);
+    fit(&mut worker, &mut d, [30., -60., 10.]);
+    c.floor_update(1, 0.1);
+    c.floor_update(1, 0.125);
+    pump(&mut worker, &mut d, 2);
+    let raised = translation(0.03, 0.065, 0.01);
+    assert!(d.correction.unwrap().close(raised));
+    c.floor_update(1, 0.125);
+    pump(&mut worker, &mut d, 2);
+    assert!(c.status(true).current.unwrap().transform.close(raised));
+    let id = begin(&mut worker, &mut d);
+    edit(&mut worker, &mut d, [100., 0., 0.], id);
+    c.floor_update(1, 0.);
+    pump(&mut worker, &mut d, 3);
+    assert!(!d.locked && d.correction.unwrap().close(translation(0.03, -0.06, 0.01)));
+    c.floor_update(2, 0.);
+    pump(&mut worker, &mut d, 2);
+    assert!(d.correction.is_none() && !c.state.lock().unwrap().pinned);
+}
+
+#[test]
+fn floor_change_does_not_rotate_or_double_apply_external_offset() {
+    let c = Control::default();
+    let mut worker = fixture(&c);
+    let mut d = FakeDriver::new();
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    d.outside = Rigid::pose([1., -2., 0., k, 0., 0., k]).unwrap();
+    pump(&mut worker, &mut d, 1);
+    let initial = translation(1., 0.5, 1.);
+    c.edit_calibration(Edit::Import, || Some(initial)).unwrap();
+    pump(&mut worker, &mut d, 6);
+    c.floor_update(1, -0.25);
+    pump(&mut worker, &mut d, 3);
+    let wanted = translation(1., 0.25, 1.);
+    assert!(d.outside.compose(d.correction.unwrap()).close(wanted));
+    assert!(c.status(true).current.unwrap().transform.close(wanted));
+}
+
+#[test]
+fn floor_changes_rebase_visible_anchors_once_without_changing_their_profiles() {
+    let c = Control::default();
+    let mut worker = fixture(&c);
+    let mut d = FakeDriver::new();
+    let mut r = snapshot(1);
+    let key = r.visible[0].0;
+    let mut profile = entry(key);
+    let old = translation(0., 2., 0.);
+    profile.stations = [(rooms::serial(1), old)].into();
+    catalog::install_for_test(&c, &r, profile);
+    c.report_at(r.clone(), [0., 1.55, 0.]);
+    pump(&mut worker, &mut d, 2);
+    c.floor_update(1, 0.125);
+    pump(&mut worker, &mut d, 2);
+    c.report_at(r.clone(), [0., 1.675, 0.]);
+    pump(&mut worker, &mut d, 4);
+    assert!(d.correction.unwrap().close(translation(0., 2.125, 0.)));
+    assert!(c.status(true).anchors[0].selected);
+    assert_eq!(
+        c.state.lock().unwrap().catalog.find(key).unwrap().stations[&rooms::serial(1)],
+        old
+    );
+    c.floor_update(2, 0.125);
+    c.report_at(r.clone(), [0., 1.675, 0.]); // prior generation arrived late
+    pump(&mut worker, &mut d, 2);
+    assert!(d.correction.is_none());
+    r.generation = 2;
+    c.report_at(r, [0., 1.675, 0.]);
+    pump(&mut worker, &mut d, 2);
+    assert!(d.correction.unwrap().close(translation(0., 2.125, 0.)));
+}
+
+#[test]
 fn fit_without_permission_or_stations_survives_cancel_and_old_anchors() {
     let c = Control::default();
     let mut worker = fixture(&c);

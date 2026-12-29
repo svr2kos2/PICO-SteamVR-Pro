@@ -19,6 +19,7 @@ const UNCONFIRMED: &str = "头显尚未确认手臂透视设置，请检查头�
 pub(super) struct Target {
     pub nonce: [u8; 16],
     pub missing: u8,
+    pub service_bound: Option<bool>,
     pub power_allowlisted: Option<bool>,
     pub arms: Option<bool>,
     pub mask_enabled: Option<bool>,
@@ -234,6 +235,14 @@ impl Arms {
     }
 }
 
+enum Rebind {
+    Queued(Instant),
+    Running,
+    Waiting(Instant),
+    Confirmed,
+    Failed(String),
+}
+
 #[derive(Default)]
 struct State {
     worker_active: bool,
@@ -242,10 +251,35 @@ struct State {
     manual_busy: bool,
     pending_manual: Option<u8>,
     last_manual: Option<Result<Instant, String>>,
+    rebind: Option<Rebind>,
     arms: Arms,
 }
 
 impl State {
+    fn observe_binding(&mut self, target: Target, now: Instant) {
+        match self.rebind {
+            Some(Rebind::Queued(_)) if target.service_bound != Some(false) => {
+                self.pending_manual = None;
+                self.manual_busy = false;
+                self.rebind = None;
+            }
+            Some(Rebind::Queued(_)) => self.rebind = Some(Rebind::Queued(now)),
+            Some(Rebind::Waiting(_)) if target.service_bound == Some(true) => {
+                self.rebind = Some(Rebind::Confirmed);
+            }
+            Some(Rebind::Confirmed) if target.service_bound != Some(true) => self.rebind = None,
+            // A late recovery (including Android reconnecting on its own)
+            // supersedes an ADB error without attributing success to the request.
+            Some(Rebind::Failed(_)) if target.service_bound == Some(true) => self.rebind = None,
+            _ => {}
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.manual_busy
+            || matches!(self.rebind, Some(Rebind::Waiting(at)) if at.elapsed() < CONFIRMATION)
+    }
+
     fn reset(&mut self, nonce: [u8; 16]) {
         // An old runner may still hold the ADB transport. Keep one worker
         // and have it discard the old result before draining the new queue.
@@ -275,6 +309,7 @@ impl State {
 pub(crate) struct Status {
     can_configure: bool,
     busy: bool,
+    rebind: bool,
     arm_sync_busy: bool,
     arm_sync_pending: bool,
     arm_sync_needs_adb: bool,
@@ -302,6 +337,24 @@ impl Control {
         let state = self.state.lock().unwrap();
         let same = target.is_some_and(|t| t.nonce == state.nonce);
         let (error, message) = match (state.last_manual.as_ref(), target.filter(|_| same)) {
+            (_, Some(t)) if state.rebind.is_some() => match state.rebind {
+                Some(Rebind::Confirmed) if t.service_bound == Some(true) => {
+                    (None, Some("头显已确认输入服务重新绑定。"))
+                }
+                Some(Rebind::Waiting(at)) if at.elapsed() >= CONFIRMATION => (
+                    Some(
+                        "头显尚未确认输入服务绑定。请让串流回到前台并重新连接，仍未绑定时再重试。"
+                            .into(),
+                    ),
+                    None,
+                ),
+                Some(Rebind::Waiting(_)) => (None, Some("正在等待头显确认输入服务绑定。")),
+                Some(Rebind::Queued(_) | Rebind::Running) => {
+                    (None, Some("正在请求重新绑定输入服务…"))
+                }
+                Some(Rebind::Failed(ref error)) => (Some(error.clone()), None),
+                _ => (None, None),
+            },
             (Some(Err(e)), Some(_)) => (Some(e.clone()), None),
             (Some(Ok(sent)), Some(t)) => {
                 if t.input_flags() == 0 {
@@ -341,9 +394,11 @@ impl Control {
         } else {
             arms.error.clone()
         };
+        let busy = state.busy();
         Status {
-            can_configure: target.is_some() && !state.manual_busy,
-            busy: state.manual_busy,
+            can_configure: target.is_some() && !busy,
+            busy,
+            rebind: state.rebind.is_some() && same,
             arm_sync_busy: current
                 && [arms.active, arms.queued]
                     .iter()
@@ -359,6 +414,10 @@ impl Control {
 
     pub(super) fn configure_accessibility(self: &Arc<Self>, target: Target) -> Result<(), String> {
         self.start_accessibility_with(target, adb::configure)
+    }
+
+    pub(super) fn rebind(self: &Arc<Self>, target: Target) -> Result<(), String> {
+        self.start_manual(target, adb::REBIND, adb::configure)
     }
 
     pub(super) fn sync_arms(
@@ -389,6 +448,7 @@ impl Control {
                 let msg = "无法启动头显配置任务。".to_owned();
                 if state.pending_manual.take().is_some() {
                     state.manual_busy = false;
+                    state.rebind = None;
                     state.last_manual = Some(Err(msg.clone()));
                 }
                 if state.arms.queued.take().is_some() {
@@ -406,6 +466,16 @@ impl Control {
             let (generation, nonce, job) = {
                 let mut state = self.state.lock().unwrap();
                 let job = if let Some(flags) = state.pending_manual.take() {
+                    if let Some(Rebind::Queued(at)) = state.rebind {
+                        if at.elapsed() >= super::dial::IDLE {
+                            state.rebind = Some(Rebind::Failed(
+                                "头显状态已过期，请让串流回到前台后重试。".into(),
+                            ));
+                            state.manual_busy = false;
+                            continue;
+                        }
+                        state.rebind = Some(Rebind::Running);
+                    }
                     Job::Manual(flags)
                 } else if let Some(job) = state.arms.start() {
                     Job::Arms(job)
@@ -427,9 +497,17 @@ impl Control {
                 continue;
             }
             match job {
-                Job::Manual(_) => {
-                    state.last_manual =
-                        Some(result.map(|()| Instant::now()).map_err(Failure::message));
+                Job::Manual(flags) => {
+                    if flags == adb::REBIND {
+                        state.rebind = Some(match result {
+                            Ok(()) => Rebind::Waiting(Instant::now()),
+                            Err(error) => Rebind::Failed(error.message()),
+                        });
+                    } else {
+                        state.rebind = None;
+                        state.last_manual =
+                            Some(result.map(|()| Instant::now()).map_err(Failure::message));
+                    }
                     state.manual_busy = false;
                 }
                 Job::Arms(job) => state.arms.finish(job, result, Instant::now()),
@@ -442,14 +520,29 @@ impl Control {
         target: Target,
         runner: impl Fn([u8; 16], u8) -> Result<(), Failure> + Send + 'static,
     ) -> Result<(), String> {
+        self.start_manual(target, target.input_flags(), runner)
+    }
+
+    fn start_manual(
+        self: &Arc<Self>,
+        target: Target,
+        flags: u8,
+        runner: impl Fn([u8; 16], u8) -> Result<(), Failure> + Send + 'static,
+    ) -> Result<(), String> {
+        if flags == adb::REBIND
+            && (target.missing & adb::ACCESSIBILITY != 0 || target.service_bound != Some(false))
+        {
+            return Err("仅可重新绑定已授权且未连接的输入服务，请刷新头显状态。".into());
+        }
         let mut state = self.state.lock().unwrap();
         state.admit(target.nonce)?;
-        if state.manual_busy {
+        if state.busy() {
             return Err("正在配置头显输入，请稍候。".into());
         }
         state.manual_busy = true;
         state.last_manual = None;
-        state.pending_manual = Some(target.input_flags());
+        state.pending_manual = Some(flags);
+        state.rebind = (flags == adb::REBIND).then(|| Rebind::Queued(Instant::now()));
         self.schedule(&mut state, runner)
     }
 
@@ -474,7 +567,9 @@ impl Control {
         if state.admit(target.nonce).is_err() {
             return;
         }
-        state.arms.update(target, None, Instant::now());
+        let now = Instant::now();
+        state.observe_binding(target, now);
+        state.arms.update(target, None, now);
         let _ = self.schedule(&mut state, runner);
     }
 }

@@ -75,6 +75,8 @@ internal class VideoClient(
     private val optics = CompletableFuture<Projection>()
     private data class Motion(val pose: Pose, val gaze: Gaze?, val hands: Hands?, val face: Face?)
     private val latestPose = AtomicReference<Motion?>()
+    private data class Floor(val generation: Int, val source: Int, val shiftY: Float)
+    private val latestFloor = AtomicReference<Floor?>()
     @Volatile private var accepted: Stream? = null
     val faceEpoch get() = if (stopped.get()) 0 else accepted?.faceEpoch ?: 0
     @Volatile var anchorStore: AnchorStore? = null
@@ -143,7 +145,7 @@ internal class VideoClient(
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
             resumable = resumable, resumeId = resumeId, crown = crown, setup = crown,
-            liveAnchors = liveAnchors, face = face)
+            liveAnchors = liveAnchors, face = face, floor = true)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -213,6 +215,7 @@ internal class VideoClient(
 
     private fun sendPoses(stream: Stream) {
         fun sendReports() {
+            latestFloor.getAndSet(null)?.let { stream.sendFloor(it.generation, it.source, it.shiftY) }
             // On live enable, storage may be ready long after the first POS1.
             val store = anchorStore
             if (store != null && !stream.catalogSent && stream.activeAnchorEpoch != 0 && store.hasAccess()) {
@@ -243,6 +246,16 @@ internal class VideoClient(
     }
 
     fun takeAnchorRequest() = anchorRequests.poll()?.bytes()
+
+    // Plane classification stays local. No anchor catalog or Lighthouse is required.
+    val canCheckFloor get() = offer.version?.floor == true && !stopped.get()
+
+    fun onFloor(generation: Int, source: Int, shiftY: Float): Boolean {
+        if (offer.version?.floor != true || stopped.get()) return false
+        latestFloor.set(Floor(generation, source, shiftY))
+        wake.offer(Unit)
+        return true
+    }
 
     fun onAnchor(epoch: Int, report: AnchorReport) {
         if (epoch == 0 || epoch != anchorEpoch) return

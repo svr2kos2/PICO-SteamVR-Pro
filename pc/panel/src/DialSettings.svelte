@@ -28,6 +28,7 @@
     (pressEnabled && dial.press === "passthrough_toggle"));
   const report = $derived(streaming && input?.live && input.extended ? input : null);
   const needsGrant = $derived(report && !(report.accessibility ?? report.authorized));
+  const rebinding = $derived(setup?.rebind && setup.busy);
 
   function select(field: "rotation" | "press", element: HTMLSelectElement) {
     const value = element.value;
@@ -116,8 +117,17 @@
         {:else}
           {#if input.accessibility === true && input.service_bound === false}
             <p role="status">无障碍服务已授权，正在等待服务绑定。</p>
+            {#if input.allow_input && input.authorized && !input.bound && !rebinding}
+              <div class="adb-bar">
+                <p id="dial-rebind-note">请让串流回到前台或从头显重新连接。若仍未绑定，可连接同一台头显的 ADB，短暂关闭再开启已停止的「PSVRP 头显输入」。</p>
+                {#if setup?.rebind !== undefined && !missingSession(setup)}
+                  <button class="secondary" aria-describedby="dial-rebind-note" disabled={busy || setup.busy || !setup.can_configure}
+                    onclick={() => void edit({ command: "rebind_headset" })}>通过 ADB 重新绑定</button>
+                {/if}
+              </div>
+            {/if}
           {/if}
-          {#if needsGrant || input.power_allowlisted === false}
+          {#if !rebinding && (needsGrant || input.power_allowlisted === false)}
             {#if !setup || missingSession(setup)}
               <p class="warning" role="status">无法匹配头显，重新连接串流后再通过 ADB {needsGrant ? "开启无障碍服务" : "加入电池优化白名单"}。</p>
             {:else}
@@ -137,7 +147,7 @@
               </div>
             {/if}
           {/if}
-          {#if setup?.message && (needsGrant || input.power_allowlisted !== true)}
+          {#if setup?.message && (setup.rebind || needsGrant || input.power_allowlisted !== true)}
             <p role="status">{setup.message}</p>
           {/if}
           {#if setup?.error}<div class="notice" role="alert"><CircleAlert size={17}/>{setup.error}</div>{/if}

@@ -2,7 +2,7 @@
 
 #include "direct_pose.h"
 #include "direct_composite.h"
-#include "nvenc.h"
+#include "direct_video.h"
 #include "quad_driver.h"
 #ifdef PSVRP_TEXTURE_PROBE
 #include "texture_probe/allocations.h"

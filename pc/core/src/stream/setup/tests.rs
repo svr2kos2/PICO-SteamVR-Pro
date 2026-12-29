@@ -15,6 +15,7 @@ fn wait_idle(control: &Control, target: Target) -> Status {
 const TARGET: Target = Target {
     nonce: [7; 16],
     missing: 7,
+    service_bound: None,
     power_allowlisted: Some(false),
     arms: Some(true),
     mask_enabled: Some(false),
@@ -216,6 +217,146 @@ const OFF: Target = Target {
     ..ON
 };
 const DISABLED: Target = Target { arms: None, ..ON };
+
+#[test]
+fn rebind_requires_an_explicit_granted_unbound_report_and_a_new_binding_ack() {
+    let control = Arc::new(Control::default());
+    let stalled = Target {
+        service_bound: Some(false),
+        ..DISABLED
+    };
+    let bound = Target {
+        service_bound: Some(true),
+        ..stalled
+    };
+    let revoked = Target {
+        missing: adb::ACCESSIBILITY,
+        ..stalled
+    };
+    for t in [
+        DISABLED,
+        bound,
+        revoked,
+        Target {
+            nonce: [0; 16],
+            ..stalled
+        },
+    ] {
+        assert!(
+            control
+                .start_manual(t, adb::REBIND, |_, _| unreachable!())
+                .is_err()
+        );
+    }
+    control.poll_arms_with(stalled, |_, _| unreachable!());
+    assert!(!control.status(Some(stalled)).busy);
+    control
+        .start_manual(stalled, adb::REBIND, |nonce, action| {
+            assert_eq!(nonce, DISABLED.nonce);
+            assert_eq!(action, adb::REBIND);
+            Ok(())
+        })
+        .unwrap();
+    let pending = wait_idle(&control, stalled);
+    assert!(pending.busy && pending.rebind && !pending.can_configure);
+    assert!(pending.message.unwrap().contains("等待"));
+    assert!(
+        control
+            .start_manual(stalled, adb::REBIND, |_, _| unreachable!())
+            .is_err()
+    );
+    assert!(
+        control
+            .start_accessibility_with(revoked, |_, _| unreachable!())
+            .is_err()
+    );
+    // A transient loss of grant during the reset does not retrigger setup.
+    control.poll_arms_with(revoked, |_, _| unreachable!());
+    control.poll_arms_with(
+        Target {
+            nonce: [9; 16],
+            ..bound
+        },
+        |_, _| unreachable!(),
+    );
+    assert!(control.status(Some(stalled)).busy);
+    control.poll_arms_with(bound, |_, _| unreachable!());
+    let ok = control.status(Some(bound));
+    assert!(!ok.busy && ok.rebind && ok.message.unwrap().contains("已确认"));
+    control.poll_arms_with(stalled, |_, _| unreachable!());
+    assert!(!control.status(Some(stalled)).rebind);
+}
+
+#[test]
+fn rebind_timeout_or_unavailable_adb_does_not_retry_or_leak_across_sessions() {
+    let control = Arc::new(Control::default());
+    let stalled = Target {
+        service_bound: Some(false),
+        ..DISABLED
+    };
+    control
+        .start_manual(stalled, adb::REBIND, |_, _| Ok(()))
+        .unwrap();
+    wait_idle(&control, stalled);
+    control.state.lock().unwrap().rebind = Some(Rebind::Waiting(Instant::now() - CONFIRMATION));
+    let expired = control.status(Some(stalled));
+    assert!(!expired.busy && expired.can_configure && expired.error.unwrap().contains("重新连接"));
+    control
+        .start_manual(stalled, adb::REBIND, |_, _| {
+            Err(Failure::NoDevice("连接 ADB".into()))
+        })
+        .unwrap();
+    let failed = wait_idle(&control, stalled);
+    assert!(failed.can_configure && failed.error.as_deref() == Some("连接 ADB"));
+    control.poll_arms_with(stalled, |_, _| unreachable!());
+    let bound = Target {
+        service_bound: Some(true),
+        ..stalled
+    };
+    control.poll_arms_with(bound, |_, _| unreachable!());
+    let restored = control.status(Some(bound));
+    assert!(restored.error.is_none() && restored.message.is_none());
+    control
+        .start_manual(stalled, adb::REBIND, |_, _| Ok(()))
+        .unwrap();
+    assert!(wait_idle(&control, stalled).busy);
+    control.disconnect();
+    let next = control.status(Some(stalled));
+    assert!(!next.rebind && next.error.is_none() && next.message.is_none());
+}
+
+#[test]
+fn queued_rebind_is_cancelled_if_automatic_recovery_wins() {
+    let control = Arc::new(Control::default());
+    let stalled = Target {
+        service_bound: Some(false),
+        ..DISABLED
+    };
+    let (tx, rx) = mpsc::channel();
+    let (go, release) = mpsc::channel();
+    control
+        .start_arm_sync_with(TARGET, false, move |_, flags| {
+            assert_eq!(flags, adb::CAN_OPEN | adb::MASK_ON);
+            tx.send(()).unwrap();
+            release.recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    control
+        .start_manual(stalled, adb::REBIND, |_, _| unreachable!())
+        .unwrap();
+    control.poll_arms_with(
+        Target {
+            service_bound: Some(true),
+            ..TARGET
+        },
+        |_, _| unreachable!(),
+    );
+    go.send(()).unwrap();
+    let finished = wait_idle(&control, TARGET);
+    assert!(!finished.rebind && !finished.busy && finished.error.is_none());
+}
 
 #[test]
 fn reverse_while_running_even_when_the_cached_report_matches() {

@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | PVR1 / XRF1 | `streaming/driver/channel.h`、`streaming/host/sources.py`、`streaming/host/optics.py` | C++20 生产端、Rust 读取端、私有映射与模拟设备测试 |
 | OpenVR 头显、Direct Mode、NVENC | Lab `streaming/driver/` 中的显示、位姿匹配、合成与编码器源文件和测试，见[原生来源](native/README.md) | 独立驱动 `psvrp_pro`，仅加载到本次 SteamVR 会话 |
+| AMD AMF | [AMD AMF v1.4.36](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/tree/16f7d73e0b45c473e903e46981ed0b91efc4c091)，头文件及许可哈希见 `native/amf-sdk.sha256` | 项目自有 D3D11 接入。预览目录含 `AMF-header-LICENSE.txt`，不分发 AMD 驱动或运行库 |
 | 启动与房间 | Lab `streaming/driver/session.ps1`、`streaming/client/cpp/room.hpp` | Rust 启动独立配置与进程组，头显从 PICO 读取地面原点 |
 | 头显配置 | Lab `61db09d` 的 `streaming/host/arm_mask.py` 和 `streaming/client/headset-input.ps1` 提供属性顺序与授权合并参考 | 由主 APK 读取本应用无障碍状态和两项系统属性。PC 端利用运行中的 ADB 服务，未运行时通过 [adb_client](https://docs.rs/adb_client/4.0.1/adb_client/) 的 USB 接口配置。依赖锁定在 `Cargo.lock`，USB 调试授权密钥仅在用户电脑生成，不进入安装包。 |
 | 头显旋钮与按键 | Lab `61db09dfdccfee9fe9934be6d8b7a4be2e48e0cc` 的 `streaming/client/input/`、`streaming/client/src/main/java/dev/svr2k/psvrpxr/CrownNavigation.kt`、`streaming/pairing.md` 与 `passthrough/control.py` | 主 APK 内置按需激活的无障碍服务，旋转和四键沿用 B3110 的事件与窗口导航约定。新协议独立确认控制请求，PC 仅映射串流控制，不依赖 Lab APK、VRDesk 或个人配置。 |

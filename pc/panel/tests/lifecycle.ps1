@@ -32,6 +32,29 @@ namespace PsvrpLifecycle {
         public static extern bool IsWindow(System.IntPtr window);
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(System.IntPtr window);
+        private delegate bool WindowCallback(System.IntPtr hwnd, System.IntPtr data);
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(WindowCallback callback, System.IntPtr data);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        private static extern int GetWindowText(System.IntPtr hwnd, System.Text.StringBuilder text, int count);
+        // The single-instance plugin also owns a WS_VISIBLE message window.
+        // Only the actual panel counts as a visible or reopened WebView.
+        public static System.IntPtr Panel(uint pid) {
+            System.IntPtr result = System.IntPtr.Zero;
+            EnumWindows((hwnd, data) => {
+                uint owner;
+                GetWindowThreadProcessId(hwnd, out owner);
+                if (owner != pid || !IsWindowVisible(hwnd)) return true;
+                var text = new System.Text.StringBuilder(128);
+                GetWindowText(hwnd, text, text.Capacity);
+                if (text.ToString() != "PICO SteamVR Pro") return true;
+                result = hwnd;
+                return false;
+            }, System.IntPtr.Zero);
+            return result;
+        }
         [DllImport("kernel32.dll", SetLastError=true)]
         public static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
     }
@@ -58,7 +81,9 @@ function Start-TestProcess([string]$Path, [string]$Argument, [string]$ProfileDir
     return $p
 }
 
-function Wait-ManagedCore([Diagnostics.Process]$Tray) {
+function Wait-ManagedCore([Diagnostics.Process]$Tray, [string]$ProfileDir) {
+    $state = [regex]::Escape((Join-Path $ProfileDir 'PSVRP-Pro'))
+    $arguments = '\sserve\s+--managed\s+--state-dir\s+"?' + $state + '"?\s*$'
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt 15) {
         if ($Tray.HasExited) { throw "Tray exited during startup with code $($Tray.ExitCode)." }
@@ -66,7 +91,7 @@ function Wait-ManagedCore([Diagnostics.Process]$Tray) {
         if ($rows.Count -gt 1) { throw 'Multiple managed cores.' }
         if ($rows.Count -eq 1) {
             $row = $rows[0]
-            if ($row.ExecutablePath -ine $corePath -or $row.CommandLine -notmatch '\sserve\s+--managed\s*$') {
+            if ($row.ExecutablePath -ine $corePath -or $row.CommandLine -notmatch $arguments) {
                 throw 'Unexpected managed executable or arguments.'
             }
             $child = [Diagnostics.Process]::GetProcessById($row.ProcessId)
@@ -118,15 +143,8 @@ function Wait-PanelWindow([Diagnostics.Process]$Process, [IntPtr]$Closed = [IntP
         if ($Closed -ne [IntPtr]::Zero) {
             if (![PsvrpLifecycle.Pipe]::IsWindow($Closed)) { return }
         } else {
-            # Process.MainWindowHandle can retain the handle of a destroyed
-            # window. Resolve it again from the live owner before accepting it.
-            $current = [Diagnostics.Process]::GetProcessById($Process.Id)
-            try {
-                $h = $current.MainWindowHandle
-                if ([PsvrpLifecycle.Pipe]::IsWindowVisible($h) -and $current.MainWindowTitle -eq 'PICO SteamVR Pro') {
-                    return $h
-                }
-            } finally { $current.Dispose() }
+            $h = [PsvrpLifecycle.Pipe]::Panel($Process.Id)
+            if ($h -ne [IntPtr]::Zero) { return $h }
         }
         Start-Sleep -Milliseconds 100
     }
@@ -140,6 +158,32 @@ function Assert-TestProcesses([int[]]$Expected) {
     }
 }
 
+function Assert-TrayOnly([Diagnostics.Process]$Tray) {
+    Assert-ProcessOwner $Tray $PID $trayPath
+    # A reattached tray has no new child to wait for. Wait for the GUI
+    # message loop before sending another singleton command.
+    if (!$Tray.WaitForInputIdle(10000)) { throw 'Tray did not reach its message loop.' }
+    $Tray.Refresh()
+    if ($Tray.HasExited -or [PsvrpLifecycle.Pipe]::Panel($Tray.Id) -ne [IntPtr]::Zero) {
+        throw "Expected PID $($Tray.Id) to stay in the tray without a visible panel."
+    }
+}
+
+function Assert-RetainedCore([Diagnostics.Process]$Child, [int]$OriginalParent, [Diagnostics.Process]$Tray) {
+    $expected = @($standalone.Id, $Child.Id)
+    if ($Tray) {
+        Assert-TrayOnly $Tray
+        $expected += $Tray.Id
+    }
+    Assert-TestProcesses $expected
+    # Windows keeps the creating PID even after the original tray exits.
+    # Check the held process handle and the actual pipe owner across reattach.
+    Assert-ProcessOwner $Child $OriginalParent $corePath
+    Assert-CoreReady $Child "$pipeBase.$($Child.Id)"
+    Assert-CoreReady $standalone $pipeBase
+    Assert-TestProcesses $expected
+}
+
 $owned = [Collections.Generic.List[Diagnostics.Process]]::new()
 $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
 $sandbox = [IO.Directory]::CreateTempSubdirectory('psvrp-lifecycle-').FullName
@@ -150,11 +194,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $Directory $file) -Destination $sandbox
     }
     $profileDir = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'managed')).FullName
-    $independentDir = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'standalone')).FullName
+    $diagnosticDir = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'standalone')).FullName
     Assert-TestProcesses @()
     Wait-TestExit (Start-TestProcess $trayPath '--quit' $profileDir)
     Assert-TestProcesses @()
-    $standalone = Start-TestProcess $corePath 'serve' $independentDir
+    $standalone = Start-TestProcess $corePath 'serve' $diagnosticDir
     Assert-ProcessOwner $standalone $PID $corePath
     Assert-CoreReady $standalone $pipeBase
     foreach ($forced in $false, $true) {
@@ -163,7 +207,7 @@ try {
         $firstArgs = if ($showWindow) { '' } else { '--tray' }
         $tray = Start-TestProcess $trayPath $firstArgs $profileDir
         Assert-ProcessOwner $tray $PID $trayPath
-        $child = Wait-ManagedCore $tray
+        $child = Wait-ManagedCore $tray $profileDir
         $privatePipe = "$pipeBase.$($child.Id)"
         Assert-CoreReady $child $privatePipe
         $expected = @($standalone.Id, $tray.Id, $child.Id)
@@ -200,6 +244,50 @@ try {
         Assert-TestProcesses @($standalone.Id)
         Assert-CoreReady $standalone $pipeBase
         Write-Host "Lifecycle OK: forced=$forced tray=$($tray.ExitCode) core=$($child.ExitCode), standalone healthy"
+    }
+
+    # Only the isolated panel profile opts in. Keep its session metadata
+    # across restarts and never share settings with the diagnostic service.
+    $independentDir = Join-Path $sandbox 'independent'
+    $settingsDir = [IO.Directory]::CreateDirectory((Join-Path $independentDir 'PSVRP-Pro')).FullName
+    Set-Content -LiteralPath (Join-Path $settingsDir 'panel-v1.json') -Value '{"independent":true}' -Encoding utf8NoBOM -NoNewline
+    Assert-TestProcesses @($standalone.Id)
+    Wait-TestExit (Start-TestProcess $trayPath '--panel-only-quit' $independentDir)
+    Assert-TestProcesses @($standalone.Id)
+    Assert-CoreReady $standalone $pipeBase
+
+    foreach ($forced in $false, $true) {
+        Assert-TestProcesses @($standalone.Id)
+        $tray = Start-TestProcess $trayPath '--tray' $independentDir
+        Assert-ProcessOwner $tray $PID $trayPath
+        $originalParent = $tray.Id
+        $child = Wait-ManagedCore $tray $independentDir
+        Assert-RetainedCore $child $originalParent $tray
+        if ($forced) {
+            Assert-ProcessOwner $tray $PID $trayPath
+            $tray.Kill()
+        } else {
+            Wait-TestExit (Start-TestProcess $trayPath '--panel-only-quit' $independentDir)
+        }
+        Wait-TestExit $tray -Forced:$forced
+        Assert-RetainedCore $child $originalParent
+
+        $reopened = Start-TestProcess $trayPath '--tray' $independentDir
+        Assert-RetainedCore $child $originalParent $reopened
+        Wait-TestExit (Start-TestProcess $trayPath '--tray' $independentDir)
+        Assert-RetainedCore $child $originalParent $reopened
+        if ($forced) {
+            # Test full shutdown when there is no longer a singleton tray.
+            Wait-TestExit (Start-TestProcess $trayPath '--panel-only-quit' $independentDir)
+            Wait-TestExit $reopened
+            Assert-RetainedCore $child $originalParent
+        }
+        Wait-TestExit (Start-TestProcess $trayPath '--quit' $independentDir)
+        if (!$forced) { Wait-TestExit $reopened }
+        Wait-TestExit $child
+        Assert-TestProcesses @($standalone.Id)
+        Assert-CoreReady $standalone $pipeBase
+        Write-Host "Independent lifecycle OK: forced=$forced original core=$($child.Id), quit without tray=$forced, standalone healthy"
     }
 } finally {
     # Only handles returned by Start-Process and the verified managed child.

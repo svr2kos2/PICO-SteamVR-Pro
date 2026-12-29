@@ -24,6 +24,8 @@ try {
     window.changes = [];
     window.shared = [];
     window.steamVrChanges = [];
+    window.independent = false;
+    window.independentChanges = [];
     window.alignmentChanges = [];
     window.videoChanges = [];
     window.gestureChanges = [];
@@ -32,6 +34,17 @@ try {
     window.__TAURI_INTERNALS__ = {
       invoke: async (command, args) => {
         window.calls.push(command);
+        if (command === "core_independent") {
+          if (window.rejectIndependentRead) throw "无法读取独立运行设置。";
+          return window.independent;
+        }
+        if (command === "set_core_independent") {
+          window.independentChanges.push(args);
+          if (window.rejectIndependentWrite) throw "无法保存独立运行设置。";
+          if (window.pauseIndependent) await new Promise(resolve => { window.releaseIndependent = resolve; });
+          window.independent = args.enabled;
+          return window.independent;
+        }
         if (command === "restart_core") {
           if (!window.restartResult) throw "启动串流核心失败，找不到 psvrp-core.exe。";
           window.testState = window.restartResult;
@@ -58,7 +71,8 @@ try {
           if (stream?.active_video && !window.holdVideo) {
             stream.video_error = null;
             if (stream.dynamic_supported) {
-              stream.active_video = { ...structuredClone(args.settings), quad_views: stream.active_video.quad_views };
+              stream.active_video = { ...structuredClone(args.settings), quad_views: stream.active_video.quad_views,
+                encoder: stream.active_video.encoder };
               if (!stream.hevc_supported) stream.active_video.codec = "avc";
             } else {
               stream.active_video.mbps = args.settings.mbps;
@@ -79,10 +93,14 @@ try {
           if (window.rejectDial) throw "无法保存旋钮映射。";
           window.dialChanges.push(args.settings);
           window.testState.dial = args.settings;
-        } else if (["configure_headset", "set_passthrough", "set_home_capture"].includes(command)) {
+        } else if (["configure_headset", "rebind_headset", "set_passthrough", "set_home_capture"].includes(command)) {
           window.headsetChanges.push([command, args]);
           const setup = window.testState.headset_setup;
-          if (command === "configure_headset") {
+          if (command === "configure_headset" || command === "rebind_headset") {
+            if (command === "rebind_headset") {
+              setup.rebind = true;
+              setup.message = "正在等待头显确认输入服务绑定。";
+            }
             setup.busy = true;
             setup.can_configure = false;
           } else if (command === "set_home_capture") {
@@ -291,7 +309,15 @@ try {
     await page.setViewportSize({ width, height });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
+  const independent = page.getByRole("switch", { name: "核心独立运行" });
+  await page.evaluate(() => { window.rejectIndependentRead = true; });
   await text("设置").click();
+  await text("无法读取独立运行设置。").waitFor();
+  assert(await independent.isDisabled());
+  await page.evaluate(() => { window.rejectIndependentRead = false; });
+  await text("重新读取").click();
+  await text("核心随面板一起退出").waitFor();
+  assert(await independent.isDisabled()); // Desktop preference is readable with the stream core offline.
   assert(await failure.isVisible());
   assert.equal(await sharing.count(), 0);
   assert.equal(await privateMode.count(), 0);
@@ -519,7 +545,7 @@ try {
     state.phase = "streaming";
     state.peer = "192.168.1.3";
     Object.assign(state.stream, {
-      active_video: structuredClone(state.video), gaze_active: true, hfov_deg: 100, vrs_supported: true,
+      active_video: structuredClone(state.video), encoder_active: "nvenc", gaze_active: true, hfov_deg: 100, vrs_supported: true,
       hands_enabled: true, hands_active: [true, false],
       dynamic_supported: true, hevc_supported: true, frames: 90, fps: 90, encode_us: 1250,
     });
@@ -528,6 +554,14 @@ try {
   await text("眼动跟随").waitFor();
   await text("51.8").waitFor();
   await text("当前会话 · 传奇+ · 550 Mbps · AVC P1").waitFor();
+  const backend = page.getByRole("combobox", { name: "硬件编码器" });
+  await backend.selectOption("amf");
+  await page.waitForFunction(() => window.testState.video.encoder === "amf");
+  await text("下次启动 SteamVR 时切换编码器").waitFor();
+  await text("正在使用 NVIDIA NVENC").waitFor();
+  await backend.selectOption("auto");
+  await page.waitForFunction(() => window.testState.video.encoder === "auto");
+  assert.equal(await text("下次启动 SteamVR 时切换编码器").count(), 0);
   await page.getByText(/切换画质或编码格式可能短暂黑屏/).waitFor();
   await text("普通双眼").waitFor();
   await quad.click();
@@ -752,6 +786,7 @@ try {
   assert(await page.evaluate(start => window.calls.slice(start)
     .every(command => command === "status" || command === "set_input_sharing"), offset));
   await checkSteamVrMode(page, text, privateMode, sharing);
+  await checkIndependentMode(page, text, independent, sharing);
   await checkAlignment(page, text);
   await checkGestures(page, text);
   await checkHeadsetSetup(page, text);
@@ -834,6 +869,41 @@ async function checkHelp(page, label, pattern) {
   }));
   await page.keyboard.press("Escape");
   await tooltip.waitFor({ state: "hidden" });
+}
+
+async function checkIndependentMode(page, text, toggle, sharing) {
+  assert(!(await toggle.isChecked()));
+  assert(await toggle.isEnabled());
+  await checkHelp(page, "核心独立运行", /立即生效.*不会中断串流.*关闭窗口.*托盘.*仅退出控制面板.*意外退出.*自动接回.*退出 PSVRP/);
+  const before = await page.evaluate(() => {
+    window.rejectIndependentWrite = true;
+    return structuredClone(window.testState);
+  });
+  assert.equal(before.phase, "streaming");
+  await toggle.click();
+  await text("无法保存独立运行设置。").waitFor();
+  assert(!(await toggle.isChecked()));
+  await page.evaluate(() => { window.rejectIndependentWrite = false; window.pauseIndependent = true; });
+  await toggle.click();
+  await page.waitForFunction(() => !!window.releaseIndependent);
+  assert(await toggle.isDisabled());
+  assert(!(await toggle.isChecked()));
+  assert(await sharing.isDisabled());
+  await page.evaluate(() => { window.pauseIndependent = false; window.releaseIndependent(); });
+  await text("面板退出后核心继续运行").waitFor();
+  assert(await toggle.isChecked());
+  await text("刷新状态").click();
+  assert(await toggle.isChecked());
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await toggle.click();
+  await text("核心随面板一起退出").waitFor();
+  assert(!(await toggle.isChecked()));
+  assert.deepEqual(await page.evaluate(() => window.independentChanges), [
+    { enabled: true }, { enabled: true }, { enabled: false },
+  ]);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c === "core_independent").length), 2);
+  assert.deepEqual(await page.evaluate(() => window.testState), before);
 }
 
 async function checkSteamVrMode(page, text, toggle, sharing) {
@@ -2227,6 +2297,38 @@ async function checkHeadsetSetup(page, text) {
   assert.deepEqual((await changes()).slice(-2), [
     ["set_home_capture", { enabled: true }], ["set_home_capture", { enabled: false }],
   ]);
+  const rebind = page.getByRole("button", { name: "通过 ADB 重新绑定" });
+  const previous = (await changes()).length;
+  await report({ service_bound: false, bound: false });
+  assert.equal(await rebind.count(), 0); // Older desktop core has no command.
+  await page.evaluate(() => { window.testState.headset_setup.rebind = false; });
+  await report({ service_bound: null });
+  assert.equal(await rebind.count(), 0);
+  await report({ service_bound: false, authorized: false, accessibility: false });
+  assert.equal(await rebind.count(), 0);
+  await report({ authorized: true, accessibility: true, power_allowlisted: true });
+  await rebind.waitFor();
+  assert.equal((await changes()).length, previous);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await rebind.click();
+  await text("正在等待头显确认输入服务绑定。").waitFor();
+  await report({ authorized: false, accessibility: false });
+  assert.equal(await configure.count(), 0); // Temporary release cannot trigger a fresh grant.
+  assert.equal(await rebind.count(), 0);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    busy: false, can_configure: true, message: null, error: "未连接 ADB，请检查连接。",
+  }));
+  await report({ authorized: true, accessibility: true });
+  await text("未连接 ADB，请检查连接。").waitFor();
+  assert(await rebind.isEnabled());
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    error: null, message: "头显已确认输入服务重新绑定。",
+  }));
+  await report({ service_bound: true, bound: true });
+  await text("头显已确认输入服务重新绑定。").waitFor();
+  assert.equal(await rebind.count(), 0);
+  assert.deepEqual((await changes()).slice(previous), [["rebind_headset", {}]]);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, { rebind: false, message: null }));
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 }
 

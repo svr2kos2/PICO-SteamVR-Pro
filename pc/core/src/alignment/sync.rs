@@ -163,6 +163,44 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn floor_reference_outlives_switch_but_not_connection() {
+        let c = Arc::new(Control::default());
+        let r = snapshot(1);
+        let key = r.visible[0].0;
+        let session = c.start(None, Policy::Live(true), true, true);
+        catalog::install_for_test(&c, &r, entry(key));
+        c.floor_update(1, 0.25);
+        c.switch(false);
+        assert!(c.take_request().is_some() && c.confirm_switch(false));
+        c.floor_update(3, -0.125);
+        c.switch(true);
+        assert!(c.take_request().is_some() && c.confirm_switch(true));
+        let mut next = r.clone();
+        next.generation = 3;
+        c.report_at(next, [0.; 3]);
+        assert_eq!(
+            c.state
+                .lock()
+                .unwrap()
+                .current()
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .0[7],
+            -0.125
+        );
+        session.disconnect();
+        c.floor_update(4, 2.);
+        drop(session);
+        let _reconnected = c.start(None, Policy::Live(true), true, true);
+        catalog::install_for_test(&c, &r, entry(key));
+        c.report_at(r, [0.; 3]);
+        let state = c.state.lock().unwrap();
+        assert_eq!(state.current().unwrap().get(key).unwrap().0[7], 0.);
+        assert!(state.floor_generation.is_none());
+    }
+
+    #[test]
     fn rapid_clicks_never_reuse_the_previous_pose_or_skip_the_off_barrier() {
         let c = Arc::new(Control::default());
         let _session = c.start(None, Policy::Live(false), true, false);

@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     private var decoding: Future<*>? = null
     private var previewId = 0
     private var canLaunch = false
+    private var resumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,6 +128,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        resumeLauncher()
+    }
+
+    // On PICO the launcher can stay resumed behind an immersive activity.
+    // A failed attempt must re-enable it even without another onResume.
+    internal fun resumeLauncher() {
+        if (!resumed || isFinishing || isDestroyed || launcherHandoff.pending(this)) return
         canLaunch = true
         search(port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: STREAM_PORT)
         if (anchorPreviews.current == null || anchorActions.isEmpty() || !spatialAllowed()) loadAnchors()
@@ -243,12 +252,21 @@ class MainActivity : Activity() {
         cancelSearch()
         closePreview()
         status.setText(R.string.xr_start)
-        startActivity(Intent(this, StreamActivity::class.java)
+        val ticket = launcherHandoff.begin(this)
+        val stream = Intent(this, StreamActivity::class.java)
+            .putExtra(LAUNCHER_TICKET, ticket)
             .putExtra("host", ip).putExtra("port", number)
             .putExtra("faceConsent", FaceConsent.grant(ip, number))
             .putExtra("anchorConsent", AnchorConsent.grant(ip, number))
             .putExtra("crownConsent", CrownConsent.grant(ip, number))
-            .putExtra("micConsent", MicConsent.grant(ip, number)))
+            .putExtra("micConsent", MicConsent.grant(ip, number))
+        try {
+            startActivity(stream)
+        } catch (error: RuntimeException) {
+            launcherHandoff.take(ticket)
+            resumeLauncher()
+            status.text = getString(R.string.xr_failed, error.message ?: error.javaClass.simpleName)
+        }
     }
 
     private fun cancelSearch() {
@@ -349,6 +367,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        resumed = false
         canLaunch = false
         cancelSearch()
         closePreview()

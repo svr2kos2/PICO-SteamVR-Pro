@@ -10,7 +10,7 @@ use std::{
 };
 
 const ACTIVE: Duration = Duration::from_millis(250);
-const IDLE: Duration = Duration::from_millis(800);
+pub(super) const IDLE: Duration = Duration::from_millis(800);
 const RETRY: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_secs(3);
 const PAUSE: u8 = 32;
@@ -280,7 +280,8 @@ impl Link {
 
     pub(super) fn target(&self, arms: Option<bool>, now: Instant) -> Option<Target> {
         use crate::adb::{ACCESSIBILITY, CAN_OPEN, MASK_OFF, MASK_ON};
-        let x = self.live(now)?.extra?;
+        let sample = self.live(now)?;
+        let x = sample.extra?;
         if x.nonce == [0; 16] {
             return None;
         }
@@ -303,6 +304,10 @@ impl Link {
         Some(Target {
             nonce: x.nonce,
             missing,
+            // Rebinding requires explicit authorization and matching reports.
+            service_bound: x.check(3).filter(|&bound| {
+                sample.authorized() && x.check(1) == Some(true) && bound == (sample.report & 2 != 0)
+            }),
             power_allowlisted: x.check(15),
             arms,
             can_open_by_app,

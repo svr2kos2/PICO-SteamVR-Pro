@@ -171,7 +171,11 @@ struct Layout {
     u32 overlay_band; // Host requests inverse SteamVR overlay coverage in the VID4 alpha band.
     u32 projection_request; // Host: 0 native, 1 B3110 calibrated direct rendering.
     u32 projection_mode; // Driver: 0 not ready, 1 native, 2 calibrated, 3 unavailable.
-    byte extensions[4096 - 636];
+    // Driver activation only. Zero-filled mappings keep automatic selection.
+    u32 encoder_request; // 0 auto, 1 NVENC, 2 AMF
+    u32 encoder_active;  // selected backend after successful initialization
+    u32 encoder_error;   // activation HRESULT, published on failure
+    byte extensions[4096 - 648];
     byte aux[aux_bytes];
 };
 
@@ -208,6 +212,9 @@ static_assert(offsetof(Layout, fusion_sources) == trailer + 620);
 static_assert(offsetof(Layout, overlay_band) == trailer + 624);
 static_assert(offsetof(Layout, projection_request) == trailer + 628);
 static_assert(offsetof(Layout, projection_mode) == trailer + 632);
+static_assert(offsetof(Layout, encoder_request) == trailer + 636 &&
+              offsetof(Layout, encoder_active) == trailer + 640 &&
+              offsetof(Layout, encoder_error) == trailer + 644);
 static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, render_size)==8 &&
               offsetof(VideoControl, mbps)==12 && offsetof(VideoControl, reply_id)==16 &&
               offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24 &&

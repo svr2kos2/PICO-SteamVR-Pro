@@ -387,6 +387,42 @@ class LiveStreamTest {
     private fun faceSwitch(flag: Int) = ByteBuffer.allocate(8).put("XFS1".toByteArray()).putInt(flag).array()
     private fun facePolicy(v: Stream.Version) = if (v.face) faceSwitch(0) else byteArrayOf()
 
+    @Test fun floorUpdatesFollowTheInitialPoseAndDowngradeWithoutExtraPackets() {
+        for (dual in listOf(false, true)) {
+            val unsupported = Peer(resume + sessionId)
+            val left = if (dual) hevcLeft else avcLeft
+            val payload = stereoPayload(left, if (dual) hevcRight else avcLeft)
+            val reply = resume + sessionId + vid4(flags = if (dual) 3 else 1) + spatial(2) +
+                faceSwitch(0) + eyes + stereoFrame(1, payload)
+            for (old in listOf(false, true)) {
+                val peer = Peer(reply)
+                val peers = ArrayDeque(if (old) listOf(unsupported, peer) else listOf(peer))
+                Startup(request) { peers.removeFirst() }.use {
+                    val version = it.negotiate(hevc = dual, anchors = true, resumable = true,
+                        crown = true, setup = true, face = true, floor = true).version!!
+                    assertEquals(!old, version.floor)
+                    assertEquals(dual, version.dualHevc)
+                    assertTrue(version.face && version.setup && version.liveAnchors)
+                    val stream = it.accept(Probe.optics)
+                    assertThrows(IllegalStateException::class.java) { stream.sendFloor(1, 1, 0f) }
+                    stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+                    peer.sent.reset()
+                    if (old) {
+                        assertThrows(IllegalStateException::class.java) { stream.sendFloor(2, 2, .125f) }
+                        assertEquals(0, peer.sent.size())
+                    } else {
+                        assertThrows(IllegalArgumentException::class.java) { stream.sendFloor(1, 1, Float.NaN) }
+                        stream.sendFloor(2, 2, .125f)
+                        val expected = ByteBuffer.allocate(16).put("XFL1".toByteArray())
+                            .putInt(2).putInt(2).putFloat(.125f).array()
+                        assertArrayEquals(expected, peer.sent.toByteArray())
+                    }
+                    assertEquals(left.size, stream.readLiveFrame().leftBytes)
+                }
+            }
+        }
+    }
+
     @Test fun consecutiveConnectionsNegotiateFaceWithIndependentSessionTokens() {
         val ip = "192.168.2.2"
         for (flag in listOf(0, 1)) {
@@ -620,7 +656,8 @@ class LiveStreamTest {
             val active = Peer(resume + sessionId + offer + preview(target) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)))
             val id = Startup(request) { active }.use { startup ->
                 val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
-                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face)
+                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
+                    floor = version.floor)
                 assertEquals(version, negotiated.version)
                 val stream = startup.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
@@ -633,7 +670,8 @@ class LiveStreamTest {
             val back = Peer(resumed + offer)
             Startup(request) { back }.use {
                 it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
-                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face)
+                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
+                    floor = version.floor)
                 assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
             }
         }

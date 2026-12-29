@@ -3,7 +3,7 @@
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowLeft, ArrowRight, Box, CircleAlert, Check, LayoutDashboard,
-    Hand, Monitor, RefreshCw, Scan, Settings, Share2, SlidersHorizontal,
+    Hand, Monitor, RefreshCw, Scan, Server, Settings, Share2, SlidersHorizontal,
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
@@ -39,6 +39,9 @@
     share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr", index_fusion: "set_index_fusion",
   };
   let settingErrors = $state({ share_inputs: "", private_steamvr: "", index_fusion: "" });
+  let independent = $state<boolean | null>(null);
+  let independentBusy = $state(false);
+  let independentError = $state("");
   const steamVr = $derived(steamVrMode(core));
   const exitReminder = $derived(steamVrExitReminder(core));
   const steamVrRunning = $derived(steamVr.active !== null || !!core?.stream?.server_pid ||
@@ -147,6 +150,37 @@
     }
   }
 
+  // The tray owns this setting. A status poll must neither reread it nor
+  // replace the result with a snapshot from the streaming process.
+  $effect(() => {
+    if (page === "settings" && independent === null && !independentBusy && !independentError) {
+      void updateCoreMode();
+    }
+  });
+
+  async function updateCoreMode(enabled?: boolean) {
+    const writing = enabled !== undefined;
+    if (independentBusy || (writing && (!core || independent === null || saving || switching))) return;
+    independentBusy = true;
+    independentError = "";
+    if (writing) switching = true;
+    try {
+      if (!isTauri()) throw "请在桌面面板中设置核心运行方式。";
+      const confirmed = writing
+        ? await invoke<boolean>("set_core_independent", { enabled })
+        : await invoke<boolean>("core_independent");
+      if (typeof confirmed !== "boolean") throw "未收到核心运行方式，请重试。";
+      independent = confirmed;
+      if (writing && confirmed !== enabled) independentError = "核心运行方式未改变，请重试。";
+    } catch (error) {
+      independentError = typeof error === "string" && error.trim() ? error
+        : writing ? "无法保存核心运行方式，请重试。" : "无法读取核心运行方式。";
+    } finally {
+      if (writing) switching = false;
+      independentBusy = false;
+    }
+  }
+
   async function saveSetting(key: keyof typeof settingCommands, preset?: string) {
     if (saving || switching || !core) return;
     switching = true;
@@ -168,9 +202,10 @@
   }
 
   async function editInput({ command, args }: GestureChange | DialChange | FaceChange) {
+    const setup = command === "configure_headset" || command === "rebind_headset";
     const dial = command === "set_dial" || command === "headset_control" ||
-      command === "set_home_capture" || command === "configure_headset";
-    const ready = command === "configure_headset" ? core?.headset_setup
+      command === "set_home_capture" || setup;
+    const ready = setup ? core?.headset_setup
       : command === "set_home_capture" ? core?.capture
       : command === "set_face" ? core?.face
       : dial ? core?.dial : core?.gestures;
@@ -554,6 +589,34 @@
           {/if}
         </div>
       {/if}
+      <div class="settings-card">
+        <div class="option">
+          <span class="tile"><Server size={18}/></span>
+          <div>
+            <div class="title-line">
+              <h2 id="independent-label">核心独立运行</h2>
+              <Help label="核心独立运行"
+                text="切换立即生效，不会中断串流。关闭窗口只会将面板收至托盘。开启后，选择「仅退出控制面板」或面板意外退出时，核心继续运行，重开面板会自动接回。「退出 PSVRP」始终关闭面板和核心。" />
+            </div>
+            <p id="independent-note" role="status">
+              {#if independentBusy}{independent === null ? "正在读取设置…" : "正在应用…"}
+              {:else if independent === null}暂时无法确认运行方式
+              {:else if independent}面板退出后核心继续运行
+              {:else}核心随面板一起退出
+              {/if}
+            </p>
+          </div>
+          <button class="switch" role="switch" aria-labelledby="independent-label"
+            aria-describedby="independent-note" aria-checked={independent ?? false}
+            disabled={!core || independent === null || independentBusy || saving || switching}
+            onclick={() => updateCoreMode(!independent)}></button>
+        </div>
+        {#if independentError}
+          <div class="notice" role="alert"><CircleAlert size={17}/><span>{independentError}</span>
+            {#if independent === null}<button class="link" onclick={() => updateCoreMode()}>重新读取</button>{/if}
+          </div>
+        {/if}
+      </div>
     </section>
   {:else}
     <section class="settings audio" aria-labelledby="audio-title">

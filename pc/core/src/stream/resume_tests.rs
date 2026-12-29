@@ -104,7 +104,9 @@ fn complete(
 
 #[test]
 fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Result<()> {
-    for prefix in [b"PSPQ", b"PSPR", b"PSPS", b"PSPT", b"PSPU", b"PSPV"] {
+    for prefix in [
+        b"PSPQ", b"PSPR", b"PSPS", b"PSPT", b"PSPU", b"PSPV", b"PSPW", b"PSPX",
+    ] {
         for policy in [None, Some(false), Some(true)] {
             for resume in [false, true] {
                 let (mut client, mut pending) = pair(OLD)?;
@@ -145,7 +147,8 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 );
                 let caps = pending.caps;
                 assert!(caps.hands && caps.controls);
-                let face = matches!(prefix, b"PSPU" | b"PSPV");
+                let face = matches!(prefix, b"PSPU" | b"PSPV" | b"PSPW" | b"PSPX");
+                assert_eq!(caps.floor, matches!(prefix, b"PSPW" | b"PSPX"));
                 if face {
                     let mut extra = [0; 8];
                     client.read_exact(&mut extra)?;
@@ -153,10 +156,16 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                     assert_eq!(extra[7], u8::from(resume));
                 }
                 assert_eq!(caps.face, face.then_some(resume));
-                assert_eq!(caps.hevc, matches!(prefix, b"PSPR" | b"PSPT" | b"PSPV"));
+                assert_eq!(
+                    caps.hevc,
+                    matches!(prefix, b"PSPR" | b"PSPT" | b"PSPV" | b"PSPX")
+                );
                 assert_eq!(
                     caps.extended,
-                    matches!(prefix, b"PSPS" | b"PSPT" | b"PSPU" | b"PSPV")
+                    matches!(
+                        prefix,
+                        b"PSPS" | b"PSPT" | b"PSPU" | b"PSPV" | b"PSPW" | b"PSPX"
+                    )
                 );
                 assert_eq!(caps.dial, caps.extended);
                 assert_eq!(caps.anchors, policy.is_some());
@@ -238,9 +247,15 @@ fn initial_headset_report() -> [u8; 72] {
 
 #[test]
 fn face_follows_optional_hands_and_preserves_framing_after_invalid_flags() -> io::Result<()> {
+    check_face_framing(b"PSPV", false)?;
+    check_face_framing(b"PSPW", true)?;
+    check_face_framing(b"PSPX", true)
+}
+
+fn check_face_framing(prefix: &[u8; 4], floor: bool) -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     manual(&mut client, &mut pending, None)?;
-    client.write_all(b"PSPV")?;
+    client.write_all(prefix)?;
     let mut request = Vec::new();
     optics().write(&mut request)?;
     request[..4].copy_from_slice(b"XRH1");
@@ -253,8 +268,18 @@ fn face_follows_optional_hands_and_preserves_framing_after_invalid_flags() -> io
     pose.write(&mut client)?;
     Gaze::MISSING.write(&mut client)?;
     client.write_all(&initial_headset_report())?;
+    let floor_packet = b"XFL1\0\0\0\x01\0\0\0\x02\x3e\0\0\0";
+    if floor {
+        client.write_all(floor_packet)?;
+    }
     let hello = drive(&mut pending, None, |_| false)?.unwrap();
     assert_eq!(hello.first.pose, pose);
+    assert_eq!(pending.caps.floor, floor);
+    if floor {
+        assert!(
+            matches!(HeadsetPacket::read(&mut pending.socket)?, HeadsetPacket::Floor(s) if s.y == 0.125)
+        );
+    }
     assert!(pending.caps.hands && pending.caps.extended);
     assert_eq!(pending.caps.face, Some(false));
     let _ = psvrp_protocol::VideoLayout::read_offer(&mut client)?;
@@ -289,6 +314,9 @@ fn face_follows_optional_hands_and_preserves_framing_after_invalid_flags() -> io
         for i in 2..54 {
             client.write_all(&(i as f32 / 54.).to_be_bytes())?;
         }
+        if floor {
+            client.write_all(floor_packet)?;
+        }
         client.write_all(b"RDY1\0\0\x06\xc0")?;
 
         let mut read = || HeadsetPacket::read(&mut pending.socket);
@@ -306,6 +334,11 @@ fn face_follows_optional_hands_and_preserves_framing_after_invalid_flags() -> io
             assert_eq!(f.ns, pose.sample_ns);
             assert_eq!((f.pitch, f.yaw), (-17., 28.));
             assert_eq!(f.weights[51], 53. / 54.);
+        }
+        if floor {
+            assert!(
+                matches!(read()?, HeadsetPacket::Floor(s) if s.generation == 1 && s.source == 2)
+            );
         }
         assert!(matches!(read()?, HeadsetPacket::Ready(1728)));
     }

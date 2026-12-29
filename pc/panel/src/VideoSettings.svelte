@@ -26,6 +26,7 @@
   const error = $derived(videoError || stream?.video_error);
   const applying = $derived(applyingVideo(core));
   const quadPending = $derived(active && active.quad_views !== video.quad_views);
+  const encoderPending = $derived(active && (active.encoder ?? "auto") !== (video.encoder ?? "auto"));
   const fallback = $derived(core.phase === "streaming" && active?.codec === "avc" &&
     !stream?.hevc_supported && video.codec === "hevc");
 
@@ -38,7 +39,7 @@
     edit({ ...video, mbps });
   }
 
-  function selectOption(choice: Pick<Video, "codec"> | Pick<Video, "preset"> | Pick<Video, "quad_views">) {
+  function selectOption(choice: Pick<Video, "codec"> | Pick<Video, "preset"> | Pick<Video, "quad_views"> | Pick<Video, "encoder">) {
     edit({ ...video, ...choice });
     commit();
   }
@@ -123,6 +124,15 @@
   <section class="settings-card">
     <div class="heading">
       <h2 class="card-title"><span class="tile"><Gauge size={18}/></span>视频编码</h2>
+      <div class="title-line">
+        <select aria-label="硬件编码器" value={video.encoder ?? "auto"}
+          onchange={(event) => selectOption({ encoder: event.currentTarget.value as Video["encoder"] })}>
+          <option value="auto">自动选择</option>
+          <option value="nvenc">NVIDIA NVENC</option>
+          <option value="amf">AMD AMF（实验）</option>
+        </select>
+        <Help label="硬件编码器" text="自动模式优先尝试 NVIDIA，其次是 AMD。选中的显卡同时负责 SteamVR 合成与双眼编码。指定厂商时不会切换到其他厂商。更改后下次启动 SteamVR 生效。"/>
+      </div>
     </div>
     <fieldset aria-labelledby="codec-label">
       <legend class="title-line">
@@ -175,8 +185,12 @@
 </section>
 
 <div class="next" role="status">
+  {#if active && core.phase === "streaming" && stream?.encoder_active}
+    <strong>正在使用 {stream.encoder_active === "amf" ? "AMD AMF（实验）" : "NVIDIA NVENC"}</strong>
+  {/if}
+  {#if encoderPending}<strong>下次启动 SteamVR 时切换编码器</strong>{/if}
   {#if core.phase === "reconnecting"}
-    自动保存，等待头显重新连接
+    <span>自动保存，等待头显重新连接</span>
   {:else if !active}
     自动保存，下次串流生效
   {:else if stream?.dynamic_supported}
@@ -260,12 +274,16 @@
   .levels { box-sizing: content-box; container-type: inline-size }
   .levels input { width: calc(87.5% + 16px); margin-inline: auto }
   datalist { display: grid; grid-template-columns: repeat(8, 1fr); margin-top: 6px }
-  option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary) }
-  option.current { font-weight: 600; color: var(--blue) }
+  .heading select {
+    font: inherit; font-size: 13px; color: inherit; background: white;
+    border: 1px solid #d4ddea; border-radius: 8px; padding: 5px 7px; cursor: pointer;
+  }
+  datalist option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary) }
+  datalist option.current { font-weight: 600; color: var(--blue) }
   @container (max-width: 364px) {
     .levels input { width: 100% }
     datalist { display: flex; justify-content: space-between }
-    option:not(:first-child,:last-child) { display: none }
+    datalist option:not(:first-child,:last-child) { display: none }
   }
   p.invalid { color: #ae3e29; margin-top: 8px; overflow-wrap: anywhere }
   .next {

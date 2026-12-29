@@ -471,6 +471,7 @@ test("AADT accepts exactly AVC and HEVC at P1, P3 or P5", () => {
   for (const changes of [
     { scale: 100 }, { outer: 41 }, { inner: 99 }, { quad_views: "true" }, { quad_views: undefined },
     { codec: undefined }, { codec: "HEVC" }, { codec: "av1" },
+    { encoder: "unknown" }, { encoder: null },
     { preset: 2 }, { preset: 4 }, { preset: 7 }, { preset: "1" },
     { foveated: false }, { legend_plus: false }, { legend_plus: undefined },
     { render_size: 5000 }, { render_size: 5184.1 }, { render_size: undefined },
@@ -483,6 +484,10 @@ test("only pending live changes request fast status updates", () => {
     phase: "streaming", video: { ...video, ...changes }, stream: { ...stream, ...capabilities },
   });
   assert(!pending({}));
+  assert(validVideo({ ...video, encoder: "amf" }));
+  assert(!pending({ encoder: "amf" }));
+  assert(videoChanged({ ...video, encoder: "amf" }, video));
+  assert(!videoChanged({ ...video, encoder: "auto" }, video));
   const quad = { ...video, quad_views: true };
   assert(validVideo(quad));
   assert(videoChanged(quad, video));

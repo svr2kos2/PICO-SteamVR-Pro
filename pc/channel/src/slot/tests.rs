@@ -17,6 +17,22 @@ fn fixture(run: impl FnOnce(Shared<'_>, Reader)) {
 }
 
 #[test]
+fn encoder_selection_is_latched_across_reconnects() {
+    fixture(|mem, mut reader| {
+        assert_eq!(mem.encoder_status(), Ok(0));
+        mem.set_encoder(2);
+        assert_eq!(mem.get(TRAILER + 636), 2);
+        mem.word(TRAILER + 640).store(2, Release);
+        reader.reset(mem, 200);
+        assert_eq!(mem.encoder_status(), Ok(2));
+        assert_eq!(mem.get(TRAILER + 636), 2);
+        mem.word(TRAILER + 644).store(0x887a0004, Release);
+        assert_eq!(mem.encoder_status(), Err(0x887a0004));
+        assert_eq!(mem.projection_mode(), 0);
+    });
+}
+
+#[test]
 fn overlay_request_does_not_survive_another_connection() {
     fixture(|mem, mut reader| {
         mem.word(FUSION_SOURCES).store(0x201, Release);

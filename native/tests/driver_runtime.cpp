@@ -24,6 +24,10 @@ struct HeadsetFixture {
 namespace {
 using namespace vr;
 using pvr::ComPtr;
+static bool testAmf=false;
+static_assert(pvr::hardwareBackend(0x1002)==pvr::Backend::Amf &&
+              pvr::hardwareBackend(0x10de)==pvr::Backend::Nvenc &&
+              pvr::hardwareBackend(0x8086)==pvr::Backend::Auto);
 
 void require(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
@@ -806,6 +810,8 @@ struct Compositor {
             DXGI_ADAPTER_DESC1 desc{};
             require(SUCCEEDED(adapter->GetDesc1(&desc)),"adapter description");
             if (std::bit_cast<uint64_t>(desc.AdapterLuid)!=luid) continue;
+            require(pvr::hardwareBackend(desc.VendorId)==(testAmf?pvr::Backend::Amf:pvr::Backend::Nvenc),
+                    "compositor on the wrong vendor");
             std::printf("Test adapter: %ls\n",desc.Description);
             require(SUCCEEDED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,nullptr,0,
                 D3D11_SDK_VERSION,&dev,nullptr,&context)),"compositor D3D11 device");
@@ -1116,7 +1122,11 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
 void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::filesystem::path& output,bool quad) {
     auto &slot=*mapping.slot;
     auto &h=slot.header;
-    require(host.hmd->Activate(0)==VRInitError_None,"driver activation");
+    if (host.hmd->Activate(0)!=VRInitError_None) {
+        std::fprintf(stderr,"Backend %u activation failed: 0x%08x\n",slot.encoder_request,slot.encoder_error);
+        throw std::runtime_error("driver activation");
+    }
+    require(!slot.encoder_error && slot.encoder_active==slot.encoder_request,"wrong active hardware backend");
     require(host.direct && host.adapter && host.transforms,"properties");
     require(pvr1::Atomic(slot.applied.tag).load()==pvr1::xrf1 &&
             slot.applied.eyes==slot.request.eyes && slot.owner==GetCurrentProcessId(),"XRF1 receipt");
@@ -1160,7 +1170,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         require(rightEye.good(),"cannot create right eye stream");
     }
     const unsigned request=video.aadt()?6:20;
-    auto frames=video.dynamic()?10u:h.fps+1;
+    auto frames=testAmf?80u:(video.dynamic()?10u:h.fps+1);
+    std::vector<uint32_t> pairTimes;
     psvrp_quad::Frame quadFrame{};
     for (unsigned id=1;id<=frames;++id) {
         const float x=float(id)/1024;
@@ -1184,6 +1195,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         direct->PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no encoded frame");
         require(!slot.video_control.frame_config_id,"startup frame config ID");
+        if (testAmf) pairTimes.push_back(h.encode_us);
         require(h.width==video.video_width && h.height==video.video_height && h.length && h.length<=pvr1::max_hevc,"video metadata");
         require(h.pose_id==id && h.frame_pose[0]==x && h.frame_pose[7]==.064f,"pose/frame pairing");
         require(!slot.live_depth && slot.focus_flags==unsigned(!video.dynamic()),"packing flags");
@@ -1231,6 +1243,12 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         file.write(reinterpret_cast<const char*>(first.data()),first.size());
         require(file.good(),"cannot write test stream");
         if (!testLive || id!=frames) pvr1::Atomic(h.ack).store(2*id);
+    }
+    if (!pairTimes.empty()) {
+        std::sort(pairTimes.begin(),pairTimes.end());
+        std::printf("AMF dual %s %ux%u per eye, %zu pairs, compositor enqueue to AU pair ms p50=%.3f p95=%.3f\n",
+                    video.avc()?"AVC":"HEVC",video.video_width,video.video_height,pairTimes.size(),
+                    pairTimes[(pairTimes.size()-1)/2]/1000.,pairTimes[(pairTimes.size()*95-1)/100]/1000.);
     }
     if (testLive) testVideoChanges(provider,host,mapping,*display,*direct,scene,frames,link.data,quadFrame);
     if (expectGaze) {
@@ -1288,6 +1306,7 @@ static void testProfile(pvr1::VideoConfig profile, const std::filesystem::path& 
     Host host;
     host.inputAvailable=inputAvailable;
     Mapping mapping(profile);
+    mapping.slot->encoder_request=uint32_t(testAmf?pvr::Backend::Amf:pvr::Backend::Nvenc);
     pvr::Provider provider(mapping.name.c_str());
     require(provider.Init(&host)==VRInitError_Driver_Failed && !host.hmd,"accepted missing XRF1");
     auto& o=mapping.slot->request;
@@ -1303,7 +1322,8 @@ static void testProfile(pvr1::VideoConfig profile, const std::filesystem::path& 
 
 int wmain(int argc,wchar_t** argv) {
     try {
-        require(argc==2 || argc==3,"expected driver DLL and optional GPU test output path");
+        testAmf=argc==4 && std::wstring_view(argv[3])==L"--amf";
+        require(argc==2 || argc==3 || testAmf,"expected driver DLL and optional GPU test output path [--amf]");
         checkFactory(argv[1]);
         for (const auto key:psvrp::controllers::serialKeys) SetEnvironmentVariableW(key,nullptr);
         for (const auto key:psvrp::controllers::profileKeys) SetEnvironmentVariableW(key,nullptr);
@@ -1332,7 +1352,18 @@ int wmain(int argc,wchar_t** argv) {
         require(psvrp_quad::requested(aadtProfile),"quad missing for AADT");
         optIn(nullptr);
         require(!psvrp_quad::requested(quadProfile) && !psvrp_quad::requested(aadtProfile),"quad default must be off");
-        std::filesystem::path output=argc==3?argv[2]:L"";
+        std::filesystem::path output=argc>=3?argv[2]:L"";
+        if (testAmf) {
+            pvr1::VideoConfig pair{1728,1728,896,1408,1000,600,1,11};
+            testProfile(pair,output.parent_path()/"amf-1728-left.h264");
+            pair.input_flags=27;
+            testProfile(pair,output.parent_path()/"amf-1728-left.h265");
+            pair=aadtProfile;
+            testProfile(pair,output.parent_path()/"amf-5184-left.h264");
+            pair.input_flags=27;
+            testProfile(pair,output.parent_path()/"amf-5184-left.h265");
+            return 0;
+        }
         testProfile({},output); // legacy zero-filled extension
         if (argc==3) {
             for (const auto r:aadt_profile::sizes) {
