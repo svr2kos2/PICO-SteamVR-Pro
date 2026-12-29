@@ -24,11 +24,13 @@ import java.util.zip.CRC32
 internal class AnchorFile(private val file: File) {
     private fun checksum(bytes: ByteArray) = CRC32().apply { update(bytes) }.value.toInt()
 
-    fun open(): AnchorCatalog {
+    fun open(): AnchorCatalog = read() ?: AnchorCatalog(UUID.randomUUID(), emptyMap()).also(::save)
+
+    fun read(): AnchorCatalog? {
         val source = try {
             Files.newInputStream(file.toPath())
         } catch (_: NoSuchFileException) {
-            return AnchorCatalog(UUID.randomUUID(), emptyMap()).also(::save)
+            return null
         }
         return DataInputStream(source.buffered()).use { input ->
             val size = input.readInt()
@@ -133,13 +135,21 @@ internal class AnchorStore private constructor(
     companion object {
         private val disk = Executors.newSingleThreadExecutor { Thread(it, "PVS anchor storage") }
         private var records: AnchorRecords? = null
+        private fun file(context: Context) = AnchorFile(File(context.filesDir, "spatial-anchors-v1.bin"))
+
+        /** The launcher never creates an installation ID, writes or shares this snapshot. */
+        fun readLocal(context: Context): AnchorCatalog? {
+            val app = context.applicationContext
+            return CompletableFuture.supplyAsync({ records?.current ?: file(app).read() }, disk)
+                .get(5, TimeUnit.SECONDS)
+        }
 
         fun open(context: Context, allowed: () -> Boolean): AnchorStore {
             val app = context.applicationContext
             // This runs during preflight alongside permission setup, before the OpenXR instance exists.
             return CompletableFuture.supplyAsync({
                 val mounted = records ?: run {
-                    val file = AnchorFile(File(app.filesDir, "spatial-anchors-v1.bin"))
+                    val file = file(app)
                     AnchorRecords(file.open(), file::save).also { records = it }
                 }
                 AnchorStore(mounted, allowed)

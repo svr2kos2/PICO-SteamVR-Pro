@@ -483,6 +483,9 @@ impl Controller {
         target: Option<&str>,
         name: Option<&str>,
     ) -> Result<(), String> {
+        if action == alignment::Action::Preview && self.status().phase != "streaming" {
+            return Err("预览锚点需要头显正在串流。".into());
+        }
         if self.shared.preferences().alignment && self.running() {
             self.shared.alignment.action(action, target, name)
         } else {
@@ -849,6 +852,7 @@ struct Capabilities {
     anchors: bool,
     multi: bool,
     anchor_management: bool,
+    anchor_preview: bool,
     hevc: bool,
     vrs: bool,
     dynamic: bool,
@@ -1020,6 +1024,10 @@ impl Pending {
                             | b"PSPJ"
                             | b"PSPK"
                             | b"PSPL"
+                            | b"PSPM"
+                            | b"PSPN"
+                            | b"PSPO"
+                            | b"PSPP"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1037,12 +1045,20 @@ impl Pending {
                             | b"PSPH"
                             | b"PSPJ"
                             | b"PSPL"
+                            | b"PSPN"
+                            | b"PSPP"
                     );
-                    self.caps.extended = matches!(input, b"PSPK" | b"PSPL");
+                    let preview = matches!(input, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP");
+                    self.caps.extended = matches!(input, b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP");
                     self.caps.dial = self.caps.extended || matches!(input, b"PSPI" | b"PSPJ");
-                    let catalog = self.caps.dial || matches!(input, b"PSPG" | b"PSPH");
+                    let catalog = preview || self.caps.dial || matches!(input, b"PSPG" | b"PSPH");
                     let negotiated = catalog || matches!(input, b"PSPE" | b"PSPF");
                     self.caps.anchor_management = catalog && use_anchors;
+                    // Preview suspends this socket. The headset needs a resume
+                    // ID for this connection to return to the running game.
+                    self.caps.anchor_preview = preview
+                        && self.caps.anchor_management
+                        && !matches!(self.greeting, Greeting::Legacy);
                     self.caps.multi =
                         self.caps.anchor_management || matches!(input, b"PSPC" | b"PSPD");
                     self.caps.anchors = self.caps.multi || matches!(input, b"PSPA" | b"PSPB");
@@ -1054,7 +1070,7 @@ impl Pending {
                     if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "HEVC requires PSP5, PSP7, PSP9, PSPB, PSPD, PSPF, PSPH, PSPJ or PSPL",
+                            "HEVC requires PSP5, PSP7, PSP9, PSPB, PSPD, PSPF, PSPH, PSPJ, PSPL, PSPN or PSPP",
                         ));
                     }
                     let video = self.caps.compatible_video(video);
@@ -1413,6 +1429,7 @@ fn serve(
             shared.alignment.start(
                 run.runtime.alignment_source(),
                 client.caps.anchor_management,
+                client.caps.anchor_preview,
             )
         });
         run.host.set_overlay(shared.environment().protect_overlay);
@@ -2134,6 +2151,10 @@ mod tests {
             (b"PSPJ", true, true),
             (b"PSPK", false, true),
             (b"PSPL", true, true),
+            (b"PSPM", false, true),
+            (b"PSPN", true, true),
+            (b"PSPO", false, true),
+            (b"PSPP", true, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let mut client = TcpStream::connect(listener.local_addr()?)?;
@@ -2153,14 +2174,18 @@ mod tests {
             assert!(caps.hands && caps.controls);
             assert_eq!(caps.anchors, !matches!(prefix, b"PSPE" | b"PSPF"));
             assert_eq!((caps.hevc, caps.multi), (hevc, multi));
-            assert_eq!(caps.extended, matches!(prefix, b"PSPK" | b"PSPL"));
+            assert!(!caps.anchor_preview, "no NEW1 or RSM1");
+            assert_eq!(
+                caps.extended,
+                matches!(prefix, b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP")
+            );
             assert_eq!(
                 caps.dial,
                 matches!(prefix, b"PSPI" | b"PSPJ") || caps.extended
             );
             assert_eq!(
                 caps.anchor_management,
-                matches!(prefix, b"PSPG" | b"PSPH") || caps.dial
+                matches!(prefix, b"PSPG" | b"PSPH" | b"PSPM" | b"PSPN") || caps.dial
             );
             if matches!(prefix, b"PSPE" | b"PSPF") || caps.anchor_management {
                 let mut offer = [0; 88];

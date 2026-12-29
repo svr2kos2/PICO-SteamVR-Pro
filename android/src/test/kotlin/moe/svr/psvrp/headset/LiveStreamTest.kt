@@ -137,15 +137,17 @@ class LiveStreamTest {
     @Test fun everyVersionAndProjectionRetryRepeatsTheCorrectSessionHandshake() {
         for (wake in listOf(false, true)) {
             fun reply(n: Int) = if (wake) resumed else resume + ByteArray(16) { n.toByte() }
+            val preview = Peer(reply(1))
             val unsupported = Peer(reply(1))
             val interrupted = Peer(reply(2) + vid4())
             val accepted = Peer(reply(3) + vid4() + eyes)
-            val peers = ArrayDeque(listOf(unsupported, interrupted, accepted))
+            val peers = ArrayDeque(listOf(preview, unsupported, interrupted, accepted))
             Startup(request) { peers.removeFirst() }.use { startup ->
                 val id = sessionId.copyOf().takeIf { wake }
                 val offer = startup.negotiate(hevc = true, anchors = true, resumable = true, resumeId = id)
                 assertEquals(Stream.Version.PSP9, offer.version)
                 val header = if (wake) resume + sessionId else newSession
+                assertArrayEquals(header + "PSPN".toByteArray(), preview.sent.toByteArray())
                 assertArrayEquals(header + "PSPH".toByteArray(), unsupported.sent.toByteArray())
                 assertArrayEquals(id ?: ByteArray(16) { 2 }, startup.resumeId)
                 id?.fill(0)
@@ -335,7 +337,12 @@ class LiveStreamTest {
         val installation = UUID.randomUUID()
         val pose = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 1f).transform()
         val visible = VisibleAnchor(UUID.randomUUID(), pose)
+        val located = AnchorReport(1, 3, installation, listOf(visible))
+        assertTrue(located.canPreview(visible.id))
+        assertFalse(located.canPreview(UUID.randomUUID()))
+        assertFalse(AnchorReport(1, 3, installation, listOf(visible), 1, 1).canPreview(visible.id))
         for (state in listOf(0, 2, 4)) {
+            assertFalse(AnchorReport(state, 3, installation).canPreview(visible.id))
             val bytes = AnchorReport(state, 3, installation).bytes()
             assertEquals(state, ByteBuffer.wrap(bytes).getInt(4))
             assertEquals(56, bytes.size)
@@ -489,6 +496,51 @@ class LiveStreamTest {
         }
     }
     private fun create(id: Int) = ByteBuffer.allocate(8).put("XAC1".toByteArray()).putInt(id).array()
+    private fun preview(id: UUID) = ByteBuffer.allocate(20).put("XAP1".toByteArray())
+        .putLong(id.mostSignificantBits).putLong(id.leastSignificantBits).array()
+
+    @Test fun previewCommandFollowsCatalogAndReturnsToTheSameSession() {
+        val target = UUID.randomUUID()
+        val catalog = AnchorCatalog(UUID.randomUUID(), mapOf(target to AnchorProfile())).bytes()
+        for (version in Stream.Version.entries.filter { it.preview }) {
+            val offer = vid4() + spatial(1) + eyes
+            val active = Peer(resume + sessionId + offer + preview(target) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)))
+            val id = Startup(request) { active }.use { startup ->
+                val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
+                    crown = version.crown, setup = version.setup)
+                assertEquals(version, negotiated.version)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
+                stream.sendCatalog(catalog)
+                val requested = mutableListOf<UUID>()
+                assertEquals(1L, stream.readLiveFrame(onPreview = { requested.add(it) }).id)
+                assertEquals(listOf(target), requested)
+                startup.resumeId
+            }
+            val back = Peer(resumed + offer)
+            Startup(request) { back }.use {
+                it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
+                    crown = version.crown, setup = version.setup)
+                assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
+            }
+        }
+    }
+
+    @Test fun previewRequiresNegotiationPermissionAndACompleteNonzeroUuid() {
+        val target = UUID.randomUUID()
+        fun receive(packet: ByteArray, version: Stream.Version = Stream.Version.PSPM, catalog: Boolean = true) {
+            val wire = vid4() + spatial(1) + eyes + packet
+            val stream = request.negotiate(DataInputStream(wire.inputStream()), output, version).accept(Probe.optics)
+            stream.sendPose(Probe.pose)
+            if (catalog) stream.sendCatalog(AnchorCatalog(UUID.randomUUID(), mapOf(target to AnchorProfile())).bytes())
+            stream.readLiveFrame(onPreview = { fail() })
+        }
+        assertThrows(IllegalArgumentException::class.java) { receive(preview(target), Stream.Version.PSPG) }
+        assertThrows(IllegalArgumentException::class.java) { receive(preview(target), catalog = false) }
+        assertThrows(IllegalArgumentException::class.java) { receive(preview(UUID(0, 0))) }
+        assertThrows(EOFException::class.java) { receive(preview(target).copyOf(19)) }
+    }
+
     private fun remove(id: Int, uid: UUID) = ByteBuffer.allocate(24).put("XAD1".toByteArray()).putInt(id)
         .putLong(uid.mostSignificantBits).putLong(uid.leastSignificantBits).array()
 

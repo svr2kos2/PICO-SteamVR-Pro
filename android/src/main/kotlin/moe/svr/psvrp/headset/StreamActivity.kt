@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.Surface
 import android.view.WindowManager
 import android.widget.TextView
@@ -24,6 +25,8 @@ import moe.svr.psvrp.headset.protocol.Stream
 import moe.svr.psvrp.headset.protocol.MicSource
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import kotlin.concurrent.thread
 
@@ -42,6 +45,10 @@ class StreamActivity : Activity() {
                                 renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean,
                                 fps: Int, timingPath: String?, comparePairs: Boolean, compareThreshold: Boolean,
                                 compareLayers: Int, controls: Boolean)
+    private external fun renderAnchor(id: ByteArray, stations: FloatArray, serials: Array<String>)
+    @Volatile private var previewSession: PreviewSessions.Session? = null
+    @Volatile private var previewHud: PreviewHud? = null
+    @Volatile private var hidden = false
     private val eyeDecision = CompletableFuture<Boolean>()
     private val handDecision = CompletableFuture<Boolean>()
     private val spatialDecision = CompletableFuture<Boolean>()
@@ -78,10 +85,35 @@ class StreamActivity : Activity() {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(TextView(this).apply {
-            text = getString(R.string.xr_start)
+            text = getString(if (intent.hasExtra("previewAnchor")) R.string.anchor_preview_start else R.string.xr_start)
             gravity = Gravity.CENTER
             textSize = 23f
         })
+        intent.getStringExtra("previewAnchor")?.let { id ->
+            // A local preview never constructs a network connection or consumes stream consent.
+            val target = runCatching { UUID.fromString(id) }.getOrNull()
+            if (target == null || state != null) {
+                target?.let(anchorPreviews::reject)
+                finish()
+                return
+            }
+            val session = anchorPreviews.enter(target, wake::close)
+            if (session == null) {
+                finish()
+                return
+            }
+            thread(name = "PVS anchor preview") {
+                try {
+                    if (wake.awaitForeground(0) != null) preview(session, resume = false)
+                } finally {
+                    runOnUiThread {
+                        if (!isDestroyed) finish()
+                        anchorPreviews.finish(session)
+                    }
+                }
+            }
+            return
+        }
         try {
             connection = Connection(
                 intent.getStringExtra("host").orEmpty(),
@@ -227,24 +259,42 @@ class StreamActivity : Activity() {
             try {
                 if (!closed) attempt(video, session)
             } catch (end: Stream.HostStopped) {
+                video.preview.get()?.let(anchorPreviews::reject)
                 throw end
             } catch (error: Exception) {
                 problem = error
             } finally {
                 closeDecoder()
             }
-            if (closed || isFinishing || video.hostStopped) return
             problem = problem ?: video.failure
+            val target = video.preview.get()
+            if (target != null && (closed || isFinishing || video.hostStopped || problem != null ||
+                    timeout || !resumable || video.resumeId == null)) anchorPreviews.reject(target)
+            if (closed || isFinishing || video.hostStopped) return
             if (timeout && !projected) throw IllegalStateException("等待首帧超时")
             // Pre-projection recovery may have obtained a replacement ID.
             // Never auto-start a fresh PC session or replay the original intent.
-            if (projected) {
+            if (projected || target != null) {
                 session = video.resumeId
                 muted = video.audio.muted
                 volume = video.audio.volume
             }
             if (resumable && !timeout && session != null) {
                 if (!power.isInteractive) wake.display(false)
+                if (target != null && problem == null) {
+                    // The decoder, network and old XR instance must all be gone
+                    // before switching graphics bindings. Resume only via RSM1.
+                    anchorPreviews.enter(target)?.let { request ->
+                        try {
+                            if (!hidden && wake.generation == generation && power.isInteractive)
+                                preview(request, resume = true)
+                        } finally {
+                            anchorPreviews.finish(request)
+                        }
+                    }
+                    retry = 0
+                    continue
+                }
                 if (wake.slept(generation, 500)) {
                     Log.i(TAG, "Stream suspended, waiting for headset wake")
                     retry = 0
@@ -262,7 +312,63 @@ class StreamActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val id = intent.getStringExtra("previewAnchor")?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+        if (id != null) {
+            val video = client
+            if (video?.resumeId != null && anchorAllowed() && video.preview.compareAndSet(null, id) &&
+                client === video) return
+            anchorPreviews.reject(id)
+            return
+        }
         Log.w(TAG, "A stream is already active")
+    }
+
+    private fun preview(session: PreviewSessions.Session, resume: Boolean) {
+        val id = session.id
+        try {
+            if (session.exiting) return
+            check(anchorAllowed()) { "请在主界面允许访问空间数据" }
+            val anchor = checkNotNull(AnchorStore.readLocal(this)?.previewAnchor(id)) { "锚点已删除或档案不可用" }
+            check(anchorAllowed()) { "请允许访问空间数据" }
+            if (closed || isFinishing || session.exiting) return
+            System.loadLibrary("psvrp_headset")
+            val poses = FloatArray(7 * anchor.stations.size)
+            anchor.stations.forEachIndexed { i, station -> station.pose.copyInto(poses, 7 * i) }
+            previewSession = session
+            previewHud = PreviewHud(anchor, resume)
+            val bytes = ByteBuffer.allocate(16).putLong(id.mostSignificantBits).putLong(id.leastSignificantBits)
+            renderAnchor(bytes.array(), poses, anchor.stations.map { it.serial }.toTypedArray())
+        } catch (error: LinkageError) {
+            previewFailure(error)
+        } catch (error: Exception) {
+            previewFailure(error)
+        } finally {
+            previewHud = null
+            previewSession = null
+        }
+    }
+
+    private fun previewFailure(error: Throwable) {
+        Log.e(TAG, "Anchor preview failed", error)
+        runOnUiThread {
+            if (!closed) Toast.makeText(this, "无法预览锚点 · ${error.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // The 2D window can take focus while the XR activity is still visible.
+    // Also allow the transient pause between display wake and the first frame.
+    private fun previewStopping(shown: Boolean) =
+        closed || isFinishing || previewSession?.exiting != false ||
+            (shown && (hidden || (screenRegistered && wake.generation != generation)))
+    private fun previewLabel(located: Boolean, passthrough: Boolean) =
+        checkNotNull(previewHud).upload(located, passthrough)
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (previewHud != null && (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_BUTTON_B)) {
+            if (event.action == KeyEvent.ACTION_UP) previewSession?.let(anchorPreviews::exit)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun eyePermission() = checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
@@ -326,6 +432,7 @@ class StreamActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        hidden = false
         wake.display(power.isInteractive)
         wake.foreground(true)
         updateForeground()
@@ -335,6 +442,11 @@ class StreamActivity : Activity() {
         wake.foreground(false)
         updateForeground()
         super.onPause()
+    }
+
+    override fun onStop() {
+        hidden = true
+        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -401,6 +513,7 @@ class StreamActivity : Activity() {
 
     private fun stopping(): Boolean {
         if (closed || isFinishing || client?.failure != null || client?.hostStopped == true) return true
+        if (client?.preview?.get() != null) return true
         if ((projected || resuming) && wake.generation != generation) return true
         if (deadline == 0L || System.nanoTime() < deadline) return false
         timeout = true

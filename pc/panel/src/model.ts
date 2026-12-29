@@ -213,6 +213,7 @@ export const alignmentPhases = {
   disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
   creating: "正在创建锚点", measuring: "正在读取校准", applying: "正在接管",
   conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
+  previewing: "正在请求预览",
   active: "已对齐", blocked: "暂时不可用", error: "对齐失败", paused: "已暂停", manual: "手动校准中",
 } as const;
 
@@ -229,6 +230,7 @@ export type SpatialAnchor = {
   live_stations: number;
   can_update: boolean;
   can_delete: boolean;
+  can_preview?: boolean;
   station_summary?: string;
   warning: string;
 };
@@ -388,7 +390,7 @@ export type AlignmentChange =
   | { command: "manual_calibration"; args: { change: ManualChange } }
   | { command: "alignment_action"; args:
     | { action: "add" | "pause" | "resume" | "cancel" }
-    | { action: "update" | "forget" | "delete"; target: string }
+    | { action: "update" | "forget" | "delete" | "preview"; target: string }
     | { action: "rename"; target: string; name: string }
   };
 

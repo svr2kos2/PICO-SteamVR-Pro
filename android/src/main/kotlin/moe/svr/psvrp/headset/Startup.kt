@@ -43,7 +43,7 @@ internal class Startup(
 
     private fun connect(version: Stream.Version, retry: Boolean): Stream.Offer {
         // Each replacement before POS1 needs a new offer. Only an explicit
-        // wake-up may send RSM1, always with the original live session's ID.
+        // wake-up or preview return may send RSM1 with the original session's ID.
         acceptedId = null
         var output = open(retry)
         val id = if (requestSession) connection.session(input, output, requestedId) else null
@@ -53,7 +53,18 @@ internal class Startup(
             replaceSocket()
             output = open(retry = true)
         }
-        return connection.negotiate(input, output, version).also { acceptedId = id }
+        // A legacy peer may have rejected NEW1. Never offer a preview that
+        // would strand the user without a way back to their SteamVR session.
+        val actual = if (id == null && version.preview) withoutPreview(version) else version
+        return connection.negotiate(input, output, actual).also { acceptedId = id }
+    }
+
+    private fun withoutPreview(version: Stream.Version) = when (version) {
+        Stream.Version.PSPP -> Stream.Version.PSPL
+        Stream.Version.PSPO -> Stream.Version.PSPK
+        Stream.Version.PSPN -> Stream.Version.PSPH
+        Stream.Version.PSPM -> Stream.Version.PSPG
+        else -> version
     }
 
     private fun replaceSocket() {
@@ -71,7 +82,10 @@ internal class Startup(
                   crown: Boolean = false, setup: Boolean = false): Stream.Offer {
         requestSession = resumable || resumeId != null
         requestedId = resumeId?.copyOf()
+        val preview = anchors && requestSession
         val first = when {
+            preview && setup -> if (hevc) Stream.Version.PSPP else Stream.Version.PSPO
+            preview && !crown -> if (hevc) Stream.Version.PSPN else Stream.Version.PSPM
             setup && hevc -> Stream.Version.PSPL
             setup -> Stream.Version.PSPK
             crown && hevc -> Stream.Version.PSPJ
@@ -91,7 +105,9 @@ internal class Startup(
                 original = connect(version, retry = version != first)
                 return original
             } catch (e: Connection.NoReply) {
-                version = when (version) {
+                val tried = if (requestSession) version else withoutPreview(version)
+                version = when (tried) {
+                    Stream.Version.PSPP, Stream.Version.PSPO, Stream.Version.PSPN, Stream.Version.PSPM -> withoutPreview(tried)
                     Stream.Version.PSPL -> Stream.Version.PSPJ
                     Stream.Version.PSPK -> Stream.Version.PSPI
                     Stream.Version.PSPJ -> Stream.Version.PSPH

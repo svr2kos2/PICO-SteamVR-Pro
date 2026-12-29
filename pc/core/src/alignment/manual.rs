@@ -141,6 +141,7 @@ impl State {
             && s.catalog_ready
             && self.accepts(self.epoch)
             && self.deleting.is_none()
+            && !self.preview_pending()
             && !self.disconnected;
         s.can_manual &= available;
         if !available {
@@ -171,7 +172,12 @@ impl Control {
             None
         };
         let mut s = self.state.lock().unwrap();
-        if s.disconnected || !s.catalog.ready() || s.deleting.is_some() || !s.accepts(s.epoch) {
+        if s.disconnected
+            || !s.catalog.ready()
+            || s.deleting.is_some()
+            || s.preview_pending()
+            || !s.accepts(s.epoch)
+        {
             return Err(CHANGED.into());
         }
         if let Change::Start { serial, saved } = change {

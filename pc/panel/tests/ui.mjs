@@ -204,6 +204,8 @@ try {
             Object.assign(state, { phase: "active", applied: true, can_pause: true, can_resume: false });
           } else if (args.action === "rename" && entry) {
             entry.name = args.name;
+          } else if (args.action === "preview" && entry?.visible && entry.can_preview) {
+            state.phase = "previewing";
           } else if (args.action === "delete" && entry?.visible && entry.can_delete) {
             state.phase = "deleting";
             // Leave the row intact until the simulated headset acknowledges deletion.
@@ -935,6 +937,23 @@ async function checkAlignment(page, text) {
   assert(await page.getByText(/保存锚点需要至少一台基站的有效位姿/).isVisible());
   assert.equal(await text("绑定对齐").count(), 0);
   assert.equal(await page.getByText(staticHint).count(), 0);
+  const preview = page.getByRole("button", { name: "在头显中预览" });
+  assert.equal(await preview.count(), 0); // Older connected headset.
+  await page.evaluate(() => {
+    window.testState.alignment.anchors.forEach(a => { a.can_preview = true; });
+  });
+  await text("刷新状态").click();
+  assert.equal(await preview.count(), 2);
+  assert(await page.getByText(/预览会暂停串流.*退出预览后会自动恢复串流/).isVisible());
+  assert.match(await preview.first().getAttribute("title"), /预览会暂停串流.*退出预览后会自动恢复串流/);
+  await row("abcd1234").getByRole("button", { name: "在头显中预览" }).click();
+  await text("正在请求预览").waitFor();
+  assert(await toggle.isDisabled());
+  assert.equal(await preview.count(), 0);
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  assert(await remove.isDisabled());
+  await page.evaluate(() => { window.testState.alignment.phase = "active"; });
+  await text("刷新状态").click();
   await checkAnchorComparison(page, room);
   await checkStations(page);
   assert(await text("添加锚点").isEnabled());
@@ -1000,7 +1019,7 @@ async function checkAlignment(page, text) {
     state.anchors[1].can_delete = true;
     state.anchors.push({
       target: "4".repeat(32), anchor: "bef00461", name: "", saved: false, visible: false,
-      selected: false, stations: 0, live_stations: 0, can_update: true, can_delete: true, warning: "",
+      selected: false, stations: 0, live_stations: 0, can_update: true, can_delete: true, can_preview: true, warning: "",
     });
   });
   await text("刷新状态").click();
@@ -1018,6 +1037,7 @@ async function checkAlignment(page, text) {
   assert.equal(await unbound.getByRole("button", { name: "解除绑定" }).count(), 0);
   assert.equal(await unbound.getByRole("button", { name: "删除锚点" }).count(), 0);
   assert.equal(await unbound.getByRole("button", { name: "绑定对齐" }).count(), 0);
+  assert.equal(await unbound.getByRole("button", { name: "在头显中预览" }).count(), 0);
   assert(await unbound.getByText("未定位").isVisible());
   const dialog = page.getByRole("dialog");
   await unbound.getByRole("button", { name: "详细信息" }).click();
@@ -1072,6 +1092,7 @@ async function checkAlignment(page, text) {
     { action: "rename", target: "1".repeat(32), name: longName },
     { action: "rename", target: "1".repeat(32), name: longName },
     { action: "add" }, { action: "cancel" },
+    { action: "preview", target: "2".repeat(32) },
     { action: "update", target: "2".repeat(32) }, { action: "pause" }, { action: "resume" }, { action: "pause" },
     { action: "update", target: "1".repeat(32) }, { action: "delete", target: "2".repeat(32) },
     { action: "rename", target: "4".repeat(32), name: "另一间房" },
@@ -1425,14 +1446,14 @@ async function checkCachedAnchors(page, text, room) {
     Object.assign(state, { cached: true, saved: 1, catalog_ready: false, phase: "waiting", can_cancel: true });
     Object.assign(state.anchors[0], {
       saved: true, name: "缓存客厅", selected: true, visible: true, warning: "已过期的警告",
-      can_update: true, can_delete: true, station_summary: "已过期的比对",
+      can_update: true, can_delete: true, can_preview: true, station_summary: "已过期的比对",
     });
     Object.assign(window.testState.stream, { server_pid: null, private_steamvr: null });
   });
   await text("刷新状态").click();
   await text("上次同步 · 只读").waitFor();
   assert.equal(await text("基站状态").count(), 0);
-  for (const label of ["已过期的警告", "已过期的比对", "当前使用", "已定位", "删除锚点", "更新锚点", "取消操作"]) {
+  for (const label of ["已过期的警告", "已过期的比对", "当前使用", "已定位", "删除锚点", "更新锚点", "取消操作", "在头显中预览"]) {
     assert.equal(await text(label).count(), 0);
   }
   assert(await text("添加锚点").isDisabled());
@@ -1459,6 +1480,7 @@ async function checkCachedAnchors(page, text, room) {
   await text("刷新状态").click();
   assert(await text("添加锚点").isDisabled());
   assert(await text("解除绑定").isDisabled());
+  assert.equal(await text("在头显中预览").count(), 0);
   await page.evaluate(() => {
     Object.assign(window.testState.alignment, { cached: false, saved: 0, anchors: [] });
   });

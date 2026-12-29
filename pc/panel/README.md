@@ -150,6 +150,7 @@ SteamVR 会话期间，面板只列出当前房间的基站。尚未识别房间
 
 电脑在 `%LOCALAPPDATA%\PSVRP-Pro\anchor-preview-v1.json` 保留上一次完整同步的只读副本。断开头显、重启电脑或新连接尚未完成同步时，仍可查看保存时的记录。只读预览不提供实时基站比对。头显确认新列表为空时，电脑上的列表也会清空。
 
+- **在头显中预览**会立即暂停串流，在头显中显示所选锚点。SteamVR 保持运行，在头显中退出预览后会自动恢复串流。预览不会改写校准数据，也无需有效的基站。新版头显应用连接并完成同步后，已定位的锚点均可预览，包括尚未绑定对齐的锚点。手动校准或锚点操作期间请先完成当前操作。
 - **详细信息**显示完整 UUID、校准中心、每台基站的序列号和相对锚点的位姿。校准中心优先采用保存时头显在锚点空间中的位置，无法读取时按创建锚点时的相对位置估算为 `(0, 0, 0.45)` 米。展开「矩阵」可查看基站到锚点的原始 3 × 4 变换矩阵。
 - **位置和朝向**以米显示 XYZ，以度显示欧拉角。相对变换和基站均采用右手系 Y-X-Z 内旋，依次为偏航（绕 Y）、俯仰（绕 X）、滚转（绕 Z）。俯仰接近 ±90° 时，偏航和滚转无法可靠地分开显示，面板将二者合并到偏航，滚转显示为 0°。
 - **格式版本**标明头显保存的数据格式。`calibration_v2` 保存锚点空间中的校准中心和基站位姿。旧版 `calibration_v1` 详情保留房间编号、原点基站、Lighthouse 到锚点的相对变换和 Lighthouse 空间中的基站位姿，按驱动和历史数据库来源分别列出。`note_v1` 仅含备注。**修订号**为 0 表示尚未写入，每次保存修改后增加 1。
@@ -211,7 +212,9 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 应用通过专属管道 `\\.\pipe\PSVRP.Pro.Core.v1.<核心 PID>` 访问托管核心。每个连接传一个换行结尾的 UTF-8 JSON 请求。客户端核对服务端进程 ID 和所属用户，发送 `status`、`start_stream`、`stop_stream`、`set_private_steamvr`、`set_video`、`set_input_sharing`、`set_audio`、空间对齐或手势命令。读取响应最多 512 KiB，单次操作超时 1.8 秒，已写出的命令不会自动重放。音视频帧和追踪数据不经过面板。
 
-`set_alignment` 接受布尔参数 `enabled`。`alignment_action` 的 `action` 可以是 `add`、`pause`、`resume`、`cancel`、`update`、`forget`、`delete` 或 `rename`。后四者使用 `alignment.anchors` 中的 `target` 定位记录，短标识 `anchor` 仅用于展示。`forget` 解除绑定，`delete` 要求锚点可见且 `can_delete` 为真。`rename` 另传 `name`，去除首尾空白后限 1 到 64 个字符，不能含控制字符。
+`set_alignment` 接受布尔参数 `enabled`。`alignment_action` 的 `action` 可以是 `add`、`pause`、`resume`、`cancel`、`update`、`forget`、`delete`、`preview` 或 `rename`。后五者使用 `alignment.anchors` 中的 `target` 定位记录，短标识 `anchor` 仅用于展示。`forget` 解除绑定，`delete` 要求锚点可见且 `can_delete` 为真。`rename` 另传 `name`，去除首尾空白后限 1 到 64 个字符，不能含控制字符。
+
+`preview` 仅适用于已协商预览和自动重连、已获空间授权且锚点可见的实时会话，检查该行的 `can_preview`。核心发送前再次核对头显安装标识和锚点 UUID。`phase` 为 `previewing` 表示正在请求头显进入预览。头显进入预览后，电脑显示「头显待机」。请求不会跨断线重放。
 
 编辑锚点要求连接处于串流状态，`alignment.catalog_ready` 为真且 `alignment.cached` 为假。`phase` 为 `syncing` 时暂停修改。只读缓存也支持查看详情。点「详细信息」只发送一次 `alignment_details`，传入 32 位十六进制 `target`。面板核对响应中的 `alignment.details.target`，在弹窗内保留这次详情。常规状态轮询不请求锚点详情。
 

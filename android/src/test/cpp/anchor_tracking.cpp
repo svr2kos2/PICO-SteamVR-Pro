@@ -1,5 +1,7 @@
 #include "../../../cpp/anchor_tracking.hpp"
 #include "../../../cpp/anchor_delete.hpp"
+#include "../../../cpp/preview_hud.hpp"
+#include "../../../cpp/preview_label.hpp"
 #include <cassert>
 #include <limits>
 
@@ -35,6 +37,33 @@ XrResult XRAPI_CALL complete(XrSenseDataProviderBD p,XrFutureEXT future,XrFuture
     return finishStatus;
 }
 
+void testPreviewLabel() {
+    const XrVector3f head{.4f,1.65f,-.7f};
+    const auto label=previewLabel({1.2f,2.2f,-2.5f},head,.088f);
+    const auto p=label.pose.position;
+    const auto normal=rotate(label.pose.orientation,{0,0,1});
+    const auto distance=std::hypot(head.x-p.x,head.y-p.y,head.z-p.z);
+    auto near=[](XrVector3f a,XrVector3f b) {
+        return std::hypot(a.x-b.x,a.y-b.y,a.z-b.z)<1e-5f;
+    };
+    assert(near({p.x+normal.x*distance,p.y+normal.y*distance,p.z+normal.z*distance},head));
+    assert(std::abs(rotate(label.pose.orientation,{1,0,0}).y)<1e-6f);
+    // Two canted eyes must reconstruct the same four physical corners.
+    for (float side:{-1.f,1.f}) {
+        const XrPosef eye{{0,side*std::sin(.04f),0,std::cos(.04f)},
+                          {head.x+side*.032f,head.y,head.z}};
+        const auto local=previewCompose(previewEyeFromWorld(eye),label.pose);
+        for (float x:{-2.4f,2.4f}) for (float y:{-.5f,.5f}) {
+            const XrPosef vertex{{0,0,0,1},{x*label.height,y*label.height,0}};
+            const auto actual=previewCompose(eye,previewCompose(local,vertex));
+            assert(near(actual.position,previewCompose(label.pose,vertex).position));
+        }
+    }
+    const auto above=previewLabel({head.x,3,head.z},head,.088f);
+    assert(near(rotate(above.pose.orientation,{0,0,1}),{0,-1,0}));
+    assert(previewLabel({2,0,0},{0,0,0},.088f).height==previewLabel({0,0,2},{0,0,0},.088f).height);
+}
+
 void testDelete() {
     AnchorDelete request{};
     XrFutureEXT pending{};
@@ -68,6 +97,23 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateSpace(XrSpace space,XrSpace origin,XrTime
 
 int main() {
     testDelete();
+    testPreviewLabel();
+    PreviewExit exit;
+    assert(exit.update(ms,true,-1)==0 && !exit.armed);
+    assert(exit.update(2*ms,true,0)==0 && exit.armed);
+    for (int i=0;i<=15;++i) {
+        float progress=exit.update((3+100*i)*ms,true,-.9f);
+        assert(std::abs(progress-i/15.f)<1e-5f);
+    }
+    assert(exit.update(1800*ms,true,-1)==0); // No accumulation across a frame gap.
+    assert(exit.update(1850*ms,false,-1)==0 && !exit.armed);
+    const XrPosef centre{{0,0,0,1},{0,0,0}};
+    XrView eye{XR_TYPE_VIEW,nullptr,centre,{-.8f,.8f,.8f,-.8f}};
+    eye.pose.position.x=-.032f;
+    const auto card=previewCard(eye,centre);
+    assert(card[0].x<0 && card[1].x>0 && card[2].y<0 && card[0].y<card[2].y);
+    eye.pose.position.x=.032f;
+    assert(previewCard(eye,centre)[0].x<card[0].x);
     using enum AnchorTracking::State;
     assert(AnchorTracking::aggregate(0,true,Pending)==Pending);
     assert(AnchorTracking::aggregate(0,false,Pending)==Missing);

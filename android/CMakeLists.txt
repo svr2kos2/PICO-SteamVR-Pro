@@ -35,7 +35,7 @@ import_sdk(pico-3.0.0.zip
 add_library(openxr_loader SHARED IMPORTED)
 set_target_properties(openxr_loader PROPERTIES IMPORTED_LOCATION "${sdk}/${loader}")
 
-add_library(psvrp_headset SHARED cpp/client.cpp cpp/renderer.cpp)
+add_library(psvrp_headset SHARED cpp/client.cpp cpp/renderer.cpp cpp/anchor_preview.cpp cpp/preview_scene.cpp)
 target_compile_definitions(psvrp_headset PRIVATE $<$<CONFIG:Debug>:PSVRP_DEBUG_READBACK>)
 target_compile_features(psvrp_headset PRIVATE cxx_std_20)
 target_compile_options(psvrp_headset PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers
@@ -43,7 +43,7 @@ target_compile_options(psvrp_headset PRIVATE -Wall -Wextra -Werror -Wno-missing-
 target_link_options(psvrp_headset PRIVATE -Wl,-z,max-page-size=16384)
 target_include_directories(psvrp_headset PRIVATE "${sdk}/prefab/modules/headers/include"
     "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../native/include")
-target_link_libraries(psvrp_headset PRIVATE openxr_loader vulkan mediandk android log dl)
+target_link_libraries(psvrp_headset PRIVATE openxr_loader vulkan EGL GLESv3 mediandk android log dl)
 
 find_program(GLSLC glslc PATHS "${ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"
     "${ANDROID_NDK}/shader-tools/windows-x86_64" "${ANDROID_NDK}/shader-tools/linux-x86_64"

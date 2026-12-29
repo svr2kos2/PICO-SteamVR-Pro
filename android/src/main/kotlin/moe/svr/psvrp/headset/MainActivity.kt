@@ -2,6 +2,7 @@ package moe.svr.psvrp.headset
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.os.Bundle
 import android.view.Surface
@@ -19,12 +20,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import kotlin.math.roundToInt
 
+private const val LOCAL_SPATIAL_PERMISSION = "com.picovr.permission.SPATIAL_DATA"
+private const val REQUEST_LOCAL_SPATIAL = 1
+
 class MainActivity : Activity() {
     private val worker = Executors.newFixedThreadPool(2)
     private lateinit var offline: Button
     private lateinit var find: Button
     private lateinit var connect: Button
     private lateinit var peers: LinearLayout
+    private lateinit var anchorRows: LinearLayout
+    private lateinit var anchorStatus: TextView
+    private lateinit var allowSpatial: Button
     private lateinit var empty: TextView
     private lateinit var previewPanel: View
     private lateinit var report: TextView
@@ -34,6 +41,15 @@ class MainActivity : Activity() {
     private lateinit var preview: TextureView
     private var scan: Future<*>? = null
     private var scanId = 0
+    private var anchorLoad: Future<*>? = null
+    private var anchorLoadId = 0
+    private val anchorActions = mutableListOf<(PreviewSessions.Session?) -> Unit>()
+    private val previewChanged: () -> Unit = {
+        runOnUiThread {
+            val session = anchorPreviews.current
+            anchorActions.forEach { it(session) }
+        }
+    }
     private var decoding: Future<*>? = null
     private var previewId = 0
     private var canLaunch = false
@@ -44,6 +60,12 @@ class MainActivity : Activity() {
         offline = requireViewById(R.id.offline)
         connect = requireViewById(R.id.connect)
         peers = requireViewById(R.id.peers)
+        anchorRows = requireViewById(R.id.anchor_rows)
+        anchorStatus = requireViewById(R.id.anchor_status)
+        allowSpatial = requireViewById(R.id.allow_spatial)
+        allowSpatial.setOnClickListener {
+            requestPermissions(arrayOf(LOCAL_SPATIAL_PERMISSION), REQUEST_LOCAL_SPATIAL)
+        }
         empty = requireViewById(R.id.empty)
         previewPanel = requireViewById(R.id.preview_panel)
         report = requireViewById(R.id.preview_report)
@@ -97,10 +119,105 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        anchorPreviews.changed = previewChanged
+        previewChanged()
+    }
+
     override fun onResume() {
         super.onResume()
         canLaunch = true
         search(port.text.toString().toIntOrNull()?.takeIf { it in 1..65535 } ?: STREAM_PORT)
+        if (anchorPreviews.current == null || anchorActions.isEmpty() || !spatialAllowed()) loadAnchors()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == REQUEST_LOCAL_SPATIAL && canLaunch) loadAnchors()
+    }
+
+    private fun spatialAllowed() = checkSelfPermission(LOCAL_SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
+
+    private fun clearAnchors() {
+        anchorLoadId++
+        anchorLoad?.cancel(true)
+        anchorLoad = null
+        anchorActions.clear()
+        anchorRows.removeAllViews()
+    }
+
+    private fun loadAnchors() {
+        clearAnchors()
+        if (!spatialAllowed()) {
+            allowSpatial.visibility = View.VISIBLE
+            anchorStatus.setText(R.string.anchors_permission)
+            return
+        }
+        allowSpatial.visibility = View.GONE
+        anchorStatus.setText(R.string.anchors_loading)
+        val token = anchorLoadId
+        anchorLoad = worker.submit {
+            val rows = try {
+                val catalog = AnchorStore.readLocal(this)
+                catalog?.profiles?.keys?.map { id ->
+                    if (Thread.currentThread().isInterrupted) return@submit
+                    id to catalog.previewAnchor(id)
+                }.orEmpty()
+            } catch (_: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (token != anchorLoadId || !canLaunch) return@runOnUiThread
+                if (!spatialAllowed()) return@runOnUiThread loadAnchors()
+                anchorStatus.setText(when {
+                    rows == null -> R.string.anchors_error
+                    rows.isEmpty() -> R.string.anchors_empty
+                    else -> R.string.anchors_help
+                })
+                rows?.forEach { (id, anchor) -> showAnchor(id, anchor) }
+            }
+        }
+    }
+
+    private fun showAnchor(id: UUID, anchor: PreviewAnchor?) {
+        val row = layoutInflater.inflate(R.layout.anchor_row, anchorRows, false)
+        val key = id.toString().let { it.take(8) + "…" + it.takeLast(4) }
+        val title = anchor?.name?.ifBlank { getString(R.string.anchor_no_name) } ?: getString(R.string.anchor_invalid)
+        row.requireViewById<TextView>(R.id.anchor_name).text = title
+        row.requireViewById<TextView>(R.id.anchor_detail).text = when {
+            anchor == null -> key
+            anchor.stations.isEmpty() -> getString(R.string.anchor_no_stations, key)
+            else -> getString(R.string.anchor_with_stations, key, anchor.stations.size)
+        }
+        val button = row.requireViewById<Button>(R.id.preview_anchor)
+        val update: (PreviewSessions.Session?) -> Unit = { session ->
+            button.setText(if (session == null) R.string.preview_anchor else R.string.exit_anchor_preview)
+            button.contentDescription = if (session == null) getString(R.string.preview_anchor_named, title, key)
+                else getString(R.string.exit_anchor_preview)
+            button.isEnabled = if (session == null) anchor != null else !session.exiting
+            button.alpha = if (button.isEnabled) 1f else .45f
+            button.setOnClickListener {
+                if (session != null) anchorPreviews.exit(session)
+                else if (anchor != null) openAnchor(id)
+            }
+        }
+        anchorActions.add(update)
+        update(anchorPreviews.current)
+        anchorRows.addView(row)
+    }
+
+    private fun openAnchor(id: UUID) {
+        if (!canLaunch) return
+        if (!spatialAllowed()) return loadAnchors()
+        val session = anchorPreviews.reserve(id) ?: return
+        closePreview()
+        try {
+            startActivity(Intent(this, StreamActivity::class.java).putExtra("previewAnchor", id.toString()))
+        } catch (_: RuntimeException) {
+            anchorPreviews.finish(session)
+            anchorStatus.setText(R.string.anchor_preview_failed)
+        }
     }
 
     private fun readPort(): Int? {
@@ -112,7 +229,7 @@ class MainActivity : Activity() {
     }
 
     private fun launchStream(ip: String, number: Int) {
-        if (!canLaunch) return
+        if (!canLaunch || anchorPreviews.current != null) return
         try {
             lanAddress(ip, number)
         } catch (_: IllegalArgumentException) {
@@ -235,6 +352,12 @@ class MainActivity : Activity() {
         cancelSearch()
         closePreview()
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (anchorPreviews.changed === previewChanged) anchorPreviews.changed = null
+        clearAnchors()
+        super.onStop()
     }
 
     override fun onDestroy() {

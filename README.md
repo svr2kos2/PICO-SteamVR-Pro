@@ -60,6 +60,10 @@
 
 从托盘退出或主程序意外结束时，系统会回收该实例启动的核心。具体行为见[桌面预览说明](packaging/README.md)。
 
+## 在头显中预览锚点
+
+头显连接页的「空间锚点」支持离线查看。串流时也可在桌面「环境 → 空间对齐」点选已定位锚点旁的「在头显中预览」。两端打开[同一个透视场景](docs/alignment.md#在头显中预览)，标出锚点和保存时的基站位置及朝向。按返回键，或先平视再低头看向地面约 1.5 秒退出。由桌面打开时，串流会暂停，退出后自动尝试接回原 SteamVR 会话。
+
 ## 从源码构建
 
 在 Windows x64 上准备 PowerShell 7.4 或更新版、Rust stable MSVC、Visual Studio 2022 的 C++ x64 工作负载、Windows SDK、Vulkan 头文件（Vulkan SDK 或 Android NDK）、Node.js 24 和 npm。在仓库根目录执行以下命令。

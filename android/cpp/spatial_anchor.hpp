@@ -34,7 +34,7 @@ class SpatialAnchors {
     jint requestId=0;
     Result result=Idle;
     XrUuidEXT lastCreated{};
-    bool enabled=false,started=false;
+    bool enabled=false,started=false,preview=false;
     unsigned queries=0;
     XrTime next=0,deadline=0,queryAt=0,settle=0,permissionAt=0,createBy=0;
 
@@ -46,6 +46,7 @@ class SpatialAnchors {
         next=t+100000000LL;
         if (state!=Tracked && lastState==Tracked) advanceGeneration();
         lastState=state;
+        if (preview) return; // Read-only, no reports leave this XR session.
         // A complete snapshot, never a delta. Slot zero is independent of visibility.
         std::vector<XrUuidEXT> uuids{lastCreated};
         std::vector<float> poses;
@@ -275,7 +276,7 @@ class SpatialAnchors {
         deadline=t+12000000000LL;
         if (!provider) {
             job=Start;
-            loadKeys();
+            if (!preview) loadKeys();
             XrSenseDataProviderCreateInfoBD ci{XR_TYPE_SENSE_DATA_PROVIDER_CREATE_INFO_BD,nullptr,
                 XR_SENSE_DATA_PROVIDER_TYPE_ANCHOR_BD};
             CHECK(XR_PROC(xr,xrCreateSenseDataProviderBD)(session,&ci,&provider));
@@ -337,19 +338,21 @@ class SpatialAnchors {
     }
 public:
     bool configure(JNIEnv* e,jobject a,const std::vector<XrExtensionProperties>& available,
-                   std::vector<const char*>& extensions) {
+                   std::vector<const char*>& extensions,const XrUuidEXT* target=nullptr) {
         env=e; activity=a;
         auto cls=env->GetObjectClass(a);
-        const int mode=env->CallIntMethod(activity,env->GetMethodID(cls,"anchorMode","()I"));
-        if (mode) {
+        preview=target!=nullptr;
+        const int mode=preview ? 1 : env->CallIntMethod(activity,env->GetMethodID(cls,"anchorMode","()I"));
+        if (preview) keys.push_back(*target);
+        if (mode && !preview) {
             ids=env->GetMethodID(cls,"anchorIds","()[B");
             saved=env->GetMethodID(cls,"anchorSaved","([B)V");
             removed=env->GetMethodID(cls,"anchorRemoved","([B)V");
             keyResult=env->GetMethodID(cls,"anchorKeyResult","()I");
             request=env->GetMethodID(cls,"anchorRequest","()[B");
             report=env->GetMethodID(cls,"anchorReport","(IIII[B[F)V");
-            allowed=env->GetMethodID(cls,"anchorAllowed","()Z");
         }
+        if (mode) allowed=env->GetMethodID(cls,"anchorAllowed","()Z");
         env->DeleteLocalRef(cls);
         require(!env->ExceptionCheck(),"Anchor methods");
         if (mode<=0) return false;
@@ -366,7 +369,7 @@ public:
         if (report) INFO("PICO anchors enabled=%d",enabled);
     }
     void invalidate(XrTime at=0) {
-        if (!report || !enabled) return;
+        if (!allowed || !enabled) return;
         if (lastState!=Tracked) advanceGeneration();
         settle=std::max<XrTime>(settle,at+300000000LL);
         for (auto& c:candidates) c.tracking={};
@@ -374,9 +377,9 @@ public:
         send(Pending,0);
     }
     void tick(XrSpace world,XrSpace head,XrTime t,bool focused) {
-        if (!report) return;
+        if (!allowed) return;
         try {
-            takeRequest(t,focused);
+            if (!preview) takeRequest(t,focused);
             if (!enabled) { send(Unavailable,t); return; }
             if (!focused) { send(Pending,t); return; }
             if (t>=permissionAt || !next) {
@@ -408,6 +411,13 @@ public:
             send(Unavailable,t);
         }
     }
+    bool previewPose(XrPosef& pose) const {
+        if (!preview || !enabled || lastState!=Tracked || candidates.size()!=1 ||
+            !candidates.front().tracking.visible) return false;
+        pose=candidates.front().tracking.reference;
+        return true;
+    }
+    bool available() const { return enabled; }
     void close() {
         try {
             cancelJob();

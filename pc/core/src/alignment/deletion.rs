@@ -30,16 +30,8 @@ impl Deletion {
     }
 }
 impl State {
-    pub(super) fn can_delete(&self) -> bool {
-        self.manage_anchors
-            && self.action.is_none()
-            && self.deleting.is_none()
-            && self.creating.is_none()
-            && !self.status.can_cancel
-            && self.status.phase != "applying"
-    }
     pub(super) fn delete(&mut self, key: Key, bound: bool) -> Result<(), String> {
-        if !self.can_delete() || self.current().and_then(|r| r.get(key)).is_none() {
+        if !self.can_manage() || self.current().and_then(|r| r.get(key)).is_none() {
             return Err("当前锚点不可删除，请检查头显连接和定位。".into());
         }
         // Dropping an unbound marker cannot affect the active transform.

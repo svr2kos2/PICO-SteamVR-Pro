@@ -11,6 +11,7 @@ mod deletion;
 mod fit;
 mod manual;
 mod point_fit;
+mod preview;
 mod recovery;
 mod rooms;
 mod selection;
@@ -56,6 +57,7 @@ pub enum Action {
     Rename,
     Forget,
     Delete,
+    Preview,
     Pause,
     Resume,
 }
@@ -80,6 +82,7 @@ struct Anchor {
     station_summary: Option<String>,
     can_update: bool,
     can_delete: bool,
+    can_preview: bool,
     warning: String,
 }
 #[derive(Default, Serialize, Clone)]
@@ -150,6 +153,7 @@ impl Status {
                 .map(|c| c.summary.clone()),
             can_update: visible && self.can_add && (!self.applied || p.is_none()),
             can_delete: visible && managed,
+            can_preview: false,
             warning: self
                 .warnings
                 .iter()
@@ -175,6 +179,8 @@ struct State {
     outbound: Option<u32>,
     creating: Option<u32>,
     manage_anchors: bool,
+    preview_supported: bool,
+    preview: Option<preview::Preview>,
     deleting: Option<Deletion>,
     delete_error: Option<&'static str>,
 }
@@ -199,6 +205,7 @@ impl State {
         self.epoch = self.epoch.wrapping_add(1);
         self.outbound = None;
         self.creating = None;
+        self.preview = None;
         self.status.can_add = false;
         self.status.can_manual = false;
         self.manual = None;
@@ -219,6 +226,18 @@ impl State {
             .filter(|(_, t)| t.elapsed() <= MAX_AGE)
             .map(|(r, _)| r)
     }
+    fn can_manage(&self) -> bool {
+        self.manage_anchors
+            && !self.disconnected
+            && self.catalog.ready()
+            && self.manual.is_none()
+            && self.action.is_none()
+            && self.deleting.is_none()
+            && self.creating.is_none()
+            && !self.preview_pending()
+            && !self.status.can_cancel
+            && self.status.phase != "applying"
+    }
     fn report(&mut self, r: Report) {
         if !self.catalog.observe(&r) {
             self.invalidate();
@@ -227,6 +246,13 @@ impl State {
         }
         if let Some(op) = &mut self.deleting {
             op.acknowledge(&r);
+        }
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|op| r.get(op.key).is_none())
+        {
+            self.preview = None;
         }
         // A create acknowledgement may precede the first stable pose of the
         // new UUID. Only this *one* extra, not-yet-bound UUID is expected.
@@ -301,8 +327,12 @@ impl Control {
             s.can_resume = false;
             s.can_pause = false;
             s.catalog_ready = false;
-        } else if state.deleting.is_some() {
-            s.set("deleting", "正在删除头显上的本地锚点，等待头显确认。");
+        } else if state.deleting.is_some() || state.preview_pending() {
+            if state.deleting.is_some() {
+                s.set("deleting", "正在删除头显上的本地锚点，等待头显确认。");
+            } else {
+                s.set("previewing", "正在请求头显暂停串流并预览锚点。");
+            }
             s.can_add = false;
             s.can_pause = false;
             s.can_resume = false;
@@ -310,7 +340,8 @@ impl Control {
         } else if let Some(error) = state.delete_error {
             s.set("error", error);
         }
-        let managed = state.can_delete() && enabled && s.catalog_ready && state.manual.is_none();
+        let managed = enabled && s.catalog_ready && state.can_manage();
+        let preview = enabled && s.catalog_ready && state.can_preview();
         state.describe_manual(&mut s);
         s.can_add &= s.catalog_ready && report.is_some_and(Report::ready) && state.action.is_none();
         if enabled && state.catalog.downloaded() {
@@ -318,6 +349,7 @@ impl Control {
                 let key = entry.key;
                 let visible = report.and_then(|r| r.get(key)).is_some();
                 let mut row = s.row(key, entry.profile(), visible, managed);
+                row.can_preview = visible && preview;
                 row.name = entry.name().into();
                 row.stations = entry.station_count();
                 s.saved += usize::from(row.saved);
@@ -346,7 +378,8 @@ impl Control {
     ) -> Result<(), String> {
         const CHANGED: &str = "当前状态已变化，请刷新后重试。";
         if (action == Action::Rename) != name.is_some()
-            || (action.metadata() || matches!(action, Action::Update | Action::Delete))
+            || (action.metadata()
+                || matches!(action, Action::Update | Action::Delete | Action::Preview))
                 != target.is_some()
         {
             return Err("锚点操作参数无效。".into());
@@ -357,6 +390,7 @@ impl Control {
             || state.manual.is_some()
             || state.action.is_some()
             || state.deleting.is_some()
+            || state.preview_pending()
         {
             return Err(CHANGED.into());
         }
@@ -397,6 +431,9 @@ impl Control {
             let bound = state.catalog.find(key).is_some();
             return state.delete(key, bound);
         }
+        if action == Action::Preview {
+            return state.queue_preview(key.ok_or(CHANGED)?);
+        }
         let ok = match action {
             Action::Add | Action::Update => {
                 s.can_add
@@ -427,6 +464,9 @@ impl Control {
         if s.deleting.is_some() {
             return s.delete_packet();
         }
+        if s.preview.is_some() {
+            return s.preview_packet();
+        }
         if !s.accepts(s.epoch) {
             return None;
         }
@@ -448,7 +488,12 @@ impl Control {
         self.state.lock().unwrap().report(report);
     }
 
-    pub fn start(self: &Arc<Self>, source: Option<Source>, managed: bool) -> Session {
+    pub fn start(
+        self: &Arc<Self>,
+        source: Option<Source>,
+        managed: bool,
+        preview: bool,
+    ) -> Session {
         let mut session = Session {
             control: self.clone(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -495,6 +540,7 @@ impl Control {
                 }) {
                 Ok(handle) => {
                     state.manage_anchors = managed;
+                    state.preview_supported = preview;
                     session.thread = Some(handle)
                 }
                 Err(_) => state.status.set("error", "无法启动空间对齐线程。"),
@@ -519,6 +565,7 @@ impl Session {
         state.last = None;
         state.action = None;
         state.manage_anchors = false;
+        state.preview_supported = false;
     }
 }
 impl Drop for Session {
@@ -709,7 +756,7 @@ mod tests {
     #[test]
     fn live_station_deltas_only_appear_for_the_requested_visible_anchor() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, true);
+        let session = c.start(None, true, false);
         let report = snapshot(2);
         let key = report.visible[0].0;
         let mut p = entry(key);
@@ -810,11 +857,11 @@ mod tests {
     #[test]
     fn old_or_unavailable_clients_do_not_enable_add() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, false);
+        let session = c.start(None, false, false);
         c.report(snapshot(1));
         drop(session);
         assert!(c.state.lock().unwrap().last.is_none());
-        let _s = c.start(None, true);
+        let _s = c.start(None, true, false);
         let r = snapshot(1);
         catalog::install_for_test(&c, &r, entry(r.visible[0].0));
         assert_eq!(c.status(true).phase, "blocked");

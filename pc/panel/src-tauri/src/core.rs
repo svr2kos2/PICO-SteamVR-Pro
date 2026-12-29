@@ -155,6 +155,8 @@ struct Anchor {
     can_update: bool,
     #[serde(default)]
     can_delete: bool,
+    #[serde(default)]
+    can_preview: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     station_summary: Option<String>,
     warning: String,
@@ -168,6 +170,7 @@ pub enum AlignmentAction {
     Rename,
     Forget,
     Delete,
+    Preview,
     Pause,
     Resume,
     Cancel,
@@ -181,7 +184,7 @@ impl AlignmentAction {
     fn request(self, target: Option<String>, name: Option<String>) -> Result<Request, String> {
         let targeted = matches!(
             self,
-            Self::Rename | Self::Update | Self::Forget | Self::Delete
+            Self::Rename | Self::Update | Self::Forget | Self::Delete | Self::Preview
         );
         if target.as_deref().is_some_and(|id| !valid_anchor_target(id))
             || targeted != target.is_some()
@@ -907,10 +910,10 @@ mod tests {
                 {"anchor":"ac1356be","target":"df".repeat(16),"name":"客厅","saved":true,
                  "visible":true,"selected":false,"stations":3,"live_stations":2,
                  "station_summary":"只有 1 台共同基站，无法比对相对布局。",
-                 "can_update":true,"can_delete":true,"warning":""},
+                 "can_update":true,"can_delete":true,"can_preview":true,"warning":""},
                 {"anchor":"ac1356be","target":"ed".repeat(16),"name":"客厅北","saved":true,
                  "visible":true,"selected":false,"stations":2,"live_stations":0,
-                 "can_update":false,"can_delete":false,"warning":""}
+                 "can_update":false,"can_delete":false,"can_preview":false,"warning":""}
             ]
         });
         let live: Status = serde_json::from_value(status.clone()).unwrap();
@@ -934,11 +937,11 @@ mod tests {
         ] {
             previous.as_object_mut().unwrap().remove(key);
         }
-        previous["anchors"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("can_delete");
+        let anchor = previous["anchors"][0].as_object_mut().unwrap();
+        anchor.remove("can_delete");
+        anchor.remove("can_preview");
         let old: Alignment = serde_json::from_value(previous).unwrap();
+        assert!(!old.anchors[0].can_preview);
         assert!(!old.can_manual && old.targets.is_empty() && old.manual.is_none());
         assert!(!old.station_status_known && !old.anchors[0].can_delete && !old.catalog_ready);
         assert!(!old.cached && old.stations.is_empty() && old.station_universe.is_none());
@@ -952,11 +955,11 @@ mod tests {
             json!({"op":"set_alignment","enabled":true})
         );
         for verb in [
-            "add", "update", "rename", "forget", "delete", "pause", "resume", "cancel",
+            "add", "update", "rename", "forget", "delete", "preview", "pause", "resume", "cancel",
         ] {
             let action = serde_json::from_value::<AlignmentAction>(json!(verb)).unwrap();
-            let target =
-                matches!(verb, "update" | "rename" | "forget" | "delete").then(|| "df".repeat(16));
+            let target = matches!(verb, "update" | "rename" | "forget" | "delete" | "preview")
+                .then(|| "df".repeat(16));
             let name = (verb == "rename").then(|| " 客厅南 ".to_string());
             let mut expected = json!({"op":"alignment_action","action":verb});
             if let Some(id) = &target {
@@ -1083,11 +1086,13 @@ mod tests {
     fn anchor_commands_require_the_right_target_and_name() {
         use AlignmentAction::*;
         let target = || Some("ab".repeat(16));
-        for action in [Forget, Delete, Update, Rename] {
+        for action in [Forget, Delete, Update, Rename, Preview] {
             assert!(action.request(None, None).is_err());
         }
         assert!(Forget.request(Some(" ".into()), None).is_err());
         assert!(Delete.request(Some(" ".into()), None).is_err());
+        assert!(Preview.request(Some(" ".into()), None).is_err());
+        assert!(Preview.request(target(), Some("客厅".into())).is_err());
         assert!(Delete.request(target(), Some("客厅".into())).is_err());
         assert!(Cancel.request(target(), None).is_err());
         assert!(Update.request(target(), Some("客厅".into())).is_err());

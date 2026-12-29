@@ -19,6 +19,7 @@ private const val XAS1 = 0x58415331
 private const val XAC1 = 0x58414331
 private const val XAD1 = 0x58414431
 private const val XAW1 = 0x58415731
+private const val XAP1 = 0x58415031
 private const val RDY1 = 0x52445931
 internal const val MAX_VIDEO = 8 * 1024 * 1024
 private const val MAX_COMPRESSED = 4 * 1024 * 1024
@@ -226,7 +227,7 @@ internal class Stream private constructor(
 
     enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
-                       val crown: Boolean = false, val setup: Boolean = false) {
+                       val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -234,7 +235,11 @@ internal class Stream private constructor(
         PSPI(hands = true, controls = true, spatialOptions = true, crown = true),
         PSPJ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true),
         PSPK(hands = true, controls = true, spatialOptions = true, crown = true, setup = true),
-        PSPL(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true);
+        PSPL(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true),
+        PSPM(hands = true, controls = true, spatialOptions = true, preview = true),
+        PSPN(dualHevc = true, hands = true, controls = true, spatialOptions = true, preview = true),
+        PSPO(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true),
+        PSPP(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -321,7 +326,7 @@ internal class Stream private constructor(
     @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null,
                                initial: ByteArray? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
-        require((initial != null) == (lastPose == 0L && version?.setup == true)) { "Expected initial XHI2 only on PSPK/L" }
+        require((initial != null) == (lastPose == 0L && version?.setup == true)) { "Unexpected or missing initial XHI2" }
         if (initial != null) require(initial.size == 72 && ByteBuffer.wrap(initial).int == 0x58484932)
         // Preserve the exact first POS1+EYE1 handshake. Decide whether to send a release
         // here, after dropping superseded XR samples, and never interleave RDY1.
@@ -343,8 +348,9 @@ internal class Stream private constructor(
     fun readLiveFrame(controls: ((Controls) -> Unit)? = null, onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
                       onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
                       onCrown: ((Int) -> Unit)? = null,
+                      onPreview: ((UUID) -> Unit)? = null,
                       resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
-        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown)
+        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown, onPreview)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
@@ -369,12 +375,18 @@ internal class Stream private constructor(
                           controls: ((Controls) -> Unit)? = null,
                           onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
                           onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
-                          onCrown: ((Int) -> Unit)? = null): Frame = with(input) {
+                          onCrown: ((Int) -> Unit)? = null,
+                          onPreview: ((UUID) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
         while (type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
-            type == XAC1 || type == XAD1 || type == XAW1) {
-            if (type == XHC1 || type == XHC2) {
+            type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1) {
+            if (type == XAP1) {
+                require(version?.preview == true && catalogSent && onPreview != null) { "Unnegotiated anchor preview" }
+                val target = UUID(readLong(), readLong())
+                require(target != UUID(0, 0)) { "Invalid preview UUID" }
+                onPreview(target)
+            } else if (type == XHC1 || type == XHC2) {
                 require(version?.crown == true && version.setup == (type == XHC2) && onCrown != null) {
                     "Unnegotiated headset command"
                 }

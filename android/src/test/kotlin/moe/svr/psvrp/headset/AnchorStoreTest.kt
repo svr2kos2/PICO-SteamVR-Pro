@@ -42,6 +42,8 @@ class AnchorStoreTest {
 
     @Test fun firstOpenCreatesAnEmptyVersionedCatalogAndKeepsItsInstallationId() {
         val path = tmp.root.resolve("catalog")
+        assertNull(AnchorFile(path).read())
+        assertFalse(path.exists())
         val fresh = AnchorFile(path).open()
         assertNotEquals(UUID(0, 0), fresh.installation)
         assertTrue(fresh.profiles.isEmpty())

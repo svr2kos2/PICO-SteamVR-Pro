@@ -22,6 +22,7 @@ import moe.svr.psvrp.headset.protocol.Stream
 import moe.svr.psvrp.headset.protocol.VideoCodec
 import moe.svr.psvrp.headset.protocol.VideoLayout
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -77,6 +78,7 @@ internal class VideoClient(
     private val acknowledgements = ConcurrentLinkedQueue<AnchorAck>()
     private val anchorRequests = ConcurrentLinkedQueue<AnchorRequest>()
     private val latestAnchor = AtomicReference<AnchorReport?>()
+    @Volatile private var observation: AnchorReport? = null
     private val crownReports = CrownOutbox()
     var handshake: CrownHandshake? = null
     @Volatile var passthroughShown: PassthroughReport? = null
@@ -117,6 +119,7 @@ internal class VideoClient(
     @Volatile var failure: Exception? = null
         private set
     val resumeId: ByteArray? get() = startup.resumeId
+    val preview = AtomicReference<UUID?>()
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
     fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?, crown: Boolean): Stream.Offer {
@@ -236,6 +239,7 @@ internal class VideoClient(
     fun takeAnchorRequest() = anchorRequests.poll()?.bytes()
 
     fun onAnchor(report: AnchorReport) {
+        observation = report
         latestAnchor.set(report)
         wake.offer(Unit)
     }
@@ -373,7 +377,10 @@ internal class VideoClient(
             while (!stopped.get()) {
                 val frame = stream.readLiveFrame(controls, {
                     if (anchorStore?.hasAccess() == true) anchorRequests.add(it)
-                }, ::writeProfile, { word -> crownCommands.offer(word) }, resize)
+                }, ::writeProfile, { word -> crownCommands.offer(word) }, onPreview = { id ->
+                    if (resumeId != null && anchorStore?.hasAccess() == true && observation?.canPreview(id) == true)
+                        preview.compareAndSet(null, id)
+                }, resize = resize)
                 if (offer.version?.crown == true) lastVideoMs = SystemClock.elapsedRealtime()
                 val receivedNs = if (timing != null) System.nanoTime() else 0L
                 latestFrame = frame.id

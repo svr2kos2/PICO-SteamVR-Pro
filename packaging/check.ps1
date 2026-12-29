@@ -76,6 +76,13 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
         } else {
             $assets = @($items | Where-Object { $_ -like 'assets/*' })
             $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
+            if ($assets -like 'assets/preview/*') {
+                $samples += 'assets/preview/station.mesh','assets/preview/station.png'
+                $mesh = $archive.GetEntry('assets/preview/station.mesh')
+                if (!$mesh.Length -or $mesh.Length % (3*8*4) -or !$archive.GetEntry('assets/preview/station.png').Length) {
+                    throw 'Incomplete SteamVR station render model.'
+                }
+            }
             if (Compare-Object $samples $assets) { throw 'Unexpected APK assets.' }
         }
         if (!$archive.GetEntry('AndroidManifest.xml').Length -or !$archive.GetEntry('classes.dex').Length) { throw 'Incomplete APK.' }

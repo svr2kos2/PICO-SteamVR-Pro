@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pause, Pencil, Play, Plus, Trash2 } from "@lucide/svelte";
+  import { CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pause, Pencil, Play, Plus, Trash2, View } from "@lucide/svelte";
   import { alignmentPhases, calibrationHint, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
   import AnchorDialog from "./AnchorDialog.svelte";
   import AnchorDetailsDialog from "./AnchorDetailsDialog.svelte";
@@ -23,7 +23,7 @@
   const cached = $derived(alignment.cached);
   const ready = $derived(live && alignment.catalog_ready && !cached);
   const anchors = $derived(cached || ready || (live && syncing) ? alignment.anchors : []);
-  const working = $derived(syncing || alignment.can_cancel || ["creating", "measuring", "applying", "deleting"].includes(alignment.phase));
+  const working = $derived(syncing || alignment.can_cancel || ["creating", "measuring", "applying", "deleting", "previewing"].includes(alignment.phase));
   const phase = $derived(alignment.applied && alignment.phase === "conflict" ? "active" : alignment.phase);
   const warning = $derived(["blocked", "error", "conflict"].includes(phase));
   const visible = $derived(anchors.filter(a => a.visible).length);
@@ -35,6 +35,8 @@
   const canAdd = $derived(canSave && alignment.can_add);
   const canUpdate = (a: SpatialAnchor) => canSave && a.visible && a.can_update;
   const canDelete = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_delete;
+  const canPreview = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_preview;
+  const previewNote = "预览会暂停串流，SteamVR 将继续运行。在头显中退出预览后会自动恢复串流。";
   const noHeadsetDelete = $derived(canEditAnchors && visible > 0 && !anchors.some(canDelete));
   const useCurrent = $derived(alignment.applied || alignment.phase === "active");
 
@@ -189,6 +191,9 @@
   {#if noHeadsetDelete}
     <p class="hint">暂时无法从头显删除锚点。旧版头显客户端请更新后重连。</p>
   {/if}
+  {#if anchors.some(canPreview)}
+    <p class="hint" id="anchor-preview-note">{previewNote}</p>
+  {/if}
   {#if anchors.length}
     <ul>
       {#each anchors as item (item.target)}
@@ -218,6 +223,12 @@
               </div>
             </div>
             <div class="tools">
+              {#if canPreview(item)}
+                <button class="link" disabled={busy} title={previewNote} aria-describedby="anchor-preview-note"
+                  onclick={() => edit({ command: "alignment_action", args: { action: "preview", target: item.target } })}>
+                  <View size={15}/>在头显中预览
+                </button>
+              {/if}
               <button class="link" disabled={busy || (!cached && (!ready || syncing))}
                 onclick={() => details = { target: item.target, request: readDetails(item.target), compare: canCompare(item) }}>详细信息</button>
               {#if canUpdate(item)}

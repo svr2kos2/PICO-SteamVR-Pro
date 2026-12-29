@@ -457,7 +457,7 @@ mod tests {
         p.name = "客厅".into();
         p.stations.values_mut().next().unwrap().0[3] = -1.9036402645913624;
         let c = Arc::new(Control::default());
-        let session = c.start(None, true);
+        let session = c.start(None, true, false);
         assert!(c.status(true).anchors.is_empty());
         c.inventory(inventory(key, 0, &[]));
         assert!(c.status(true).catalog_ready && c.take_request().is_none());

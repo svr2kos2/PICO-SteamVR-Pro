@@ -102,6 +102,53 @@ fn complete(
 }
 
 #[test]
+fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result<()> {
+    for prefix in [
+        b"PSPG", b"PSPH", b"PSPK", b"PSPL", b"PSPM", b"PSPN", b"PSPO", b"PSPP",
+    ] {
+        for policy in [true, false] {
+            for resume in [true, false] {
+                let (mut client, mut pending) = pair(OLD)?;
+                let previous = resume.then_some((RETAINED, optics()));
+                if resume {
+                    client.write_all(b"RSM1")?;
+                    client.write_all(&ID.0)?;
+                } else {
+                    manual(&mut client, &mut pending, None)?;
+                }
+                client.write_all(prefix)?;
+                let end = Instant::now() + Duration::from_secs(2);
+                while !matches!(pending.step, Step::Projection(_)) {
+                    pending.advance(
+                        Video::default(),
+                        previous,
+                        &audio_live::Control::default(),
+                        policy,
+                    )?;
+                    assert!(Instant::now() < end);
+                    thread::yield_now();
+                }
+                if resume {
+                    let mut tag = [0; 4];
+                    client.read_exact(&mut tag)?;
+                    assert_eq!(&tag, b"OKR1");
+                }
+                let mut offer = [0; 88];
+                client.read_exact(&mut offer)?;
+                assert_eq!(&offer[80..87], b"XAS1\0\0\0");
+                assert_eq!(offer[87], u8::from(policy));
+                assert_eq!(pending.caps.anchor_management, policy);
+                assert_eq!(
+                    pending.caps.anchor_preview,
+                    policy && matches!(prefix, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     client.write_all(b"PSPK")?;

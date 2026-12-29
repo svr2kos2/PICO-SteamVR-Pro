@@ -26,6 +26,8 @@ internal class AnchorReport(
     private val visible: List<VisibleAnchor> = emptyList(),
     private val request: Int = 0, private val result: Int = 0, private val created: UUID? = null,
 ) {
+    fun canPreview(id: UUID) = state == 1 && result != 1 && visible.any { it.id == id }
+
     init {
         require((state in 0..2 || state == 4) && generation > 0 && installation != emptyId)
         require((state == 1) == visible.isNotEmpty() && visible.size <= 128)

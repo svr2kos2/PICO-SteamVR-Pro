@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+import java.io.DataOutputStream
 import org.gradle.api.tasks.testing.Test
 
 plugins {
@@ -22,11 +24,79 @@ abstract class StageProbeSamples : DefaultTask() {
     }
 }
 
+// Use the builder's installed SteamVR render model. No Valve assets live in source control.
+val stationModel = "lh_basestation_valve_gen2"
+val steamVrPath = providers.gradleProperty("steamVrPath").orElse(providers.environmentVariable("STEAMVR_PATH")).orNull
+val stationFiles = run {
+    val paths = System.getenv("LOCALAPPDATA")?.let { File(it, "openvr/openvrpaths.vrpath") }
+    val installed = if (paths?.isFile == true && steamVrPath == null) runCatching {
+        (JsonSlurper().parse(paths) as Map<*, *>)["runtime"] as List<*>
+    }.getOrNull()?.filterIsInstance<String>() else null
+    val runtimes = steamVrPath?.let(::listOf) ?: (installed.orEmpty() +
+        "${System.getenv("ProgramFiles(x86)")}/Steam/steamapps/common/SteamVR")
+    runtimes.map { File(it, "resources/rendermodels/$stationModel") }
+        .map { listOf(it.resolve("$stationModel.obj"), it.resolve("$stationModel.png")) }
+        .firstOrNull { it.all(File::isFile) }.orEmpty()
+}
+
+abstract class StageStation : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val sources: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @TaskAction fun stage() {
+        val dir = output.get().asFile.resolve("preview").also { it.mkdirs() }
+        val mesh = dir.resolve("station.mesh")
+        val texture = dir.resolve("station.png")
+        if (sources.isEmpty) {
+            listOf(mesh, texture).forEach { if (it.exists()) check(it.delete()) }
+            logger.warn("SteamVR Gen 2 model unavailable. Anchor previews will show station markers only. Set STEAMVR_PATH to the SteamVR directory.")
+            return
+        }
+        // Expand the OBJ's three independent index streams once, outside the XR frame loop.
+        // OpenVR and OpenXR both use metres, +Y up and -Z forward. Android bitmaps start at the top.
+        val positions = mutableListOf<FloatArray>()
+        val normals = mutableListOf<FloatArray>()
+        val uvs = mutableListOf<FloatArray>()
+        val whitespace = Regex("\\s+")
+        DataOutputStream(mesh.outputStream().buffered()).use { out ->
+            fun emit(values: FloatArray) = values.forEach { out.writeInt(Integer.reverseBytes(it.toRawBits())) }
+            sources.single { it.extension == "obj" }.forEachLine { line ->
+                val fields = line.substringBefore('#').trim().split(whitespace)
+                fun xyz() = FloatArray(3) { fields[it + 1].toFloat() }
+                when (fields[0]) {
+                    "v" -> positions += xyz()
+                    "vn" -> normals += xyz()
+                    "vt" -> uvs += floatArrayOf(fields[1].toFloat(), 1f - fields[2].toFloat())
+                    "f" -> {
+                        require(fields.size == 4) { "Expected a triangulated SteamVR station model" }
+                        for (corner in fields.drop(1)) {
+                            val (v, t, n) = corner.split('/').map { it.toInt() - 1 }
+                            emit(positions[v])
+                            emit(normals[n])
+                            emit(uvs[t])
+                        }
+                    }
+                }
+            }
+        }
+        check(mesh.length() > 0)
+        sources.single { it.extension == "png" }.copyTo(texture, overwrite = true)
+    }
+}
+
 androidComponents.onVariants { variant ->
     val stage = tasks.register<StageProbeSamples>("stage" + variant.name.replaceFirstChar { it.uppercase() } + "Samples") {
         fixtures.from(samples)
     }
     variant.sources.assets!!.addGeneratedSourceDirectory(stage, StageProbeSamples::output)
+    val model = tasks.register<StageStation>("stage" + variant.name.replaceFirstChar { it.uppercase() } + "Station") {
+        sources.from(stationFiles)
+    }
+    variant.sources.assets!!.addGeneratedSourceDirectory(model, StageStation::output)
 }
 
 android {
@@ -66,6 +136,8 @@ kotlin {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    // The device supplies org.json. JVM tests need a non-stub implementation.
+    testImplementation("org.json:json:20180813")
 }
 
 val videoPort = providers.gradleProperty("probePort")
