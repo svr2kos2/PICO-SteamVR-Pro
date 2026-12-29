@@ -2,12 +2,12 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 mod sdk;
-use sdk::{Frame, Gesture, Output, RIGHT, Vec3, sqrt};
+use sdk::{Frame, Gesture, LEFT, Output, RIGHT, Vec3, sqrt};
 
 sdk::export!(
     Middle,
-    2,
-    r#"{"api":2,"id":"psvrp.middle","name":"中指捏合","outputs":[{"id":"pinch","name":"右手中指捏合","kind":"button"},{"id":"movement","name":"右手掌摇杆","kind":"joystick"}]}"#
+    4,
+    r#"{"api":2,"id":"psvrp.middle","name":"中指捏合","outputs":[{"id":"pinch","name":"右手中指捏合","kind":"button"},{"id":"movement","name":"右手掌摇杆","kind":"joystick"},{"id":"left_pinch","name":"左手中指捏合","kind":"button"},{"id":"left_movement","name":"左手掌摇杆","kind":"joystick"}]}"#
 );
 
 const DEAD_ZONE: f32 = 0.006;
@@ -40,7 +40,19 @@ fn joystick(delta: Vec3, forward: Vec3) -> Output {
     Output::joystick(x * scale, y * scale)
 }
 
-struct Middle {
+struct Middle([Stick; 2]);
+
+impl Gesture<4> for Middle {
+    const INITIAL: Self = Self([Stick::INITIAL; 2]);
+
+    fn recognize(&mut self, frame: &Frame) -> [Output; 4] {
+        let [pinch, movement] = self.0[RIGHT].sample(frame, RIGHT);
+        let [left_pinch, left_movement] = self.0[LEFT].sample(frame, LEFT);
+        [pinch, movement, left_pinch, left_movement]
+    }
+}
+
+struct Stick {
     last: u64,
     opened: u64,
     armed: bool,
@@ -50,7 +62,7 @@ struct Middle {
     last_palm: Vec3,
 }
 
-impl Gesture<2> for Middle {
+impl Stick {
     const INITIAL: Self = Self {
         last: 0,
         opened: 0,
@@ -61,8 +73,8 @@ impl Gesture<2> for Middle {
         last_palm: Vec3(0., 0., 0.),
     };
 
-    fn recognize(&mut self, frame: &Frame) -> [Output; 2] {
-        let h = &frame.hands[RIGHT];
+    fn sample(&mut self, frame: &Frame, side: usize) -> [Output; 2] {
+        let h = &frame.hands[side];
         let ns = frame.sample_ns;
         if ns <= self.last || ns - self.last > 95_000_000 {
             *self = Self::INITIAL;
@@ -120,8 +132,13 @@ impl Gesture<2> for Middle {
 mod tests {
     use super::*;
 
-    fn center() -> [Output; 2] {
-        [Output::button(true), Output::joystick(0., 0.)]
+    fn center() -> [Output; 4] {
+        [
+            Output::button(true),
+            Output::joystick(0., 0.),
+            Output::OFF,
+            Output::OFF,
+        ]
     }
 
     fn sample(ms: u64, index: f32, middle: f32) -> Frame {
@@ -143,7 +160,8 @@ mod tests {
         f
     }
 
-    fn check_axes(out: [Output; 2], x: f32, y: f32) {
+    fn check_axes(out: [Output; 4], x: f32, y: f32) {
+        assert_eq!(out[2..], [Output::OFF; 2]);
         assert_eq!(out[0], Output::button(true));
         assert_eq!(out[1].active, 1);
         assert_eq!(out[1].values[2..], [0.; 5]);
@@ -158,7 +176,7 @@ mod tests {
     fn armed() -> Middle {
         let mut state = Middle::INITIAL;
         for i in 1..=4 {
-            assert_eq!(state.process(&sample(10 * i, 50., 50.)), [Output::OFF; 2]);
+            assert_eq!(state.process(&sample(10 * i, 50., 50.)), [Output::OFF; 4]);
         }
         state
     }
@@ -166,7 +184,7 @@ mod tests {
     #[test]
     fn open_first_and_release_hysteresis() {
         let mut state = Middle::INITIAL;
-        assert_eq!(state.process(&sample(1, 50., 12.)), [Output::OFF; 2]);
+        assert_eq!(state.process(&sample(1, 50., 12.)), [Output::OFF; 4]);
         let mut state = armed();
         for (t, d, on) in [
             (50, 19., true),
@@ -176,7 +194,7 @@ mod tests {
         ] {
             assert_eq!(
                 state.process(&sample(t, 50., d)),
-                if on { center() } else { [Output::OFF; 2] }
+                if on { center() } else { [Output::OFF; 4] }
             );
         }
     }
@@ -186,7 +204,7 @@ mod tests {
         for (index, middle) in [(13., 12.), (24., 18.), (19., 11.), (50., 0.)] {
             assert_eq!(
                 armed().process(&sample(50, index, middle)),
-                [Output::OFF; 2]
+                [Output::OFF; 4]
             );
         }
     }
@@ -207,9 +225,9 @@ mod tests {
                 5 => f.hands[RIGHT].joints[0][0] = 0.5,
                 _ => f.hands[RIGHT].valid = 0,
             }
-            assert_eq!(state.process(&f), [Output::OFF; 2]);
+            assert_eq!(state.process(&f), [Output::OFF; 4]);
             f = pinch(f.sample_ns / 1_000_000 + 10, [0.08, 0., 0.]);
-            assert_eq!(state.process(&f), [Output::OFF; 2]);
+            assert_eq!(state.process(&f), [Output::OFF; 4]);
         }
     }
 
@@ -277,7 +295,7 @@ mod tests {
         assert_eq!(s.process(&pinch(50, [0.; 3])), center());
         check_axes(s.process(&pinch(60, [0., 0., -0.08])), 0., 1.);
         for i in 7..=11 {
-            assert_eq!(s.process(&sample(i * 10, 50., 50.)), [Output::OFF; 2]);
+            assert_eq!(s.process(&sample(i * 10, 50., 50.)), [Output::OFF; 4]);
         }
         let mut start = pinch(120, [0.3, 1.1, -0.4]);
         start.pose[3..7].copy_from_slice(&[0., 1., 0., 0.]);

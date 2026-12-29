@@ -17,6 +17,19 @@ fn fixture(run: impl FnOnce(Shared<'_>, Reader)) {
 }
 
 #[test]
+fn fusion_sources_share_one_word_after_the_shutdown_request() {
+    fixture(|mem, _| {
+        assert_eq!(mem.fusion_sources(), [0, 0]);
+        mem.word(QUIT_PID).store(1234, Release);
+        for (word, expected) in [(0xfedc_0201, [1, 2]), (0x0304, [4, 3]), (0x0500, [0, 5])] {
+            mem.word(TRAILER + 620).store(word, Release);
+            assert_eq!(mem.fusion_sources(), expected);
+            assert_eq!(mem.get(QUIT_PID), 1234);
+        }
+    });
+}
+
+#[test]
 fn shutdown_requires_the_acknowledged_server() {
     fixture(|mem, _| {
         assert!(!mem.request_shutdown(0));

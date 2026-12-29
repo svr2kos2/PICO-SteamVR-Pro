@@ -22,7 +22,7 @@
           "mode": "joystick",
           "inputs": {
             "position": {
-              "output": "/actions/global/in/move"
+              "output": "/actions/global/in/rotate"
             }
           }
         }

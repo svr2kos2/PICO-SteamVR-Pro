@@ -174,6 +174,9 @@ mod tests {
             (2, 5, "psvrp_example"),
             (2, 3, "psvrp_stick"),
             (1, 2, "psvrp_axis"),
+            (1, 3, "psvrp_left_move"),
+            (1, 1, "psvrp_left_pinch"),
+            (1, 1, "psvrp_left_scroll_lock"),
         ]
         .map(|(device, kind, name)| Source {
             component: Component {
@@ -202,6 +205,18 @@ mod tests {
             .unwrap();
         assert_eq!(sys.len(), 1);
         assert_eq!(sys[0]["path"], "/user/hand/left/input/psvrp_swipe_up");
+        assert_eq!(
+            left["bindings"]["/actions/lasermouse"]["poses"][0]["path"],
+            "/user/hand/left/pose/psvrp_gaze"
+        );
+        assert_eq!(
+            left["bindings"]["/actions/lasermouse"]["sources"][0]["path"],
+            "/user/hand/left/input/psvrp_left_pinch"
+        );
+        assert_eq!(
+            left["bindings"]["/actions/scroll_smooth"]["sources"][0]["path"],
+            "/user/hand/left/input/psvrp_left_move"
+        );
         let right = load(&dir, "right_profile.json")?;
         assert_eq!(right["input_source"]["/pose/psvrp_example"]["type"], "pose");
         assert_eq!(
@@ -234,12 +249,28 @@ mod tests {
         assert_eq!(movement["mode"], "joystick");
         assert_eq!(
             movement["inputs"]["position"]["output"],
+            "/actions/global/in/rotate"
+        );
+        let game = load(&dir, "left_vrchat.json")?;
+        let movement = &game["bindings"]["/actions/global"]["sources"][0];
+        assert_eq!(movement["path"], "/user/hand/left/input/psvrp_left_move");
+        assert_eq!(movement["mode"], "joystick");
+        assert_eq!(
+            movement["inputs"]["position"]["output"],
             "/actions/global/in/move"
         );
         assert!(!laser.to_string().contains("/user/head/"));
         let labels = load(&out, "localization/localization.json")?;
         assert_eq!(labels[1]["/pose/psvrp_example"], "示例 psvrp_example");
         profiles(&source, &out, &[])?;
+        assert_eq!(
+            load(&dir, "left_vrchat.json")?["bindings"]["/actions/global"]["sources"],
+            json!([])
+        );
+        assert_eq!(
+            load(&dir, "menu.json")?["bindings"]["/actions/lasermouse"]["sources"],
+            json!([])
+        );
         let game = load(&dir, "right_vrchat.json")?;
         let global = &game["bindings"]["/actions/global"];
         assert_eq!(global["sources"], json!([]));

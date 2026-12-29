@@ -11,7 +11,7 @@ pub use worker::HandWorker;
 
 use crate::settings;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use psvrp_channel::input::Signal;
+use psvrp_channel::input::{MAX_ROUTES, Signal};
 use psvrp_protocol::{Hands, Pose};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ use wasm::Processor;
 
 const MAX_MODULES: usize = 8;
 const MAX_OUTPUTS: usize = 12;
+const CONFIG_VERSION: u64 = 4;
 const SWIPES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/swipes.wasm"));
 const MIDDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/middle.wasm"));
 
@@ -130,6 +131,8 @@ fn defaults() -> Vec<Entry> {
             bindings: BTreeMap::from([
                 ("pinch".into(), vec!["steamvr.right".into()]),
                 ("movement".into(), vec!["steamvr.right".into()]),
+                ("left_pinch".into(), vec!["steamvr.left".into()]),
+                ("left_movement".into(), vec!["steamvr.left".into()]),
             ]),
         },
         Entry {
@@ -139,6 +142,8 @@ fn defaults() -> Vec<Entry> {
             bindings: BTreeMap::from([
                 ("pinch".into(), vec!["steamvr.right".into()]),
                 ("strength".into(), vec!["steamvr.right".into()]),
+                ("left_pinch".into(), vec!["steamvr.left".into()]),
+                ("left_strength".into(), vec!["steamvr.left".into()]),
             ]),
         },
     ]
@@ -149,7 +154,7 @@ fn defaults() -> Vec<Entry> {
 fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
     let version = json.get("version").and_then(Value::as_u64);
     let mut entries: Vec<Entry> = match version {
-        Some(2 | 3) => serde_json::from_value(json["modules"].take()),
+        Some(2..=CONFIG_VERSION) => serde_json::from_value(json["modules"].take()),
         None if json.is_array() => {
             migrate_preview(json.as_array_mut().unwrap())?;
             serde_json::from_value(json)
@@ -157,7 +162,7 @@ fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
         _ => return Err("手势配置版本无效。".into()),
     }
     .map_err(|_| "手势配置无效。".to_string())?;
-    if version != Some(3) {
+    if matches!(version, None | Some(2)) {
         // Old movement links to other modules could only target trackpad
         // inputs. A joystick cannot drive them. Preserve device routes and
         // all other bindings rather than failing the entire configuration.
@@ -169,7 +174,41 @@ fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
             }
         }
     }
+    if version.unwrap_or(0) < 4 {
+        add_left_defaults(&mut entries);
+    }
     Ok(entries)
+}
+
+// Older configurations only had right-hand outputs. Add the new SteamVR
+// defaults where the corresponding route was retained, without copying any
+// custom actions or displacing a user's existing routes at the slot limit.
+fn add_left_defaults(entries: &mut [Entry]) {
+    let mut routes = entries
+        .iter()
+        .flat_map(|e| e.bindings.values().flatten())
+        .filter(|t| t.starts_with("steamvr."))
+        .count();
+    for entry in entries {
+        let keys = match entry.id.as_str() {
+            "psvrp.middle" => ["pinch", "movement"],
+            "psvrp.index" => ["pinch", "strength"],
+            _ => continue,
+        };
+        for key in keys {
+            if routes < MAX_ROUTES
+                && entry
+                    .bindings
+                    .get(key)
+                    .is_some_and(|v| v.iter().any(|t| t == "steamvr.right"))
+                && let std::collections::btree_map::Entry::Vacant(slot) =
+                    entry.bindings.entry(format!("left_{key}"))
+            {
+                slot.insert(vec!["steamvr.left".into()]);
+                routes += 1;
+            }
+        }
+    }
 }
 
 fn migrate_preview(items: &mut Vec<Value>) -> Result<(), String> {
@@ -381,8 +420,11 @@ impl Library {
     }
     fn commit(&mut self, entries: Vec<Entry>) -> Result<(), String> {
         let mut next = Pipeline::compile(&entries)?;
-        settings::persist(&json!({"version":3,"modules":entries}), &self.path)
-            .map_err(|_| "保存手势配置失败，已保留原配置。")?;
+        settings::persist(
+            &json!({"version":CONFIG_VERSION,"modules":entries}),
+            &self.path,
+        )
+        .map_err(|_| "保存手势配置失败，已保留原配置。")?;
         let old = {
             let mut pipeline = self.pipeline.lock().unwrap();
             next.graph.attach(pipeline.graph.session.take());

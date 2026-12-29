@@ -152,6 +152,8 @@ class Observer {
         for (uint32_t i=1;i<poses.size();++i) {
             const auto type=system.GetTrackedDeviceClass(i);
             if (type!=TrackedDeviceClass_Controller && type!=TrackedDeviceClass_GenericTracker) continue;
+            // Never compare an optical palm to an upstream Index pose.
+            if (reader.fused(i) && !reader.selected(i)) continue;
             const auto sample=reader.read(i);
             if (!sample) {
                 if (reader.published(i)) throw TransientSample("no new upstream pose");
@@ -224,6 +226,7 @@ public:
                 continue;
             }
             if (!connected) continue;
+            if (reader.fused(i) && !reader.physical(i)) continue;
             if (!published) {
                 if (property(system,i,Prop_TrackingSystemName_String)=="lighthouse") unresolved=true;
                 continue;

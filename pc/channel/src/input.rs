@@ -437,6 +437,7 @@ mod tests {
         // SAFETY: the separate driver view remains live after disabling sharing.
         let words = unsafe { driver.0.view.as_ref() };
         assert_eq!(words[218].load(Ordering::Acquire), 1 << 25);
+        assert!((29..32).all(|i| words[i].load(Ordering::Acquire) == 0));
         // SAFETY: no subsequent reader access.
         unsafe { UnmapViewOfFile(view) };
         Ok(())

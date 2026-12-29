@@ -81,8 +81,12 @@ fn component(id: &str, key: &str, kind: Kind, device: u32) -> Component {
     let (name, flag) = match (id, key) {
         ("psvrp.index", "pinch") => ("psvrp_pinch".into(), 1),
         ("psvrp.index", "strength") => ("psvrp_strength".into(), 0),
+        ("psvrp.index", "left_pinch") => ("psvrp_left_pinch".into(), 1),
+        ("psvrp.index", "left_strength") => ("psvrp_left_strength".into(), 0),
         ("psvrp.middle", "pinch") => ("psvrp_scroll_lock".into(), 2),
         ("psvrp.middle", "movement") => ("psvrp_move".into(), 0),
+        ("psvrp.middle", "left_pinch") => ("psvrp_left_scroll_lock".into(), 2),
+        ("psvrp.middle", "left_movement") => ("psvrp_left_move".into(), 0),
         ("psvrp.swipes", "down") => ("psvrp_swipe_down".into(), 0),
         ("psvrp.swipes", "up") => ("psvrp_swipe_up".into(), 0),
         _ => {
@@ -91,11 +95,13 @@ fn component(id: &str, key: &str, kind: Kind, device: u32) -> Component {
             (format!("psvrp_{label:032x}"), 0)
         }
     };
+    // Only the native hand's own Dashboard button may capture its pointer.
+    let hand = if key.starts_with("left_") { 1 } else { 2 };
     Component {
         name,
         device,
         kind: kind as u32,
-        flags: if device == 2 { flag } else { 0 },
+        flags: if device == hand { flag } else { 0 },
     }
 }
 

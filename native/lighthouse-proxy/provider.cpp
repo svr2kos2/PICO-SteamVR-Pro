@@ -1,10 +1,13 @@
 #include <windows.h>
 #include <filesystem>
 #include "bridge.h"
+#include <shared_mutex>
 
 namespace {
 using namespace vr;
 using namespace psvrp::lighthouse;
+std::shared_mutex pulseLock;
+Bridge* active=nullptr;
 
 bool exclusive(IVRDriverContext* context) {
     // Driver defaults are lower priority than the user's settings. Refuse
@@ -71,12 +74,14 @@ public:
         if (!backend) return fail("provider interface",error);
         const auto result=bridge.init(context,backend);
         if (result!=VRInitError_None) return fail("backend init",int(result));
+        { std::unique_lock guard(pulseLock); active=&bridge; }
         if (log) log->Log("PSVRP proxy: installed lighthouse provider ready");
         return VRInitError_None;
     } catch (...) {
         return fail("provider initialization exception");
     }
     void Cleanup() override {
+        { std::unique_lock guard(pulseLock); active=nullptr; }
         bridge.Cleanup();
         if (log) log->Log("PSVRP proxy: backend stopped");
         log=nullptr;
@@ -87,6 +92,12 @@ public:
     void EnterStandby() override { bridge.EnterStandby(); }
     void LeaveStandby() override { bridge.LeaveStandby(); }
 };
+}
+
+extern "C" __declspec(dllexport) unsigned PSVRPFusionPulseV1(const psvrp::hands::Snapshot* frame,
+        const psvrp::routes::Snapshot* sample,uint64_t now,int visibility) {
+    std::shared_lock guard(pulseLock);
+    return active ? active->pulse(frame,sample,now,visibility) : 0;
 }
 
 extern "C" __declspec(dllexport) void* HmdDriverFactory(const char* version,int* error) {

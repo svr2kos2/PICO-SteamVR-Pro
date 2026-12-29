@@ -131,6 +131,12 @@ impl Host {
         self.mapping.shared().applied_optics()
     }
 
+    /// Current native fusion diagnostics in left, right order. A legacy
+    /// driver leaves the zero-initialized word untouched.
+    pub fn fusion_sources(&self) -> [u8; 2] {
+        self.mapping.shared().fusion_sources()
+    }
+
     /// Publish xyz, xyzw and IPD. Uses the same PC time base as the driver.
     pub fn publish_pose(&mut self, id: u64, values: [f32; 8]) -> Result<(), Error> {
         let mut arrival = 0;

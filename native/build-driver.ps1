@@ -46,7 +46,8 @@ if ($LASTEXITCODE) { throw 'Driver configuration failed.' }
 cmake --build $build --config Release --parallel 4
 if ($LASTEXITCODE) { throw 'Driver compilation failed.' }
 $release=Join-Path $build 'Release'
-foreach ($test in 'test_direct_pose','direct_composite_test','lighthouse_proxy','lighthouse_alignment','alignment_session') {
+foreach ($test in 'test_direct_pose','direct_composite_test','lighthouse_proxy','lighthouse_alignment','alignment_session',
+                   'fusion_input','fusion_selection','fusion_runtime') {
     & (Join-Path $release "$test.exe")
     if ($LASTEXITCODE) { throw "$test failed." }
 }

@@ -6,7 +6,7 @@
 
 namespace psvrp {
 
-// The right controller owns capture. This ray stays in head coordinates
+// The selected controller owns capture. This ray stays in head coordinates
 // until the driver has the matching raw palm for its SteamVR pose offset.
 struct DashboardInput {
     float x=0, y=0, z=-1;
@@ -73,8 +73,8 @@ class Dashboard {
         aim=local*(1/length);
         return true;
     }
-    void pointer(const hands::Snapshot& s, uint64_t now, uint32_t request) {
-        const auto& h=s.hands[1];
+    void pointer(const hands::Snapshot& s, uint64_t now, uint32_t request,int side) {
+        const auto& h=s.hands[side];
         if (captured && !(request&captured)) {
             // Release at the captured target, before following gaze again.
             captured=0;
@@ -112,16 +112,16 @@ class Dashboard {
         if (planar.length()>.004f && (h.strength==0 || h.strength>.75f)) moving=true;
         if (!pointAt(s,moving ? origin+planar*5.25f : origin)) resetPointer(true);
     }
-    static bool usable(const hands::Snapshot& s) {
+public:
+    static bool usable(const hands::Snapshot& s,int side) {
         constexpr auto required=hands::head_valid|hands::gaze_valid;
-        if ((s.flags&required)!=required || !(s.hands[1].valid&1) || !s.sample_ns) return false;
+        if ((s.flags&required)!=required || !(s.hands[side].valid&1) || !s.sample_ns) return false;
         for (float x:s.position) if (!(std::abs(x)<=1000.f)) return false;
         float norm=0;
         for (float x:s.rotation) norm+=x*x;
         Vec eye{s.gaze_in_head[0],s.gaze_in_head[1],s.gaze_in_head[2]};
         return norm>.97f && norm<1.03f && eye.z<-.2f && eye.length()>.9f && eye.length()<1.1f;
     }
-public:
     bool clicking() const { return captured==routes::Index; }
     void visibilityChanged(bool shown) {
         // An explicit activation starts a new capture interval even if the
@@ -130,10 +130,10 @@ public:
         awaitingEvent=false;
         visible=shown;
     }
-    DashboardInput update(const hands::Snapshot* frame, uint64_t nowMs, uint32_t request) {
+    DashboardInput update(const hands::Snapshot* frame,uint64_t nowMs,uint32_t request,int side=1,bool handoff=false) {
         // Check freshness even on repeated samples: the gaze can expire
         // before the hand frame. Cancel capture before accepting new inputs.
-        if (!frame || !visible || !usable(*frame)) {
+        if (!frame || !visible || !usable(*frame,side)) {
             resetPointer(visible);
             lastNs=lastAt=0;
             return {aim.x,aim.y,aim.z};
@@ -142,7 +142,8 @@ public:
             resetPointer(true);
         }
         if (frame->sample_ns!=lastNs) {
-            pointer(*frame,nowMs,request);
+            if (handoff && request) armed=true;
+            pointer(*frame,nowMs,request,side);
             lastAt=nowMs;
             lastNs=frame->sample_ns;
         } else if (captured && !(request&captured)) {

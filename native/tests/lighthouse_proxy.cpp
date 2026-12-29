@@ -712,6 +712,8 @@ void testExpiry() {
 } // namespace
 
 int main() try {
+    for (const auto key:psvrp::controllers::serialKeys) SetEnvironmentVariableW(key,nullptr);
+    for (const auto key:psvrp::controllers::profileKeys) SetEnvironmentVariableW(key,nullptr);
     Host host;
     Backend backend(host);
     psvrp::lighthouse::Bridge bridge;

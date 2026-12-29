@@ -34,7 +34,7 @@ struct Slot {
             key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=key.npos ||
             key=="psvrp_claim" || key=="psvrp_gaze") return false;
         return device<=Right && kind>=Button && kind<=Pose &&
-            (!flags || (kind==Button && device==Right && (flags==Index || flags==Lock)));
+            (!flags || (kind==Button && device!=Hmd && (flags==Index || flags==Lock)));
     }
     bool pressed() const { return active==1 && values[0]==1; }
 };
@@ -60,10 +60,10 @@ struct Snapshot {
             if (memcmp(&slots[i],&layout.slots[i],offsetof(Slot,active))) return false;
         return true;
     }
-    uint32_t capture() const {
+    uint32_t capture(Device hand) const {
         uint32_t result=0;
         for (uint32_t i=0;i<count;++i)
-            if (slots[i].flags && slots[i].pressed()) result|=slots[i].flags;
+            if (slots[i].device==hand && slots[i].flags && slots[i].pressed()) result|=slots[i].flags;
         return result;
     }
 };

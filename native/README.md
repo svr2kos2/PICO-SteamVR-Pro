@@ -12,7 +12,7 @@
 
 构建头显驱动时会单独生成 `target/native/psvrp_lighthouse` 和模拟测试。代理只在个人环境中按需加载。使用方法和 OpenHouse 实测结果见[透明代理对照](../tools/lighthouse-probe/README.md)。
 
-代理实现 `IServerTrackedDeviceProvider_004`，通过用户已安装驱动的 `HmdDriverFactory` 获取上游实例。只包装 `IVRServerDriverHost_006`。注册时交给 SteamVR 的仍是上游的设备对象，允许同步激活。按版本原样返回输入接口、属性和资源，每次上游轮询只消费一次事件。代理复用同一个定位会话，保留上游绑定和输入。
+代理实现 `IServerTrackedDeviceProvider_004`，通过用户已安装驱动的 `HmdDriverFactory` 获取上游实例。关闭融合时只包装 `IVRServerDriverHost_006`。注册时交给 SteamVR 的仍是上游的设备对象，允许同步激活。按版本原样返回输入接口、属性和资源，每次上游轮询只消费一次事件。代理复用同一个定位会话，保留上游绑定和输入。
 
 桌面构建将该模块放在 `dist/psvrp_lighthouse`。开启[空间对齐](../docs/alignment.md)后，核心为本次 SteamVR 会话启动 `alignment-agent.exe`。仅当正式对齐代理所用的定位驱动被识别为 OpenHouse，核心才为本次会话配置 [OpenHouse 独立房间](../docs/alignment.md#openhouse-独立房间)。仍加载用户已安装的驱动，沿用个人 SteamVR 设置。原版 Lighthouse 和单独的透明代理测试不切换房间地图。
 
@@ -63,15 +63,31 @@ GPU 测试还会在同一次激活中保留游戏的 1728² 交换链，依次�
 
 ## 双手骨骼与 SteamVR Dashboard
 
-头显协商手追且主机创建内部 PHN1 映射成功后，核心在本次 SteamVR 配置中开启 `driver_psvrp_pro.hands`。驱动额外注册左、右两个控制器 `PSVRP-PRO-LEFT-1`、`PSVRP-PRO-RIGHT-1`。旧客户端和未启用手追的会话只注册头显。驱动通过 [PHN1 读取器](include/psvrp_hands.h) 读取当前双手、对应头姿和头部局部视线，不依赖桌面端对第三方的输入共享开关。
+头显协商手追且主机创建内部 PHN1 映射成功后，核心在本次 SteamVR 配置中开启 `driver_psvrp_pro.hands`。默认注册左、右两个控制器 `PSVRP-PRO-LEFT-1`、`PSVRP-PRO-RIGHT-1`，已融合的手由代理注册。旧客户端和未启用手追的会话只注册头显。驱动通过 [PHN1 读取器](include/psvrp_hands.h) 读取当前双手、对应头姿和头部局部视线，不依赖桌面端对第三方的输入共享开关。
 
-两只手分别以掌心为 `/pose/raw`，把 26 个 OpenXR 关节换算为 OpenVR 的 31 个骨骼，同时提交持握和空手两种运动范围。缺少关节、旋转无效或样本超时（150 毫秒）时，受影响的手保留设备角色并报告失去追踪。零面积模型避免 SteamVR 在手掌上显示通用手柄。VRChat 默认绑定包含双手位姿与骨骼。内置右手摇杆注册时，另将它的 `position` 绑定到 `/actions/global/in/move`。
+两只手分别以掌心为 `/pose/raw`，把 26 个 OpenXR 关节换算为 OpenVR 的 31 个骨骼，同时提交持握和空手两种运动范围。缺少关节、旋转无效或样本超时（150 毫秒）时，受影响的手保留设备角色并报告失去追踪。零面积模型避免 SteamVR 在手掌上显示通用手柄。VRChat 的普通手追默认绑定包含双手位姿与骨骼。左右手内置摇杆的 `position` 分别绑定到 `/actions/global/in/move` 和 `/actions/global/in/rotate`。
+
+### Lighthouse 手柄融合
+
+[核心](../pc/core/src/steamvr/fusion.rs)按侧将唯一匹配的型号 ID 和序列号传给本次 vrserver。核心从用户 SteamVR 安装目录读取预设，仅在必要时补充注册信息。预设和学习结果共用[会话布局](include/controllers/learned.h)。[观察器](lighthouse-proxy/observation.h)独立记录上游控制器注册的属性和组件声明。代理为匹配侧预注册常驻的手柄，实体上线时用相同的设备编号调用原驱动的 `Activate`。头显驱动在首次 RunFrame 查询本进程中的 `PSVRPFusionPulseV1`，只为未接管的一侧补注册普通手追。之后将同一帧的 PHN1、PRT1 和菜单可见性交给代理，不额外采集。
+
+新增手柄请读[手柄融合适配指南](../docs/controller-fusion.md)。[核心的 Index 配置](../pc/core/src/steamvr/controllers/index.rs)负责识别设备、定位 SteamVR 资源。[驱动的 Index 配置](include/controllers/index.h)定义输入路径、接管阈值、骨骼等级、握点和激光变换。
+
+[输入代理](lighthouse-proxy/fusion_input.h)分别转发 OpenVR 输入接口 004 和 005。融合手预建实体输入、可用的震动输出和两套骨骼范围。骨骼等级在注册时固定，Index 为 Partial。无原生骨骼的手柄使用 Estimated 和[固定握姿](lighthouse-proxy/estimated_grip.h)，实体驱动复用同一批组件。回到手追时清零实体按钮及模拟量，重新拿起时重放最新值。仅合并本机 Dashboard 操作，游戏沿用实体手柄绑定。[本地生成器](../pc/core/src/steamvr/fusion_profile.rs)从用户安装的 SteamVR 读取操作和模型组件变换，使用项目自带的透明网格，不把用户的 SteamVR 资源装入发布包。
+
+[选择器](lighthouse-proxy/fusion_selection.h)用校准后的实体握点与原始掌心判断交接。观察器只记录校准前的上游实体回调，忽略仅靠手追维持的设备。超过 150 毫秒未更新的实体位姿视为无效，超过 500 毫秒没有回调时释放缓存按键。见[使用和实机复测](../docs/streaming.md#手柄自动融合)。
+
+[Dashboard 激光归属](include/laser_focus.h)与游戏位姿选择分开。握持成立时接管激光，仅因光学遮挡回退到实体位姿不会从另一侧抢走激光。放下手柄保留左右归属。扳机按下或有效捏合可切换左右，拖动或滚动期间保留当前目标。两侧都用 `/pose/psvrp_gaze`，持握时改用对应侧的手柄尖端变换。
+
+合成器优先使用自身的 Knuckles 绑定。核心在本次 PSVRP 驱动副本的 `default.vrsettings` 提供合成器绑定 URL，保留用户显式设置。融合侧的切手动作由 `psvrp_claim` 发出，实体扳机的 Dashboard 主点击走 `psvrp_primary`。同帧切手和点击会丢失首次按下，因此换手或在同一只手上切换实体和视线射线时等待 35 毫秒，再发出已锁定目标的点击。主手切换不修改应用读取的实体扳机值。
+
+双手的内置食指、中指识别状态互相独立。手势按钮和摇杆由 PRT1 分手传给驱动。菜单外，裸手中指摇杆通过已融合侧的 `/input/thumbstick` 提交 X、Y 轴，保留实际手柄缓存，不合成触摸和按压。菜单内仅滚动，关菜单时尚未松开的手必须先松开再操作。左右手的融合滚动通过专用 `psvrp_smooth` 和 `psvrp_steps` 分别给合成器提供平滑增量与整格脉冲，原有物理摇杆和触摸板仍走原版滚动动作。
 
 ### 手势输出与光标
 
 PC 核心运行手势识别，根据「输入」页的设置生成本次 SteamVR 会话的设备描述和默认绑定。模块代码在 SteamVR 进程之外执行。驱动在注册设备前读取 [PRT1](include/psvrp_routes.h)，激活时为头显、左手和右手分别创建输入组件。启用或停用已有输入时只需更新值。更改组件清单后要重新启动 SteamVR，避免已注册的路径与新组件错配。
 
-私有映射 `Local\PSVRP_Pro_Routes_1` 共 9248 字节，32 字节头部含序列号、PRT1 标识、版本 1、总长度、组件数量、保留字及 64 位 `pose_id`。其后最多 96 条记录，每条 96 字节。手势数据不占用 PHN1 保留字。核心先写 PRT1 再写 PHN1，驱动只处理 `pose_id` 相同的新鲜样本。发生并发写入或帧号错位时最多保留上个输入至该样本发布后 16 毫秒。清空映射、超时、关闭组件或设备停用会释放对应输入。
+私有映射 `Local\PSVRP_Pro_Routes_1` 共 9248 字节，32 字节头部含序列号、PRT1 标识、版本 1、总长度、组件数量、保留字及 64 位 `pose_id`。其后最多 96 条记录，每条 96 字节。手势数据不占用 PHN1 保留字。核心先写 PRT1 再写 PHN1，驱动只处理 `pose_id` 相同的新鲜样本。发生并发写入或帧号错位时最多保留上个输入至该样本发布后 25 毫秒。清空映射、超时、关闭组件或设备停用会释放对应输入。
 
 | 类型 | OpenVR 组件 | 取值 |
 | --- | --- | --- |
@@ -83,15 +99,15 @@ PC 核心运行手势识别，根据「输入」页的设置生成本次 SteamVR
 
 PRT1 的位姿和 PHN1 使用同一追踪空间。SteamVR 会把 `UpdatePoseComponent` 的矩阵叠加在设备的 `/pose/raw` 上，因此驱动按同帧的 `inverse(设备位姿) × 模块位姿` 计算局部变换。头显以 PHN1 中的头部中心为准，双手分别以实际发布的掌心为准。手腕和手指的骨骼坐标修正不参与这个计算。设备失去追踪、位姿无效或停用时，驱动发布单位变换，清除上一次的偏移。
 
-[Dashboard 光标](include/dashboard.hpp) 使用右手控制器的 `/pose/psvrp_gaze` 和 `/input/psvrp_claim/click`。射线从头部中心发出。驱动用同帧 PHN1 的右掌、头姿和头部局部视线计算 `inverse(右掌位姿) × 头姿 × 视线旋转`，把起点和朝向转换到右掌坐标系。合成器叠加右手 `/pose/raw` 后恢复头部射线。右掌追踪、骨骼、头显 `/eyetracking` 和其他模块组件各自独立。冷启动时在第一次收到 Dashboard 显隐事件前，由合成器决定是否使用激光。
+[Dashboard 光标](include/dashboard.hpp) 使用当前控制器的 `/pose/psvrp_gaze` 和 `/input/psvrp_claim/click`。普通手追和融合模式共用左右手归属逻辑，启动时双手均有效则优先右手。射线从头部中心发出。驱动用同帧 PHN1 的掌心、头姿和头部局部视线计算 `inverse(掌心位姿) × 头姿 × 视线旋转`，把起点和朝向转换到掌心坐标系。合成器叠加这侧的 `/pose/raw` 后恢复头部射线。掌心追踪、骨骼、头显 `/eyetracking` 和其他模块组件各自独立。冷启动时在第一次收到 Dashboard 显隐事件前，由合成器决定是否使用激光。
 
 掌心和光标偏移通过两个 OpenVR 调用提交。仅交换调用顺序仍可能让合成器读到不同帧的位姿。驱动在 `PostPresent` 的头姿更新阶段一起提交双手和光标。`RunFrame` 负责菜单显隐事件，并在启动时或显示更新中断 24 ms 后接管输入。两个调用仍非原子操作。
 
-只有右手按钮能带捕获标志。标志 1 请求食指按住，标志 2 请求锁定光标。触发时驱动在沿视线 1.5 米处固定参考点，并随头姿变化更新激光方向。食指拖动时用右手指尖中点的位移移动参考点。这个距离只用于拖动和锁定，瞄准时无需预先求出面板交点。实际面板深度与参考距离不同时，横向移动头部仍可能产生视差。
+PRT1 中左右手按钮均可带捕获标志。标志 1 请求食指按住，标志 2 请求锁定光标。触发时驱动在沿视线 1.5 米处固定参考点，并随头姿变化更新激光方向。食指拖动时用操作侧指尖中点的位移移动参考点。这个距离只用于拖动和锁定，瞄准时无需预先求出面板交点。实际面板深度与参考距离不同时，横向移动头部仍可能产生视差。
 
-两种手势互斥。松手、右手失去追踪、视线失效或关闭 Dashboard 时解除捕获。食指拖动中收到右手消失的明确报告时，驱动立即松开按钮，保留上一帧的射线一个更新周期，避免 SteamVR 把松开位置报成 `(0, 0)`。随后若仍未恢复追踪，驱动将掌心标为无效。追踪恢复时仍按住的手势需要先松开再触发。
+两种手势互斥。松手、操作侧失去追踪、视线失效或关闭 Dashboard 时解除捕获。食指拖动中收到操作侧消失的明确报告时，驱动立即松开按钮，保留上一帧的射线一个更新周期，避免 SteamVR 把松开位置报成 `(0, 0)`。随后若仍未恢复追踪，驱动将掌心标为无效。追踪恢复时仍按住的手势需要先松开再触发。
 
-其余按钮、轴及换算后的位姿交给 SteamVR，由绑定决定用途。默认绑定通过 `LockMousePosition` 和右手 `joystick` 控制滚动，合成器根据悬停面板选择 `scroll_discrete` 或 `scroll_smooth`。驱动不会向 Windows 桌面发送鼠标事件。
+其余按钮、轴及换算后的位姿交给 SteamVR，由绑定决定用途。普通手追默认通过 `LockMousePosition` 和操作侧的 `joystick` 控制滚动，合成器根据悬停面板选择 `scroll_discrete` 或 `scroll_smooth`。驱动不会向 Windows 桌面发送鼠标事件。
 
 个人环境沿用 SteamVR 的激光设置。仅在私有实例的手追会话启动前，核心把专用配置中的 `dashboard.laserRayWidthScale` 设为 0。单独把 `laserLength` 调到最小，指向空白时仍可能出现光束。
 
@@ -200,6 +216,7 @@ Win64 本机小端。整块映射保留 `256 + 7680 × 3552 × 4` 字节。高�
 | T + 604 | 当前帧对应的配置编号 |
 | T + 608、612 | 在线调整的编码预设和编码格式 |
 | T + 616 | 主机请求退出的 vrserver PID，默认为 0。仅在当前 PID 与 XRF1 回执匹配时写入。头显驱动消费后清零，发送一次 `VREvent_DriverRequestedQuit`，让定位驱动在会话结束前释放设备。 |
+| T + 620 | 驱动写入的原子 u32。低字节为左手，次低字节为右手。0 未激活，1 PICO 手追，2 Index，3 暂无有效追踪，4 Index 仅输入有效，5 回退普通手追。 |
 | T + 4096 | 1920 × 888 RG8 原始辅助平面 |
 
 协议依据 PICO-SteamVR-Pro-Lab 的 `61db09dfdccfee9fe9934be6d8b7a4be2e48e0cc`，主要参考 `streaming/driver/{channel.h,eye_projection.h,foveation.h,nvenc.h}` 和 `streaming/host/{sources.py,desk_wire.py,optics.py}` 的字段、时序和取值范围。头显驱动与测试还改编了同一版本 `streaming/driver/` 里的 `driver.cpp`、`display.h`、`direct_display.h`、`direct_pose.h`、`direct_composite.h`、`test_direct_pose.cpp` 和 `direct_composite_test.cpp`。构建和测试均无需访问旧仓。

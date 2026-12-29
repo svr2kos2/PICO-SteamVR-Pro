@@ -30,7 +30,9 @@ struct alignas(64) Slot {
 };
 struct Layout {
     uint64_t active;
-    uint64_t reserved[7]; // The first slot begins on a cache line.
+    // A persistent role can remain visible after the real Index is off.
+    // Source flags never replace the raw, pre-correction slot below.
+    uint64_t fused,physical,selected,reserved[4];
     Slot slots[vr::k_unMaxTrackedDeviceCount];
 };
 static_assert(sizeof(Slot)==192 && std::atomic_ref<const uint64_t>::is_always_lock_free);
@@ -72,6 +74,9 @@ class Reader {
     }
 public:
     bool connected() const { return ready(); }
+    bool fused(uint32_t id) const { return ready() && id<64 && (detail::load(lh.view->fused)&(1ull<<id)); }
+    bool physical(uint32_t id) const { return ready() && id<64 && (detail::load(lh.view->physical)&(1ull<<id)); }
+    bool selected(uint32_t id) const { return ready() && id<64 && (detail::load(lh.view->selected)&(1ull<<id)); }
     bool open(uint32_t pid) {
         if (pid && hmd.open(pid,true,false) && lh.open(pid,false,false) && ready()) return true;
         hmd.close();
@@ -142,6 +147,9 @@ public:
             !mapping.open(GetCurrentProcessId(),hmd,true)) return false;
         // An observer can hold the previous view across driver reactivation.
         store(mapping.view->active,0);
+        store(mapping.view->fused,0);
+        store(mapping.view->physical,0);
+        store(mapping.view->selected,0);
         for (auto& slot:mapping.view->slots) store(slot.stamp,0);
         store(mapping.view->active,1);
         return true;
@@ -150,6 +158,18 @@ public:
         if (!mapping.view) return;
         store(mapping.view->active,0);
         mapping.close();
+    }
+    void fusion(uint32_t id,bool attached,bool physical,bool selected) {
+        if (!mapping.view || !id || id>=64) return;
+        const auto bit=1ull<<id;
+        auto flag=[bit](uint64_t& field,bool enabled) {
+            auto word=std::atomic_ref<uint64_t>(field);
+            if (enabled) word.fetch_or(bit);
+            else word.fetch_and(~bit);
+        };
+        flag(mapping.view->physical,physical);
+        flag(mapping.view->selected,selected);
+        flag(mapping.view->fused,attached);
     }
     void publish(uint32_t id,const vr::DriverPose_t& pose,uint32_t size) {
         if (!mapping.view || id>=vr::k_unMaxTrackedDeviceCount || (id==vr::k_unTrackedDeviceIndex_Hmd)!=hmd) return;

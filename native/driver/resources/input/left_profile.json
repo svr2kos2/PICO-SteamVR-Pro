@@ -11,6 +11,12 @@
       "side": "left",
       "skeleton": "/skeleton/hand/left"
     },
+    "/pose/psvrp_gaze": { "type": "pose" },
+    "/input/psvrp_claim": { "type": "button" },
+    "/input/psvrp_left_pinch": { "type": "button" },
+    "/input/psvrp_left_scroll_lock": { "type": "button" },
+    "/input/psvrp_left_strength": { "type": "trigger", "value": true },
+    "/input/psvrp_left_move": { "type": "joystick" },
     "/input/psvrp_swipe_down": {
       "type": "button"
     },

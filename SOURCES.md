@@ -7,6 +7,7 @@
 | PVR1 / XRF1 | `streaming/driver/channel.h`、`streaming/host/sources.py`、`streaming/host/optics.py` | C++20 生产端、Rust 读取端、私有映射与模拟设备测试 |
 | OpenVR 头显、Direct Mode、NVENC | Lab `streaming/driver/` 中的显示、位姿匹配、合成与编码器源文件和测试，见[原生来源](native/README.md) | 独立驱动 `psvrp_pro`，仅加载到本次 SteamVR 会话 |
 | 启动与房间 | Lab `streaming/driver/session.ps1`、`streaming/client/cpp/room.hpp` | Rust 启动独立配置与进程组，头显从 PICO 读取地面原点 |
+| Index 自动融合 | Lab `e03acc79e0fa25ddaa2d05142c406b0dd5d62cdf` 的 `streaming/driver/hand_selection.h`、`streaming/driver/openhouse_patch/psvrp_hands.hpp` 和 `driver/hand_models.ps1` | 独立 OpenVR 代理按侧选择握点和输入。使用本机 SteamVR 的 Index 1.0 配置、Dashboard 绑定和模型组件变换生成本地文件。分发清单不含这些生成文件或定位驱动。 |
 | 手追、骨骼和 Dashboard | Lab `streaming/client/`、`streaming/driver/{hand_sample.h,stream_hand.h,stream_*.json}`、`driver/{hand_models.ps1,native_laser.h}`、`streaming/desktop_input.py`、`hand_geometry.py`、`swipe.py`、`native_laser.py` | OpenXR 双手采集、HND1 与 PHN1、Rust/Wasm 手势模块、PRT1 动态设备组件和 SteamVR 默认绑定。运行不依赖 Lab 或 Python |
 | OpenXR、Vulkan 与 MediaCodec | Lab `streaming/client/` 中的原生渲染、解码和投影逻辑，见[头显说明](android/README.md) | 引入全虚拟双眼路径和独立调试探针 |
 | PSP2 至 PSP9 / CTL1 / VID1、VID2、VID3、VID4 / AUD1 / EYE1 | 本项目的实机协商扩展，采样映射与原生驱动及头显着色器共同维护 | Rust 与 Kotlin 双端尺寸校验、按需 OpenXR 眼动、逐帧焦区还原及旋转模式切换 |

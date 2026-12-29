@@ -4,6 +4,7 @@
 #include "psvrp_alignment.h"
 #include "correction.h"
 #include "origin.h"
+#include "fusion.h"
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -19,9 +20,8 @@ T* query(IVRDriverContext* context,const char* version) {
     return static_cast<T*>(context->GetGenericInterface(version,&error));
 }
 
-// Only substitute the exact host ABI we implement. Keep the original device,
-// input, property and event identities. In particular OpenHouse can request
-// both IVRDriverInput_004 and _005, which are not interchangeable.
+// In transparent mode only the host is replaced. In fusion sessions route
+// the matching Index through the persistent device and its input handles.
 class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
     IVRDriverContext* context=nullptr;
     IVRServerDriverHost* host=nullptr;
@@ -32,6 +32,7 @@ class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
     psvrp::alignment::Writer alignment;
     psvrp::alignment::Receiver correction;
     Origin origin;
+    Fusion fusion;
 
     // OpenHouse may send a reference just once, before the agent can
     // identify its slot. Save only upstream callbacks from this backend.
@@ -46,7 +47,8 @@ class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
     void forward(uint32_t id,const DriverPose_t& pose,uint32_t size) {
         DriverPose_t transformed;
         const bool changed=correction.corrected(id,pose,size,transformed);
-        host->TrackedDevicePoseUpdated(id,changed?transformed:pose,size);
+        const auto& output=changed?transformed:pose;
+        if (!fusion.forward(id,output,size)) host->TrackedDevicePoseUpdated(id,output,size);
     }
     // Enter with the slot locked, leave unlocked. Don't call SteamVR under
     // a lock. A concurrent or reentrant update during a replay must be the
@@ -71,7 +73,8 @@ class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
     void upstream(uint32_t id,const DriverPose_t& pose,uint32_t size) {
         if (!correction.enabled() || !id || id>=k_unMaxTrackedDeviceCount) {
             alignment.publish(id,pose,size);
-            return host->TrackedDevicePoseUpdated(id,pose,size);
+            if (!fusion.forward(id,pose,size)) host->TrackedDevicePoseUpdated(id,pose,size);
+            return;
         }
         auto& slot=slots[id];
         AcquireSRWLockExclusive(&slot.lock);
@@ -94,7 +97,11 @@ class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
         flush(id,slot);
     }
 public:
-    EVRInitError init(IVRDriverContext* real,IServerTrackedDeviceProvider* backend) {
+    unsigned pulse(const hands::Snapshot* frame,const routes::Snapshot* sample,uint64_t now,int visibility) {
+        return fusion.pulse(frame,sample,now,visibility);
+    }
+    EVRInitError init(IVRDriverContext* real,IServerTrackedDeviceProvider* backend,
+                      const wchar_t* routeMapping=routes::name) {
         if (!real || !backend || provider) return VRInitError_Driver_Failed;
         context=real;
         host=query<IVRServerDriverHost>(real,IVRServerDriverHost_Version);
@@ -107,9 +114,10 @@ public:
             correction.open();
             origin.configure(real);
         }
+        fusion.open(real,host,log,alignment,routeMapping);
         const auto result=backend->Init(this);
         if (result==VRInitError_None) provider=backend;
-        else { origin.close(); correction.close(); alignment.close(); }
+        else { fusion.close(); origin.close(); correction.close(); alignment.close(); }
         return result;
     }
     const char* const* GetInterfaceVersions() {
@@ -142,7 +150,10 @@ public:
     void LeaveStandby() { if (provider) provider->LeaveStandby(); }
     void Cleanup() {
         // Cleanup joins the backend's threads. They may still call the host.
-        if (auto* old=std::exchange(provider,nullptr)) old->Cleanup();
+        if (auto* old=std::exchange(provider,nullptr)) {
+            old->Cleanup();
+            fusion.close();
+        }
         origin.close();
         correction.close();
         alignment.close();
@@ -154,12 +165,18 @@ public:
             if (error) *error=VRInitError_None;
             return static_cast<IVRServerDriverHost*>(this);
         }
-        return context->GetGenericInterface(version,error);
+        return fusion.interfaceFor(version,context->GetGenericInterface(version,error));
     }
 
     bool TrackedDeviceAdded(const char* serial,ETrackedDeviceClass cls,ITrackedDeviceServerDriver* device) override {
+        if (auto* hand=fusion.find(serial,cls)) {
+            const bool ok=hand->attach(device);
+            if (ok) fusion.accepted(serial,cls);
+            return ok;
+        }
         // SteamVR may synchronously call Activate. Hold no locks here.
         const bool ok=host->TrackedDeviceAdded(serial,cls,device);
+        if (ok) fusion.accepted(serial,cls);
         if (log) {
             char line[160];
             std::snprintf(line,sizeof(line),"PSVRP proxy: device %.80s class=%d accepted=%d",
@@ -178,8 +195,11 @@ public:
         }
     }
     bool PollNextEvent(VREvent_t* event,uint32_t size) override {
-        // Poll only on the backend's request, once per call.
-        const bool ok=host->PollNextEvent(event,size);
+        // Never drain events on our own. Consume only suppressed haptics
+        // for a fused hand currently driven by the optical source.
+        bool ok;
+        do { ok=host->PollNextEvent(event,size); }
+        while (ok && event && size==sizeof(*event) && !fusion.allow(*event));
         if (ok && log && event && size==sizeof(*event) && event->eventType==VREvent_Input_HapticVibration &&
             !firstHaptic.test_and_set(std::memory_order_relaxed))
             log->Log("PSVRP proxy: first haptic forwarded");

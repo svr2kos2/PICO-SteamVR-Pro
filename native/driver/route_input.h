@@ -116,14 +116,24 @@ class DeviceRoutes {
     const psvrp::routes::Snapshot* layout=nullptr;
     Binding bindings[psvrp::routes::capacity]{};
     uint32_t count=0;
+    int stickSlot=-1;
+    bool requireOpen=false;
 public:
+    struct Stick { float x=0,y=0; };
+    void blockStickUntilOpen(bool blocked=true) { requireOpen=blocked; }
     void configure(const psvrp::routes::Snapshot* routes) { layout=routes; }
     void activate(PropertyContainerHandle_t props,psvrp::routes::Device device) {
         if (!layout) return;
         count=0;
+        stickSlot=-1;
+        requireOpen=false;
         for (uint32_t i=0;i<layout->count;++i) {
             const auto& source=layout->slots[i];
             if (source.device!=device) continue;
+            if (source.kind==psvrp::routes::Joystick &&
+                ((device==psvrp::routes::Left && !strcmp(source.path,"psvrp_left_move")) ||
+                 (device==psvrp::routes::Right && !strcmp(source.path,"psvrp_move"))))
+                stickSlot=int(i);
             Binding binding{};
             binding.slot=i;
             if (binding.create(props,source)) bindings[count++]=binding;
@@ -137,14 +147,45 @@ public:
         sprintf_s(line,"psvrp_pro: registered %u input routes on device %u",count,uint32_t(device));
         VRDriverLog()->Log(line);
     }
-    void update(const psvrp::routes::Snapshot* sample,const psvrp::hands::Joint* device,
-                const psvrp::DashboardInput& input={}) {
+    // A scroll held over Dashboard close must not move the avatar. Both
+    // hands can still drive game axes simultaneously without a gaze sample.
+    Stick update(const psvrp::routes::Snapshot* sample,const psvrp::hands::Joint* device,
+                const psvrp::DashboardInput& input={},bool managed=false,bool menu=false) {
+        Stick stick;
+        // A racing PHN1/PRT1 write yields no sample. Neutralize this pulse
+        // without turning a transient read miss into a persistent lockout.
+        if (stickSlot>=0 && sample) {
+            if (!device) requireOpen=true;
+            else {
+                const auto& axis=sample->slots[stickSlot];
+                if (axis.active!=1) requireOpen=false;
+                else {
+                    if (menu) requireOpen=true;
+                    const auto* v=axis.values;
+                    if ((menu?input.locked:!requireOpen) && std::abs(v[0])<=1 && std::abs(v[1])<=1)
+                        stick={v[0],v[1]};
+                }
+            }
+        }
         for (uint32_t i=0;i<count;++i) {
             auto& binding=bindings[i];
             const auto index=binding.slot;
             const auto* values=sample && sample->slots[index].active==1 ? sample->slots[index].values : nullptr;
+            // On a hand transfer the accepted click can outlive the raw
+            // pinch by a few frames. Only its designated Dashboard route
+            // follows this state; ordinary user controls keep their values.
+            if (managed && layout->slots[index].flags==psvrp::routes::Index) {
+                binding.first.set(sample && input.click);
+                continue;
+            }
+            if (int(index)==stickSlot) {
+                binding.first.set(stick.x);
+                binding.second.set(stick.y);
+                continue;
+            }
             binding.publish(layout->slots[index],values,device,input);
         }
+        return stick;
     }
     void deactivate() {
         update(nullptr,nullptr);

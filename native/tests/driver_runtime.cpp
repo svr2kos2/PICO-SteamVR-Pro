@@ -35,140 +35,7 @@ void waitUntil(Predicate ready, const char* what) {
     }
 }
 
-struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInput,
-                    IVRDriverLog, IVRSettings, IVRDriverManager, IVRResources {
-    ITrackedDeviceServerDriver *hmd{};
-    DriverPose_t pose{};
-    uint64_t adapter{};
-    bool direct=false, transforms=false, xrSets=false;
-    bool inputAvailable=true, gazeAdvertised=false, gazeCreated=false;
-    bool proximityAdvertised=false, present=false;
-    unsigned proximityReports{};
-    VREyeTrackingData_t gaze{};
-    unsigned gazeReports{};
-    unsigned renderReports{}, lastRender{};
-
-    void *GetGenericInterface(const char *name, EVRInitError *err) override {
-        if (err) *err=VRInitError_None;
-        if (!strcmp(name,IVRServerDriverHost_Version)) return static_cast<IVRServerDriverHost*>(this);
-        if (!strcmp(name,IVRProperties_Version)) return static_cast<IVRProperties*>(this);
-        if (inputAvailable && !strcmp(name,IVRDriverInput_Version)) return static_cast<IVRDriverInput*>(this);
-        if (!strcmp(name,IVRDriverLog_Version)) return static_cast<IVRDriverLog*>(this);
-        if (!strcmp(name,IVRSettings_Version)) return static_cast<IVRSettings*>(this);
-        if (!strcmp(name,IVRDriverManager_Version)) return static_cast<IVRDriverManager*>(this);
-        if (!strcmp(name,IVRResources_Version)) return static_cast<IVRResources*>(this);
-        if (err) *err=VRInitError_Init_InterfaceNotFound;
-        return nullptr;
-    }
-    DriverHandle_t GetDriverHandle() override { return 1; }
-    void Log(const char* line) override { std::puts(line); }
-    bool TrackedDeviceAdded(const char *serial,ETrackedDeviceClass type,ITrackedDeviceServerDriver *dev) override {
-        require(!hmd && !strcmp(serial,"PSVRP-PRO-HMD-1") && type==TrackedDeviceClass_HMD,"unexpected device");
-        hmd=dev;
-        return true;
-    }
-    void TrackedDevicePoseUpdated(uint32_t id,const DriverPose_t &p,uint32_t size) override {
-        require(id==0 && size==sizeof(p),"pose ABI");
-        pose=p;
-    }
-    void SetDisplayEyeToHead(uint32_t id,const HmdMatrix34_t& l,const HmdMatrix34_t& r) override {
-        require(id==0 && l.m[0][3]==-.032f && r.m[0][3]==.032f,"eye transform");
-        transforms=true;
-    }
-    ETrackedPropertyError WritePropertyBatch(PropertyContainerHandle_t handle,PropertyWrite_t *v,uint32_t n) override {
-        for (uint32_t i=0;i<n;++i) {
-            if (v[i].prop==Prop_GraphicsAdapterLuid_Uint64) {
-                require(v[i].unBufferSize==sizeof(adapter),"LUID size");
-                memcpy(&adapter,v[i].pvBuffer,sizeof(adapter));
-            }
-            if (v[i].prop==Prop_SupportsXrTextureSets_Bool)
-                xrSets=*static_cast<bool*>(v[i].pvBuffer);
-            if (v[i].prop==Prop_HasDriverDirectModeComponent_Bool)
-                direct=*static_cast<bool*>(v[i].pvBuffer);
-            if (v[i].prop==Prop_ContainsProximitySensor_Bool)
-                proximityAdvertised=*static_cast<bool*>(v[i].pvBuffer);
-            if (v[i].prop==Prop_SupportsXrEyeGazeInteraction_Bool) {
-                require(handle==20 && v[i].unTag==k_unBoolPropertyTag &&
-                        v[i].unBufferSize==sizeof(bool),"eye support property");
-                gazeAdvertised=*static_cast<bool*>(v[i].pvBuffer);
-            }
-            v[i].eError=TrackedProp_Success;
-        }
-        return TrackedProp_Success;
-    }
-    ETrackedPropertyError ReadPropertyBatch(PropertyContainerHandle_t,PropertyRead_t*,uint32_t) override {
-        return TrackedProp_UnknownProperty;
-    }
-    PropertyContainerHandle_t TrackedDeviceToPropertyContainer(TrackedDeviceIndex_t i) override { return 20+i; }
-    const char *GetPropErrorNameFromEnum(ETrackedPropertyError) override { return "mock"; }
-    EVRInputError CreateEyeTrackingComponent(uint64_t owner,const char* path,uint64_t* handle) override {
-        require(!gazeCreated && owner==20 && path && !strcmp(path,"/eyetracking") && handle,
-                "unexpected eye tracking component");
-        gazeCreated=true;
-        *handle=42;
-        return VRInputError_None;
-    }
-    EVRInputError UpdateEyeTrackingComponent(uint64_t handle,const VREyeTrackingData_t* sample,double offset) override {
-        require(gazeCreated && handle==42 && sample && std::isfinite(offset),"eye update ABI");
-        require(!sample->bEyeOpennessValid,"unknown eye openness reported as valid");
-        gaze=*sample;
-        ++gazeReports;
-        return VRInputError_None;
-    }
-    EVRInputError CreateBooleanComponent(uint64_t owner,const char* path,uint64_t* handle) override {
-        require(owner==20 && path && !strcmp(path,"/proximity") && handle,"unexpected HMD button");
-        *handle=43;
-        return VRInputError_None;
-    }
-    EVRInputError UpdateBooleanComponent(uint64_t handle,bool value,double offset) override {
-        require(proximityAdvertised && handle==43 && offset==0.,"proximity update ABI");
-        present=value;
-        ++proximityReports;
-        return VRInputError_None;
-    }
-    EVRInputError CreateScalarComponent(uint64_t,const char*,uint64_t*,EVRScalarType,EVRScalarUnits) override { return VRInputError_InvalidParam; }
-    EVRInputError UpdateScalarComponent(uint64_t,float,double) override { return VRInputError_InvalidParam; }
-    EVRInputError CreateHapticComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
-    EVRInputError CreateSkeletonComponent(uint64_t,const char*,const char*,const char*,EVRSkeletalTrackingLevel,
-            const VRBoneTransform_t*,uint32_t,uint64_t*) override { return VRInputError_InvalidParam; }
-    EVRInputError UpdateSkeletonComponent(uint64_t,EVRSkeletalMotionRange,const VRBoneTransform_t*,uint32_t) override { return VRInputError_InvalidParam; }
-    EVRInputError CreatePoseComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
-    EVRInputError UpdatePoseComponent(uint64_t,const HmdMatrix34_t*,double) override { return VRInputError_InvalidParam; }
-    void VsyncEvent(double) override {}
-    unsigned quitRequests{};
-    void VendorSpecificEvent(uint32_t id,EVREventType type,const VREvent_Data_t&,double) override {
-        require(id==k_unTrackedDeviceIndex_Hmd && type==VREvent_DriverRequestedQuit,"shutdown event");
-        ++quitRequests;
-    }
-    bool IsExiting() override { return false; }
-    bool PollNextEvent(VREvent_t*,uint32_t) override { return false; }
-    void GetRawTrackedDevicePoses(float,TrackedDevicePose_t*,uint32_t) override {}
-    void RequestRestart(const char*,const char*,const char*,const char*) override { std::abort(); }
-    uint32_t GetFrameTimings(Compositor_FrameTiming*,uint32_t) override { return 0; }
-    void SetDisplayProjectionRaw(uint32_t,const HmdRect2_t&,const HmdRect2_t&) override {}
-    void SetRecommendedRenderTargetSize(uint32_t id,uint32_t w,uint32_t h) override {
-        require(id==0 && w==h && aadt_profile::profile(w).valid(),"render target notification");
-        lastRender=w;
-        ++renderReports;
-    }
-    uint32_t LoadSharedResource(const char*,char*,uint32_t) override { return 0; }
-    uint32_t GetResourceFullPath(const char*,const char*,char*,uint32_t) override { return 0; }
-    uint32_t GetDriverCount() const override { return 1; }
-    uint32_t GetDriverName(DriverId_t,char*,uint32_t) override { return 0; }
-    DriverHandle_t GetDriverHandle(const char*) override { return 1; }
-    bool IsEnabled(DriverId_t) const override { return true; }
-    const char *GetSettingsErrorNameFromEnum(EVRSettingsError) override { return "mock"; }
-    bool GetBool(const char*,const char*,EVRSettingsError*) override { return false; }
-    int32_t GetInt32(const char*,const char*,EVRSettingsError*) override { return 0; }
-    float GetFloat(const char*,const char*,EVRSettingsError*) override { return 0; }
-    void GetString(const char*,const char*,char*,uint32_t,EVRSettingsError*) override {}
-    void SetBool(const char*,const char*,bool,EVRSettingsError*) override { std::abort(); }
-    void SetInt32(const char*,const char*,int32_t,EVRSettingsError*) override { std::abort(); }
-    void SetFloat(const char*,const char*,float,EVRSettingsError*) override { std::abort(); }
-    void SetString(const char*,const char*,const char*,EVRSettingsError*) override { std::abort(); }
-    void RemoveSection(const char*,EVRSettingsError*) override { std::abort(); }
-    void RemoveKeyInSection(const char*,const char*,EVRSettingsError*) override { std::abort(); }
-};
+#include "driver_host.h"
 
 struct Mapping {
     const std::wstring name=L"Local\\PSVRP_Pro_HMD_Test_"+std::to_wstring(GetCurrentProcessId());
@@ -219,10 +86,10 @@ struct HandHost final : Host {
     pvr::HandController *hands[2]{};
     DriverPose_t palms[2]{};
     unsigned ranges[2][2]{};
-    bool buttons[6]{};
+    bool buttons[7]{};
     float axes[5]{};
     bool roles[2]{};
-    HmdMatrix34_t laser{},offset[3]{};
+    HmdMatrix34_t laser{},leftLaser{},offset[3]{};
 
     bool GetBool(const char* section,const char* key,EVRSettingsError*) override {
         return !strcmp(section,"driver_psvrp_pro") && !strcmp(key,"hands");
@@ -274,6 +141,7 @@ struct HandHost final : Host {
     }
     EVRInputError CreateBooleanComponent(uint64_t owner,const char* name,uint64_t* handle) override {
         if (owner==20) return Host::CreateBooleanComponent(owner,name,handle);
+        if (owner==21 && !strcmp(name,"/input/psvrp_claim/click")) { *handle=7; return VRInputError_None; }
         const char* paths[]={"/input/psvrp_a/click","/input/psvrp_claim/click",
                              "/input/psvrp_left/click","/input/psvrp_right/click",
                              "/input/psvrp_b/click","/input/psvrp_pad/touch"};
@@ -286,7 +154,7 @@ struct HandHost final : Host {
     }
     EVRInputError UpdateBooleanComponent(uint64_t handle,bool state,double offsetSeconds) override {
         if (handle==43) return Host::UpdateBooleanComponent(handle,state,offsetSeconds);
-        require(handle>=1 && handle<=6,"unexpected button handle");
+        require(handle>=1 && handle<=7,"unexpected button handle");
         buttons[handle-1]=state;
         return VRInputError_None;
     }
@@ -309,12 +177,14 @@ struct HandHost final : Host {
         return VRInputError_None;
     }
     EVRInputError CreatePoseComponent(uint64_t owner,const char* path,uint64_t* handle) override {
-        if (owner==22 && !strcmp(path,"/pose/psvrp_gaze")) *handle=57;
+        if (owner==21 && !strcmp(path,"/pose/psvrp_gaze")) *handle=56;
+        else if (owner==22 && !strcmp(path,"/pose/psvrp_gaze")) *handle=57;
         else if (owner>=20 && owner<=22 && !strcmp(path,"/pose/psvrp_target")) *handle=58+(owner-20);
         else throw std::runtime_error("unexpected pose path");
         return VRInputError_None;
     }
     EVRInputError UpdatePoseComponent(uint64_t handle,const HmdMatrix34_t* mat,double) override {
+        if (handle==56) { leftLaser=*mat; return VRInputError_None; }
         require(handle>=57 && handle<=60,"pose owner");
         (handle==57 ? laser : offset[handle-58])=*mat;
         return VRInputError_None;
@@ -370,7 +240,7 @@ void checkLaser(const HandHost& host,const psvrp::hands::Snapshot& frame) {
     require(sameMatrix(world,{{{.6f,0,.8f,1},{0,1,0,2},{-.8f,0,.6f,3}}}),"right laser origin or direction");
 }
 
-void checkHands() {
+void checkHands(bool missingProxy=false) {
     HandHost host;
     Mapping mapping({});
     auto& o=mapping.slot->request;
@@ -394,7 +264,7 @@ void checkHands() {
     sample.slots[7]={"psvrp_target",r::Right,r::Pose,0,1,{.1f,0,.2f,0,1,0,0}};
     sample.slots[8]={"psvrp_target",r::Left,r::Pose,0,1,{.1f,0,.2f,0,1,0,0}};
     sample.slots[9]={"psvrp_target",r::Hmd,r::Pose,0,1,{4,4,2,.5f,.5f,-.5f,.5f}};
-    require(sample.validLayout() && sample.capture()==r::Index,"valid PRT1 declarations");
+    require(sample.validLayout() && sample.capture(r::Right)==r::Index && !sample.capture(r::Left),"valid PRT1 declarations");
     auto malformed=sample;
     malformed.slots[0].path[6]='/';
     require(!malformed.validLayout() && !malformed.matches(sample),"unsafe route name");
@@ -402,7 +272,8 @@ void checkHands() {
     require(!malformed.validLayout(),"duplicate route");
     malformed.slots[0]=sample.slots[0];
     malformed.slots[0].device=r::Left;
-    require(!malformed.validLayout(),"custom hand capture");
+    require(malformed.validLayout() && malformed.capture(r::Left)==r::Index && !malformed.capture(r::Right),
+            "independent hand capture");
     malformed.slots[0].device=r::Hmd;
     require(!malformed.validLayout(),"HMD capture");
     r::Reader reader;
@@ -417,8 +288,20 @@ void checkHands() {
     require(!reader.poll(busy) && !busy,"route count");
     sample.count=routeCount;
     pvr::Provider provider(mapping.name.c_str(),hands.name.c_str(),routes.name.c_str());
-    require(provider.Init(&host)==VRInitError_None && host.hands[0] && host.hands[1],"hand registration");
+    if (missingProxy) {
+        SetEnvironmentVariableW(L"PSVRP_FUSION_LEFT",L"LHR-01234567");
+        SetEnvironmentVariableW(L"PSVRP_FUSION_LEFT_PROFILE",L"index");
+    }
+    require(provider.Init(&host)==VRInitError_None,"hands init");
     pvr::HeadsetFixture::activateInputs(host.hmd);
+    if (missingProxy) {
+        require(!host.hands[0] && !host.hands[1],"racing fusion registration");
+        provider.RunFrame();
+        SetEnvironmentVariableW(L"PSVRP_FUSION_LEFT",nullptr);
+        SetEnvironmentVariableW(L"PSVRP_FUSION_LEFT_PROFILE",nullptr);
+        require(mapping.slot->fusion_sources==5,"missing proxy fallback not reported");
+    }
+    require(host.hands[0] && host.hands[1],"hand registration");
     mapping.pose(1,0);
     auto& frame=*hands.data;
     frame.signature=psvrp::hands::magic;
@@ -1247,7 +1130,10 @@ int wmain(int argc,wchar_t** argv) {
     try {
         require(argc==2 || argc==3,"expected driver DLL and optional GPU test output path");
         checkFactory(argv[1]);
+        for (const auto key:psvrp::controllers::serialKeys) SetEnvironmentVariableW(key,nullptr);
+        for (const auto key:psvrp::controllers::profileKeys) SetEnvironmentVariableW(key,nullptr);
         checkHands();
+        checkHands(true);
         checkStandby(aadtProfile);
         checkStandby({960,888,720,336,750,250,1,3});
         checkQuadPublication();

@@ -2,7 +2,7 @@
 
 ## 启动代理
 
-代理默认关闭。设备透传已实测 Windows x64 上安装在 SteamVR `drivers/lighthouse` 的 OpenHouse 1.0.5。Valve 原版和独立注册的 OpenHouse 尚未实测。日常使用见[空间对齐](../../docs/alignment.md)。下列透明代理和只读实验需要在面板关闭「空间对齐」。它们沿用原有地图，不能用来验证正式会话中的独立房间或调平补偿。
+代理默认关闭。设备透传已实测 Windows x64 上安装在 SteamVR `drivers/lighthouse` 的 OpenHouse 1.0.5。Valve 原版和独立注册的 OpenHouse 尚未实测。日常使用见[空间对齐](../../docs/alignment.md)和[Index 自动融合](../../docs/streaming.md#index-自动融合)。下列透明代理和只读实验需要在面板关闭「空间对齐」和「Index 自动融合」。它们沿用原有地图，不能用来验证正式会话中的独立房间或调平补偿。
 
 使用 PowerShell 7.3+。先从托盘退出已有的 PSVRP 和 SteamVR。在仓库根目录运行 `./build.ps1` 生成桌面版与单独的测试模块。直接启动桌面版可测直连。要测试代理，请保持「设置 → 使用私有 SteamVR 实例」关闭，执行以下命令，然后从头显连接。
 

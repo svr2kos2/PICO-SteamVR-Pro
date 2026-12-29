@@ -2,7 +2,10 @@
 
 #include "direct_display.h"
 #include "hand_input.h"
+#include "laser_focus.h"
 #include "psvrp_alignment.h"
+#include "psvrp_fusion.h"
+#include "controllers/registry.h"
 #include <cstdio>
 
 namespace pvr {
@@ -363,9 +366,49 @@ class Provider final : public IServerTrackedDeviceProvider {
     Headset hmd{[this]{ updateHands(true); }};
     std::optional<psvrp::hands::Reader> reader;
     HandController left{true},right{false};
+    psvrp::LaserFocus focus;
     std::optional<psvrp::routes::Reader> routeReader;
     std::optional<psvrp::routes::Snapshot> layout;
     uint64_t retryAt=0,lastTick=0;
+    HMODULE proxy=nullptr;
+    psvrp::fusion::Pulse pulse=nullptr;
+    bool pendingHands=false;
+    unsigned ordinary=0,fallback=0;
+    std::atomic<unsigned> rejected{};
+    int visibility=psvrp::fusion::unchanged;
+
+    void registerHands(unsigned sides) {
+        auto* host=VRServerDriverHost();
+        sides&=~ordinary;
+        ordinary|=sides;
+        if ((sides&1) && !host->TrackedDeviceAdded("PSVRP-PRO-LEFT-1",TrackedDeviceClass_Controller,&left))
+            VRDriverLog()->Log("psvrp_pro: left hand registration failed");
+        if ((sides&2) && !host->TrackedDeviceAdded("PSVRP-PRO-RIGHT-1",TrackedDeviceClass_Controller,&right))
+            VRDriverLog()->Log("psvrp_pro: right hand registration failed");
+    }
+
+    void finishHands() {
+        // The providers can initialize in either order. Ask the loaded
+        // proxy on the first server frame before adding any fallback hands.
+        pendingHands=false;
+        unsigned owned=0;
+        if (GetModuleHandleExW(0,L"driver_psvrp_lighthouse.dll",&proxy)) {
+            auto callback=reinterpret_cast<psvrp::fusion::Pulse>(GetProcAddress(proxy,"PSVRPFusionPulseV1"));
+            if (callback) {
+                owned=callback(nullptr,nullptr,0,psvrp::fusion::query);
+                if (owned) {
+                    std::lock_guard guard(handPublisher);
+                    pulse=callback;
+                }
+            }
+        }
+        {
+            std::lock_guard guard(handPublisher);
+            fallback=psvrp::fusion::fallback(psvrp::controllers::requested().mask&~owned);
+            if (fallback) VRDriverLog()->Log("psvrp_pro: fusion unavailable on requested side, using ordinary hand");
+        }
+        registerHands(3u&~owned);
+    }
 
     void configureRoutes() {
         routeReader.emplace();
@@ -393,6 +436,8 @@ class Provider final : public IServerTrackedDeviceProvider {
         for (int i=0;i<128 && host->PollNextEvent(&event,sizeof(event));++i) {
             if (event.eventType==VREvent_DashboardActivated || event.eventType==VREvent_DashboardDeactivated) {
                 const bool visible=event.eventType==VREvent_DashboardActivated;
+                visibility=int(visible);
+                left.visibilityChanged(visible);
                 right.visibilityChanged(visible);
                 visibilityEvent=true;
                 VRDriverLog()->Log(visible?"psvrp_pro: Dashboard activated":"psvrp_pro: Dashboard deactivated");
@@ -426,13 +471,36 @@ class Provider final : public IServerTrackedDeviceProvider {
         const bool mismatch=sample && snapshot && snapshot->pose_id &&
                             snapshot->pose_id!=sample->pose_id;
         const bool race=busy || routeBusy || mismatch;
-        if (race && !visibilityEvent && lastTick && now-lastTick<=16) return;
+        if (race && !visibilityEvent && lastTick && now-lastTick<=25) return;
         const auto* frame=sample ? &*sample : nullptr;
         const auto* values=snapshot && snapshot->pose_id && !mismatch && snapshot->matches(*layout)
                            ? &*snapshot : nullptr;
         lastTick=frame && !race ? frame->tick_ms : 0;
-        left.update(frame,values,now);
-        right.update(frame,values,now);
+        psvrp::fusion::LaserControl command[2]{};
+        if (pulse || fallback) {
+            const auto result=pulse?pulse(frame,values,now,visibility):0u;
+            for (int i=0;i<2;++i) command[i]=psvrp::fusion::LaserControl::unpack(result,i);
+            const auto sources=fallback | (result&0xffffu);
+            pvr1::Atomic(mapping->slot().fusion_sources).store(sources,std::memory_order_release);
+            // Registration may have been accepted before a deferred Activate
+            // failed. Add the ordinary fallback only on the server thread.
+            if (pulse) {
+                const unsigned failed=((sources&255)==psvrp::fusion::Fallback?1u:0u) |
+                    ((sources>>8)==psvrp::fusion::Fallback?2u:0u);
+                if (failed) rejected.store(failed);
+            }
+        }
+        // When no proxy manages the laser, use the same arbitration for two
+        // ordinary hands. In a mixed session the proxy already chose a side.
+        const bool local=!pulse;
+        if (local) {
+            psvrp::LaserSource state[2]{};
+            if (frame && values) for (int i=0;i<2;++i) state[i].optical(*frame,*values,i);
+            focus.update(state,now,visibility,command);
+        }
+        visibility=psvrp::fusion::unchanged;
+        const bool captured[]={left.update(frame,values,now,command[0]),right.update(frame,values,now,command[1])};
+        for (int i=0;i<2;++i) if (local && command[i].capture && !captured[i]) focus.rejected(i);
         hmd.updateRoutes(frame,values);
     }
 public:
@@ -464,11 +532,8 @@ public:
         }
         if (hands) {
             { std::lock_guard guard(handPublisher); reader.emplace(); }
-            auto* host=VRServerDriverHost();
-            if (!host->TrackedDeviceAdded("PSVRP-PRO-LEFT-1",TrackedDeviceClass_Controller,&left))
-                VRDriverLog()->Log("psvrp_pro: left hand registration failed");
-            if (!host->TrackedDeviceAdded("PSVRP-PRO-RIGHT-1",TrackedDeviceClass_Controller,&right))
-                VRDriverLog()->Log("psvrp_pro: right hand registration failed");
+            pendingHands=psvrp::controllers::requested().mask!=0;
+            if (!pendingHands) registerHands(3);
         }
         return VRInitError_None;
     }
@@ -477,8 +542,15 @@ public:
         {
             std::lock_guard guard(handPublisher);
             reader.reset();
+            pulse=nullptr;
+            fallback=ordinary=0;
+            rejected=0;
+            visibility=psvrp::fusion::unchanged;
+            focus={};
             lastHandPulse={};
         }
+        pendingHands=false;
+        if (proxy) { FreeLibrary(proxy); proxy=nullptr; }
         left.Deactivate();
         right.Deactivate();
         retryAt=lastTick=0;
@@ -491,6 +563,8 @@ public:
     const char *const *GetInterfaceVersions() override { return k_InterfaceVersions; }
     void RunFrame() override {
         if (!mapping) return;
+        if (pendingHands) finishHands();
+        if (const auto failed=rejected.exchange(0)) registerHands(failed);
         auto quit=pvr1::Atomic(mapping->slot().quit_pid);
         if (quit.load(std::memory_order_acquire)==GetCurrentProcessId()) {
             quit.store(0,std::memory_order_relaxed);

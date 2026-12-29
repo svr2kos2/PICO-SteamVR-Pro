@@ -2,6 +2,8 @@
 
 #include "route_input.h"
 #include "hand_skeleton.h"
+#include "psvrp_fusion.h"
+#include "controllers/profile.h"
 #include <mutex>
 
 namespace pvr {
@@ -33,7 +35,7 @@ public:
     void deactivate() { routes.deactivate(); }
 };
 
-// SteamVR treats the laser pose as an offset from the right controller.
+// SteamVR treats the laser pose as an offset from its controller.
 // Compose inverse(palm) * head * gaze using one PHN1 snapshot. The palm,
 // skeleton and /eyetracking remain the original tracking measurements.
 class DashboardLaser {
@@ -41,12 +43,27 @@ class DashboardLaser {
     InputComponent claim;
     psvrp::Dashboard dashboard;
     bool pointing=false;
+    int side=1;
+    // A quick tap may finish before the compositor has changed hands.
+    // Preserve one short down/up pair, only while the same ray stays valid.
+    bool pending=false,sent=false;
+    uint64_t releaseAt=0;
+    void cancel() { pending=sent=false; releaseAt=0; }
+    bool click(bool pressed,const psvrp::fusion::LaserControl& control,uint64_t now) {
+        if (!control.managed) return pressed;
+        if (!control.owner) { cancel(); return false; }
+        if (control.settling) { pending|=pressed; return false; }
+        if (pending && !sent) releaseAt=now+22;
+        sent=pressed || pending || now<releaseAt;
+        pending=false;
+        return sent;
+    }
 
     bool point(const psvrp::hands::Snapshot& frame,const psvrp::DashboardInput& input) {
         const auto& p=frame.position;
         const auto& q=frame.rotation;
         const float head[]={p[0],p[1],p[2],q[0],q[1],q[2],q[3]};
-        const auto relative=componentOffset(head,&frame.hands[1].joints[0]);
+        const auto relative=componentOffset(head,&frame.hands[side].joints[0]);
         float x=input.x,y=input.y,z=input.z;
         const float n=std::sqrt(x*x+y*y+z*z);
         if (!(n>.9f && n<1.1f && z<-.15f)) return false;
@@ -68,27 +85,56 @@ class DashboardLaser {
         return !VRDriverInput()->UpdatePoseComponent(pose,&identity,0);
     }
 public:
-    void activate(PropertyContainerHandle_t props) {
+    void activate(PropertyContainerHandle_t props,int which=1) {
+        side=which;
         if (VRDriverInput()->CreatePoseComponent(props,"/pose/psvrp_gaze",&pose) || !pose ||
             !claim.button(props,"/input/psvrp_claim/click") || !center()) {
             pose=0;
             claim={};
-            VRDriverLog()->Log("psvrp_pro: right Dashboard laser unavailable");
-        } else VRDriverLog()->Log("psvrp_pro: right Dashboard laser ready");
+            VRDriverLog()->Log(side?"psvrp_pro: right Dashboard laser unavailable":"psvrp_pro: left Dashboard laser unavailable");
+        } else VRDriverLog()->Log(side?"psvrp_pro: right Dashboard laser ready":"psvrp_pro: left Dashboard laser ready");
     }
     void visibilityChanged(bool shown) { dashboard.visibilityChanged(shown); }
-    bool clicking() const { return dashboard.clicking(); }
+    bool clicking() const { return dashboard.clicking() || sent; }
+    bool pinching() const { return dashboard.clicking(); }
+    bool physicalUpdate(const psvrp::fusion::LaserControl& control,uint64_t now) {
+        claim.set(control.claim);
+        return click(control.trigger,control,now);
+    }
+    // Only change the local laser component. Never change /pose/raw.
+    void setTip(const psvrp::controllers::Tip* offset) {
+        if (!pose) return;
+        cancel();
+        claim.set(false);
+        dashboard.update(nullptr,0,0);
+        pointing=false;
+        if (!offset) { center(); return; }
+        using namespace DirectX;
+        auto tip=XMMatrixRotationX(XMConvertToRadians(offset->pitch))*
+                 XMMatrixRotationY(XMConvertToRadians(offset->yaw))*
+                 XMMatrixRotationZ(XMConvertToRadians(offset->roll));
+        tip.r[3]=XMVectorSet(offset->x,offset->y,offset->z,1);
+        XMFLOAT3X4 value;
+        XMStoreFloat3x4(&value,tip);
+        const auto transform=std::bit_cast<HmdMatrix34_t>(value);
+        VRDriverInput()->UpdatePoseComponent(pose,&transform,0);
+    }
     psvrp::DashboardInput update(const psvrp::hands::Snapshot* frame,
-                                 const psvrp::routes::Snapshot* sample,uint64_t now) {
+                                 const psvrp::routes::Snapshot* sample,uint64_t now,
+                                 psvrp::fusion::LaserControl control={}) {
         if (!pose) return {};
-        const auto input=dashboard.update(frame,now,sample ? sample->capture() : 0);
+        const auto request=control.managed ? control.capture :
+            sample ? sample->capture(side?psvrp::routes::Right:psvrp::routes::Left) : 0;
+        auto input=dashboard.update(frame,now,request,side,control.handoff);
         if (input.valid && point(*frame,input)) {
             pointing=true;
-            claim.set(input.claim);
+            claim.set(control.managed ? control.claim : input.claim);
+            input.click=click(input.click,control,now);
             return input;
         }
         if (input.valid) dashboard.update(nullptr,now,0);
         claim.set(false);
+        cancel();
         return {};
     }
     // Release captured buttons before changing an invalid ray's offset.
@@ -152,7 +198,7 @@ public:
                 left?"/skeleton/hand/left":"/skeleton/hand/right","/pose/raw",VRSkeletalTracking_Full,
                 nullptr,0,&skeleton) || !skeleton)
             VRDriverLog()->Log("psvrp_pro: hand skeleton component unavailable");
-        if (!left) laser.activate(props);
+        laser.activate(props,left?0:1);
         routes.activate(props,left ? psvrp::routes::Left : psvrp::routes::Right);
         index=id;
         VRDriverLog()->Log(left?"psvrp_pro: left hand activated":"psvrp_pro: right hand activated");
@@ -161,7 +207,7 @@ public:
     void Deactivate() override {
         std::lock_guard guard(lock);
         routes.deactivate();
-        if (!left) laser.deactivate();
+        laser.deactivate();
         skeleton=0;
         index=k_unTrackedDeviceIndexInvalid;
         current={};
@@ -173,19 +219,20 @@ public:
     void DebugRequest(const char*,char* out,uint32_t size) override { if (out && size) *out=0; }
     DriverPose_t GetPose() override { std::lock_guard guard(lock); return current; }
 
-    void update(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample,uint64_t now) {
+    bool update(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample,uint64_t now,
+                psvrp::fusion::LaserControl control={}) {
         std::unique_lock guard(lock);
-        if (index==k_unTrackedDeviceIndexInvalid) return;
+        if (index==k_unTrackedDeviceIndexInvalid) return false;
         const auto id=frame ? frame->pose_id : 0;
         const bool repeat=current.deviceIsConnected && id==lastId;
         const auto* hand=frame ? &frame->hands[left?0:1] : nullptr;
         // On explicit hand loss SteamVR otherwise synthesizes MouseUp at
         // (0,0). Release at the last aim this pulse, then invalidate the palm
         // on the next one. Never publish a fabricated pose or hold the click.
-        if (!left && hand && !hand->valid && laser.clicking()) {
+        if (hand && !hand->valid && laser.clicking()) {
             laser.update(nullptr,nullptr,now);
             routes.update(sample,nullptr);
-            return;
+            return false;
         }
         const bool active=hand && (repeat ? current.poseIsValid : publishBones(*hand));
         // /pose/raw uses the unmodified palm. Wrist/finger basis corrections
@@ -216,11 +263,12 @@ public:
             guard.unlock();
             VRServerDriverHost()->TrackedDevicePoseUpdated(device,pose,sizeof(pose));
             guard.lock();
-            if (index!=device || lastId!=id) return;
+            if (index!=device || lastId!=id) return false;
         }
-        const auto input=left ? psvrp::DashboardInput{} : laser.update(matched ? frame : nullptr,sample,now);
-        routes.update(sample,matched ? palm : nullptr,input);
-        if (!left) laser.releaseIfIdle(input.valid);
+        const auto input=laser.update(matched ? frame : nullptr,sample,now,control);
+        routes.update(sample,matched ? palm : nullptr,input,control.managed,control.menu);
+        laser.releaseIfIdle(input.valid);
+        return laser.pinching() || input.locked;
     }
 };
 } // namespace pvr

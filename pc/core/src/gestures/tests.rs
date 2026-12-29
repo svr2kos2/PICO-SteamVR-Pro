@@ -31,6 +31,136 @@ fn targets<const N: usize>(a: [&str; N]) -> Vec<String> {
     a.map(String::from).to_vec()
 }
 
+fn slot(p: &Pipeline, name: &str) -> usize {
+    p.graph
+        .sources
+        .iter()
+        .position(|s| s.component.name == name)
+        .unwrap()
+}
+
+fn both(ms: u64, index: f32, middle: f32) -> Hands {
+    let mut h = sample(ms, middle, 0.05);
+    h.hands[1].joints[10][0] = index;
+    h.hands[0] = h.hands[1];
+    h
+}
+
+#[test]
+fn native_hand_outputs_keep_order_and_only_capture_their_own_pointer() {
+    let mut config = defaults();
+    for entry in &mut config[1..] {
+        for key in ["pinch", "left_pinch"] {
+            entry.bindings.insert(
+                key.into(),
+                targets(["steamvr.hmd", "steamvr.left", "steamvr.right"]),
+            );
+        }
+    }
+    let p = Pipeline::compile(&config).unwrap();
+    for (i, keys) in [
+        (1, ["pinch", "movement", "left_pinch", "left_movement"]),
+        (2, ["pinch", "strength", "left_pinch", "left_strength"]),
+    ] {
+        assert_eq!(
+            p.loaded[i]
+                .manifest
+                .outputs
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            keys
+        );
+    }
+    for (name, flags) in [
+        ("psvrp_pinch", [0, 0, 1]),
+        ("psvrp_left_pinch", [0, 1, 0]),
+        ("psvrp_scroll_lock", [0, 0, 2]),
+        ("psvrp_left_scroll_lock", [0, 2, 0]),
+    ] {
+        let actual = p
+            .graph
+            .sources
+            .iter()
+            .filter(|s| s.component.name == name)
+            .map(|s| s.component.flags)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, flags);
+    }
+}
+
+#[test]
+fn independent_index_loss_and_reconnect_require_fresh_open_hand() {
+    let mut p = Pipeline::compile(&defaults()).unwrap();
+    let [left, right, ls, rs] = [
+        "psvrp_left_pinch",
+        "psvrp_pinch",
+        "psvrp_left_strength",
+        "psvrp_strength",
+    ]
+    .map(|name| slot(&p, name));
+    let press = |ms| {
+        let mut h = both(ms, 0.012, 0.05);
+        h.hands[0].strength = 0.9;
+        h.hands[1].strength = 0.3;
+        h
+    };
+    p.recognize(&both(0, 0.05, 0.05), &pose());
+    let s = p.recognize(&press(33), &pose()).signals;
+    assert!(s[left].active && s[right].active);
+    assert_eq!([s[ls].values[0], s[rs].values[0]], [0.9, 0.3]);
+    let mut lost = press(44);
+    lost.hands[0].valid = 0;
+    let s = p.recognize(&lost, &pose()).signals;
+    assert!(!s[left].active && !s[ls].active && s[right].active);
+    let s = p.recognize(&press(55), &pose()).signals;
+    assert!(!s[left].active && s[right].active);
+    let mut reopened = press(66);
+    reopened.hands[0].joints[10][0] = 0.05;
+    p.recognize(&reopened, &pose());
+    let s = p.recognize(&press(99), &pose()).signals;
+    assert!(s[left].active && s[right].active);
+    p.reset();
+    let s = p.recognize(&press(110), &pose()).signals;
+    assert!(!s[left].active && !s[right].active);
+}
+
+#[test]
+fn both_sticks_have_separate_origins_and_reset_on_tracking_loss() {
+    let mut p = Pipeline::compile(&defaults()).unwrap();
+    let [left, right, lm, rm] = [
+        "psvrp_left_scroll_lock",
+        "psvrp_scroll_lock",
+        "psvrp_left_move",
+        "psvrp_move",
+    ]
+    .map(|name| slot(&p, name));
+    let held = |ms, offset: f32| {
+        let mut h = both(ms, 0.05, 0.012);
+        h.hands[0].joints[0][0] = -0.2 - offset;
+        h.hands[1].joints[0][0] = 0.2 + offset;
+        h
+    };
+    for ms in [0, 33] {
+        p.recognize(&both(ms, 0.05, 0.05), &pose());
+    }
+    let s = p.recognize(&held(44, 0.), &pose()).signals;
+    assert!(s[left].active && s[right].active);
+    assert_eq!([s[lm].values, s[rm].values], [[0.; 7]; 2]);
+    let s = p.recognize(&held(55, 0.09), &pose()).signals;
+    assert_eq!([s[lm].values[0], s[rm].values[0]], [-1., 1.]);
+    let mut lost = held(66, 0.09);
+    lost.hands[1].valid = 0;
+    let s = p.recognize(&lost, &pose()).signals;
+    assert!(s[left].active && s[lm].active && !s[right].active && !s[rm].active);
+    let s = p.recognize(&held(77, 0.09), &pose()).signals;
+    assert!(s[left].active && !s[right].active);
+    let s = p.recognize(&Hands::default(), &pose()).signals;
+    assert!(s.iter().all(|s| !s.active));
+    let s = p.recognize(&held(88, 0.09), &pose()).signals;
+    assert!([left, right, lm, rm].iter().all(|&i| !s[i].active));
+}
+
 #[test]
 fn wasm_middle_pinch_arms_releases_and_rebinds() {
     for device in ["steamvr.hmd", "steamvr.right", "psvrp.mic_mute"] {
@@ -122,8 +252,7 @@ fn migrate_old_pad_links_without_resetting_devices_or_new_joystick_links() {
     assert_eq!(current[1].bindings["movement"], previous);
 }
 
-#[test]
-fn imports_are_copied_unbound_and_transactional() {
+fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "psvrp-gesture-test-{}-{}",
         std::process::id(),
@@ -133,6 +262,81 @@ fn imports_are_copied_unbound_and_transactional() {
             .as_nanos()
     ));
     fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn old_config_adds_only_missing_left_defaults_and_unbind_survives_reload() {
+    let mut old = defaults();
+    for e in &mut old {
+        e.bindings.retain(|key, _| !key.starts_with("left_"));
+    }
+    for v in [2, 3] {
+        let entries = decode(json!({"version":v,"modules":old})).unwrap();
+        assert_eq!(json!(entries), json!(defaults()));
+    }
+    old[1].enabled = false;
+    old[1].bindings.insert("movement".into(), Vec::new());
+    old[2]
+        .bindings
+        .insert("strength".into(), targets(["psvrp.volume"]));
+    old[2]
+        .bindings
+        .insert("pinch".into(), targets(["steamvr.right", "psvrp.mic_mute"]));
+    let dir = temp_dir();
+    let path = dir.join("gestures-v1.json");
+    fs::write(&path, json!({"version":3,"modules":old}).to_string()).unwrap();
+    let mut lib = Library::load(path.clone());
+    assert!(lib.error.is_none());
+    let [_, middle, index] = &lib.entries[..] else {
+        panic!()
+    };
+    assert!(!middle.enabled);
+    assert!(!middle.bindings.contains_key("left_movement"));
+    assert_eq!(index.bindings["strength"], targets(["psvrp.volume"]));
+    assert!(!index.bindings.contains_key("left_strength"));
+    assert_eq!(index.bindings["pinch"], old[2].bindings["pinch"]);
+    assert_eq!(index.bindings["left_pinch"], targets(["steamvr.left"]));
+    lib.bind("psvrp.index", "left_pinch".into(), Vec::new())
+        .unwrap();
+    lib.bind(
+        "psvrp.middle",
+        "left_pinch".into(),
+        targets(["psvrp.mic_mute"]),
+    )
+    .unwrap();
+    let restored = Library::load(path.clone());
+    assert_eq!(restored.status(), lib.status());
+    assert!(restored.entries[2].bindings["left_pinch"].is_empty());
+    assert_eq!(
+        restored.entries[1].bindings["left_pinch"],
+        targets(["psvrp.mic_mute"])
+    );
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn left_rebind_clears_live_slot_without_affecting_right_hand() {
+    let mut entries = defaults();
+    let old = Pipeline::compile(&entries).unwrap();
+    let left = slot(&old, "psvrp_left_pinch");
+    let right = slot(&old, "psvrp_pinch");
+    entries[2]
+        .bindings
+        .insert("left_pinch".into(), targets(["psvrp.mic_mute"]));
+    let mut p = Pipeline::compile(&entries).unwrap();
+    p.graph.attach(Some(old.graph.sources));
+    assert!(p.graph.restart());
+    p.recognize(&both(0, 0.05, 0.05), &pose());
+    let f = p.recognize(&both(33, 0.012, 0.05), &pose());
+    assert!(!f.signals[left].active && f.signals[right].active);
+    assert_eq!(f.controls[4], Some(1.));
+}
+
+#[test]
+fn imports_are_copied_unbound_and_transactional() {
+    let dir = temp_dir();
     let path = dir.join("gestures-v1.json");
     let file = dir.join("demo.wasm");
     let mut lib = Library::load(path.clone());
@@ -204,7 +408,8 @@ fn module_failure_disables_only_its_own_outputs() {
     assert!(p.loaded[0].error.is_some());
     assert!(p.loaded[0].processor.is_none());
     p.recognize(&sample(33, 0.06, 0.05), &pose());
-    assert!(p.recognize(&sample(44, 0.01, 0.05), &pose()).signals[3].active);
+    let lock = slot(&p, "psvrp_scroll_lock");
+    assert!(p.recognize(&sample(44, 0.01, 0.05), &pose()).signals[lock].active);
 }
 
 const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.wasm"));
@@ -234,14 +439,16 @@ fn typed_fanout_relay_cycle_and_hot_switch() {
         p.recognize(&sample(33, 0.06, 0.05), &pose());
         p.recognize(&sample(44, 0.01, 0.05), &pose())
     };
+    let lock = slot(&p, "psvrp_scroll_lock");
+    let palm = p.graph.sources.len() - 1;
     let f = run(&mut p);
-    assert!(f.signals[3].active && f.signals[6].active);
-    assert_eq!(f.signals[6].values[6], 1.);
+    assert!(f.signals[lock].active && f.signals[palm].active);
+    assert_eq!(f.signals[palm].values[6], 1.);
     assert_eq!(f.controls, [Some(1.), None, None, None, Some(1.)]);
     p.graph.attach(before.graph.session.clone());
     assert!(p.graph.restart());
     let f = run(&mut p);
-    assert!(f.signals[3].active && !f.signals[6].active);
+    assert!(f.signals[lock].active && !f.signals[palm].active);
     assert_eq!(f.controls[4], Some(1.));
     config[2].bindings.insert("pinch".into(), targets([relay]));
     assert!(Pipeline::compile(&config).is_err());
@@ -350,6 +557,6 @@ fn right_pointer_migrates_only_old_single_target_defaults() {
         .filter(|s| s.component.flags != 0)
         .map(|s| (s.component.device, s.component.flags))
         .collect::<Vec<_>>();
-    assert_eq!(buttons, [(2, 2), (2, 1)]);
+    assert_eq!(buttons, [(1, 2), (2, 2), (1, 1), (2, 1)]);
     assert!(graph.sources.iter().all(|s| s.component.device != 0));
 }

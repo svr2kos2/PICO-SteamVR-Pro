@@ -16,7 +16,17 @@
           "path": "/user/hand/left/input/skeleton/left"
         }
       ],
-      "sources": []
+      "sources": [
+        {
+          "path": "/user/hand/left/input/psvrp_left_move",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/global/in/move"
+            }
+          }
+        }
+      ]
     }
   },
   "category": "steamvr_input",

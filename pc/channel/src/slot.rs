@@ -35,6 +35,7 @@ const FRAME_CONFIG: usize = TRAILER + 604;
 const VIDEO_PRESET: usize = TRAILER + 608;
 const VIDEO_CODEC: usize = TRAILER + 612;
 const QUIT_PID: usize = TRAILER + 616;
+const FUSION_SOURCES: usize = TRAILER + 620;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -67,6 +68,12 @@ impl<'a> Shared<'a> {
 
     fn wide(self, at: usize) -> u64 {
         u64::from(self.get(at)) | (u64::from(self.get(at + 4)) << 32)
+    }
+
+    pub(super) fn fusion_sources(self) -> [u8; 2] {
+        // One driver publication carries both sides. Upper bytes are reserved.
+        let [left, right, ..] = self.word(FUSION_SOURCES).load(Acquire).to_le_bytes();
+        [left, right]
     }
 
     fn copy(self, at: usize, len: usize) -> Vec<u8> {
