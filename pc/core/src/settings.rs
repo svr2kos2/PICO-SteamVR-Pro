@@ -81,6 +81,8 @@ pub struct Passthrough {
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub share_inputs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_wireless_adb: bool,
     #[serde(default)]
     pub openxr_rotation: bool,
     #[serde(default)]

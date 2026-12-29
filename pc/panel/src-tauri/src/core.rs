@@ -36,6 +36,8 @@ pub struct Status {
     passthrough: Option<Passthrough>,
     #[serde(skip_serializing_if = "Option::is_none")]
     headset_setup: Option<HeadsetSetup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wireless_adb: Option<WirelessAdb>,
     share_inputs: bool,
     sharing_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,6 +52,14 @@ pub struct Status {
     audio_error: Option<String>,
     downlink_active: bool,
     uplink_active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WirelessAdb {
+    automatic: bool,
+    busy: bool,
+    message: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -434,6 +444,10 @@ enum Request {
     SetInputSharing {
         enabled: bool,
     },
+    SetAutoWirelessAdb {
+        enabled: bool,
+    },
+    EnableWirelessAdb,
     SetPrivateSteamvr {
         enabled: bool,
     },
@@ -723,6 +737,21 @@ pub async fn set_input_sharing(
 }
 
 #[tauri::command]
+pub async fn set_auto_wireless_adb(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    enabled: bool,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetAutoWirelessAdb { enabled }).await
+}
+
+#[tauri::command]
+pub async fn enable_wireless_adb(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::EnableWirelessAdb).await
+}
+
+#[tauri::command]
 pub async fn set_private_steamvr(
     core: tauri::State<'_, crate::lifecycle::Core>,
     enabled: bool,
@@ -929,6 +958,28 @@ mod tests {
         }
         status["mic_source"] = "UNKNOWN".into();
         assert!(serde_json::from_value::<Status>(status.take()).is_err());
+    }
+
+    #[test]
+    fn wireless_adb_support_is_explicit_and_commands_have_no_device_parameters() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let old: Status = serde_json::from_value(raw["status"].clone()).unwrap();
+        assert!(old.wireless_adb.is_none());
+        for enabled in [true, false] {
+            assert_eq!(
+                serde_json::to_value(Request::SetAutoWirelessAdb { enabled }).unwrap(),
+                json!({"op":"set_auto_wireless_adb","enabled":enabled})
+            );
+            let state = json!({"automatic":enabled,"busy":false,"message":"ready","error":null});
+            raw["status"]["wireless_adb"] = state.clone();
+            let parsed: Status = serde_json::from_value(raw["status"].clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed.wireless_adb).unwrap(), state);
+        }
+        assert_eq!(
+            serde_json::to_value(Request::EnableWirelessAdb).unwrap(),
+            json!({"op":"enable_wireless_adb"})
+        );
     }
 
     #[test]

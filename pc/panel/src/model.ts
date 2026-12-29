@@ -525,6 +525,7 @@ export type Snapshot = Audio & {
   fusion_presets?: Device[];
   share_inputs: boolean;
   sharing_error: string | null;
+  wireless_adb?: { automatic: boolean; busy: boolean; message: string | null; error: string | null } | null;
   alignment?: Alignment;
   gestures?: Gestures;
   dial?: Dial;

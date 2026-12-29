@@ -1,4 +1,5 @@
 use super::*;
+mod wireless;
 use std::{
     cell::RefCell,
     io::{Read, Write},

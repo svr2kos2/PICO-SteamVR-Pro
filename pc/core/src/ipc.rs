@@ -137,6 +137,10 @@ enum Request {
     SetInputSharing {
         enabled: bool,
     },
+    SetAutoWirelessAdb {
+        enabled: bool,
+    },
+    EnableWirelessAdb {},
     SetPrivateSteamvr {
         enabled: bool,
     },
@@ -238,6 +242,8 @@ fn dispatch(
         }),
         Request::HeadsetControl { action } => stream.headset_control(action),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
+        Request::SetAutoWirelessAdb { enabled } => stream.set_auto_wireless_adb(enabled),
+        Request::EnableWirelessAdb {} => stream.enable_wireless_adb(),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
         Request::SetIndexFusion { enabled } => stream.save_index_fusion(enabled),
         Request::SetFusionPreset { preset } => stream.save_fusion_preset(preset),
@@ -280,6 +286,7 @@ fn dispatch(
         "capture":stream.capture(),"passthrough":stream.passthrough(),
         "face":stream.face().status(),
         "headset_setup":stream.headset_setup(),
+        "wireless_adb":stream.wireless_status(),
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
         "private_steamvr":stream.private_steamvr(),
@@ -332,8 +339,16 @@ async fn listen(
     let mut audio = Audio::load(path)?;
     let mut stream = Controller::new(path.with_file_name("video-v1.json"), managed, audio.clone());
     println!("READY {name}");
+    let mut usb = tokio::time::interval(Duration::from_secs(3));
+    usb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        pending.connect().await?;
+        tokio::select! {
+            connected = pending.connect() => connected?,
+            _ = usb.tick(), if stream.auto_wireless_adb() => {
+                stream.poll_wireless_adb();
+                continue;
+            }
+        }
         let pipe = std::mem::replace(&mut pending, instance(name, &acl, false)?);
         match timeout(
             Duration::from_secs(1),
@@ -477,6 +492,10 @@ mod tests {
         assert_eq!(r["status"]["phase"], "idle");
         assert!(r["status"]["stream"].get("code").is_none());
         assert_eq!(r["status"]["share_inputs"], false);
+        assert_eq!(
+            r["status"]["wireless_adb"],
+            json!({"automatic":false,"busy":false,"message":null,"error":null})
+        );
         assert_eq!(r["status"]["openxr_rotation"], true);
         assert_eq!(r["status"]["private_steamvr"], false);
         assert_eq!(r["status"]["index_fusion"], false);
@@ -512,6 +531,10 @@ mod tests {
         let preset = |id: &str| format!("{{\"op\":\"set_fusion_preset\",\"preset\":\"{id}\"}}\n");
         for invalid in [
             r#"{"op":"configure_headset"}"#,
+            r#"{"op":"set_auto_wireless_adb"}"#,
+            r#"{"op":"set_auto_wireless_adb","enabled":1}"#,
+            r#"{"op":"enable_wireless_adb","address":"127.0.0.1:5555"}"#,
+            r#"{"op":"enable_wireless_adb","port":5001}"#,
             r#"{"op":"rebind_headset"}"#,
             r#"{"op":"rebind_headset","auto":true}"#,
             r#"{"op":"set_headset_setup","auto":true}"#,

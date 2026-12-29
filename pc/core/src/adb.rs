@@ -1,7 +1,11 @@
 //! The APK reports input readiness. Explicit input setup and automatic arm-flag
-//! synchronization use separate, bounded ADB jobs.
+//! synchronization use separate, bounded ADB jobs. Wireless setup can restart
+//! adbd, so never do it in the middle of a settings operation.
 mod server;
 mod usb;
+pub(crate) mod wireless;
+
+static OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const NO_DEVICE: &str = "没有可用的头显调试连接。请开启 USB 调试，用数据线连接电脑并允许调试。";
 const REQUEST_AUTH: &str = "请在头显中允许这台电脑进行 USB 调试，然后重试。";
@@ -218,6 +222,15 @@ pub(crate) fn configure(nonce: [u8; 16], missing: u8) -> Result<(), Failure> {
         return Err(Failure::Other("请从头显连接页重新连接电脑。".into()));
     }
     let target = Target { nonce, missing };
+    let _operation = if missing == REBIND {
+        // Rebinding requires a fresh heartbeat. Don't delay a previously
+        // admitted request behind a USB authorization dialog.
+        OPERATION
+            .try_lock()
+            .map_err(|_| Failure::Other("正在检查 ADB 连接，请稍后重试。".into()))?
+    } else {
+        OPERATION.lock().unwrap_or_else(|e| e.into_inner())
+    };
     match server::endpoints()? {
         Some(ports) => server::configure(&target, &ports),
         None => usb::configure(target),

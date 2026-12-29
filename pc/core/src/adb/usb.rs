@@ -1,5 +1,8 @@
-//! Direct USB is a last resort, only when there is no system server.
-use super::{Failure, NO_DEVICE, REQUEST_AUTH, Shell, Target, WRONG_DEVICE, server};
+//! Direct transports are a last resort, only when there is no system server.
+mod wireless;
+use super::{
+    Failure, NO_DEVICE, REQUEST_AUTH, Shell, Target, WRONG_DEVICE, server, wireless::Request,
+};
 use adb_client::{
     ADBDeviceExt,
     usb::{ADBUSBDevice, find_all_connected_adb_devices},
@@ -52,24 +55,29 @@ fn key_file() -> Result<PathBuf, Failure> {
     Ok(path)
 }
 
-struct Usb {
-    device: ADBUSBDevice,
+struct Direct<D> {
+    device: D,
     deadline: Instant,
 }
-impl Shell for Usb {
+impl<D: ADBDeviceExt> Shell for Direct<D> {
     fn run(&self, command: &str) -> Result<String, String> {
         if Instant::now() >= self.deadline {
             return Err(REQUEST_AUTH.into());
         }
-        let mut output = Vec::new();
+        // Use the same response limit as the local server transport.
+        let mut buffer = [0; 4096];
+        let mut output = buffer.as_mut_slice();
         let code = self
             .device
             .shell_command(command, Some(&mut output), None)
-            .map_err(|_| "头显没有响应 USB 调试命令，请重新连接并允许调试。")?;
+            .map_err(|_| "头显没有响应 ADB 命令，请重新连接并允许调试。")?;
         if code.is_some_and(|v| v != 0) {
             return Err(WRONG_DEVICE.into());
         }
-        String::from_utf8(output).map_err(|_| "头显调试响应无效。".into())
+        let remaining = output.len();
+        std::str::from_utf8(&buffer[..buffer.len() - remaining])
+            .map(str::to_owned)
+            .map_err(|_| "头显调试响应无效。".into())
     }
 }
 
@@ -90,7 +98,12 @@ fn pico_product(devices: impl IntoIterator<Item = (u16, u16)>) -> Result<u16, Fa
     Ok(product)
 }
 
-fn connect(deadline: Instant, product_id: u16) -> Result<Usb, Failure> {
+fn product_id() -> Result<u16, Failure> {
+    let devices = find_all_connected_adb_devices().map_err(|_| Failure::Other(DRIVER.into()))?;
+    pico_product(devices.iter().map(|d| (d.vendor_id, d.product_id)))
+}
+
+fn connect(deadline: Instant, product_id: u16) -> Result<Direct<ADBUSBDevice>, Failure> {
     let key = key_file()?;
     if Instant::now() >= deadline {
         return Err(Failure::Auth(REQUEST_AUTH.into()));
@@ -102,15 +115,15 @@ fn connect(deadline: Instant, product_id: u16) -> Result<Usb, Failure> {
     }
     let device = ADBUSBDevice::new_with_custom_private_key(PICO_VENDOR, product_id, &key)
         .map_err(|_| Failure::Auth(REQUEST_AUTH.into()))?;
-    Ok(Usb { device, deadline })
+    Ok(Direct { device, deadline })
 }
 
-enum Progress {
+enum Progress<T> {
     Applying,
-    Finished(Result<(), Failure>),
+    Finished(Result<T, Failure>),
 }
 
-fn wait_for_result(recv: mpsc::Receiver<Progress>, deadline: Instant) -> Result<(), Failure> {
+fn wait_for_result<T>(recv: mpsc::Receiver<Progress<T>>, deadline: Instant) -> Result<T, Failure> {
     let mut applying = false;
     loop {
         match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -120,7 +133,7 @@ fn wait_for_result(recv: mpsc::Receiver<Progress>, deadline: Instant) -> Result<
                 // The device may already have changed one or both properties.
                 // Keep rollback armed even if the reply never reaches us.
                 return Err(Failure::Other(
-                    "未收到 USB 配置结果，可能已写入部分设置。请检查连接和头显回报。".into(),
+                    "未收到 ADB 配置结果，可能已写入部分设置。请检查连接和头显回报。".into(),
                 ));
             }
             Err(_) => return Err(Failure::Auth(REQUEST_AUTH.into())),
@@ -128,9 +141,11 @@ fn wait_for_result(recv: mpsc::Receiver<Progress>, deadline: Instant) -> Result<
     }
 }
 
-pub(super) fn configure(target: Target) -> Result<(), Failure> {
-    let devices = find_all_connected_adb_devices().map_err(|_| Failure::Other(DRIVER.into()))?;
-    let product_id = pico_product(devices.iter().map(|d| (d.vendor_id, d.product_id)))?;
+type Begin<'a> = &'a dyn Fn() -> Result<(), Failure>;
+
+fn run<T: Send + 'static>(
+    action: impl FnOnce(Instant, Begin<'_>) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
     // Some firmware waits for the authorization dialog indefinitely. A late
     // response must never apply a change to a session that already timed out.
     if IN_PROGRESS.swap(true, Ordering::AcqRel) {
@@ -140,7 +155,6 @@ pub(super) fn configure(target: Target) -> Result<(), Failure> {
     // already timed out during authorization, the worker cannot start a write.
     let (send, recv) = mpsc::sync_channel(0);
     let deadline = Instant::now() + Duration::from_secs(15);
-    let (nonce, missing) = (target.nonce, target.missing);
     let started = thread::Builder::new()
         .name("headset-usb".into())
         .spawn(move || {
@@ -151,21 +165,12 @@ pub(super) fn configure(target: Target) -> Result<(), Failure> {
                 }
             }
             let guard = Guard;
-            let result = connect(deadline, product_id).and_then(|usb| {
-                let target = Target { nonce, missing };
-                match target.identify(&usb) {
-                    Ok(true) => {
-                        if missing != 0 {
-                            send.send(Progress::Applying)
-                                .map_err(|_| Failure::Auth(REQUEST_AUTH.into()))?;
-                        }
-                        target.apply(&usb).map_err(Failure::Other)
-                    }
-                    Ok(false) => Err(Failure::NoDevice(WRONG_DEVICE.into())),
-                    Err(e) if e == WRONG_DEVICE => Err(Failure::NoDevice(e)),
-                    Err(e) if e == REQUEST_AUTH => Err(Failure::Auth(e)),
-                    Err(e) => Err(Failure::Other(e)),
+            let result = action(deadline, &|| {
+                if Instant::now() >= deadline {
+                    return Err(Failure::Auth(REQUEST_AUTH.into()));
                 }
+                send.send(Progress::Applying)
+                    .map_err(|_| Failure::Auth(REQUEST_AUTH.into()))
             });
             drop(guard);
             let _ = send.send(Progress::Finished(result));
@@ -177,6 +182,35 @@ pub(super) fn configure(target: Target) -> Result<(), Failure> {
     wait_for_result(recv, deadline)
 }
 
+fn apply(target: &Target, shell: &impl Shell, begin: Begin<'_>) -> Result<(), Failure> {
+    match target.identify(shell) {
+        Ok(true) => {
+            if target.missing != 0 {
+                begin()?;
+            }
+            target.apply(shell).map_err(Failure::Other)
+        }
+        Ok(false) => Err(Failure::NoDevice(WRONG_DEVICE.into())),
+        Err(e) if e == WRONG_DEVICE => Err(Failure::NoDevice(e)),
+        Err(e) if e == REQUEST_AUTH => Err(Failure::Auth(e)),
+        Err(e) => Err(Failure::Other(e)),
+    }
+}
+
+pub(super) fn configure(target: Target) -> Result<(), Failure> {
+    match product_id() {
+        Ok(id) => run(move |deadline, begin| apply(&target, &connect(deadline, id)?, begin)),
+        Err(Failure::NoDevice(_)) => {
+            wireless::reuse(move |shell, _, begin| apply(&target, shell, begin))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn wireless(request: Request) -> Result<super::wireless::Device, Failure> {
+    wireless::enable(request)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,7 +218,7 @@ mod tests {
     #[test]
     fn timeout_before_apply_rejects_late_authorization() {
         let (send, recv) = mpsc::sync_channel(0);
-        let result = wait_for_result(recv, Instant::now());
+        let result = wait_for_result::<()>(recv, Instant::now());
         assert_eq!(result, Err(Failure::Auth(REQUEST_AUTH.into())));
         assert!(send.send(Progress::Applying).is_err());
     }
@@ -194,7 +228,7 @@ mod tests {
         // Queue the boundary in advance to test a timeout without sleeping.
         let (send, recv) = mpsc::sync_channel(1);
         send.send(Progress::Applying).unwrap();
-        let result = wait_for_result(recv, Instant::now());
+        let result = wait_for_result::<()>(recv, Instant::now());
         assert!(matches!(result, Err(Failure::Other(_))));
     }
 

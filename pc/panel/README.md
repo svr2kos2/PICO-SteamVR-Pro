@@ -16,6 +16,12 @@ Windows 开发预览。托管核心在驱动可用时自动开启串流服务，
 
 关闭窗口会释放 WebView，保留托盘和核心。单击托盘图标或右键选择「打开控制面板」可重新读取会话。
 
+### 无线 ADB
+
+在「设置 → 通用设置」用 USB 数据线连接一台 PICO Space Pro，在头显中允许调试。让电脑和头显连入同一个可信局域网，点「开启无线 ADB」。看到面板显示已验证的地址和端口后即可拔线。
+
+「自动开启无线 ADB」默认关闭。打开后隐藏手动按钮，核心会在后台检测 USB 连接，面板收进托盘时也有效。关闭开关会恢复手动按钮，已开启的头显调试端口会保留。头显重启后如果端口已关闭，重新接上 USB 数据线即可再次开启。详见 [ADB 连接](../../docs/streaming.md#adb-连接)。
+
 ### 核心独立运行
 
 「设置 → 核心独立运行」默认关闭。切换立即生效，当前核心、SteamVR 和头显连接保持运行。保存位置为 `%LOCALAPPDATA%\PSVRP-Pro\panel-v1.json`。
@@ -293,6 +299,8 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 `set_audio` 传入 `downlink`、`uplink`、`device_id`、`output_id` 与 `mic_source`。`output_id` 为 `null` 时使用系统默认播放设备。`device_id` 是应用可选的虚拟录音设备 ID。`active_audio` 表示当前连接使用的设置，`downlink_active` 和 `uplink_active` 表示实际传输状态，`audio_error` 用于提示传输问题。
 
 `set_input_sharing` 接受布尔参数 `enabled`，更新 `%LOCALAPPDATA%\PSVRP-Pro\settings-v1.json` 中的 `share_inputs`。状态中的同名字段表示已保存的偏好。`sharing_error` 用于提示共享内存创建错误。
+
+`set_auto_wireless_adb` 接受布尔参数 `enabled`，保存 `auto_wireless_adb` 并立即切换模式。手动模式下，`enable_wireless_adb` 无参数，只执行一次。顶层 `wireless_adb` 返回自动开关 `automatic`、任务状态 `busy`、提示 `message` 和错误 `error`。操作在核心后台执行，面板在设置页等待结果时每 300 ms 刷新一次。
 
 `set_dial` 保存电脑上的 `dial`，包含固定为 `true` 的 `enabled`、`rotation`（`passthrough`、`volume` 或 `brightness`）和 `press`（`off` 或 `passthrough_toggle`）。`headset_control` 发送 `action`。0–31 是五个开关的完整掩码，低位到高位依次为 AI、旋钮按下、音量加、音量减、旋转。32 和 33 分别在线暂停和恢复本次接管。电脑保存的开关取自 `capture.settings` 和 `capture.home`，`stream.headset_input` 中的 `rotating`、`intercept` 和 `navigation` 分别表示实际旋转订阅、按键拦截与菜单拦截。等待确认时仍可编辑偏好。
 

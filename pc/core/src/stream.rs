@@ -3,6 +3,7 @@
 mod dial;
 mod floor;
 mod setup;
+mod wireless;
 
 use crate::{
     alignment,
@@ -339,6 +340,7 @@ impl Shared {
 
 pub struct Controller {
     pub gestures: Library,
+    wireless: wireless::Control,
     fusion_presets: Vec<FusionPreset>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -349,6 +351,7 @@ impl Controller {
     pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
+            wireless: wireless::Control::default(),
             fusion_presets: crate::steamvr::fusion_presets()
                 .into_iter()
                 .filter(|p| !matches!(p.id.as_str(), "" | "off" | "auto"))
@@ -700,6 +703,7 @@ impl Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
+        self.wireless = wireless::Control::default();
         self.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

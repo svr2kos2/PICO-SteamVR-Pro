@@ -93,6 +93,10 @@ h2 { font-size: 16px }
 .input .tile { color: #087d75; background: #e2f7f3 }
 .environment .tile { color: #b3600e; background: #fff2dd }
 .general .tile { color: #546683; background: #edf1f8 }
+.adb-once { margin-left: auto; flex-shrink: 0; padding: 7px 13px; border-radius: 9px }
+.adb-once:disabled { opacity: .55 }
+.adb-once + .switch { margin-left: 0 }
+#wireless-adb-note { overflow-wrap: anywhere }
 h3 { font-size: 16px; font-weight: 600 }
 .badge { color: var(--secondary); gap: 7px; font-size: 12px; white-space: nowrap }
 .badge.online { color: #0a805d }

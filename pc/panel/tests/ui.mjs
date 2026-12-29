@@ -26,6 +26,7 @@ try {
     window.steamVrChanges = [];
     window.independent = false;
     window.independentChanges = [];
+    window.wirelessAdbChanges = [];
     window.alignmentChanges = [];
     window.videoChanges = [];
     window.gestureChanges = [];
@@ -170,6 +171,14 @@ try {
           if (window.rejectSharing) throw "无法保存共享设置。";
           window.testState.share_inputs = args.enabled;
           window.testState.sharing_error = null;
+        } else if (command === "set_auto_wireless_adb") {
+          window.wirelessAdbChanges.push(args);
+          if (window.rejectWirelessAdb) throw "无法保存无线 ADB 设置。";
+          Object.assign(window.testState.wireless_adb, {
+            automatic: args.enabled, busy: args.enabled, message: null, error: null,
+          });
+        } else if (command === "enable_wireless_adb") {
+          Object.assign(window.testState.wireless_adb, { busy: true, message: "正在开启无线 ADB…", error: null });
         } else if (command === "set_private_steamvr") {
           window.steamVrChanges.push(args);
           if (window.rejectMode) throw "无法保存 SteamVR 启动设置。";
@@ -787,6 +796,7 @@ try {
     .every(command => command === "status" || command === "set_input_sharing"), offset));
   await checkSteamVrMode(page, text, privateMode, sharing);
   await checkIndependentMode(page, text, independent, sharing);
+  await checkWirelessAdb(page, text);
   await checkAlignment(page, text);
   await checkGestures(page, text);
   await checkHeadsetSetup(page, text);
@@ -869,6 +879,58 @@ async function checkHelp(page, label, pattern) {
   }));
   await page.keyboard.press("Escape");
   await tooltip.waitFor({ state: "hidden" });
+}
+
+async function checkWirelessAdb(page, text) {
+  const toggle = page.getByRole("switch", { name: "自动开启无线 ADB" });
+  const once = page.getByRole("button", { name: "开启无线 ADB", exact: true });
+  assert.equal(await toggle.count(), 0); // Older cores have no wireless ADB API.
+  assert.equal(await once.count(), 0);
+  const before = await page.evaluate(() => {
+    window.testState.wireless_adb = { automatic: false, busy: false, message: null, error: null };
+    return structuredClone(window.testState);
+  });
+  await text("刷新状态").click();
+  await checkHelp(page, "自动开启无线 ADB", /USB.*授权.*重启.*未加密.*可信局域网.*关闭开关.*保留/);
+  assert(!(await toggle.isChecked()));
+  assert(await once.isEnabled());
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await once.click();
+  await text("正在开启无线 ADB…").waitFor();
+  assert(await once.isDisabled());
+  assert(await toggle.isDisabled());
+  await page.evaluate(() => {
+    Object.assign(window.testState.wireless_adb, { busy: false, message: null, error: "请通过 USB 连接头显。" });
+  });
+  await text("请通过 USB 连接头显。").waitFor();
+  assert(await once.isEnabled());
+  await once.click();
+  await page.evaluate(() => {
+    Object.assign(window.testState.wireless_adb, { busy: false, message: "无线 ADB 已开启，可拔线。" });
+  });
+  await text("无线 ADB 已开启，可拔线。").waitFor();
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert(!(await toggle.isChecked()));
+  assert(await once.isEnabled());
+  await page.evaluate(() => { window.rejectWirelessAdb = true; });
+  await toggle.click();
+  await text("无法保存无线 ADB 设置。").waitFor();
+  assert(!(await toggle.isChecked()));
+  assert(await once.isEnabled());
+  await page.evaluate(() => { window.rejectWirelessAdb = false; });
+  await toggle.click();
+  assert(await toggle.isChecked());
+  assert.equal(await once.count(), 0);
+  assert(await toggle.isEnabled()); // Automatic detection can be stopped while checking USB.
+  await text("刷新状态").click();
+  assert(await toggle.isChecked());
+  await toggle.click();
+  assert(await once.isEnabled());
+  assert.deepEqual(await page.evaluate(() => window.wirelessAdbChanges), [
+    { enabled: true }, { enabled: true }, { enabled: false },
+  ]);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c === "enable_wireless_adb").length), 2);
+  assert.deepEqual(await page.evaluate(() => window.testState), before);
 }
 
 async function checkIndependentMode(page, text, toggle, sharing) {

@@ -17,6 +17,9 @@ use windows_sys::Win32::{
 
 use super::{Failure, NO_DEVICE, REQUEST_AUTH, Shell, Target};
 
+mod wireless;
+pub(super) use wireless::enable as enable_wireless;
+
 /// None permits USB. Even a running server with an empty device list rules out
 /// direct USB. Failure to establish ownership must never count as "no ADB".
 pub(super) fn endpoints() -> Result<Option<BTreeSet<SocketAddr>>, Failure> {

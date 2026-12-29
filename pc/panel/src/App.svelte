@@ -3,7 +3,7 @@
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowLeft, ArrowRight, Box, CircleAlert, Check, LayoutDashboard,
-    Hand, Monitor, RefreshCw, Scan, Server, Settings, Share2, SlidersHorizontal,
+    Hand, Monitor, RefreshCw, Scan, Server, Settings, Share2, SlidersHorizontal, Wifi,
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
@@ -39,6 +39,8 @@
     share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr", index_fusion: "set_index_fusion",
   };
   let settingErrors = $state({ share_inputs: "", private_steamvr: "", index_fusion: "" });
+  const wirelessAdb = $derived(core?.wireless_adb);
+  let wirelessAdbError = $state("");
   let independent = $state<boolean | null>(null);
   let independentBusy = $state(false);
   let independentError = $state("");
@@ -83,6 +85,7 @@
     if (core && videoChanged(core.video, value.video)) videoError = "";
     if (core?.share_inputs !== value.share_inputs) settingErrors.share_inputs = "";
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
+    if (core?.wireless_adb?.automatic !== value.wireless_adb?.automatic) wirelessAdbError = "";
     if (core?.index_fusion !== value.index_fusion || core?.fusion_preset !== value.fusion_preset) settingErrors.index_fusion = "";
     if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
     if (core?.phase !== value.phase) faceError = dialError = passthroughError = "";
@@ -106,6 +109,7 @@
       clearMessage();
       streamError = "";
       settingErrors = { share_inputs: "", private_steamvr: "", index_fusion: "" };
+      wirelessAdbError = "";
       alignmentError = "";
       gestureError = "";
       faceError = dialError = passthroughError = "";
@@ -196,6 +200,26 @@
       stamp();
     } catch (error) {
       settingErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function updateWirelessAdb(action: "toggle" | "once") {
+    if (saving || switching || !wirelessAdb || (wirelessAdb.busy && !wirelessAdb.automatic)) return;
+    if (action === "once" && wirelessAdb.automatic) return;
+    switching = true;
+    ++ticket;
+    loading = false;
+    wirelessAdbError = "";
+    try {
+      const updated = action === "toggle"
+        ? await invoke<Snapshot>("set_auto_wireless_adb", { enabled: !wirelessAdb.automatic })
+        : await invoke<Snapshot>("enable_wireless_adb");
+      applySnapshot(updated);
+      stamp();
+    } catch (error) {
+      wirelessAdbError = typeof error === "string" ? error : "无线 ADB 操作未完成，请刷新状态。";
     } finally {
       switching = false;
     }
@@ -399,9 +423,10 @@
     };
   });
 
-  // Read the core's short-lived gesture indicators and ADB setup status on the input tab.
+  // Poll rapidly only while the active page needs live input or ADB progress.
   $effect(() => {
-    if (page !== "input" || (core?.phase !== "streaming" && !core?.headset_setup?.busy)) return;
+    const input = page === "input" && (core?.phase === "streaming" || core?.headset_setup?.busy);
+    if (!input && !(page === "settings" && wirelessAdb?.busy)) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 300);
@@ -588,6 +613,35 @@
             <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.share_inputs || core.sharing_error}</div>
           {/if}
         </div>
+        {#if wirelessAdb}
+          <div class="settings-card">
+            <div class="option">
+              <span class="tile"><Wifi size={18}/></span>
+              <div>
+                <div class="title-line">
+                  <h2 id="wireless-adb-label">自动开启无线 ADB</h2>
+                  <Help label="自动开启无线 ADB"
+                    text="开启后，核心运行期间会自动检测通过 USB 连接并已授权调试的头显。首次开启无线 ADB 会短暂重启头显调试服务。调试流量未加密，请仅在可信局域网内使用。关闭开关只停止自动开启，头显已开启的调试端口仍会保留。" />
+                </div>
+                <p id="wireless-adb-note" role="status">
+                  {wirelessAdb.message || (wirelessAdb.busy ? "正在检查头显连接…" : "用 USB 连接头显并允许调试，仅限可信局域网")}
+                </p>
+              </div>
+              {#if !wirelessAdb.automatic}
+                <button class="secondary adb-once" aria-describedby="wireless-adb-note"
+                  disabled={saving || switching || wirelessAdb.busy}
+                  onclick={() => updateWirelessAdb("once")}>开启无线 ADB</button>
+              {/if}
+              <button class="switch" role="switch" aria-labelledby="wireless-adb-label"
+                aria-describedby="wireless-adb-note" aria-checked={wirelessAdb.automatic}
+                disabled={saving || switching || (wirelessAdb.busy && !wirelessAdb.automatic)}
+                onclick={() => updateWirelessAdb("toggle")}></button>
+            </div>
+            {#if wirelessAdbError || wirelessAdb.error}
+              <div class="notice" role="alert"><CircleAlert size={17}/>{wirelessAdbError || wirelessAdb.error}</div>
+            {/if}
+          </div>
+        {/if}
       {/if}
       <div class="settings-card">
         <div class="option">
