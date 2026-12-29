@@ -1,21 +1,23 @@
 <script lang="ts">
   import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
   import {
-    currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type GestureChange, type Snapshot,
+    currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type FaceChange, type GestureChange, type Snapshot,
   } from "./model";
   import GestureTargets from "./GestureTargets.svelte";
   import Help from "./Help.svelte";
   import DialSettings from "./DialSettings.svelte";
+  import FaceSettings from "./FaceSettings.svelte";
 
-  let { core, busy, error, edit, dialError, showSection, fusionError, setFusion }: {
+  let { core, busy, error, edit, dialError, faceError, showSection, fusionError, setFusion }: {
     core: Snapshot;
     busy: boolean;
     error: string;
     dialError: string;
+    faceError: string;
     showSection: (section: "passthrough") => void;
     fusionError: string;
     setFusion: (preset?: string) => Promise<void>;
-    edit: (change: GestureChange | DialChange) => Promise<boolean>;
+    edit: (change: GestureChange | DialChange | FaceChange) => Promise<boolean>;
   } = $props();
 
   const stream = $derived(core.phase === "streaming" ? core.stream : null);
@@ -112,6 +114,10 @@
       <div class="notice" role="alert"><CircleAlert size={17}/>{fusionError}</div>
     {/if}
   </section>
+{/if}
+
+{#if core.face}
+  <FaceSettings report={core.face} error={faceError} {busy} {edit} />
 {/if}
 
 {#if core.dial && core.capture}

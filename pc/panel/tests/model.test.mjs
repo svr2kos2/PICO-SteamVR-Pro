@@ -1,9 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  alignmentPhase, applyingVideo, armFlagRequirements, audioSummary, canApply, captureOptions, captureStatus, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
+  alignmentPhase, applyingVideo, armFlagRequirements, audioSummary, canApply, captureOptions, captureStatus, currentFusionSources, direction, faceStatus, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
   headsetReport, projectionStatus, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
+
+test("face capture, output and avatar support are independent", () => {
+  const report = { state: "tracking", route: "native", settings: { output: "vrchat" } };
+  for (const [state, expected] of [
+    ["off", /已关闭面部采集和输出/], ["disconnected", /等待头显连接.*系统提示授权/],
+    ["not_negotiated", /更新电脑和头显应用.*从头显连接页重新连接/],
+    ["permission", /面部追踪和录音权限/], ["unsupported", /不支持/],
+    ["unfocused", /失焦/], ["lost", /中断/], ["waiting", /确认/],
+  ]) {
+    assert.match(faceStatus({ ...report, state }), expected);
+  }
+  assert.match(faceStatus(report), /发送原生面捕/);
+  assert.match(faceStatus({ ...report, settings: { output: "paused" } }), /暂停输出.*仍在采集/);
+  assert.match(faceStatus({ ...report, route: "parameters" }), /发送头像 v2 参数/);
+  assert.match(faceStatus({ ...report, route: "eyes" }), /未启用完整面捕.*未发现兼容的 v2 参数.*仅发送原生眼动/);
+  assert.match(faceStatus({ ...report, route: "waiting" }), /开启 OSC/);
+  assert.match(faceStatus({ ...report, route: "error" }), /发送失败/);
+});
 
 test("session alignment and anchor synchronization report independent states", () => {
   const state = { enabled: true, applied: true, catalog_ready: false, phase: "error" };

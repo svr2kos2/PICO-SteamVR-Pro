@@ -65,6 +65,16 @@ try {
               stream.active_video.preset = args.settings.preset;
             }
           }
+        } else if (command === "set_face") {
+          if (window.rejectFace) throw "无法保存面部追踪设置。";
+          const face = window.testState.face;
+          face.settings = structuredClone(args.settings);
+          if (!face.settings.enabled) face.state = "off";
+          else if (face.state === "off") face.state = "not_negotiated";
+          face.route = face.state !== "tracking" || face.settings.output === "paused" ? "none"
+            : face.settings.output === "external" ? "external" : "native";
+        } else if (command === "face_preview") {
+          return structuredClone(window.faceSample);
         } else if (command === "set_dial") {
           if (window.rejectDial) throw "无法保存旋钮映射。";
           window.dialChanges.push(args.settings);
@@ -716,6 +726,7 @@ try {
   await checkAlignment(page, text);
   await checkGestures(page, text);
   await checkHeadsetSetup(page, text);
+  await checkFace(page, text);
   await text("音频").click();
   assert(await playback.isChecked());
   assert.equal(await output.inputValue(), "speaker-1");
@@ -2187,6 +2198,103 @@ async function checkHeadsetSetup(page, text) {
     ["set_home_capture", { enabled: true }], ["set_home_capture", { enabled: false }],
   ]);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+}
+
+async function checkFace(page, text) {
+  const section = page.getByRole("region", { name: "面部追踪", exact: true });
+  assert.equal(await section.count(), 0); // Older core
+  const defaults = {
+    enabled: false, output: "vrchat", direct_gaze: true, gain_x: 100, gain_up: 100, gain_down: 100,
+    pitch_offset: 0, yaw_offset: 0, jaw_gain: 100, smile_gain: 100, wink_latch: true, smoothing_ms: 0,
+  };
+  const old = await page.evaluate(settings => {
+    const before = structuredClone(window.testState);
+    window.testState.face = {
+      settings, state: "off", route: "none", upper: false, lower: false, gaze: false,
+      face_active: null, eye_active: null,
+    };
+    window.faceSample = { blob: Array(102).fill(0), pitch: -1.5, yaw: 8.2 };
+    Object.assign(window.faceSample.blob, { 9: 255, 32: 123, 36: 128, 71: 204 });
+    return before;
+  }, defaults);
+  await text("刷新状态").click();
+  const enabled = section.getByRole("switch", { name: "面部追踪", exact: true });
+  const gaze = section.getByRole("switch", { name: "独立视线" });
+  const output = section.getByRole("combobox", { name: "面捕输出" });
+  const expand = section.getByRole("button", { name: "校准与预览" });
+  const saved = () => page.evaluate(() => window.testState.face.settings);
+  const previewCount = () => page.evaluate(() => window.calls.filter(c => c === "face_preview").length);
+  await enabled.waitFor();
+  assert(!(await enabled.isChecked()));
+  assert.equal(await output.locator("option:checked").innerText(), "VRChat 直连 OSC");
+  assert(await gaze.isChecked());
+  await checkHelp(page, "面部追踪", /头显系统提示.*面部追踪、录音和眼动权限.*麦克风回传需单独开启/);
+  await output.selectOption("paused");
+  await enabled.click();
+  await section.getByText(/更新电脑和头显应用.*从头显连接页重新连接/).waitFor();
+  assert.deepEqual(await saved(), { ...defaults, enabled: true, output: "paused" });
+  await page.evaluate(() => Object.assign(window.testState.face, {
+    state: "tracking", gaze: true, lower: true, upper: true,
+  }));
+  await section.getByText(/已暂停输出，仍在采集/).waitFor();
+  assert.equal(await previewCount(), 0);
+  await expand.click();
+  const preview = section.getByRole("figure");
+  await preview.scrollIntoViewIfNeeded();
+  await preview.getByText("水平 8.2° · 垂直 -1.5°").waitFor();
+  await preview.getByText("张嘴 50% · 微笑 40%").waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const angle = section.getByRole("slider", { name: "垂直偏移" });
+  await angle.press("ArrowLeft");
+  await section.getByText("-0.1°").waitFor();
+  assert.equal((await saved()).pitch_offset, -1);
+  await section.getByRole("switch", { name: "单眼眨眼保持" }).click();
+  assert.equal((await saved()).wink_latch, false);
+  await section.getByRole("button", { name: "恢复校准" }).click();
+  assert.deepEqual(await saved(), { ...defaults, enabled: true, output: "paused" });
+  await output.selectOption("vrchat");
+  await section.getByText(/发送原生面捕/).waitFor();
+  await page.evaluate(() => { window.rejectFace = true; });
+  await gaze.click();
+  await section.getByRole("alert").waitFor();
+  assert(await gaze.isChecked());
+  await page.evaluate(() => { window.rejectFace = false; });
+  await gaze.click();
+  await section.getByText(/EyeLook.*10 秒/).waitFor();
+  assert.deepEqual(await saved(), { ...defaults, enabled: true, direct_gaze: false });
+  await page.evaluate(() => Object.assign(window.testState.face, {
+    route: "parameters", eye_active: true, face_active: false,
+  }));
+  await section.getByText(/发送头像 v2 参数/).waitFor();
+  await section.getByText(/视线和眼睑形态键/).waitFor();
+  assert.equal(await section.getByText(/VRChat 面捕未激活|VRChat 眼动已激活|EyeLook.*10 秒/).count(), 0);
+  assert.equal(await gaze.count(), 0);
+  assert.deepEqual(await saved(), { ...defaults, enabled: true, direct_gaze: false });
+  await page.evaluate(() => Object.assign(window.testState.face, { route: "eyes", eye_active: false }));
+  await section.getByText(/未发现兼容的 v2 参数.*仅发送原生眼动/).waitFor();
+  await section.getByText("VRChat 眼动未激活").waitFor();
+  assert.equal(await gaze.count(), 0);
+  await page.evaluate(() => Object.assign(window.testState.face, { route: "native" }));
+  await section.getByText("VRChat 面捕未激活").waitFor();
+  assert(!(await gaze.isChecked()));
+  await output.selectOption("external");
+  await section.getByText(/PICO 1.0.1/).waitFor();
+  assert.equal(await gaze.count(), 0);
+  assert.equal(await section.getByRole("slider", { name: "微笑倍率" }).count(), 0);
+  await page.evaluate(() => { window.faceSample.blob = []; });
+  await preview.scrollIntoViewIfNeeded();
+  await preview.getByText("等待有效追踪数据").waitFor();
+  await expand.click();
+  await preview.waitFor({ state: "detached" });
+  const count = await previewCount();
+  await enabled.click();
+  assert(!(await enabled.isChecked()));
+  await page.waitForTimeout(200);
+  assert.equal(await previewCount(), count);
+  assert.deepEqual(await page.evaluate(() => {
+    delete window.testState.face;
+    return window.testState;
+  }), old);
 }
 
 async function checkDial(page, text) {

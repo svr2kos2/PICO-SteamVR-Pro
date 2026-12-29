@@ -111,6 +111,8 @@ enum Request {
     StopStream,
     SetVideo(crate::settings::Video),
     SetDial(crate::settings::Dial),
+    SetFace(crate::face::Settings),
+    FacePreview,
     ConfigureHeadset {},
     SetHomeCapture {
         enabled: bool,
@@ -177,6 +179,10 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
     let Ok(req) = serde_json::from_slice::<Request>(data) else {
         return json!({"ok":false,"error":"无法识别控制面板命令。"});
     };
+    // Don't enumerate audio endpoints on each frame of an open preview.
+    if matches!(req, Request::FacePreview) {
+        return json!({"ok":true,"status":stream.face().preview()});
+    }
     let inventory = endpoints::scan().unwrap_or_else(|e| {
         eprintln!("audio endpoint query: {e}");
         Default::default()
@@ -191,6 +197,8 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetDial(next) => stream.save_dial(next),
+        Request::SetFace(next) => stream.save_face(next),
+        Request::FacePreview => unreachable!(),
         Request::ConfigureHeadset {} => stream.configure_headset(),
         Request::SetHomeCapture { enabled } => stream.set_home_capture(enabled),
         Request::SetPassthrough {
@@ -247,6 +255,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
         "stream":active,"video":stream.video(),"dial":stream.dial(),
         "capture":stream.capture(),"passthrough":stream.passthrough(),
+        "face":stream.face().status(),
         "headset_setup":stream.headset_setup(),
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
@@ -414,6 +423,30 @@ mod tests {
             Some(&Value::Null)
         );
         assert_eq!(r["status"]["uplink_active"], false);
+        let face = &r["status"]["face"];
+        assert_eq!(face["state"], "off");
+        assert_eq!(face["settings"]["output"], "vrchat");
+        assert!(face.get("blob").is_none());
+        let mut request = face["settings"].clone();
+        request["op"] = json!("set_face");
+        request["output"] = json!("paused");
+        request["enabled"] = json!(true);
+        request["direct_gaze"] = json!(false);
+        let change = |v: &Value| format!("{v}\n");
+        let reply = exchange(&name, change(&request).as_bytes()).await?;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["status"]["face"]["state"], "disconnected");
+        assert_eq!(reply["status"]["face"]["settings"]["direct_gaze"], false);
+        assert_eq!(reply["status"]["uplink_active"], false);
+        request["gain_up"] = json!(301);
+        let invalid = exchange(&name, change(&request).as_bytes()).await?;
+        assert_eq!(invalid["ok"], false);
+        let preview = exchange(&name, b"{\"op\":\"face_preview\"}\n").await?;
+        assert_eq!(preview["status"], json!({"blob":[], "pitch":0, "yaw":0}));
+        let face_path = dir.join("face-v1.json");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&face_path)?)?;
+        assert_eq!(saved, reply["status"]["face"]["settings"]);
+        std::fs::remove_file(face_path)?;
         assert_eq!(r["status"]["downlink"], true);
         assert!(r["status"]["outputs"].is_array());
         assert!(r["status"]["output_id"].is_null());

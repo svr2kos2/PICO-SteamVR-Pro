@@ -245,6 +245,7 @@ class MainActivity : Activity() {
         status.setText(R.string.xr_start)
         startActivity(Intent(this, StreamActivity::class.java)
             .putExtra("host", ip).putExtra("port", number)
+            .putExtra("faceConsent", FaceConsent.grant(ip, number))
             .putExtra("anchorConsent", AnchorConsent.grant(ip, number))
             .putExtra("crownConsent", CrownConsent.grant(ip, number))
             .putExtra("micConsent", MicConsent.grant(ip, number)))
@@ -367,6 +368,7 @@ class MainActivity : Activity() {
 }
 
 internal val MicConsent = SessionConsent()
+internal val FaceConsent = SessionConsent()
 internal val AnchorConsent = SessionConsent()
 internal val CrownConsent = SessionConsent()
 

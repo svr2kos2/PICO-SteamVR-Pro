@@ -60,8 +60,8 @@ internal class Startup(
     }
 
     private fun withoutPreview(version: Stream.Version) = when (version) {
-        Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
-        Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
+        Stream.Version.PSPV, Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
+        Stream.Version.PSPU, Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
         Stream.Version.PSPR, Stream.Version.PSPN -> Stream.Version.PSPH
         Stream.Version.PSPQ, Stream.Version.PSPM -> Stream.Version.PSPG
         else -> version
@@ -79,11 +79,13 @@ internal class Startup(
 
     fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false,
                   anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null,
-                  crown: Boolean = false, setup: Boolean = false, liveAnchors: Boolean = anchors): Stream.Offer {
+                  crown: Boolean = false, setup: Boolean = false, liveAnchors: Boolean = anchors,
+                  face: Boolean = false): Stream.Offer {
         requestSession = resumable || resumeId != null
         requestedId = resumeId?.copyOf()
         val preview = anchors && requestSession
         val first = when {
+            preview && liveAnchors && setup && face -> if (hevc) Stream.Version.PSPV else Stream.Version.PSPU
             preview && liveAnchors && setup -> if (hevc) Stream.Version.PSPT else Stream.Version.PSPS
             preview && liveAnchors && !crown -> if (hevc) Stream.Version.PSPR else Stream.Version.PSPQ
             preview && setup -> if (hevc) Stream.Version.PSPP else Stream.Version.PSPO
@@ -109,6 +111,8 @@ internal class Startup(
             } catch (e: Connection.NoReply) {
                 val tried = if (requestSession) version else withoutPreview(version)
                 version = when (tried) {
+                    Stream.Version.PSPV -> Stream.Version.PSPT
+                    Stream.Version.PSPU -> Stream.Version.PSPS
                     Stream.Version.PSPT -> Stream.Version.PSPP
                     Stream.Version.PSPS -> Stream.Version.PSPO
                     Stream.Version.PSPR -> Stream.Version.PSPN

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
+pub mod face;
 pub mod gestures;
 mod manual;
 pub use manual::Change as ManualChange;
@@ -27,6 +28,8 @@ pub struct Status {
     fusion_presets: Option<Vec<Device>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dial: Option<Dial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    face: Option<face::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<Capture>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -417,6 +420,8 @@ enum Request {
         preset: String,
     },
     SetDial(Dial),
+    SetFace(face::Settings),
+    FacePreview,
     HeadsetControl {
         action: u8,
     },
@@ -460,9 +465,9 @@ enum Request {
 }
 
 #[derive(Deserialize)]
-struct Response {
+struct Response<T = Status> {
     ok: bool,
-    status: Option<Status>,
+    status: Option<T>,
     error: Option<String>,
 }
 
@@ -472,7 +477,20 @@ const TIMEOUT: &str = "核心未及时响应，请重新连接。";
 // routing graph in addition to the Windows audio device lists.
 const LIMIT: u64 = 512 * 1024;
 
-async fn response(reader: impl AsyncRead + Unpin) -> Result<Status, String> {
+trait Payload: serde::de::DeserializeOwned {
+    fn valid(&self) -> bool;
+}
+
+impl Payload for Status {
+    fn valid(&self) -> bool {
+        let active = self.stream.as_ref().and_then(|s| s.active_video.as_ref());
+        self.video.valid()
+            && active.is_none_or(Video::valid)
+            && self.face.as_ref().is_none_or(|face| face.settings.valid())
+    }
+}
+
+async fn response<T: Payload>(reader: impl AsyncRead + Unpin) -> Result<T, String> {
     let mut line = Vec::new();
     BufReader::new(reader.take(LIMIT))
         .read_until(b'\n', &mut line)
@@ -481,13 +499,12 @@ async fn response(reader: impl AsyncRead + Unpin) -> Result<Status, String> {
     if !line.ends_with(b"\n") {
         return Err(INVALID.into());
     }
-    let reply: Response = serde_json::from_slice(&line).map_err(|_| INVALID)?;
+    let reply: Response<T> = serde_json::from_slice(&line).map_err(|_| INVALID)?;
     if !reply.ok {
         return Err(reply.error.unwrap_or_else(|| "核心拒绝了此操作。".into()));
     }
     let status = reply.status.ok_or_else(|| INVALID.to_string())?;
-    let active = status.stream.as_ref().and_then(|s| s.active_video.as_ref());
-    if !status.video.valid() || active.is_some_and(|v| !v.valid()) {
+    if !status.valid() {
         return Err(INVALID.into());
     }
     Ok(status)
@@ -596,7 +613,11 @@ mod pipe {
 }
 
 #[cfg(windows)]
-async fn exchange(name: &str, expected: Option<u32>, request: Request) -> Result<Status, String> {
+async fn exchange<T: Payload>(
+    name: &str,
+    expected: Option<u32>,
+    request: Request,
+) -> Result<T, String> {
     let mut bytes = serde_json::to_vec(&request).map_err(|_| INVALID)?;
     bytes.push(b'\n');
     let mut pipe = pipe::open(name, expected).await?;
@@ -605,7 +626,7 @@ async fn exchange(name: &str, expected: Option<u32>, request: Request) -> Result
 }
 
 #[cfg(windows)]
-async fn send(pid: u32, request: Request) -> Result<Status, String> {
+async fn send<T: Payload>(pid: u32, request: Request) -> Result<T, String> {
     let name = format!("{}.{pid}", pipe::NAME);
     tokio::time::timeout(
         std::time::Duration::from_millis(1800),
@@ -616,7 +637,7 @@ async fn send(pid: u32, request: Request) -> Result<Status, String> {
 }
 
 #[cfg(not(windows))]
-async fn send(_: u32, _: Request) -> Result<Status, String> {
+async fn send<T: Payload>(_: u32, _: Request) -> Result<T, String> {
     Err("此版本仅支持 Windows。".into())
 }
 
@@ -803,7 +824,7 @@ pub async fn set_audio(
 
 #[cfg(all(test, windows, debug_assertions))]
 pub(crate) fn assert_serving(pid: u32) {
-    let value = tauri::async_runtime::block_on(send(pid, Request::Status)).unwrap();
+    let value = tauri::async_runtime::block_on(send::<Status>(pid, Request::Status)).unwrap();
     // The debug core may find a previously built driver and begin listening.
     assert!(matches!(value.phase.as_str(), "idle" | "listening"));
     assert!(value.video.valid());
@@ -1428,7 +1449,10 @@ mod tests {
                     "\"legend_plus\":true,\"narrow_focus\":true",
                 ),
             ] {
-                assert_eq!(response(stale.as_bytes()).await.unwrap_err(), INVALID);
+                assert_eq!(
+                    response::<Status>(stale.as_bytes()).await.unwrap_err(),
+                    INVALID
+                );
             }
         });
     }
@@ -1473,7 +1497,7 @@ mod tests {
             status["video"]["render_size"] = 2208.into();
             status["video"]["outer"] = 60.into();
             let line = format!("{raw}\n");
-            let saved = response(line.as_bytes()).await.unwrap();
+            let saved = response::<Status>(line.as_bytes()).await.unwrap();
             let stream = saved.stream.unwrap();
             assert_eq!(stream.hfov_deg, Some(99.5));
             assert!(stream.gaze_active);
@@ -1490,17 +1514,27 @@ mod tests {
             raw["status"]["stream"]["dynamic_supported"] = false.into();
             raw["status"]["stream"]["video_error"] = "码率调整失败".into();
             let line = format!("{raw}\n");
-            let stream = response(line.as_bytes()).await.unwrap().stream.unwrap();
+            let stream = response::<Status>(line.as_bytes())
+                .await
+                .unwrap()
+                .stream
+                .unwrap();
             assert!(!stream.dynamic_supported);
             assert_eq!(stream.video_error.as_deref(), Some("码率调整失败"));
             assert!(stream.error.is_none());
             raw["status"]["stream"]["active_video"]["outer"] = 60.into();
             let line = format!("{raw}\n");
-            assert_eq!(response(line.as_bytes()).await.unwrap_err(), INVALID);
+            assert_eq!(
+                response::<Status>(line.as_bytes()).await.unwrap_err(),
+                INVALID
+            );
             raw["status"]["stream"]["active_video"]["outer"] = 40.into();
             raw["status"]["stream"]["active_video"]["quad_views"] = true.into();
             let line = format!("{raw}\n");
-            assert_eq!(response(line.as_bytes()).await.unwrap_err(), INVALID);
+            assert_eq!(
+                response::<Status>(line.as_bytes()).await.unwrap_err(),
+                INVALID
+            );
         });
     }
 
@@ -1514,10 +1548,10 @@ mod tests {
                 b"{}\n",
                 b"{\"ok\":true}\n",
             ] {
-                assert_eq!(response(bytes).await.unwrap_err(), INVALID);
+                assert_eq!(response::<Status>(bytes).await.unwrap_err(), INVALID);
             }
             assert_eq!(
-                response(&b"{\"ok\":false,\"error\":\"no device\"}\n"[..])
+                response::<Status>(&b"{\"ok\":false,\"error\":\"no device\"}\n"[..])
                     .await
                     .unwrap_err(),
                 "no device"
@@ -1568,7 +1602,7 @@ mod tests {
             for _ in 0..2 {
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    exchange(&name, Some(std::process::id()), Request::Status),
+                    exchange::<Status>(&name, Some(std::process::id()), Request::Status),
                 )
                 .await
                 .unwrap()
@@ -1589,7 +1623,7 @@ fn live_status() {
     let snapshot = tauri::async_runtime::block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            exchange(pipe::NAME, None, Request::Status),
+            exchange::<Status>(pipe::NAME, None, Request::Status),
         )
         .await
     })

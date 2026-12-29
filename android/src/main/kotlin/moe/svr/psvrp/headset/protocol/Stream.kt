@@ -17,6 +17,7 @@ private const val XHC1 = 0x58484331
 private const val XHC2 = 0x58484332
 private const val XAS1 = 0x58415331
 private const val XAT1 = 0x58415431
+private const val XFS1 = 0x58465331
 private const val XAC1 = 0x58414331
 private const val XAD1 = 0x58414431
 private const val XAW1 = 0x58415731
@@ -214,6 +215,7 @@ internal class Stream private constructor(
     config: Config, val optics: Optics?, layout: VideoLayout?,
     val audio: AudioOffer?, private val version: Version?, anchors: Boolean, private val switchableAnchors: Boolean,
     private val vrsSupported: Boolean, private val dynamic: Boolean, private val handsEnabled: Boolean,
+    faceEnabled: Boolean,
 ) {
     var config = config
         private set
@@ -227,6 +229,10 @@ internal class Stream private constructor(
     // must not be sent as a fresh observation after the second XAT1.
     @Volatile private var anchorEpoch = if (anchors) 1 else 0
     val activeAnchorEpoch: Int get() = anchorEpoch.let { if (it and 1 != 0) it else 0 }
+    // Zero is an older protocol. Even epochs acknowledge a stopped tracker once.
+    @Volatile var faceEpoch = if (version?.face != true) 0 else if (faceEnabled) 3 else 2
+        private set
+    private var reportedFaceEpoch = 0
     private var lastFrame = 0L
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
@@ -234,7 +240,7 @@ internal class Stream private constructor(
     enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
                        val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
-                       val liveAnchors: Boolean = false) {
+                       val liveAnchors: Boolean = false, val face: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -250,7 +256,9 @@ internal class Stream private constructor(
         PSPQ(hands = true, controls = true, spatialOptions = true, preview = true, liveAnchors = true),
         PSPR(dualHevc = true, hands = true, controls = true, spatialOptions = true, preview = true, liveAnchors = true),
         PSPS(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
-        PSPT(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true);
+        PSPT(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
+        PSPU(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
+        PSPV(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -259,7 +267,7 @@ internal class Stream private constructor(
         private val input: DataInputStream, private val output: OutputStream,
         val config: Config, val layout: VideoLayout?,
         val audio: AudioOffer? = null, val version: Version? = null, val anchors: Boolean = false,
-        val switchableAnchors: Boolean = false,
+        val switchableAnchors: Boolean = false, private val faceEnabled: Boolean = false,
     ) {
         companion object {
             fun live(input: DataInputStream, output: OutputStream, version: Version): Offer {
@@ -273,7 +281,11 @@ internal class Stream private constructor(
                         require(it in 0..1 || (version.liveAnchors && it == 2)) { "Invalid XAS1" }
                     }
                 } else 0
-                return Offer(input, output, video, layout, audio, version, policy == 1, version.liveAnchors && policy != 0)
+                val face = if (version.face) {
+                    require(input.readInt() == XFS1) { "Expected XFS1" }
+                    input.readInt().also { require(it in 0..1) { "Invalid XFS1" } } == 1
+                } else false
+                return Offer(input, output, video, layout, audio, version, policy == 1, version.liveAnchors && policy != 0, face)
             }
         }
 
@@ -291,7 +303,7 @@ internal class Stream private constructor(
                 Optics.readAck(input)
             } else null
             return Stream(input, output, config, applied, layout, audio, version, anchors, switchableAnchors,
-                advertiseVrs, advertiseDynamic, advertiseHands)
+                advertiseVrs, advertiseDynamic, advertiseHands, faceEnabled)
         }
     }
 
@@ -346,7 +358,7 @@ internal class Stream private constructor(
     }
 
     @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null,
-                               initial: ByteArray? = null) {
+                               initial: ByteArray? = null, face: Face? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
         require((initial != null) == (lastPose == 0L && version?.setup == true)) { "Unexpected or missing initial XHI2" }
         if (initial != null) require(initial.size == 72 && ByteBuffer.wrap(initial).int == 0x58484932)
@@ -354,10 +366,13 @@ internal class Stream private constructor(
         // here, after dropping superseded XR samples, and never interleave RDY1.
         val sample = hands?.takeIf { lastPose != 0L && handsEnabled &&
             (it.active || lastHandsActive != false) }
-        output.write(pose.packet(eyeTracking, gaze, sample))
+        val expression = face?.takeIf { lastPose != 0L && version?.face == true && it.epoch == faceEpoch &&
+            (it.epoch and 1 != 0 || reportedFaceEpoch != it.epoch) }
+        output.write(pose.packet(eyeTracking, gaze, sample, expression))
         if (initial != null) output.write(initial)
         output.flush()
         if (sample != null) lastHandsActive = sample.active
+        if (expression != null) reportedFaceEpoch = expression.epoch
         lastPose = pose.id
     }
 
@@ -404,8 +419,14 @@ internal class Stream private constructor(
         var type = readInt()
         var resized = false
         while (type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
-            type == XAS1 || type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1) {
-            if (type == XAS1) {
+            type == XAS1 || type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1 || type == XFS1) {
+            if (type == XFS1) {
+                val value = readInt()
+                synchronized(this@Stream) {
+                    require(version?.face == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XFS1" }
+                    if (faceEpoch and 1 != value) faceEpoch++
+                }
+            } else if (type == XAS1) {
                 require(switchableAnchors && onAnchorSync != null) { "Unnegotiated XAS1" }
                 val value = readInt()
                 switchAnchors(value)

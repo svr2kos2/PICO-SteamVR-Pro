@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 #include "gaze.hpp"
+#include "face.hpp"
 #include "hands.hpp"
 #include "passthrough.hpp"
 #include "arm_layer.hpp"
@@ -16,8 +17,8 @@ struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
     jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
-    jmethodID passthroughShown,supportArms;
-    jfloatArray meta,sample,joints;
+    jmethodID passthroughShown,supportArms,faceEpoch,faceStatus;
+    jfloatArray meta,sample,joints,expressions;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
     Bridge(JNIEnv* e,jobject a):env(e),activity(a) {
@@ -33,7 +34,7 @@ struct Bridge final : Receiver {
         mix=method("nextMix","()[F");
         stop=method("closeDecoder","()V");
         fetch=method("latch","(J[F)[B");
-        input=method("tracking","(JJ[FII[F)Z");
+        input=method("tracking","(JJ[FII[FII[F)Z");
         optics=method("optics","([FZZ)V");
         closed=method("stopping","()Z");
         decoding=method("decoding90Hz","()Z");
@@ -42,12 +43,15 @@ struct Bridge final : Receiver {
         first=method("firstFrame","()V");
         eyePermission=method("eyePermission","()Z");
         handPermission=method("handPermission","()Z");
+        faceEpoch=method("faceEpoch","()I");
+        faceStatus=method("faceStatus","()I");
         xrFocus=method("xrFocus","(Z)V");
         supportArms=method("supportArmPassthrough","()Z");
         passthroughShown=method("passthroughShown","(ZZZ)V");
         meta=env->NewFloatArray(metaCount);
         sample=env->NewFloatArray(11);
         joints=env->NewFloatArray(2*HandSample::stride);
+        expressions=env->NewFloatArray(2+XR_FACE_EXPRESSION_COUNT_BD);
         check();
     }
 
@@ -133,7 +137,8 @@ struct Bridge final : Receiver {
         check();
         return allowed;
     }
-    bool publish(int64_t time,const XrPosef& pose,int64_t sensorNs,XrQuaternionf gaze,const HandSample* hands) {
+    bool publish(int64_t time,const XrPosef& pose,int64_t sensorNs,XrQuaternionf gaze,
+                 const HandSample* hands,const FaceSample& face) {
         const auto p=pose.position;
         const auto q=pose.orientation;
         float norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
@@ -147,8 +152,13 @@ struct Bridge final : Receiver {
             env->SetFloatArrayRegion(joints,0,hands->data.size(),hands->data.data());
             check();
         }
+        if (face.flags&7) {
+            env->SetFloatArrayRegion(expressions,0,face.values.size(),face.values.data());
+            check();
+        }
         bool validEye=env->CallBooleanMethod(activity,input,jlong(time),jlong(sensorNs),sample,
-            hands?hands->mask[0]:0,hands?hands->mask[1]:0,hands?joints:nullptr);
+            hands?hands->mask[0]:0,hands?hands->mask[1]:0,hands?joints:nullptr,
+            face.epoch,face.flags,(face.flags&7)?expressions:nullptr);
         check();
         return validEye;
     }
@@ -189,6 +199,8 @@ struct Client {
     XrSpace world{},head{};
     Renderer renderer;
     Gaze gaze;
+    FaceTracker face;
+    bool faceNegotiated=false;
     Hands hands;
     SpatialAnchors anchors;
     Passthrough passthrough;
@@ -207,6 +219,7 @@ struct Client {
     bool running=false,focused=false,refresh=false,localFloor=false,handsReady=false;
     Client(JNIEnv* env,jobject activity):bridge(env,activity) {}
     ~Client() {
+        face.stop();
         arms.disable();
         anchors.close();
         passthrough.close();
@@ -281,8 +294,9 @@ struct Client {
             gaze.close();
         } else if (gaze.actionSet()) gaze.createSpace(session);
     }
-    void init(bool probe,bool allowGaze,bool allowHands,const VideoLayout& video,bool allowControls) {
+    void init(bool probe,bool allowGaze,bool allowHands,const VideoLayout& video,bool allowControls,bool allowFace) {
         controls=allowControls && video.legend;
+        faceNegotiated=allowFace && !probe;
         JavaVM* vm=nullptr;
         bridge.env->GetJavaVM(&vm);
         XrLoaderInitInfoAndroidKHR loader{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
@@ -348,6 +362,8 @@ struct Client {
             extensions.push_back(armName);
             extensions.push_back(maskName);
         } else armGate=0;
+        bool faceExtension=faceNegotiated && listed(XR_BD_FACIAL_SIMULATION_EXTENSION_NAME);
+        if (faceExtension) extensions.push_back(XR_BD_FACIAL_SIMULATION_EXTENSION_NAME);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO,&android};
         strcpy(ci.applicationInfo.applicationName,"PICO SteamVR Pro");
@@ -366,6 +382,12 @@ struct Client {
         // PICO's first pass can return EXTENSION_NOT_PRESENT even for
         // enumerated extensions. Retry the complete list before dropping BD.
         XrResult result=create();
+        if (faceExtension && XR_FAILED(result)) {
+            WARN("XR rejected face extension result=%d, preserving other extensions",result);
+            faceExtension=false;
+            --ci.enabledExtensionCount;
+            result=create();
+        }
         if (armGate && XR_FAILED(result)) {
             WARN("XR rejected arms result=%d, retrying with normal video and anchors",result);
             armGate=0;
@@ -397,6 +419,18 @@ struct Client {
         monotonic=XR_PROC(xr,xrConvertTimeToTimespecTimeKHR);
         XrSystemGetInfo sys{XR_TYPE_SYSTEM_GET_INFO,nullptr,XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
         CHECK(xrGetSystem(xr,&sys,&system));
+        if (faceExtension) {
+            XrSystemFacialSimulationPropertiesBD support{XR_TYPE_SYSTEM_FACIAL_SIMULATION_PROPERTIES_BD};
+            XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES,&support};
+            if (xrGetSystemProperties(xr,system,&properties)==XR_SUCCESS && support.supportsFaceTracking) {
+                try {
+                    face.bind(XR_PROC(xr,xrCreateFaceTrackerBD),XR_PROC(xr,xrDestroyFaceTrackerBD),
+                              XR_PROC(xr,xrGetFacialSimulationDataBD));
+                } catch (const std::exception& error) {
+                    WARN("XR face tracking unavailable: %s",error.what());
+                }
+            }
+        }
         CHECK(xrEnumerateEnvironmentBlendModes(xr,system,stereo,0,&n,nullptr));
         require(n>0,"No XR blend mode");
         std::vector<XrEnvironmentBlendMode> modes(n);
@@ -466,6 +500,7 @@ struct Client {
             INFO("XR state=%d",state);
             if (focused && state!=XR_SESSION_STATE_FOCUSED) anchors.invalidate();
             focused=state==XR_SESSION_STATE_FOCUSED;
+            if (!focused) face.stop();
             bridge.env->CallVoidMethod(bridge.activity,bridge.xrFocus,jboolean(focused));
             bridge.check();
             if (state==XR_SESSION_STATE_READY && !running) {
@@ -513,6 +548,18 @@ struct Client {
         clock_gettime(CLOCK_MONOTONIC,&now);
         XrTime time{};
         CHECK(xrTime(xr,&now,&time));
+        FaceSample expression{};
+        if (faceNegotiated) {
+            const int epoch=bridge.env->CallIntMethod(bridge.activity,bridge.faceEpoch);
+            bridge.check();
+            int blocked=FaceSample::paused;
+            if (focused && (epoch&1)) {
+                blocked=bridge.env->CallIntMethod(bridge.activity,bridge.faceStatus);
+                bridge.check();
+            }
+            // Process a stop even when xrLocateSpace(head) is temporarily invalid.
+            expression=face.sample(session,display,epoch,blocked);
+        }
         XrSpaceLocation sample{XR_TYPE_SPACE_LOCATION};
         auto get=[&](XrTime t) {
             return xrLocateSpace(head,world,t,&sample)==XR_SUCCESS && valid(sample.locationFlags);
@@ -532,6 +579,12 @@ struct Client {
             }
             Gaze::Sample eye{};
             if (eyes && synced) eye=gaze.sample(session,world,display,time);
+            if (!eyes && (expression.flags&1)) expression.removeGaze();
+            if (eyes && synced && (expression.epoch&1) && !(expression.flags&~3)) {
+                // Do not subtract the render-predicted POS1 from a display-time eye pose.
+                const auto local=gaze.sample(session,head,display,time,true);
+                expression.gaze(local.direction,local.measured,time);
+            }
             // Locate unpredicted joints at the monotonic POS1 sample time in
             // the same floor-adjusted space. Publish zero masks on lost focus.
             HandSample sampleHands;
@@ -542,7 +595,7 @@ struct Client {
             const auto measured=sensorNs(eye.measured);
             if (measured) ++gazeTimed;
             if (bridge.publish(now.tv_sec*1000000000LL+now.tv_nsec,sample.pose,measured,eye.direction,
-                               handsReady?&sampleHands:nullptr))
+                               handsReady?&sampleHands:nullptr,expression))
                 ++gazeSamples;
         }
     }
@@ -779,12 +832,12 @@ extern "C" JNIEXPORT void JNICALL
 Java_moe_svr_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,jint predictionMs,jboolean probe,
         jboolean gaze,jboolean hands,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,jboolean narrowAtlas,
         jboolean legend,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers,
-        jboolean controls) {
+        jboolean controls,jboolean face) {
     try {
         Client client(env,activity);
         const VideoLayout video{width,height,renderWidth,renderHeight,inner*.001f,outer*.001f,
                                 narrowAtlas==JNI_TRUE,legend==JNI_TRUE};
-        client.init(probe,gaze,hands,video,controls);
+        client.init(probe,gaze,hands,video,controls,face);
         std::unique_ptr<FILE,decltype(&std::fclose)> trace(nullptr,&std::fclose);
         const auto normal=pacing::defaultMode(video.narrowAtlas || video.legend,fps);
         auto trial=pacing::Trial::None;

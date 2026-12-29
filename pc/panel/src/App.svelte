@@ -7,7 +7,7 @@
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
-    validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type GestureChange, type HeadsetChange, type Snapshot, type Video,
+    validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type FaceChange, type GestureChange, type HeadsetChange, type Snapshot, type Video,
   } from "./model";
   import AlignmentSettings from "./AlignmentSettings.svelte";
   import AudioSettings from "./AudioSettings.svelte";
@@ -60,6 +60,7 @@
   });
   let gestureError = $state("");
   let dialError = $state("");
+  let faceError = $state("");
   let passthroughError = $state("");
   const headset = $derived(core ? headsetReport(core) : null);
   const armAlert = $derived(headset?.armAlert);
@@ -81,7 +82,7 @@
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
     if (core?.index_fusion !== value.index_fusion || core?.fusion_preset !== value.fusion_preset) settingErrors.index_fusion = "";
     if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
-    if (core?.phase !== value.phase) dialError = passthroughError = "";
+    if (core?.phase !== value.phase) faceError = dialError = passthroughError = "";
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
@@ -104,7 +105,7 @@
       settingErrors = { share_inputs: "", private_steamvr: "", index_fusion: "" };
       alignmentError = "";
       gestureError = "";
-      dialError = passthroughError = "";
+      faceError = dialError = passthroughError = "";
     }
     try {
       if (!isTauri()) throw "请使用桌面面板连接本机串流核心。";
@@ -166,17 +167,19 @@
     }
   }
 
-  async function editInput({ command, args }: GestureChange | DialChange) {
+  async function editInput({ command, args }: GestureChange | DialChange | FaceChange) {
     const dial = command === "set_dial" || command === "headset_control" ||
       command === "set_home_capture" || command === "configure_headset";
     const ready = command === "configure_headset" ? core?.headset_setup
       : command === "set_home_capture" ? core?.capture
+      : command === "set_face" ? core?.face
       : dial ? core?.dial : core?.gestures;
     if (saving || switching || !ready) return false;
     switching = true;
     ++ticket;
     loading = false;
-    if (dial) dialError = "";
+    if (command === "set_face") faceError = "";
+    else if (dial) dialError = "";
     else gestureError = "";
     try {
       // Cancelling the native file picker leaves the confirmed state intact.
@@ -187,7 +190,8 @@
       }
       return !!updated;
     } catch (error) {
-      if (dial) dialError = typeof error === "string" ? error : "头显按键设置未更新，请刷新状态。";
+      if (command === "set_face") faceError = typeof error === "string" ? error : "面部追踪设置未更新，请刷新状态。";
+      else if (dial) dialError = typeof error === "string" ? error : "头显按键设置未更新，请刷新状态。";
       else gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
       return false;
     } finally {
@@ -469,7 +473,7 @@
     <section class="settings input" aria-labelledby="input-title">
       {@render settingsHeader("input-title", "输入设置")}
       {#if core}
-        <InputSettings {core} error={gestureError} {dialError} busy={saving || switching} edit={editInput}
+        <InputSettings {core} error={gestureError} {dialError} {faceError} busy={saving || switching} edit={editInput}
           {showSection}
           fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}

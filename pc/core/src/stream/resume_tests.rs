@@ -35,6 +35,7 @@ fn drive(
             previous.map(|p| (p, optics())),
             &audio,
             Some(true),
+            false,
         )?;
         if result.is_some() || done(pending) {
             return Ok(result);
@@ -103,7 +104,7 @@ fn complete(
 
 #[test]
 fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Result<()> {
-    for prefix in [b"PSPQ", b"PSPR", b"PSPS", b"PSPT"] {
+    for prefix in [b"PSPQ", b"PSPR", b"PSPS", b"PSPT", b"PSPU", b"PSPV"] {
         for policy in [None, Some(false), Some(true)] {
             for resume in [false, true] {
                 let (mut client, mut pending) = pair(OLD)?;
@@ -121,6 +122,7 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                         resume.then_some((RETAINED, optics())),
                         &audio_live::Control::default(),
                         policy,
+                        resume,
                     )?;
                     assert!(Instant::now() < end);
                     thread::yield_now();
@@ -143,8 +145,19 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 );
                 let caps = pending.caps;
                 assert!(caps.hands && caps.controls);
-                assert_eq!(caps.hevc, matches!(prefix, b"PSPR" | b"PSPT"));
-                assert_eq!(caps.extended, matches!(prefix, b"PSPS" | b"PSPT"));
+                let face = matches!(prefix, b"PSPU" | b"PSPV");
+                if face {
+                    let mut extra = [0; 8];
+                    client.read_exact(&mut extra)?;
+                    assert_eq!(&extra[..7], b"XFS1\0\0\0");
+                    assert_eq!(extra[7], u8::from(resume));
+                }
+                assert_eq!(caps.face, face.then_some(resume));
+                assert_eq!(caps.hevc, matches!(prefix, b"PSPR" | b"PSPT" | b"PSPV"));
+                assert_eq!(
+                    caps.extended,
+                    matches!(prefix, b"PSPS" | b"PSPT" | b"PSPU" | b"PSPV")
+                );
                 assert_eq!(caps.dial, caps.extended);
                 assert_eq!(caps.anchors, policy.is_some());
                 assert_eq!(caps.anchor_preview, policy.is_some());
@@ -187,6 +200,7 @@ fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result
                         previous,
                         &audio_live::Control::default(),
                         Some(policy),
+                        false,
                     )?;
                     assert!(Instant::now() < end);
                     thread::yield_now();
@@ -211,6 +225,93 @@ fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result
     Ok(())
 }
 
+fn initial_headset_report() -> [u8; 72] {
+    let mut snapshot = [0; 72];
+    snapshot[..4].copy_from_slice(b"XHI2");
+    snapshot[11] = 1;
+    snapshot[15] = 1;
+    snapshot[50] = 0x80;
+    snapshot[54] = 0x10; // Extended CTL1 arm support, no status bits set yet.
+    snapshot[56..].fill(7);
+    snapshot
+}
+
+#[test]
+fn face_follows_optional_hands_and_preserves_framing_after_invalid_flags() -> io::Result<()> {
+    let (mut client, mut pending) = pair(OLD)?;
+    manual(&mut client, &mut pending, None)?;
+    client.write_all(b"PSPV")?;
+    let mut request = Vec::new();
+    optics().write(&mut request)?;
+    request[..4].copy_from_slice(b"XRH1");
+    client.write_all(&request)?;
+    let mut pose = Pose {
+        id: 1,
+        sample_ns: 1_000_000_001,
+        values: [0., 1.6, 0., 0., 0., 0., 1., 0.064],
+    };
+    pose.write(&mut client)?;
+    Gaze::MISSING.write(&mut client)?;
+    client.write_all(&initial_headset_report())?;
+    let hello = drive(&mut pending, None, |_| false)?.unwrap();
+    assert_eq!(hello.first.pose, pose);
+    assert!(pending.caps.hands && pending.caps.extended);
+    assert_eq!(pending.caps.face, Some(false));
+    let _ = psvrp_protocol::VideoLayout::read_offer(&mut client)?;
+    let mut offer = [0; 56];
+    client.read_exact(&mut offer)?;
+    assert_eq!(&offer[48..], &face::request(false));
+    assert_eq!(Optics::read(&mut client)?, optics());
+    pending.socket.write_all(&face::request(true))?;
+    let mut hot = [0; 8];
+    client.read_exact(&mut hot)?;
+    assert_eq!(&hot, b"XFS1\0\0\0\x01");
+
+    for flags in [15_u32, 128, 15] {
+        pose.id += 1;
+        pose.sample_ns += 1;
+        pose.write(&mut client)?;
+        Gaze::MISSING.write(&mut client)?;
+        if pose.id == 2 {
+            Hands {
+                pose_id: pose.id,
+                sample_ns: pose.sample_ns,
+                ..Hands::default()
+            }
+            .write(&mut client)?;
+        }
+        // Same VIEW angles and BD weights as the Android live-stream test.
+        client.write_all(b"XFC2")?;
+        client.write_all(&flags.to_be_bytes())?;
+        client.write_all(&pose.sample_ns.to_be_bytes())?;
+        client.write_all(&(-17_f32).to_be_bytes())?;
+        client.write_all(&28_f32.to_be_bytes())?;
+        for i in 2..54 {
+            client.write_all(&(i as f32 / 54.).to_be_bytes())?;
+        }
+        client.write_all(b"RDY1\0\0\x06\xc0")?;
+
+        let mut read = || HeadsetPacket::read(&mut pending.socket);
+        assert!(matches!(read()?, HeadsetPacket::Sample(s) if s.pose == pose));
+        if pose.id == 2 {
+            assert!(matches!(read()?, HeadsetPacket::Hands(h) if h.pose_id == pose.id));
+        }
+        let HeadsetPacket::Face(frame) = read()? else {
+            panic!("missing face packet");
+        };
+        if flags == 128 {
+            assert!(frame.is_none());
+        } else {
+            let f = frame.unwrap();
+            assert_eq!(f.ns, pose.sample_ns);
+            assert_eq!((f.pitch, f.yaw), (-17., 28.));
+            assert_eq!(f.weights[51], 53. / 54.);
+        }
+        assert!(matches!(read()?, HeadsetPacket::Ready(1728)));
+    }
+    Ok(())
+}
+
 #[test]
 fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
@@ -223,13 +324,7 @@ fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::
     }
     .write(&mut client)?;
     Gaze::MISSING.write(&mut client)?;
-    let mut snapshot = [0; 72];
-    snapshot[..4].copy_from_slice(b"XHI2");
-    snapshot[11] = 1;
-    snapshot[15] = 1;
-    snapshot[50] = 0x80;
-    snapshot[54] = 0x10; // Extended CTL1 arm support, no status bits set yet.
-    snapshot[56..].fill(7);
+    let snapshot = initial_headset_report();
     client.write_all(&snapshot[..71])?;
     assert!(
         drive(&mut pending, None, |p| matches!(p.step, Step::Headset(..))

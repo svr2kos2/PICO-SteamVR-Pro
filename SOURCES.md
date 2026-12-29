@@ -18,6 +18,7 @@
 | PVS9 / XRF2 / POS1 / FRM9 | `streaming/host/server.py`、`streaming/host/desk_wire.py`、头显 `StreamProtocol.kt` | Rust 编解码、Kotlin 客户端、人工构造位姿与双眼参考帧 |
 | PICO 虚拟麦克风 | Lab `streaming/host/pico_mic.cpp`，版本 `4288d05f17bc529b4419bcc4d3e290eb2549d9fe` | `native/audio/pico_mic.cpp` 依据录音端点 ID 查找父设备和 KS 引脚，静态链接进 PC 核心 |
 | 音频 | `streaming/audio.py`、`streaming/host/virtual_mic.py`、头显 `AudioWire.kt` | Rust 主机与 Kotlin 头显协议、MMDevice 枚举、WASAPI 采集及播放、头显录放音 |
+| 面部与视线 | Lab `streaming/host/vrcft.py`、`streaming/face/Pico.cs` 与 `Osc.cs` 的线序和联调经验，PICO Space Pro VRCFT 1.0.1 的映射行为，[VRChat 面捕协议](https://creators.vrchat.com/avatars/face-tracking/osc/)与[独立眼动协议](https://docs.vrchat.com/docs/osc-eye-tracking) | 主 APK 调用 OpenXR BD 默认面部追踪，Rust 独立实现 XFC2、映射、OSCQuery 和本机输出。仅参考 1.0.1 的兼容行为，构建与分发均不包含 VRCFT、PICO 模块 DLL 或其反编译源文件。 |
 | 桌面与头显界面 | 新建应用 | 桌面插图、应用图标、原生诊断页和代码由本项目生成。界面截图来自开发预览 |
 | 测试向量 | `protocol/generate.ps1` | 合成色块由本机 FFmpeg/libx265 编码，未打包编码器。测试不含实机录制、真实身份或个人设备数据 |
 

@@ -9,6 +9,8 @@ mod audio_live;
 #[cfg(windows)]
 mod endpoints;
 #[cfg(windows)]
+mod face;
+#[cfg(windows)]
 mod gestures;
 #[cfg(windows)]
 mod ipc;

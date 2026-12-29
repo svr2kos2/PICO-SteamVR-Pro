@@ -54,6 +54,8 @@ fn main() -> tauri::Result<()> {
             core::set_index_fusion,
             core::set_fusion_preset,
             core::set_dial,
+            core::face::set_face,
+            core::face::face_preview,
             core::headset_control,
             core::configure_headset,
             core::set_home_capture,

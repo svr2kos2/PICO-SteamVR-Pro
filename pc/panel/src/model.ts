@@ -69,6 +69,61 @@ export type DialChange =
   | { command: "set_home_capture"; args: { enabled: boolean } }
   | { command: "configure_headset"; args?: never };
 
+export type FaceSettings = {
+  enabled: boolean;
+  output: "vrchat" | "paused" | "external";
+  direct_gaze: boolean;
+  // Gains use integer percentages. Offsets are tenths of a degree, down/right positive.
+  gain_x: number;
+  gain_up: number;
+  gain_down: number;
+  pitch_offset: number;
+  yaw_offset: number;
+  jaw_gain: number;
+  smile_gain: number;
+  wink_latch: boolean;
+  smoothing_ms: number;
+};
+
+export type FaceChange = { command: "set_face"; args: { settings: FaceSettings } };
+export type FaceReport = {
+  settings: FaceSettings;
+  state: "off" | "disconnected" | "not_negotiated" | "waiting" |
+    "permission" | "unsupported" | "unfocused" | "lost" | "tracking";
+  upper: boolean;
+  lower: boolean;
+  gaze: boolean;
+  route: "none" | "waiting" | "native" | "parameters" | "eyes" | "external" | "error";
+  eye_active: boolean | null;
+  face_active: boolean | null;
+};
+
+export type FaceSample = { blob: number[]; pitch: number; yaw: number };
+
+export function faceStatus(face: FaceReport) {
+  switch (face.state) {
+    case "off": return "已关闭面部采集和输出";
+    case "disconnected": return "等待头显连接，首次使用请按头显系统提示授权";
+    case "not_negotiated": return "本次连接不支持面部追踪，请更新电脑和头显应用，再从头显连接页重新连接";
+    case "waiting": return "等待头显确认";
+    case "permission": return "请在头显允许面部追踪和录音权限，再重新连接";
+    case "unsupported": return "头显不支持面部追踪，或追踪器启动失败";
+    case "unfocused": return "头显应用已失焦，请返回串流画面";
+    case "lost": return "追踪已中断，等待头显恢复";
+    case "tracking": break;
+  }
+  if (face.settings.output === "paused") return "已暂停输出，仍在采集并可预览";
+  switch (face.route) {
+    case "none": return "正在采集，尚未输出";
+    case "waiting": return "等待 VRChat，请开启 OSC 并加载头像";
+    case "native": return "正在向 VRChat 发送原生面捕";
+    case "parameters": return "正在向 VRChat 发送头像 v2 参数";
+    case "eyes": return "头像未启用完整面捕，未发现兼容的 v2 参数，仅发送原生眼动";
+    case "external": return "正在转发至本机 VRCFT 端口";
+    case "error": return "发送失败，请检查本机输出程序";
+  }
+}
+
 export type Capture = { settings: number; home: boolean };
 export type Passthrough = {
   enabled: boolean;
@@ -471,6 +526,7 @@ export type Snapshot = Audio & {
   alignment?: Alignment;
   gestures?: Gestures;
   dial?: Dial;
+  face?: FaceReport;
   capture?: Capture;
   passthrough?: Passthrough;
   headset_setup?: HeadsetSetup;

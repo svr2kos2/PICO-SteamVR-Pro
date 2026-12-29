@@ -9,6 +9,7 @@ import moe.svr.psvrp.headset.protocol.AnchorProfile
 import moe.svr.psvrp.headset.protocol.AnchorWrite
 import moe.svr.psvrp.headset.protocol.Controls
 import moe.svr.psvrp.headset.protocol.Frame
+import moe.svr.psvrp.headset.protocol.Face
 import moe.svr.psvrp.headset.protocol.Gaze
 import moe.svr.psvrp.headset.protocol.Hands
 import moe.svr.psvrp.headset.protocol.MAX_VIDEO
@@ -383,6 +384,116 @@ class LiveStreamTest {
     }
 
     private fun spatial(flag: Int) = ByteBuffer.allocate(8).put("XAS1".toByteArray()).putInt(flag).array()
+    private fun faceSwitch(flag: Int) = ByteBuffer.allocate(8).put("XFS1".toByteArray()).putInt(flag).array()
+    private fun facePolicy(v: Stream.Version) = if (v.face) faceSwitch(0) else byteArrayOf()
+
+    @Test fun consecutiveConnectionsNegotiateFaceWithIndependentSessionTokens() {
+        val ip = "192.168.2.2"
+        for (flag in listOf(0, 1)) {
+            val token = FaceConsent.grant(ip, STREAM_PORT)
+            assertFalse(MicConsent.consume(ip, STREAM_PORT, token))
+            val allowed = FaceConsent.consume(ip, STREAM_PORT, token)
+            assertTrue(allowed)
+            assertFalse(FaceConsent.consume(ip, STREAM_PORT, token))
+            val peer = Peer(resume + sessionId + vid4() + spatial(2) + faceSwitch(flag) + eyes)
+            Startup(request) { peer }.use {
+                val offer = it.negotiate(hevc = false, anchors = true, resumable = true,
+                    crown = true, setup = true, face = allowed)
+                assertEquals(Stream.Version.PSPU, offer.version)
+                assertEquals(flag, it.accept(Probe.optics).faceEpoch and 1)
+            }
+        }
+        assertFalse(FaceConsent.consume(ip, STREAM_PORT + 1, FaceConsent.grant(ip, STREAM_PORT)))
+        assertFalse(FaceConsent.consume(ip, STREAM_PORT, null))
+    }
+
+    @Test fun olderHostFallsBackWithoutSendingFaceSamples() {
+        for (dual in listOf(false, true)) {
+            val unsupported = Peer(resume + sessionId)
+            val previous = Peer(resume + sessionId + vid4() + spatial(2) + eyes + faceSwitch(1))
+            val peers = ArrayDeque(listOf(unsupported, previous))
+            Startup(request) { peers.removeFirst() }.use {
+                val offer = it.negotiate(hevc = dual, anchors = true, resumable = true,
+                    crown = true, setup = true, face = true)
+                assertArrayEquals(newSession + (if (dual) "PSPV" else "PSPU").toByteArray(),
+                    unsupported.sent.toByteArray())
+                assertEquals(if (dual) Stream.Version.PSPT else Stream.Version.PSPS, offer.version)
+                val stream = it.accept(Probe.optics)
+                assertEquals(0, stream.faceEpoch)
+                stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+                previous.sent.reset()
+                val pose = Probe.pose.copy(id = 2)
+                stream.sendPose(pose, face = Face.snapshot(3, 7, FloatArray(54)))
+                assertArrayEquals(pose.packet(true), previous.sent.toByteArray())
+                assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame() }
+            }
+        }
+    }
+
+    @Test fun faceHandshakeAndCaptureAcknowledgementFollowPoseAndOptionalHands() {
+        val live = faceSwitch(1) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)) +
+            faceSwitch(0) + stereoFrame(2) + faceSwitch(1) + stereoFrame(3)
+        val input = DataInputStream((vid4() + spatial(2) + faceSwitch(0) + eyes + live).inputStream())
+        val offer = request.negotiate(input, output, Stream.Version.PSPU)
+        val stream = offer.accept(Probe.optics, handsReady = true)
+        val hands = Hands.snapshot(0, 0, FloatArray(366))
+        val initial = fixture("xhi2")
+        output.reset()
+        stream.sendPose(Probe.pose, hands = hands, initial = initial, face = Face.snapshot(stream.faceEpoch, 0, null))
+        assertArrayEquals(Probe.pose.packet(true) + initial, output.toByteArray())
+
+        val values = FloatArray(54) { it / 54f }.also { it[0] = -17f; it[1] = 28f }
+        fun checkPose(id: Long, captured: Face?, expected: Int?, withHands: Boolean = false) {
+            val pose = Probe.pose.copy(id = id, sampleNs = 1_000_000_000 + id)
+            output.reset()
+            stream.sendPose(pose, hands = hands, face = captured)
+            val packet = pose.packet(true, hands = if (withHands) hands else null)
+            val report = if (expected == null) byteArrayOf() else ByteBuffer.allocate(232).apply {
+                put("XFC2".toByteArray()).putInt(expected).putLong(pose.sampleNs)
+                if (expected == 15) values.forEach { putFloat(it) }
+            }.array()
+            assertArrayEquals(packet + report, output.toByteArray())
+        }
+        val disabled = Face.snapshot(stream.faceEpoch, 7, values)
+        checkPose(2, disabled, 0, withHands = true)
+        checkPose(3, disabled, null)
+        stream.readLiveFrame()
+        val jni = values.copyOf()
+        val first = Face.snapshot(stream.faceEpoch, 7, jni)
+        jni.fill(0f)
+        checkPose(4, first, 15)
+        for ((id, status) in listOf(16, 32, 64).withIndex()) {
+            checkPose(id + 5L, Face.snapshot(stream.faceEpoch, status or 7, values), status or 8)
+        }
+        stream.readLiveFrame()
+        checkPose(8, first, null) // stale in-flight frame
+        checkPose(9, Face.snapshot(stream.faceEpoch, 0, null), 0)
+        stream.readLiveFrame()
+        checkPose(10, first, null) // re-enabled, but the old generation is still invalid
+        checkPose(11, Face.snapshot(stream.faceEpoch, 7, values), 15)
+    }
+
+    @Test fun faceRejectsInvalidOrPartialControlsAndRespectsProjectionRetry() {
+        val offer = vid4() + spatial(2)
+        val truncated = faceSwitch(1).copyOf(7)
+        for (invalid in listOf(truncated, faceSwitch(-1), faceSwitch(2))) {
+            val reason = if (invalid.size == 7) EOFException::class.java else IllegalArgumentException::class.java
+            fun negotiate(tail: ByteArray) = request.negotiate(DataInputStream((offer + tail).inputStream()),
+                output, Stream.Version.PSPV)
+            assertThrows(reason) { negotiate(invalid) }
+            val stream = negotiate(faceSwitch(1) + eyes + invalid).accept(Probe.optics)
+            stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+            assertThrows(reason) { stream.readLiveFrame() }
+        }
+        val first = Peer(resumed + offer + faceSwitch(1))
+        val second = Peer(resumed + offer + faceSwitch(0) + eyes)
+        val peers = ArrayDeque(listOf(first, second))
+        Startup(request) { peers.removeFirst() }.use {
+            it.negotiate(hevc = true, anchors = true, resumeId = sessionId, crown = true, setup = true, face = true)
+            assertEquals(2, it.accept(Probe.optics).faceEpoch)
+            assertArrayEquals(first.sent.toByteArray(), second.sent.toByteArray())
+        }
+    }
 
     @Test fun crownUsesSharedWireExamplesOnlyAfterTheFirstPose() {
         for (modern in listOf(false, true)) for (dual in listOf(false, true)) {
@@ -505,11 +616,11 @@ class LiveStreamTest {
         val target = UUID.randomUUID()
         val catalog = AnchorCatalog(UUID.randomUUID(), mapOf(target to AnchorProfile())).bytes()
         for (version in Stream.Version.entries.filter { it.preview }) {
-            val offer = vid4() + spatial(1) + eyes
+            val offer = vid4() + spatial(1) + facePolicy(version) + eyes
             val active = Peer(resume + sessionId + offer + preview(target) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)))
             val id = Startup(request) { active }.use { startup ->
                 val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
-                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors)
+                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face)
                 assertEquals(version, negotiated.version)
                 val stream = startup.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
@@ -522,7 +633,7 @@ class LiveStreamTest {
             val back = Peer(resumed + offer)
             Startup(request) { back }.use {
                 it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
-                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors)
+                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face)
                 assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
             }
         }
@@ -578,12 +689,12 @@ class LiveStreamTest {
         val fresh = AnchorReport(0, 1, installation)
         val ack = AnchorAck(13, 1, 3)
         for (version in Stream.Version.entries.filter { it.liveAnchors }) {
-            val input = vid4() + spatial(2) + eyes + spatial(1) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)) +
+            val input = vid4() + spatial(2) + facePolicy(version) + eyes + spatial(1) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)) +
                 spatial(0) + stereoFrame(2) + spatial(1) + stereoFrame(3)
             val peer = Peer(resume + sessionId + input)
             Startup(request) { peer }.use { startup ->
                 val offer = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
-                    crown = version.crown, setup = version.setup)
+                    crown = version.crown, setup = version.setup, face = version.face)
                 assertFalse(offer.anchors)
                 assertTrue(offer.switchableAnchors)
                 val stream = startup.accept(Probe.optics)

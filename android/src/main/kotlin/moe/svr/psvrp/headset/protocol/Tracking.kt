@@ -10,6 +10,7 @@ private const val XRD1 = 0x58524431
 private const val XRH0 = 0x58524830
 private const val XRH1 = 0x58524831
 private const val HND1 = 0x484e4431
+private const val XFC2 = 0x58464332
 private const val POS1 = 0x504f5331
 private const val MIN_POSE_IPD = .045f
 private const val MAX_POSE_IPD = .085f
@@ -151,6 +152,32 @@ internal class Hands private constructor(
     }
 }
 
+/** The optional face sample shares its POS1 timestamp. Epoch is local, never on the wire. */
+internal class Face private constructor(val epoch: Int, private val flags: Int, private val values: FloatArray?) {
+    fun append(buffer: ByteBuffer, pose: Pose) {
+        buffer.putInt(XFC2).putInt(flags).putLong(pose.sampleNs)
+        if (values == null) buffer.put(neutral)
+        else for (value in values) buffer.putFloat(value)
+    }
+
+    companion object {
+        private const val COUNT = 2 + 52 // VIEW pitch, yaw in degrees, then XrFaceExpressionBD
+        const val BYTES = 16 + COUNT * 4
+        const val DENIED = 16
+        const val PAUSED = 64
+        private val neutral = ByteArray(COUNT * 4)
+
+        // JNI reuses one array. Never retain stale weights on errors or disabled tracking.
+        fun snapshot(epoch: Int, flags: Int, values: FloatArray?): Face? {
+            if (epoch == 0) return null
+            if (epoch and 1 == 0) return Face(epoch, 0, null)
+            val status = flags and (DENIED or 32 or PAUSED)
+            if (status != 0 || flags and 7 == 0 || values?.size != COUNT) return Face(epoch, 8 or status, null)
+            return Face(epoch, 8 or (flags and 7), values.copyOf())
+        }
+    }
+}
+
 internal data class Pose(
     val id: Long, val sampleNs: Long, val transform: Transform, val ipd: Float,
 ) {
@@ -159,14 +186,17 @@ internal data class Pose(
         require(id >= 0 && sampleNs >= 0 && ipd in MIN_POSE_IPD..MAX_POSE_IPD) { "Invalid pose" }
     }
 
-    fun packet(includeGaze: Boolean = false, gaze: Gaze? = null, hands: Hands? = null): ByteArray {
+    fun packet(includeGaze: Boolean = false, gaze: Gaze? = null, hands: Hands? = null,
+               face: Face? = null): ByteArray {
         require(id > 0 && sampleNs > 0) { "Missing POS1 sample" }
-        val size = (if (includeGaze) 80 else 52) + (if (hands != null) Hands.BYTES else 0)
+        val size = (if (includeGaze) 80 else 52) + (if (hands != null) Hands.BYTES else 0) +
+            (if (face != null) Face.BYTES else 0)
         val buffer = ByteBuffer.allocate(size).putInt(POS1).putLong(id).putLong(sampleNs)
         transform.put(buffer)
         buffer.putFloat(ipd)
         if (includeGaze) Gaze.append(buffer, gaze)
         hands?.append(buffer, this)
+        face?.append(buffer, this)
         return buffer.array()
     }
 }

@@ -6,7 +6,7 @@ mod setup;
 use crate::{
     alignment,
     audio::Audio,
-    audio_live,
+    audio_live, face,
     gestures::{Controls, Environment, HandWorker, Library, Pipeline},
     session::{Outcome, Output, Session},
     settings::{self, Capture, Dial, Passthrough, Preferences, Video},
@@ -136,6 +136,7 @@ struct Shared {
     pipeline: Arc<Mutex<Pipeline>>,
     stop: AtomicBool,
     audio: Arc<audio_live::Control>,
+    face: Arc<face::Control>,
     snapshot: Mutex<Status>,
     preferences: Mutex<Preferences>,
     preference_file: Mutex<PathBuf>,
@@ -352,6 +353,7 @@ impl Controller {
                 .collect(),
             worker: None,
             shared: Arc::new(Shared {
+                face: Arc::new(face::Control::load(&path.with_file_name("face-v1.json"))),
                 setup: Arc::new(setup::Control::default()),
                 alignment: Arc::new(alignment::Control::new(
                     path.with_file_name("anchor-preview-v1.json"),
@@ -380,6 +382,13 @@ impl Controller {
 
     pub fn audio(&self) -> &audio_live::Control {
         &self.shared.audio
+    }
+    pub fn face(&self) -> &face::Control {
+        &self.shared.face
+    }
+    pub fn save_face(&self, next: face::Settings) -> Result<(), String> {
+        self.face()
+            .save(&self.path.with_file_name("face-v1.json"), next)
     }
     pub fn video(&self) -> Video {
         self.shared.video()
@@ -637,6 +646,7 @@ impl Controller {
             alignment: Arc::clone(&self.shared.alignment),
             pipeline: Arc::clone(&self.gestures.pipeline),
             audio: Arc::clone(&self.shared.audio),
+            face: Arc::clone(&self.shared.face),
             preferences: Mutex::new(self.shared.preferences().clone()),
             preference_file: Mutex::new(self.path.with_file_name("settings-v1.json")),
             video: Mutex::new(self.video()),
@@ -672,6 +682,7 @@ impl Controller {
     pub fn stop(&self) {
         self.shared.stop.store(true, Relaxed);
         self.shared.audio.cancel();
+        self.shared.face.disconnect();
         self.shared.set_sharing(false);
     }
 }
@@ -748,6 +759,7 @@ impl Tracking {
 }
 
 enum HeadsetPacket {
+    Face(Option<face::Frame>),
     Dial(dial::Sample),
     SpatialAck(bool),
     Catalog(alignment::Inventory),
@@ -763,6 +775,7 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XFC2" => face::Frame::read(input).map(Self::Face),
             b"XAT1" => {
                 let mut ack = [0; 4];
                 input.read_exact(&mut ack)?;
@@ -862,6 +875,8 @@ struct Negotiated {
 
 #[derive(Clone, Copy, Default)]
 struct Capabilities {
+    // None for legacy peers. Some(false) still permits a live capture request.
+    face: Option<bool>,
     anchors: bool,
     multi: bool,
     offered_private: Option<bool>,
@@ -967,6 +982,7 @@ impl Pending {
         previous: Option<(Peer, Optics)>,
         audio: &audio_live::Control,
         alignment: Option<bool>,
+        face_enabled: bool,
     ) -> io::Result<Option<Negotiated>> {
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -1046,6 +1062,8 @@ impl Pending {
                             | b"PSPR"
                             | b"PSPS"
                             | b"PSPT"
+                            | b"PSPU"
+                            | b"PSPV"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1067,14 +1085,18 @@ impl Pending {
                             | b"PSPP"
                             | b"PSPR"
                             | b"PSPT"
+                            | b"PSPV"
                     );
-                    let switchable = matches!(input, b"PSPQ" | b"PSPR" | b"PSPS" | b"PSPT");
+                    self.caps.face = matches!(input, b"PSPU" | b"PSPV").then_some(face_enabled);
+                    let switchable = self.caps.face.is_some()
+                        || matches!(input, b"PSPQ" | b"PSPR" | b"PSPS" | b"PSPT");
                     let preview =
                         switchable || matches!(input, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP");
-                    self.caps.extended = matches!(
-                        input,
-                        b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP" | b"PSPS" | b"PSPT"
-                    );
+                    self.caps.extended = self.caps.face.is_some()
+                        || matches!(
+                            input,
+                            b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP" | b"PSPS" | b"PSPT"
+                        );
                     self.caps.dial = self.caps.extended || matches!(input, b"PSPI" | b"PSPJ");
                     let catalog = preview || self.caps.dial || matches!(input, b"PSPG" | b"PSPH");
                     let negotiated = catalog || matches!(input, b"PSPE" | b"PSPF");
@@ -1110,6 +1132,9 @@ impl Pending {
                         let mut policy = *b"XAS1\0\0\0\0";
                         policy[7] = self.caps.spatial.offer();
                         self.socket.write_all(&policy)?;
+                    }
+                    if let Some(on) = self.caps.face {
+                        self.socket.write_all(&face::request(on))?;
                     }
                     self.step = Step::Projection(video);
                     self.deadline = Instant::now() + XR_READY;
@@ -1375,6 +1400,7 @@ fn serve(
                     .as_ref()
                     .map_or(prefs.private_steamvr, |run| run.private_steamvr))
                 .then_some(prefs.alignment),
+                shared.face.enabled(),
             ) {
                 Ok(Some(values)) => {
                     ready = Some((pending.swap_remove(i), values));
@@ -1544,13 +1570,31 @@ fn pump(
     let mut writer = stream.try_clone()?;
     let base = run.pose_base;
     let mut profile = AadtProfile::new(run.video.render_size)?.with_codec(run.video.codec);
+    let _face_session = shared.face.connect(caps.face.is_some());
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
             let mut id = first.pose.id;
             let mut last_head = first.pose.values;
             let mut for_hands = None;
+            let mut for_face = None;
+            let mut last_face = 0;
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Face(frame) => {
+                        if caps.face.is_none() {
+                            break;
+                        }
+                        if let (Some((ns, at)), Some(frame)) = (for_face.take(), frame)
+                            && frame.ns == ns
+                            && ns > last_face
+                            && Instant::now().saturating_duration_since(at)
+                                < Duration::from_millis(250)
+                        {
+                            last_face = ns;
+                            shared.face.submit(frame);
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Dial(sample) => {
                         if !caps.dial
                             || caps.extended != sample.extended()
@@ -1615,6 +1659,7 @@ fn pump(
                 id = pose.id;
                 last_head = pose.values;
                 for_hands = Some(sample);
+                for_face = caps.face.map(|_| (pose.sample_ns, Instant::now()));
                 let mut pending = last.lock().unwrap();
                 // An early/late pair must survive a single pump iteration.
                 // Keep this bounded even when the socket resumes after a stall.
@@ -1626,10 +1671,27 @@ fn pump(
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
-            for packet in frames {
+            let mut capture = caps.face;
+            loop {
+                // Also deliver a stop while SteamVR has paused picture production.
+                let packet = frames.recv_timeout(Duration::from_millis(50));
                 if shared.stopped() {
                     break;
                 }
+                if let Some(sent) = capture {
+                    let enabled = shared.face.enabled();
+                    if enabled != sent {
+                        if writer.write_all(&face::request(enabled)).is_err() {
+                            return;
+                        }
+                        capture = Some(enabled);
+                    }
+                }
+                let packet = match packet {
+                    Ok(packet) => packet,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 if caps.spatial.available()
                     && let Some(request) = shared.alignment.take_request()
                     && let Err(e) = writer.write_all(&request)
@@ -2265,6 +2327,7 @@ mod tests {
                     None,
                     &audio_live::Control::default(),
                     Some(true),
+                    false,
                 )?;
                 thread::yield_now();
             }
@@ -2308,6 +2371,7 @@ mod tests {
                 None,
                 &audio_live::Control::default(),
                 Some(false),
+                false,
             )?;
         }
         let mut offer = [0; 88];
@@ -2333,7 +2397,13 @@ mod tests {
         };
         client.write_all(b"PSP4")?;
         while matches!(pending.step, Step::Version) {
-            pending.advance(video, None, &audio_live::Control::default(), Some(false))?;
+            pending.advance(
+                video,
+                None,
+                &audio_live::Control::default(),
+                Some(false),
+                false,
+            )?;
             thread::yield_now();
         }
         let Step::Projection(chosen) = pending.step else {
@@ -2522,6 +2592,7 @@ mod tests {
                     )),
                     &audio_live::Control::default(),
                     Some(false),
+                    false,
                 )? {
                     assert_eq!(chosen, video);
                     assert!(pending.audio.is_some());
@@ -2684,6 +2755,7 @@ mod tests {
                 None,
                 &audio_live::Control::default(),
                 Some(false),
+                false,
             ) {
                 Ok(None) => thread::sleep(Duration::from_millis(1)),
                 Err(e) => {

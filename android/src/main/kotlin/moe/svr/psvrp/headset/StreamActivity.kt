@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
 import moe.svr.psvrp.headset.protocol.Gaze
+import moe.svr.psvrp.headset.protocol.Face
 import moe.svr.psvrp.headset.protocol.AnchorReport
 import moe.svr.psvrp.headset.protocol.VisibleAnchor
 import moe.svr.psvrp.headset.protocol.Pose
@@ -33,11 +34,13 @@ import kotlin.concurrent.thread
 
 private const val EYE_PERMISSION = "com.picovr.permission.EYE_TRACKING"
 private const val HAND_PERMISSION = "com.picovr.permission.HAND_TRACKING"
+private const val FACE_PERMISSION = "com.picovr.permission.FACE_TRACKING"
 private const val SPATIAL_PERMISSION = "com.picovr.permission.SPATIAL_DATA"
 private const val REQUEST_EYE = 1
 private const val REQUEST_MIC = 2
 private const val REQUEST_HAND = 3
 private const val REQUEST_SPATIAL = 4
+private const val REQUEST_FACE = 5
 
 /** One foreground activity owns a series of non-overlapping OpenXR sessions. The launcher never acquires an XR instance. */
 @Suppress("unused") // Private methods below are also called from the native OpenXR worker.
@@ -45,7 +48,7 @@ class StreamActivity : Activity() {
     private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, hands: Boolean, width: Int, height: Int,
                                 renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean,
                                 fps: Int, timingPath: String?, comparePairs: Boolean, compareThreshold: Boolean,
-                                compareLayers: Int, controls: Boolean)
+                                compareLayers: Int, controls: Boolean, face: Boolean)
     private external fun renderAnchor(id: ByteArray, stations: FloatArray, serials: Array<String>)
     @Volatile private var previewSession: PreviewSessions.Session? = null
     @Volatile private var previewHud: PreviewHud? = null
@@ -56,6 +59,7 @@ class StreamActivity : Activity() {
     private var anchorMode = 0
     private var lastAnchorStatus: String? = null
     private val micDecision = CompletableFuture<Boolean>()
+    private val faceDecision = CompletableFuture<Boolean>()
     private lateinit var connection: Connection
     @Volatile private var client: VideoClient? = null
     private var crown: CrownController? = null
@@ -135,6 +139,8 @@ class StreamActivity : Activity() {
         val anchors = state == null && (granted || (debug && intent.getBooleanExtra("anchors", false)))
         val allowMic = MicConsent.consume(connection.address.address.hostAddress.orEmpty(),
             connection.address.port, intent.getStringExtra("micConsent")) && !probe && state == null
+        val allowFace = FaceConsent.consume(connection.address.address.hostAddress.orEmpty(),
+            connection.address.port, intent.getStringExtra("faceConsent")) && !probe && state == null
         val allowCrown = CrownConsent.consume(connection.address.address.hostAddress.orEmpty(),
             connection.address.port, intent.getStringExtra("crownConsent")) && !probe && state == null
         if (allowCrown) {
@@ -155,7 +161,8 @@ class StreamActivity : Activity() {
             var problem: Exception? = null
             try {
                 streamUntilExit(synthetic, resumable) attempt@{ video, resumeId ->
-                    val offer = video.negotiate(anchors, resumable, resumeId, allowCrown, liveAnchors = granted)
+                    val offer = video.negotiate(anchors, resumable, resumeId, allowCrown,
+                        liveAnchors = granted, face = allowFace)
                     val layout = requireNotNull(offer.layout)
                     val gaze = layout.eyeTracking && !forceCenter &&
                         allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
@@ -190,6 +197,11 @@ class StreamActivity : Activity() {
                         micSource = audio.source
                         video.audio.permittedSource = audio.source
                     }
+                    // BD requires the OS recording permission even in DEFAULT mode.
+                    // No microphone source is authorized by this branch.
+                    val face = allowFace && offer.version?.face == true
+                    if (face && allow(video, FACE_PERMISSION, REQUEST_FACE, faceDecision))
+                        allow(video, Manifest.permission.RECORD_AUDIO, REQUEST_MIC, micDecision)
                     if (closed || isFinishing || (resuming && generation != wake.generation)) return@attempt
                     if (layout.eyeTracking && probe && forceCenter) sweep = createFocusSweep()
                     Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
@@ -211,7 +223,7 @@ class StreamActivity : Activity() {
                     deadline = System.nanoTime() + 100_000_000_000L
                     render(prediction, probe, gaze, hands, offer.config.width, offer.config.height,
                         layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend,
-                        offer.config.fps, timing, pairs, threshold, layers, offer.version?.controls == true)
+                        offer.config.fps, timing, pairs, threshold, layers, offer.version?.controls == true, face)
                 }
             } catch (_: Stream.HostStopped) {
                 Log.i(TAG, "Session cancelled by PC")
@@ -224,6 +236,7 @@ class StreamActivity : Activity() {
                 handDecision.complete(false)
                 spatial.decision.complete(false)
                 micDecision.complete(false)
+                faceDecision.complete(false)
                 if (problem != null) Log.e(TAG, "XR session failed", problem)
                 runOnUiThread {
                     if (!isDestroyed) {
@@ -386,6 +399,17 @@ class StreamActivity : Activity() {
 
     private fun eyePermission() = checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
     private fun handPermission() = checkSelfPermission(HAND_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    private fun faceEpoch() = client?.faceEpoch ?: 0
+    private fun faceStatus() = try {
+        when {
+            !wake.active() || wake.generation != generation || closed -> Face.PAUSED
+            checkSelfPermission(FACE_PERMISSION) != PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> Face.DENIED
+            else -> 0
+        }
+    } catch (_: SecurityException) {
+        Face.DENIED
+    }
     private fun anchorMode() = anchorMode
     private fun anchorAllowed() = try {
         checkSelfPermission(SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
@@ -444,6 +468,9 @@ class StreamActivity : Activity() {
                 results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         } else if (requestCode == REQUEST_HAND) {
             handDecision.complete(!closed && permissions.firstOrNull() == HAND_PERMISSION &&
+                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        } else if (requestCode == REQUEST_FACE) {
+            faceDecision.complete(!closed && permissions.firstOrNull() == FACE_PERMISSION &&
                 results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         } else if (requestCode == REQUEST_SPATIAL) {
             spatial.decision.complete(!closed && permissions.firstOrNull() == SPATIAL_PERMISSION &&
@@ -515,8 +542,9 @@ class StreamActivity : Activity() {
 
     private fun optics(values: FloatArray, peripheralVrs: Boolean, handsReady: Boolean) =
         checkNotNull(client).onOptics(values, peripheralVrs, handsReady)
-    private fun tracking(ns: Long, sensorNs: Long, values: FloatArray, left: Int, right: Int, hands: FloatArray?): Boolean =
-        checkNotNull(client).onPose(ns, sensorNs, values, sweep, left, right, hands)
+    private fun tracking(ns: Long, sensorNs: Long, values: FloatArray, left: Int, right: Int, hands: FloatArray?,
+                         epoch: Int, flags: Int, face: FloatArray?): Boolean =
+        checkNotNull(client).onPose(ns, sensorNs, values, sweep, left, right, hands, Face.snapshot(epoch, flags, face))
     private fun decoding90Hz() = client?.decoding90Hz() == true
     private fun futureFrame() = client?.hasFutureFrame(currentFrame) == true
     private fun pendingImages() = client?.frames?.pendingCount() ?: 0
@@ -566,6 +594,7 @@ class StreamActivity : Activity() {
         handDecision.complete(false)
         spatial.decision.complete(false)
         micDecision.complete(false)
+        faceDecision.complete(false)
         client?.stop()
         super.onDestroy()
     }

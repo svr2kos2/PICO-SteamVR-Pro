@@ -16,7 +16,7 @@ class Gaze {
     XrActionSet actions{};
     XrAction pose{};
     XrSpace space{};
-    bool requestTime=true;
+    bool worldTime=true,viewTime=true;
     bool picoRuntime=false,reportedPlaceholder=false;
 
     void bind(XrInstance xr,XrSystemId system) {
@@ -84,7 +84,10 @@ public:
         XrQuaternionf direction{};
         XrTime measured{};
     };
-    Sample sample(XrSession session,XrSpace world,XrTime display,XrTime now) {
+    Sample sample(XrSession session,XrSpace base,XrTime display,XrTime now,bool view=false) {
+        // A runtime rejecting the optional time chain relative to VIEW must
+        // not change the timing of the world-space feed used by encoding.
+        bool& requestTime=view?viewTime:worldTime;
         XrActionStateGetInfo input{XR_TYPE_ACTION_STATE_GET_INFO,nullptr,pose};
         XrActionStatePose state{XR_TYPE_ACTION_STATE_POSE};
         if (xrGetActionStatePose(session,&input,&state)!=XR_SUCCESS || !state.isActive) return {};
@@ -92,11 +95,11 @@ public:
         for (XrTime when:{display,now}) {
             XrEyeGazeSampleTimeEXT time{XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT};
             XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION,requestTime?&time:nullptr};
-            XrResult result=xrLocateSpace(space,world,when,&loc);
+            XrResult result=xrLocateSpace(space,base,when,&loc);
             if (requestTime && XR_FAILED(result) && result!=XR_ERROR_TIME_INVALID) {
                 // Some runtimes support gaze poses but reject the optional output chain.
                 loc={XR_TYPE_SPACE_LOCATION};
-                result=xrLocateSpace(space,world,when,&loc);
+                result=xrLocateSpace(space,base,when,&loc);
                 if (result==XR_SUCCESS) requestTime=false;
             }
             if (result!=XR_SUCCESS || !(loc.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) continue;

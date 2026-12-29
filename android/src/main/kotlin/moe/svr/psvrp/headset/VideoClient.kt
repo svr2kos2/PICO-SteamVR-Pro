@@ -12,6 +12,7 @@ import moe.svr.psvrp.headset.protocol.AnchorWrite
 import moe.svr.psvrp.headset.protocol.AnchorReport
 import moe.svr.psvrp.headset.protocol.AnchorRequest
 import moe.svr.psvrp.headset.protocol.Controls
+import moe.svr.psvrp.headset.protocol.Face
 import moe.svr.psvrp.headset.protocol.Frame
 import moe.svr.psvrp.headset.protocol.Gaze
 import moe.svr.psvrp.headset.protocol.Hands
@@ -72,9 +73,10 @@ internal class VideoClient(
     private val stopped = AtomicBoolean()
     private data class Projection(val optics: Optics, val peripheralVrs: Boolean, val handsReady: Boolean)
     private val optics = CompletableFuture<Projection>()
-    private data class Motion(val pose: Pose, val gaze: Gaze?, val hands: Hands?)
+    private data class Motion(val pose: Pose, val gaze: Gaze?, val hands: Hands?, val face: Face?)
     private val latestPose = AtomicReference<Motion?>()
     @Volatile private var accepted: Stream? = null
+    val faceEpoch get() = if (stopped.get()) 0 else accepted?.faceEpoch ?: 0
     @Volatile var anchorStore: AnchorStore? = null
     var onAnchorsNeeded: (() -> Unit)? = null
     val wantsAnchors get() = !stopped.get() && (accepted?.activeAnchorEpoch ?: 0) != 0
@@ -128,7 +130,7 @@ internal class VideoClient(
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
     fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?, crown: Boolean,
-                  liveAnchors: Boolean): Stream.Offer {
+                  liveAnchors: Boolean, face: Boolean): Stream.Offer {
         // Advertise dual HEVC only when a regular decoder exists. Actual instance
         // and resolution limits are checked when the two codecs are configured.
         val hevc = try {
@@ -140,7 +142,8 @@ internal class VideoClient(
             false
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
-            resumable = resumable, resumeId = resumeId, crown = crown, setup = crown, liveAnchors = liveAnchors)
+            resumable = resumable, resumeId = resumeId, crown = crown, setup = crown,
+            liveAnchors = liveAnchors, face = face)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -186,7 +189,7 @@ internal class VideoClient(
     }
 
     fun onPose(ns: Long, sensorNs: Long, values: FloatArray, sweep: ((Pose) -> Gaze?)?,
-               left: Int, right: Int, hands: FloatArray?): Boolean {
+               left: Int, right: Int, hands: FloatArray?, face: Face?): Boolean {
         if (stopped.get()) return false
         val pose = Pose(++poseId, ns, values.transform(), ipd)
         val gaze = when {
@@ -194,7 +197,7 @@ internal class VideoClient(
             sweep != null -> sweep(pose)
             else -> Gaze.tracked(ns, sensorNs, values)
         }
-        latestPose.set(Motion(pose, gaze, hands?.let { Hands.snapshot(left, right, it) }))
+        latestPose.set(Motion(pose, gaze, hands?.let { Hands.snapshot(left, right, it) }, face))
         wake.offer(Unit)
         return sweep == null && gaze != null // Only physical samples count towards gazeValid.
     }
@@ -229,7 +232,8 @@ internal class VideoClient(
             // stopped. Never interleave a packet with the first POS1 + EYE1.
             if (sent != 0L) sendReports()
             val sample = latestPose.getAndSet(null) ?: continue
-            stream.sendPose(sample.pose, sample.gaze, sample.hands, if (sent == 0L) handshake?.initial else null)
+            stream.sendPose(sample.pose, sample.gaze, sample.hands, if (sent == 0L) handshake?.initial else null,
+                sample.face)
             if (++sent == 1L) {
                 sendReports()
                 Log.i(TAG, "POS1 started id=" + sample.pose.id)
