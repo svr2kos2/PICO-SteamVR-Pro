@@ -2,7 +2,7 @@
   import { ChevronDown } from "@lucide/svelte";
   import { posePreview, type Matrix3x4 } from "./model";
 
-  let { source, matrix }: { source: string; matrix: Matrix3x4 } = $props();
+  let { source, matrix, components = false }: { source: string; matrix: Matrix3x4; components?: boolean } = $props();
   const preview = $derived(posePreview(matrix));
 
   // Entries are row-major. Round only the compact pose preview, never the
@@ -16,8 +16,13 @@
 </script>
 
 <details>
-  <summary title="展开查看原始 3 × 4 矩阵">
-    <span class="source">{source}</span>
+  <summary class={{ components }} title="展开查看原始 3 × 4 矩阵">
+    {#if components}
+      <span class="source">平移（米）</span>
+      <span class="source">旋转</span>
+    {:else}
+      <span class="source">{source}</span>
+    {/if}
     <span class="readings">
       {#each ["X", "Y", "Z"] as label, i}
         <span class="axis"><span>{label}</span>{preview.position[i]}</span>
@@ -46,6 +51,11 @@
   summary:focus-visible { outline: 2px solid #6ca6ff; outline-offset: -2px }
   .source { font-weight: 600 }
   .readings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px 8px }
+  .components { grid-template-columns: auto repeat(3, 1fr) auto; gap: 5px 14px }
+  .components .readings { display: contents }
+  .components .source { grid-column: 1 }
+  .components .source:nth-child(2) { grid-row: 2 }
+  .components .expand { grid-column: 5; grid-row: 1 / 3 }
   .axis { white-space: nowrap }
   .axis span { display: inline-block; width: 30px; font-size: 12px }
   .singular { grid-column: 1 / -1; font-size: 12px; color: var(--secondary) }

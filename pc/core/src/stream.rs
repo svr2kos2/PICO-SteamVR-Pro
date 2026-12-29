@@ -290,10 +290,10 @@ impl Shared {
         caps: Capabilities,
         retained_mode: Option<bool>,
     ) -> Preferences {
-        // The launch decision is fixed before reporting "connected". A
-        // reconnect reuses that decision even if the preference has changed.
+        // Keep the SteamVR profile that determined the anchor offer, even
+        // when the user edits next launch's preference during XR startup.
         let mut prefs = self.preferences().clone();
-        if let Some(mode) = retained_mode {
+        if let Some(mode) = retained_mode.or(caps.offered_private) {
             prefs.private_steamvr = mode;
         }
         self.update(|s| {
@@ -496,20 +496,23 @@ impl Controller {
         if self.shared.preferences().alignment && self.status().phase == "streaming" {
             self.shared.alignment.manual_calibration(change)
         } else {
-            Err("请在启用空间对齐后连接头显。".into())
+            Err("请连接头显并开启空间对齐。".into())
         }
     }
     pub fn save_alignment(&mut self, enabled: bool) -> Result<(), String> {
-        if matches!(
-            self.status().phase,
-            "connected" | "streaming" | "reconnecting" | "stopping"
-        ) {
-            return Err("更改空间对齐前请停止串流。".into());
-        }
-        if enabled && self.private_steamvr() {
+        // A pending change to the SteamVR profile only affects the next launch.
+        if enabled
+            && self
+                .status()
+                .private_steamvr
+                .unwrap_or_else(|| self.private_steamvr())
+        {
             return Err("请先关闭私有 SteamVR 实例。".into());
         }
-        self.save_preferences(|prefs| prefs.alignment = enabled)
+        self.shared.alignment.check_switch()?;
+        self.save_preferences(|prefs| prefs.alignment = enabled)?;
+        self.shared.alignment.switch(enabled);
+        Ok(())
     }
     pub fn openxr_rotation(&self) -> bool {
         // VID4 always sends FRM9 bit 3. Ignore previously saved rotation choices.
@@ -746,6 +749,7 @@ impl Tracking {
 
 enum HeadsetPacket {
     Dial(dial::Sample),
+    SpatialAck(bool),
     Catalog(alignment::Inventory),
     Ack(alignment::Ack),
     Anchor(alignment::Report),
@@ -759,6 +763,15 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XAT1" => {
+                let mut ack = [0; 4];
+                input.read_exact(&mut ack)?;
+                match u32::from_be_bytes(ack) {
+                    0 => Ok(Self::SpatialAck(false)),
+                    1 => Ok(Self::SpatialAck(true)),
+                    _ => Err(io::ErrorKind::InvalidData.into()),
+                }
+            }
             b"XHI1" | b"XHI2" => dial::Sample::read(input, packet[3] == b'2').map(Self::Dial),
             b"XAL1" => alignment::Inventory::read(input).map(Self::Catalog),
             b"XAK1" => alignment::Ack::read(input).map(Self::Ack),
@@ -851,7 +864,8 @@ struct Negotiated {
 struct Capabilities {
     anchors: bool,
     multi: bool,
-    anchor_management: bool,
+    offered_private: Option<bool>,
+    spatial: alignment::Policy,
     anchor_preview: bool,
     hevc: bool,
     vrs: bool,
@@ -952,7 +966,7 @@ impl Pending {
         video: Video,
         previous: Option<(Peer, Optics)>,
         audio: &audio_live::Control,
-        use_anchors: bool,
+        alignment: Option<bool>,
     ) -> io::Result<Option<Negotiated>> {
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -1028,6 +1042,10 @@ impl Pending {
                             | b"PSPN"
                             | b"PSPO"
                             | b"PSPP"
+                            | b"PSPQ"
+                            | b"PSPR"
+                            | b"PSPS"
+                            | b"PSPT"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1047,20 +1065,32 @@ impl Pending {
                             | b"PSPL"
                             | b"PSPN"
                             | b"PSPP"
+                            | b"PSPR"
+                            | b"PSPT"
                     );
-                    let preview = matches!(input, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP");
-                    self.caps.extended = matches!(input, b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP");
+                    let switchable = matches!(input, b"PSPQ" | b"PSPR" | b"PSPS" | b"PSPT");
+                    let preview =
+                        switchable || matches!(input, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP");
+                    self.caps.extended = matches!(
+                        input,
+                        b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP" | b"PSPS" | b"PSPT"
+                    );
                     self.caps.dial = self.caps.extended || matches!(input, b"PSPI" | b"PSPJ");
                     let catalog = preview || self.caps.dial || matches!(input, b"PSPG" | b"PSPH");
                     let negotiated = catalog || matches!(input, b"PSPE" | b"PSPF");
-                    self.caps.anchor_management = catalog && use_anchors;
+                    self.caps.offered_private = catalog.then_some(alignment.is_none());
+                    self.caps.spatial = match alignment {
+                        Some(on) if switchable => alignment::Policy::Live(on),
+                        Some(true) if catalog => alignment::Policy::Fixed,
+                        _ => alignment::Policy::Unavailable,
+                    };
                     // Preview suspends this socket. The headset needs a resume
                     // ID for this connection to return to the running game.
                     self.caps.anchor_preview = preview
-                        && self.caps.anchor_management
+                        && self.caps.spatial.available()
                         && !matches!(self.greeting, Greeting::Legacy);
                     self.caps.multi =
-                        self.caps.anchor_management || matches!(input, b"PSPC" | b"PSPD");
+                        self.caps.spatial.available() || matches!(input, b"PSPC" | b"PSPD");
                     self.caps.anchors = self.caps.multi || matches!(input, b"PSPA" | b"PSPB");
                     self.caps.controls =
                         negotiated || self.caps.anchors || matches!(input, b"PSP8" | b"PSP9");
@@ -1070,7 +1100,7 @@ impl Pending {
                     if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "HEVC requires PSP5, PSP7, PSP9, PSPB, PSPD, PSPF, PSPH, PSPJ, PSPL, PSPN or PSPP",
+                            "The running HEVC stream requires a HEVC-capable headset",
                         ));
                     }
                     let video = self.caps.compatible_video(video);
@@ -1078,7 +1108,7 @@ impl Pending {
                     self.audio = Some(audio.offer(&mut self.socket)?);
                     if negotiated {
                         let mut policy = *b"XAS1\0\0\0\0";
-                        policy[7] = u8::from(self.caps.anchor_management);
+                        policy[7] = self.caps.spatial.offer();
                         self.socket.write_all(&policy)?;
                     }
                     self.step = Step::Projection(video);
@@ -1145,7 +1175,6 @@ struct Live {
     // Keep read-only base station diagnostics until SteamVR itself exits.
     station_session: Option<alignment::Session>,
     private_steamvr: bool,
-    anchor_management: bool,
     host: Host,
     optics: Optics,
     video: Video,
@@ -1167,7 +1196,6 @@ impl Live {
     fn launch(
         driver: &Path,
         negotiated: &Negotiated,
-        caps: Capabilities,
         pipeline: Option<Arc<Mutex<Pipeline>>>,
         prefs: Preferences,
     ) -> io::Result<Self> {
@@ -1191,7 +1219,6 @@ impl Live {
             video.quad_views,
             hands.as_ref().map(|h| h.sources.as_slice()),
             prefs.private_steamvr,
-            prefs.alignment && caps.anchor_management,
             prefs.index_fusion,
             prefs.fusion_preset(),
         )?;
@@ -1199,7 +1226,6 @@ impl Live {
             runtime,
             station_session: None,
             private_steamvr: prefs.private_steamvr,
-            anchor_management: caps.anchor_management,
             host,
             optics,
             video,
@@ -1345,10 +1371,10 @@ fn serve(
                 video,
                 live.as_ref().map(|l| (l.peer, l.optics)),
                 &shared.audio,
-                live.as_ref()
-                    .map_or(prefs.alignment && !prefs.private_steamvr, |run| {
-                        run.anchor_management
-                    }),
+                (!live
+                    .as_ref()
+                    .map_or(prefs.private_steamvr, |run| run.private_steamvr))
+                .then_some(prefs.alignment),
             ) {
                 Ok(Some(values)) => {
                     ready = Some((pending.swap_remove(i), values));
@@ -1404,7 +1430,6 @@ fn serve(
                 match Live::launch(
                     driver,
                     &negotiated,
-                    client.caps,
                     client.caps.hands.then(|| Arc::clone(&shared.pipeline)),
                     prefs,
                 ) {
@@ -1425,11 +1450,15 @@ fn serve(
         // Include changes saved during negotiation or a previous legacy connection.
         shared.video_changed.store(true, Release);
         run.station_session.take();
-        let alignment = shared.preferences().alignment.then(|| {
+        let alignment = (!run.private_steamvr).then(|| {
+            // Serialize initialization with panel edits, including any change
+            // made while the headset was waiting for permission or XR focus.
+            let prefs = shared.preferences();
             shared.alignment.start(
                 run.runtime.alignment_source(),
-                client.caps.anchor_management,
+                client.caps.spatial,
                 client.caps.anchor_preview,
+                prefs.alignment,
             )
         });
         run.host.set_overlay(shared.environment().protect_overlay);
@@ -1531,15 +1560,21 @@ fn pump(
                         }
                         continue;
                     }
+                    HeadsetPacket::SpatialAck(enabled) => {
+                        if !shared.alignment.confirm_switch(enabled) {
+                            break;
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Catalog(inventory) => {
-                        if !caps.anchor_management {
+                        if !caps.spatial.available() {
                             break;
                         }
                         shared.alignment.inventory(inventory);
                         continue;
                     }
                     HeadsetPacket::Ack(ack) => {
-                        if !caps.anchor_management {
+                        if !caps.spatial.available() {
                             break;
                         }
                         shared.alignment.ack(ack);
@@ -1549,7 +1584,7 @@ fn pump(
                         if !caps.anchors || caps.multi != report.multi {
                             break;
                         }
-                        if caps.anchor_management && shared.preferences().alignment {
+                        if caps.spatial.available() {
                             shared
                                 .alignment
                                 .report_at(report, [last_head[0], last_head[1], last_head[2]]);
@@ -1595,7 +1630,7 @@ fn pump(
                 if shared.stopped() {
                     break;
                 }
-                if caps.anchor_management
+                if caps.spatial.available()
                     && let Some(request) = shared.alignment.take_request()
                     && let Err(e) = writer.write_all(&request)
                 {
@@ -1889,6 +1924,69 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn switching_alignment_does_not_restart_the_stream_or_change_its_profile() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("psvrp-live-switch-{}", std::process::id()));
+        let settings = dir.join("settings-v1.json");
+        let mut core = Controller::new(dir.join("video-v1.json"), false, Audio::default());
+        let shared = core.shared.clone();
+        // Simulate a running service without launching SteamVR or opening a LAN port.
+        core.worker = Some(thread::spawn(move || {
+            while !shared.stopped() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }));
+        core.shared.update(|s| {
+            s.phase = "streaming";
+            s.peer = Some(Ipv4Addr::LOCALHOST.into());
+            s.private_steamvr = Some(false);
+        });
+        let c = core.shared.alignment.clone();
+        let session = c.start(None, alignment::Policy::Live(false), false, false);
+        core.save_private_steamvr(true).unwrap(); // For the next launch only.
+        for enabled in [true, false, true] {
+            core.save_alignment(enabled).unwrap();
+            assert_eq!(Preferences::load(&settings).alignment, enabled);
+            assert_eq!(c.take_request().unwrap()[7], u8::from(enabled));
+            assert!(c.confirm_switch(enabled));
+            let status = core.status();
+            assert_eq!(status.phase, "streaming");
+            assert_eq!(status.peer, Some(Ipv4Addr::LOCALHOST.into()));
+            assert_eq!(status.private_steamvr, Some(false));
+            assert!(core.running());
+        }
+        session.disconnect();
+        core.shared.update(|s| s.phase = "reconnecting");
+        core.save_alignment(false).unwrap();
+        assert!(!Preferences::load(&settings).alignment);
+        assert!(c.take_request().is_none());
+        drop(session);
+        core.shared.update(|s| s.private_steamvr = Some(true));
+        assert!(core.save_alignment(true).is_err());
+        assert!(!Preferences::load(&settings).alignment);
+        drop(core);
+        fs::remove_file(settings)?;
+        fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn spatial_switch_reply_has_a_strict_size_and_value() {
+        for value in [false, true] {
+            let mut buf = b"XAT1\0\0\0\0RDY1\0\0\0\x03".to_owned();
+            buf[7] = u8::from(value);
+            let mut bytes = buf.as_slice();
+            assert!(
+                matches!(HeadsetPacket::read(&mut bytes), Ok(HeadsetPacket::SpatialAck(v)) if v == value)
+            );
+            assert!(matches!(
+                HeadsetPacket::read(&mut bytes),
+                Ok(HeadsetPacket::Ready(3))
+            ));
+        }
+        assert!(HeadsetPacket::read(&mut b"XAT1\0\0\0\x02".as_slice()).is_err());
+        assert!(HeadsetPacket::read(&mut b"XAT1\0".as_slice()).is_err());
+    }
+
+    #[test]
     fn listening_warning_tracks_live_processes_without_masking_other_errors() {
         let shared = Shared::default();
         let conflict = crate::steamvr::conflict(42, "vrserver.exe".to_owned());
@@ -2166,7 +2264,7 @@ mod tests {
                     Video::default(),
                     None,
                     &audio_live::Control::default(),
-                    true,
+                    Some(true),
                 )?;
                 thread::yield_now();
             }
@@ -2184,14 +2282,14 @@ mod tests {
                 matches!(prefix, b"PSPI" | b"PSPJ") || caps.extended
             );
             assert_eq!(
-                caps.anchor_management,
+                caps.spatial.available(),
                 matches!(prefix, b"PSPG" | b"PSPH" | b"PSPM" | b"PSPN") || caps.dial
             );
-            if matches!(prefix, b"PSPE" | b"PSPF") || caps.anchor_management {
+            if matches!(prefix, b"PSPE" | b"PSPF") || caps.spatial.available() {
                 let mut offer = [0; 88];
                 client.read_exact(&mut offer)?;
                 assert_eq!(&offer[80..87], b"XAS1\0\0\0");
-                assert_eq!(offer[87], u8::from(caps.anchor_management));
+                assert_eq!(offer[87], u8::from(caps.spatial.available()));
             }
         }
         Ok(())
@@ -2209,7 +2307,7 @@ mod tests {
                 Video::default(),
                 None,
                 &audio_live::Control::default(),
-                false,
+                Some(false),
             )?;
         }
         let mut offer = [0; 88];
@@ -2217,7 +2315,7 @@ mod tests {
         assert_eq!(&offer[80..], b"XAS1\0\0\0\0");
         let caps = pending.caps;
         assert!(caps.controls && caps.hevc && caps.hands);
-        assert!(!caps.anchors && !caps.anchor_management && !caps.multi);
+        assert!(!caps.anchors && !caps.spatial.available() && !caps.multi);
         Ok(())
     }
 
@@ -2235,7 +2333,7 @@ mod tests {
         };
         client.write_all(b"PSP4")?;
         while matches!(pending.step, Step::Version) {
-            pending.advance(video, None, &audio_live::Control::default(), false)?;
+            pending.advance(video, None, &audio_live::Control::default(), Some(false))?;
             thread::yield_now();
         }
         let Step::Projection(chosen) = pending.step else {
@@ -2423,7 +2521,7 @@ mod tests {
                         optics,
                     )),
                     &audio_live::Control::default(),
-                    false,
+                    Some(false),
                 )? {
                     assert_eq!(chosen, video);
                     assert!(pending.audio.is_some());
@@ -2585,7 +2683,7 @@ mod tests {
                 Video::default(),
                 None,
                 &audio_live::Control::default(),
-                false,
+                Some(false),
             ) {
                 Ok(None) => thread::sleep(Duration::from_millis(1)),
                 Err(e) => {

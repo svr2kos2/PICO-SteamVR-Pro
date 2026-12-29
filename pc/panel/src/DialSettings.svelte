@@ -1,5 +1,6 @@
 <script lang="ts">
   import { CircleAlert, CircleGauge, Square, SquareCheck } from "@lucide/svelte";
+  import Help from "./Help.svelte";
   import {
     captureOptions, captureStatus, missingSession, type Capture, type Dial, type DialChange, type HeadsetInput, type HeadsetSetup, type Passthrough,
   } from "./model";
@@ -17,15 +18,14 @@
     showSection: (section: "passthrough") => void;
   } = $props();
 
-  const authorized = $derived(streaming && input?.live && input.authorized);
-  const active = $derived(authorized && input?.bound && input.focused && !input.paused);
+  const active = $derived(streaming && input?.live && input.authorized && input.bound && input.focused &&
+    !input.paused && (input.rotating || !!input.intercept || input.navigation));
   const rotationEnabled = $derived(!!(capture.settings & 16));
+  const rotationHelp = $derived(dial.rotation === "passthrough" ? "逆时针增大透视强度。" :
+    dial.rotation === "volume" ? "顺时针调高串流音量。" : "顺时针调高串流亮度。");
   const pressEnabled = $derived(!!(capture.settings & 2));
   const usesPassthrough = $derived((rotationEnabled && dial.rotation === "passthrough") ||
     (pressEnabled && dial.press === "passthrough_toggle"));
-  const controls = $derived(active && input ? captureOptions
-    .filter(({ bit }) => bit === 16 ? input.rotating : input.intercept & bit)
-    .map(({ name }) => name.replace("拦截", "")) : []);
   const report = $derived(streaming && input?.live && input.extended ? input : null);
   const needsGrant = $derived(report && !(report.accessibility ?? report.authorized));
 
@@ -43,9 +43,13 @@
 </script>
 
 <section class="settings-card dial" aria-labelledby="dial-label">
-  <span class="tile"><CircleGauge size={23}/></span>
+  <div class="card-title">
+    <span class="tile"><CircleGauge size={18}/></span>
+    <h2 id="dial-label">头显按键</h2>
+    <Help label="头显按键" text={"在「头显接管」中勾选旋转控制或拦截旋钮按下，可分别设置旋转和短按。设置保存在电脑，连接后自动同步。" +
+      (rotationEnabled ? "正对旋钮，" + rotationHelp : "")}/>
+  </div>
   <div>
-    <h3 id="dial-label">头显按键</h3>
     <div class="mapping">
       <label>旋转
         <select value={rotationEnabled ? dial.rotation : ""} disabled={busy || !rotationEnabled}
@@ -67,27 +71,24 @@
         </select>
       </label>
     </div>
-    {#if rotationEnabled}
-      <p>正对旋钮，{dial.rotation === "passthrough" ? "逆时针增大透视强度。" :
-        dial.rotation === "volume" ? "顺时针调高串流音量。" : "顺时针调高串流亮度。"}</p>
-    {/if}
     {#if usesPassthrough && passthrough && !passthrough.enabled}
-      <p class="warning">透视功能已关闭。
+      <p class="warning">透视已关闭
         <button id="dial-environment-link" class="link" onclick={() => showSection("passthrough")}>前往「环境 → 透视」</button>
       </p>
     {/if}
 
     <div class="capture">
       <div class="row">
-        <strong>头显接管</strong>
-        <span class={["badge", { online: controls.length > 0 || (active && input?.navigation) }]} role="status">
+        <div class="title-line">
+          <strong>头显接管</strong>
+          <Help label="头显接管" text="开启的按键由 PSVRP 接管。AI 键和音量键仅拦截，不触发电脑操作。暂停后交还系统，恢复时沿用已保存的设置。"/>
+        </div>
+        <span class={["badge", { online: active }]} role="status">
           <i class="dot"></i>{captureStatus(input, streaming)}
         </span>
-        {#if input?.live}
-          <button class="link" disabled={busy || (input.paused && (input.pending || !input.authorized))}
-            onclick={() => control(input?.paused ? 33 : 32)}>
-            {input.paused ? "恢复接管" : "暂停本次接管"}
-          </button>
+        {#if input?.live && input.paused}
+          <button class="link" disabled={busy || input.pending || !input.authorized}
+            onclick={() => control(33)}>恢复接管</button>
         {/if}
       </div>
       <div class="options" role="group" aria-label="保存在电脑的接管设置">
@@ -100,20 +101,14 @@
           </button>
         {/each}
       </div>
-      <p>接管设置保存在电脑，连接后自动同步。AI 键和音量键仅拦截，不触发电脑操作。</p>
       {#if input?.live}
         {#if input.pending}
           <p role="status">正在同步到头显…</p>
         {:else if input.failed}
-          <p role="alert">头显尚未确认接管操作，请检查连接和无障碍服务后重试。</p>
-        {/if}
-        {#if input.paused}
-          <p>旋钮和按键暂由系统控制。点「恢复接管」后使用已保存的设置。</p>
-        {:else if controls.length}
-          <p class="counts">正在接管{controls.join("、")}。已收到旋转 {input.events} 次、旋钮按下 {input.presses} 次。</p>
+          <p role="alert">头显尚未确认接管操作，请检查无障碍服务</p>
         {/if}
       {/if}
-      {#if pressEnabled || capture.home}<p>长按旋钮 3 秒可暂停本次接管。</p>{/if}
+      {#if (pressEnabled || capture.home) && !input?.paused}<p>长按旋钮 3 秒可暂停接管</p>{/if}
 
       {#if streaming && input?.live}
         {#if !input.extended}
@@ -124,13 +119,13 @@
           {/if}
           {#if needsGrant || input.power_allowlisted === false}
             {#if !setup || missingSession(setup)}
-              <p class="warning" role="status">本次连接无法匹配头显，请重新连接串流后再通过 ADB {needsGrant ? "开启无障碍服务" : "加入电池优化白名单"}。</p>
+              <p class="warning" role="status">无法匹配头显，重新连接串流后再通过 ADB {needsGrant ? "开启无障碍服务" : "加入电池优化白名单"}。</p>
             {:else}
               <div class="adb-bar">
                 <p class="warning" id="dial-setup-note">
-                  {#if needsGrant}接管按键和主菜单需在头显安装「PSVRP 头显输入」并开启无障碍服务。{/if}
+                  {#if needsGrant}需安装「PSVRP 头显输入」并开启无障碍服务。{/if}
                   {#if input.power_allowlisted !== true}
-                    {needsGrant ? "开启时仅将输入组件" : "将「PSVRP 头显输入」"}加入电池优化白名单，可减少休眠后接管失效的情况，但可能增加待机耗电。
+                    {needsGrant ? "开启时仅将输入组件" : "将「PSVRP 头显输入」"}加入电池优化白名单，可能增加待机耗电。
                   {/if}
                 </p>
                 <button id="dial-enable-accessibility" class="primary" aria-describedby="dial-setup-note"
@@ -142,9 +137,6 @@
               </div>
             {/if}
           {/if}
-          {#if input.power_allowlisted === true}
-            <p role="status">「PSVRP 头显输入」已加入电池优化白名单。</p>
-          {/if}
           {#if setup?.message && (needsGrant || input.power_allowlisted !== true)}
             <p role="status">{setup.message}</p>
           {/if}
@@ -155,15 +147,17 @@
 
     <div class="option home-setting">
       <div>
-        <h4 id="home-capture">接管返回主菜单</h4>
-        <p id="home-note">屏蔽按下旋钮时的返回主菜单弹窗，以及看向手掌时出现的主菜单图标。长按旋钮 3 秒可暂停本次接管。</p>
-        <p role="status">
-          {#if !report}设置保存在电脑，连接后自动同步到头显。
-          {:else if report.paused}本次接管已暂停。点击上方「恢复接管」可恢复。
+        <div class="title-line">
+          <h3 id="home-capture">接管返回主菜单</h3>
+          <Help label="接管返回主菜单" text="独立于旋钮和按键映射。开启后屏蔽按下旋钮时的返回主菜单弹窗和掌心主菜单图标。长按旋钮 3 秒可暂停本次接管。"/>
+        </div>
+        <p id="home-note" role="status">
+          {#if !report}连接后自动同步
+          {:else if report.paused}已交还系统
           {:else if report.navigation}正在屏蔽返回主菜单。
-          {:else if capture.home && !report.authorized}设置已保存，等待开启无障碍服务。
-          {:else if capture.home}设置已保存，等待头显接管。
-          {:else}设置保存在电脑，与旋钮和按键映射独立。
+          {:else if capture.home && !report.authorized}等待无障碍服务
+          {:else if capture.home}等待头显接管
+          {:else}由系统控制
           {/if}
         </p>
       </div>
@@ -177,8 +171,8 @@
 </section>
 
 <style>
-  .dial { display: flex; gap: 16px; padding: 16px clamp(18px, 2.6vw, 30px) }
-  .dial > div { flex: 1; min-width: 0 }
+  .dial { padding-block: 15px }
+  h2 { font-size: 16px }
   p.warning { color: #965208 }
   .mapping { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr)); gap: 10px 20px; margin-top: 12px }
   label { display: flex; align-items: center; gap: 12px }
@@ -194,10 +188,10 @@
   .adb-bar p { margin: 0; flex: 1; min-width: 180px }
   .adb-bar .primary { flex-shrink: 0; padding: 7px 13px; border-radius: 9px }
   .home-setting { margin-top: 13px; padding: 12px 0 0; border-top: 1px solid var(--border) }
-  .home-setting h4 { margin: 0; font-size: 14px }
-  .counts { font-variant-numeric: tabular-nums }
+  .home-setting h3 { font-size: 14px }
+  .home-setting > div { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 16px }
+  .home-setting #home-note { margin: 0 }
   .notice { margin: 12px 0 0 }
   p[role=alert] { color: #ae3e29 }
-  @media (max-width: 720px) { .tile { display: none } }
   @media (max-height: 700px) { .dial { padding-block: 12px } }
 </style>

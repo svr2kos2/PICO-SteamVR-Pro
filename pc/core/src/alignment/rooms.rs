@@ -48,10 +48,6 @@ pub(super) fn exceeded((d, r): (f64, f64)) -> bool {
     d > BASE_POSITION || r > BASE_ANGLE
 }
 
-fn moved(a: Rigid, b: Rigid) -> bool {
-    exceeded(a.distance(b))
-}
-
 // Tilt is an axis-angle vector (pitch,0,roll). Method 0 levels Y while
 // retaining projected forward. Method 1 takes the shortest rotation to Y.
 fn level(pitch: f64, roll: f64, method: u64) -> Option<Rigid> {
@@ -252,27 +248,6 @@ impl Space {
                     && s.bytes().all(|b| b.is_ascii_graphic())
                     && m.valid()
             })
-    }
-    fn observations_retained(&self, current: &Self) -> bool {
-        self.reported.iter().all(|(id, old)| {
-            current
-                .reported
-                .get(id)
-                .is_some_and(|now| !moved(*old, *now))
-        })
-    }
-    // Short capture/apply transactions must finish with the same observations.
-    pub fn still(&self, current: &Self) -> bool {
-        self.same_frame(current)
-            && self.same_driver(current)
-            && self.live_count() == current.live_count()
-            && self.observations_retained(current)
-    }
-    pub fn newly_resolved(&self, current: &Self) -> bool {
-        (self.universe == 0 && current.universe > 1
-            || self.same_frame(current) && self.live_count() < current.live_count())
-            && self.same_driver(current)
-            && self.observations_retained(current)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -514,7 +489,7 @@ mod tests {
         assert_eq!(details.center_m, Some(p.center_m));
         let mut now = space.clone();
         now.database.get_mut(&serial(2)).unwrap().0[3] += 4.;
-        assert!(space.still(&now));
+        assert!(space.same_driver(&now) && space.same_frame(&now));
         assert_eq!(
             p,
             Profile::capture(key, String::new(), p.center_m, &now, transform)

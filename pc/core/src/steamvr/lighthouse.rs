@@ -46,13 +46,7 @@ fn room_directory(directory: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-pub(super) fn room_overrides(
-    root: &Path,
-    runtime: &Path,
-) -> io::Result<Vec<(&'static str, PathBuf)>> {
-    if !crate::alignment::is_openhouse(&fs::read(runtime.join(BACKEND))?) {
-        return Ok(Vec::new());
-    }
+pub(super) fn room_overrides(root: &Path) -> io::Result<Vec<(&'static str, PathBuf)>> {
     // Persist across runs, separate from both SteamVR config and %APPDATA%\lh.
     // The driver places hostframe.json beside LH_ROOM_MAP automatically.
     let directory = root.join("openhouse");
@@ -72,10 +66,75 @@ pub(super) fn room_overrides(
     ])
 }
 
+#[derive(Default)]
+pub(super) struct Setup {
+    pub proxy_enabled: bool,
+    pub room_env: Vec<(&'static str, PathBuf)>,
+}
+
+// A missing Lighthouse installation is supported. An unreadable backend
+// must not silently send OpenHouse to the user's original room.
+fn openhouse(path: &Path) -> io::Result<bool> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(crate::alignment::is_openhouse(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn prepare(
+    root: &Path,
     runtime: &Path,
     config: &Path,
     paths: &mut Value,
+    module: &Path,
+) -> io::Result<Setup> {
+    let drivers = paths["external_drivers"]
+        .as_array_mut()
+        .ok_or_else(|| io::Error::other("missing session driver list"))?;
+    let mut isolated = openhouse(&runtime.join(BACKEND))?;
+    let mut external = false;
+    for entry in drivers.iter().filter_map(Value::as_str) {
+        let dir = Path::new(entry);
+        let manifest = read_json(&dir.join("driver.vrdrivermanifest")).unwrap_or_default();
+        let name = manifest["name"].as_str().unwrap_or_default();
+        if name.eq_ignore_ascii_case("openhouse")
+            || dir.join(r"bin\win64\driver_openhouse.dll").is_file()
+        {
+            external = true;
+            isolated = true;
+        }
+        let dll = dir.join(r"bin\win64\driver_lighthouse.dll");
+        if name.eq_ignore_ascii_case("lighthouse") || dll.is_file() {
+            external = true;
+            isolated = isolated || openhouse(&dll)?;
+        }
+    }
+    // Provider selection and map ownership are independent. A conflict may
+    // disable our proxy, but the provider SteamVR starts must use our map.
+    let room_env = if isolated {
+        room_overrides(root)?
+    } else {
+        Vec::new()
+    };
+    let proxy_enabled = if external {
+        eprintln!("Skipping Lighthouse proxy: external tracking provider already present");
+        false
+    } else {
+        register(runtime, config, drivers, module)
+            .inspect_err(|e| eprintln!("Skipping Lighthouse proxy: {e}"))
+            .is_ok()
+    };
+    Ok(Setup {
+        proxy_enabled,
+        room_env,
+    })
+}
+
+fn register(
+    runtime: &Path,
+    config: &Path,
+    drivers: &mut Vec<Value>,
     module: &Path,
 ) -> io::Result<()> {
     if !module.is_absolute()
@@ -91,7 +150,10 @@ pub(super) fn prepare(
     if !runtime.join(BACKEND).is_file() {
         return Err(io::Error::other("no installed lighthouse driver"));
     }
-    let settings = read_json(&config.join("steamvr.vrsettings"))?;
+    let settings = match read_json(&config.join("steamvr.vrsettings")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+        other => other?,
+    };
     // Never override an explicit enable/disable, safe mode, or forced HMD.
     if !settings["driver_lighthouse"]["enable"].is_null()
         || settings["driver_lighthouse"]["blocked_by_safe_mode"] == true
@@ -102,26 +164,6 @@ pub(super) fn prepare(
             .is_some_and(|s| !s.is_empty())
     {
         return Err(io::Error::other("driver preference or safe mode conflict"));
-    }
-    let drivers = paths["external_drivers"]
-        .as_array_mut()
-        .ok_or_else(|| io::Error::other("missing session driver list"))?;
-    for entry in drivers.iter().filter_map(Value::as_str) {
-        let dir = Path::new(entry);
-        let manifest = read_json(&dir.join("driver.vrdrivermanifest")).unwrap_or_default();
-        if ["openhouse", "lighthouse"].iter().any(|id| {
-            manifest["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(id))
-                || dir
-                    .join(r"bin\win64")
-                    .join(format!("driver_{id}.dll"))
-                    .is_file()
-        }) {
-            return Err(io::Error::other(
-                "external tracking provider already present",
-            ));
-        }
     }
     drivers.push(json!(local_path(module)?));
     Ok(())

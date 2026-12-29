@@ -134,6 +134,14 @@ export function missingSession(setup?: HeadsetSetup) {
   return setup?.can_configure === false && !setup.busy;
 }
 
+const armHints = {
+  adb: "请连接 ADB 同步手臂透视",
+  unmatched: "未匹配到头显，手臂透视未同步",
+  runtime: "当前无法使用手臂透视",
+  unsupported: "头显应用不支持手臂透视",
+  error: "手臂透视同步失败",
+};
+
 const armWarnings = {
   adb: "手臂透视配置与电脑设置不一致。未通过 ADB 连接这台头显，无法修改。连接后会自动同步。",
   unmatched: "无法匹配头显，手臂透视配置未同步。请重新连接串流。",
@@ -160,23 +168,24 @@ export function headsetReport(snapshot: Snapshot) {
   if (online && snapshot.passthrough?.enabled) {
     if (setup?.arm_sync_error) armIssue = "error";
     else if (extensionUnsupported) armIssue = wantArms ? "unsupported" : null;
-    else if (setup?.arm_sync_busy) armStatus = "正在通过 ADB 应用手臂透视设置…";
-    else if (setup?.arm_sync_pending) armStatus = "手臂透视设置已发送，等待头显确认…";
-    else if (!report) armStatus = wantArms ? "等待头显回报手臂透视状态…" : "";
+    else if (setup?.arm_sync_busy) armStatus = "正在通过 ADB 同步…";
+    else if (setup?.arm_sync_pending) armStatus = "等待头显确认…";
+    else if (!report) armStatus = wantArms ? "等待头显回报…" : "";
     else if (!flagsReady) {
       // Only the core knows whether the matching ADB transport was absent.
       // A null field alone cannot distinguish an unreadable key from an empty value.
       if (setup?.arm_sync_needs_adb) armIssue = "adb";
       else if (flags.some(f => report[f.field] != null && report[f.field] !== f.expected)) {
         if (missingSession(setup)) armIssue = "unmatched";
-        else armStatus = "正在同步手臂透视设置…";
-      } else armStatus = "头显尚未确认手臂透视设置。";
+        else armStatus = "正在同步…";
+      } else armStatus = "头显尚未确认";
     } else if (wantArms && report.arm_unavailable) armIssue = "runtime";
   }
   // A failed restore can still be relevant after the master switch is off.
   const armError = setup?.arm_sync_error ?? null;
   const armAlert = armIssue === "error" ? armError : armIssue && armWarnings[armIssue];
-  return { report, flags, flagsReady, armIssue, armError, armAlert, armStatus, active: report?.passthrough ?? null,
+  const armHint = armIssue && armHints[armIssue];
+  return { report, flags, flagsReady, armIssue, armError, armAlert, armHint, armStatus, active: report?.passthrough ?? null,
     legacy, supported, extensionUnsupported };
 }
 
@@ -211,13 +220,15 @@ export function captureStatus(input: HeadsetInput | null | undefined, streaming:
 
 export const alignmentPhases = {
   disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
-  creating: "正在创建锚点", measuring: "正在读取校准", applying: "正在接管",
+  creating: "正在创建锚点", applying: "正在应用变换",
   conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
   previewing: "正在请求预览",
-  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", paused: "已暂停", manual: "手动校准中",
+  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", manual: "手动校准中", importing: "正在导入",
 } as const;
 
-export const calibrationHint = "请确认校准仍适用。优先读取 Space Calibrator 已保存的静态档案，无需打开应用。若档案不匹配，请保持外部工具运行至保存完成，以便通过临时原点读取。恢复自动对齐前请撤销外部偏移。";
+export const transformSources = {
+  identity: "单位变换", anchor: "空间锚点", manual: "手动校准", imported: "Space Calibrator",
+} as const;
 
 export type SpatialAnchor = {
   target: string;
@@ -246,23 +257,22 @@ export type ManualTarget = { serial: string; tracker: boolean; role: string; val
 export type ManualCalibration = {
   id: number;
   serial: string;
-  external?: boolean;
-  saved?: boolean;
+  importing?: boolean;
   measuring?: boolean;
+  fitted?: boolean;
   offset_mm: XYZ;
   ready: boolean;
-  fitted: boolean;
   points: { source_m: XYZ; target_m: XYZ; error_mm?: number }[];
   fit?: { transform: Matrix3x4; rms_mm: number; max_mm: number };
   message: string;
 };
 
 export type ManualChange =
-  | { action: "start"; serial: string; saved?: boolean }
+  | { action: "import" }
+  | { action: "start"; serial: string }
   | { action: "offset"; id: number; offset_mm: XYZ }
   | { action: "remove"; id: number; index: number }
-  | { action: "save"; id: number; target?: string }
-  | { action: "center" | "sample" | "apply" | "adjust" | "end"; id: number };
+  | { action: "center" | "sample" | "apply" | "end"; id: number };
 
 function fixed(value: number, digits: number) {
   const text = value.toFixed(digits);
@@ -373,8 +383,8 @@ export type Alignment = {
   saved: number;
   applied: boolean;
   can_add: boolean;
-  can_pause: boolean;
-  can_resume: boolean;
+  current?: { source: keyof typeof transformSources; transform: Matrix3x4; external?: boolean } | null;
+  can_import?: boolean;
   can_cancel: boolean;
   targets?: ManualTarget[];
   can_manual?: boolean;
@@ -385,11 +395,23 @@ export type Alignment = {
   angle_error_deg: number | null;
 };
 
+export function alignmentPhase(alignment: Alignment) {
+  if (!alignment.enabled) return "disabled";
+  if (alignment.manual?.importing) return "importing";
+  if (alignment.manual) return "manual";
+  if (alignment.applied && alignment.phase === "conflict") return "active";
+  // A local correction stays active even when the anchor catalog is unavailable.
+  if (alignment.applied && !alignment.catalog_ready &&
+      (alignment.current?.source === "manual" || alignment.current?.source === "imported") &&
+      ["syncing", "waiting", "error"].includes(alignment.phase)) return "active";
+  return alignment.phase;
+}
+
 export type AlignmentChange =
   | { command: "set_alignment"; args: { enabled: boolean } }
   | { command: "manual_calibration"; args: { change: ManualChange } }
   | { command: "alignment_action"; args:
-    | { action: "add" | "pause" | "resume" | "cancel" }
+    | { action: "add" | "cancel" }
     | { action: "update" | "forget" | "delete" | "preview"; target: string }
     | { action: "rename"; target: string; name: string }
   };
@@ -488,7 +510,7 @@ export type Snapshot = Audio & {
 
 export function steamVrExitReminder(snapshot: Snapshot | null) {
   return snapshot?.phase === "listening" && snapshot.stream?.steamvr_running === true
-    ? "请先退出 SteamVR，再在头显端选择这台电脑。" : "";
+    ? "请先退出 SteamVR" : "";
 }
 
 export function steamVrMode(snapshot: Snapshot | null) {
@@ -657,12 +679,28 @@ export function direction(s: Snapshot | null, key: Direction): string {
   return s.active_audio ? "未传输" : "等待连接";
 }
 
+// Each direction can start or stop independently. Until a new connection
+// picks up a saved change, show the endpoint and mode actually in use.
+export function audioSummary(s: Snapshot) {
+  const output = s.downlink_active && s.active_audio ? s.active_audio : s;
+  const input = s.uplink_active && s.active_audio ? s.active_audio : s;
+  return {
+    output: output.output_id
+      ? s.outputs.find(d => d.id === output.output_id)?.name ?? "设备不可用"
+      : "系统默认播放设备",
+    input: input.device_id
+      ? s.devices.find(d => d.id === input.device_id)?.name ?? "设备不可用"
+      : s.devices.length ? "未选择" : "未检测到虚拟麦克风",
+    mode: micSources[input.mic_source],
+  };
+}
+
 export const phases: Record<string, [string, string]> = {
-  idle: ["串流服务已关闭", "开启服务后，头显就能在同一局域网内发现这台电脑。"],
-  listening: ["等待头显连接", "请在头显端选择这台电脑。"],
-  connected: ["正在启动 SteamVR", "已收到头显位姿，正在等待第一帧。"],
-  streaming: ["正在串流", "关闭控制面板不会中断串流。"],
-  reconnecting: ["头显待机", "SteamVR 保持运行，等待原头显重连。休眠唤醒后会自动重连，已退出应用时请重新点选电脑。"],
-  stopping: ["正在停止串流", "正在关闭本次启动的 SteamVR。"],
-  error: ["串流已结束", "请检查设备连接后重试。"],
+  idle: ["串流服务已关闭", "仅在可信局域网开启"],
+  listening: ["等待头显连接", "在头显上选择这台电脑"],
+  connected: ["头显已连接", "正在启动 SteamVR"],
+  streaming: ["正在串流", "头显已连接"],
+  reconnecting: ["头显待机", "等待头显重新连接"],
+  stopping: ["正在停止串流", "正在关闭 SteamVR"],
+  error: ["串流已结束", "请检查设备连接"],
 };

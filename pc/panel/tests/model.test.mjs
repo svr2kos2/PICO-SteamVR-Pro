@@ -1,9 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  applyingVideo, armFlagRequirements, canApply, captureOptions, captureStatus, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
+  alignmentPhase, applyingVideo, armFlagRequirements, audioSummary, canApply, captureOptions, captureStatus, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
   headsetReport, projectionStatus, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
+
+test("session alignment and anchor synchronization report independent states", () => {
+  const state = { enabled: true, applied: true, catalog_ready: false, phase: "error" };
+  for (const source of ["manual", "imported"]) {
+    for (const phase of ["syncing", "waiting", "error"]) {
+      const applied = { ...state, phase, current: { source } };
+      assert.equal(alignmentPhase(applied), "active");
+      assert.equal(alignmentPhase({ ...applied, applied: false }), phase);
+      assert.equal(alignmentPhase({ ...applied, manual: { importing: true } }), "importing");
+      assert.equal(alignmentPhase({ ...applied, manual: { fitted: true } }), "manual");
+      assert.equal(alignmentPhase({ ...applied, enabled: false }), "disabled");
+    }
+  }
+  assert.equal(alignmentPhase({ ...state, current: null }), "error");
+  assert.equal(alignmentPhase({ ...state, current: { source: "identity" } }), "error");
+  assert.equal(alignmentPhase({ ...state, phase: "blocked", current: { source: "manual" } }), "blocked");
+});
 
 const base = {
   phase: "idle",
@@ -24,6 +41,21 @@ const base = {
 test("an unavailable core cannot receive settings", () => {
   assert.equal(direction(null, "uplink"), "状态未知");
   assert.equal(canApply(null, preferences(base)), false);
+});
+
+test("overview follows each active audio route independently from the saved settings", () => {
+  const s = {
+    ...base, uplink: true, device_id: "next", devices: [{ id: "mic", name: "Virtual Mic" }, { id: "next", name: "Cable" }],
+    active_audio: { ...preferences(base), uplink: true, output_id: "out", device_id: "mic", mic_source: "VOICE_COMMUNICATION" },
+  };
+  assert.deepEqual(audioSummary({ ...s, downlink_active: true }),
+    { output: "Speakers", input: "Cable", mode: "原始采集" });
+  assert.deepEqual(audioSummary({ ...s, uplink_active: true }),
+    { output: "系统默认播放设备", input: "Virtual Mic", mode: "语音通话" });
+  assert.equal(audioSummary(base).input, "未检测到虚拟麦克风");
+  assert.equal(audioSummary({ ...s, device_id: null }).input, "未选择");
+  assert.equal(audioSummary({ ...s, devices: [] }).input, "设备不可用");
+  assert.equal(audioSummary({ ...s, output_id: "missing" }).output, "设备不可用");
 });
 
 test("controller fusion reports launch results separately from the saved preference", () => {
@@ -294,7 +326,7 @@ test("only confirmed SteamVR activity while listening prompts the user to exit",
   assert.equal(steamVrExitReminder(status), "");
   for (const running of [true, false, true, null, undefined]) {
     status.stream.steamvr_running = running;
-    assert.equal(steamVrExitReminder(status), running ? "请先退出 SteamVR，再在头显端选择这台电脑。" : "");
+    assert.equal(steamVrExitReminder(status), running ? "请先退出 SteamVR" : "");
   }
   status.stream.steamvr_running = true;
   for (const phase of ["idle", "connected", "streaming", "reconnecting", "stopping", "error"]) {

@@ -4,7 +4,10 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 import { preview } from "vite";
 
-const server = await preview({ preview: { host: "127.0.0.1" } });
+const server = await preview({
+  build: { outDir: process.env.PANEL_TEST_OUT_DIR ?? "dist" },
+  preview: { host: "127.0.0.1" },
+});
 let browser;
 try {
   browser = await chromium.launch({ channel: "msedge", headless: true });
@@ -193,15 +196,23 @@ try {
           const state = window.testState.alignment;
           const entry = state.anchors.find(a => a.target === args.target);
           if (command === "set_alignment") {
-            Object.assign(state, { enabled: args.enabled, phase: args.enabled ? "waiting" : "disabled" });
+            const live = window.testState.phase === "streaming";
+            const ready = args.enabled && live && (state.catalog_ready || state.cached);
+            const current = ready && state.anchors.find(a => a.visible && a.saved);
+            Object.assign(state, {
+              enabled: args.enabled, phase: current ? "active" : args.enabled ? "waiting" : "disabled",
+              applied: !!current, message: "",
+              current: current ? { source: "anchor", transform: [1, 0, 0, 1.25, 0, 1, 0, 0, 0, 0, 1, -1.5] } : null,
+              cached: !ready && (state.catalog_ready || state.cached), catalog_ready: ready,
+            });
+            for (const item of state.anchors) {
+              item.selected = item === current;
+              item.can_update = ready && item.visible;
+            }
           } else if (args.action === "add" && state.can_add) {
             Object.assign(state, { phase: "creating", can_add: false, can_cancel: true });
           } else if (args.action === "cancel" && state.can_cancel) {
-            Object.assign(state, { phase: "ready", can_add: true, can_cancel: false });
-          } else if (args.action === "pause" && state.can_pause) {
-            Object.assign(state, { phase: "paused", applied: false, can_pause: false, can_resume: true });
-          } else if (args.action === "resume" && state.can_resume) {
-            Object.assign(state, { phase: "active", applied: true, can_pause: true, can_resume: false });
+            Object.assign(state, { phase: state.applied ? "active" : "ready", can_add: true, can_cancel: false, message: "" });
           } else if (args.action === "rename" && entry) {
             entry.name = args.name;
           } else if (args.action === "preview" && entry?.visible && entry.can_preview) {
@@ -237,13 +248,19 @@ try {
     };
   });
 
-  const text = (label) => page.getByText(label, { exact: true });
+  const tabs = ["概览", "画面", "音频", "输入", "环境", "设置"];
+  const nav = page.getByRole("navigation");
+  const text = label => ["刷新状态", "重新检测"].includes(label)
+    ? page.getByRole("button", { name: label, exact: true })
+    : (tabs.includes(label) ? nav : page).getByText(label, { exact: true });
+  const refreshStatus = page.getByRole("button", { name: "刷新状态", exact: true });
   const playback = page.getByRole("switch", { name: "音频输出" });
   const mic = page.getByRole("switch", { name: "音频输入" });
   const sharing = page.getByRole("switch", { name: "共享输入数据" });
   const privateMode = page.getByRole("switch", { name: "使用私有 SteamVR 实例" });
   await page.goto(server.resolvedUrls.local[0]);
   await text("尚未连接核心").waitFor();
+  assert.equal(await page.getByText(/关闭窗口后，可从系统托盘重新打开/).count(), 0);
   const back = page.getByRole("button", { name: "返回", exact: true });
   assert(await back.isDisabled());
   await text("输入").click();
@@ -295,6 +312,19 @@ try {
   });
   await text("重新连接").click();
   await text("重新检测").waitFor();
+  assert.equal(await text("重新检测").innerText(), "");
+  await checkHelp(page, "音频输出", /全部声音.*默认设备保持不变/);
+  await checkHelp(page, "音频输入", /VRChat.*VB-CABLE/);
+  await checkHelp(page, "音频生效时间", /立即停止.*短暂中断.*下次连接/);
+  const modeHelp = page.getByRole("button", { name: "处理模式说明" });
+  await modeHelp.focus();
+  await page.getByRole("tooltip").filter({ hasText: /原始采集.*UNPROCESSED/s }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.getByRole("tooltip").count(), 0);
+  await modeHelp.click();
+  await page.getByRole("tooltip").waitFor();
+  await page.keyboard.press("Tab");
+  await page.getByRole("tooltip").waitFor({ state: "hidden" });
   assert(await playback.isChecked());
   assert(await mic.isDisabled());
 
@@ -303,6 +333,7 @@ try {
   const source = page.getByLabel("麦克风处理模式");
   assert.equal(await output.inputValue(), "");
   assert.equal(await source.inputValue(), "UNPROCESSED");
+  assert.equal(await source.locator("option:checked").innerText(), "原始采集");
   assert.equal(await source.locator("option").count(), 4);
   await output.selectOption("speaker-1");
   await page.evaluate(() => { window.testState.outputs = []; });
@@ -344,25 +375,53 @@ try {
   });
   await text("概览").click();
   await text("等待头显连接").waitFor();
-  await page.getByText(/本机地址.*192\.168\.1\.2/).waitFor();
-  const guidance = text("请在头显端选择这台电脑。");
+  await text("本机地址").waitFor();
+  await text("192.168.1.2").waitFor();
+  assert.match(await page.locator("main").innerText(), /Wi-Fi/);
+  const overviewVideo = page.locator("#overview-video");
+  const overviewAudio = page.locator("#overview-audio");
+  for (const value of ["5184 × 5184", "600 Mbps", "AVC", "P1"]) {
+    assert(await overviewVideo.getByText(value).isVisible());
+  }
+  for (const value of ["Speakers", "Virtual mic", "等待连接", "语音识别"]) {
+    assert(await overviewAudio.getByText(value).isVisible());
+  }
+  for (const [width, height] of [[640, 480], [1024, 680]]) {
+    await page.setViewportSize({ width, height });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert(await page.locator("#overview-settings").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+  }
+  for (const tab of tabs.slice(1)) {
+    const name = tab === "设置" ? "通用设置" : tab + "设置";
+    await page.getByRole("button", { name, exact: true }).click();
+    assert.equal(await text(tab).getAttribute("aria-current"), "page");
+    await back.click();
+    assert.equal(await text("概览").getAttribute("aria-current"), "page");
+  }
+  const guidance = text("在头显上选择这台电脑");
   const exitReminder = page.getByText(/请先退出 SteamVR/);
   await guidance.waitFor(); // Older cores don't report SteamVR activity.
-  await page.evaluate(() => { window.testState.stream.steamvr_running = true; });
-  await text("刷新状态").click();
+  assert.equal(await refreshStatus.innerText(), "");
+  assert.match(await refreshStatus.getAttribute("title"), /读取/);
+  const beforeRefresh = await page.evaluate(() => {
+    window.testState.stream.steamvr_running = true;
+    return window.calls.length;
+  });
+  await refreshStatus.click();
   await exitReminder.waitFor();
+  const reads = await page.evaluate(start => window.calls.slice(start), beforeRefresh);
+  assert(reads.length > 0 && reads.every(command => command === "status"));
   await page.evaluate(() => { window.testState.stream.error = "头显连接失败。"; });
-  await text("刷新状态").click();
+  await refreshStatus.click();
   await text("头显连接失败。").waitFor();
   assert.equal(await exitReminder.count(), 0);
   await page.evaluate(() => { window.testState.stream.error = null; });
-  await text("刷新状态").click();
+  await refreshStatus.click();
   await exitReminder.waitFor();
   await page.evaluate(() => { window.testState.stream.steamvr_running = false; });
   await guidance.waitFor({ timeout: 6000 }); // Normal polling clears the warning.
   assert.equal(await exitReminder.count(), 0);
   assert(!(await page.evaluate(() => window.calls.includes("start_stream"))));
-  await text("等待连接").waitFor();
   await text("关闭服务").click();
   await text("串流服务已关闭").waitFor();
   await text("开启服务").click();
@@ -372,6 +431,11 @@ try {
   await text("2160 × 2160").waitFor();
   await text("参考视场 105°").waitFor();
   assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|OpenXR|AADT/).count(), 0);
+  await text("自动保存，下次串流生效").waitFor();
+  await checkHelp(page, "画面指标", /当前会话的实际参数.*PPD/);
+  await checkHelp(page, "画质档位", /部分游戏会沿用原渲染尺寸/);
+  await checkHelp(page, "目标码率", /左右眼平分总码率/);
+  await checkHelp(page, "编码质量", /串流中可实时调整/);
   const format = page.getByRole("group", { name: "编码格式" });
   const preset = page.getByRole("group", { name: "编码质量" });
   const avc = format.getByRole("radio", { name: /AVC.*H\.264/ });
@@ -451,7 +515,7 @@ try {
   await text("眼动跟随").waitFor();
   await text("51.8").waitFor();
   await text("当前会话 · 传奇+ · 550 Mbps · AVC P1").waitFor();
-  await page.getByText(/切换画质档位或编码格式可能短暂黑屏/).waitFor();
+  await page.getByText(/切换画质或编码格式可能短暂黑屏/).waitFor();
 
   // The active snapshot stays authoritative until the encoder confirms a change.
   await page.evaluate(() => { window.holdVideo = true; });
@@ -504,21 +568,31 @@ try {
     window.testState.stream.hevc_supported = false;
   });
   await text("刷新状态").click();
-  await page.getByText(/画质档位与编码格式将在下次新会话生效/).waitFor();
+  await page.getByText(/画质档位与编码格式下次新会话生效/).waitFor();
   await hevc.check();
   await p5.check();
   await quality.fill("5");
   await rate.fill("575");
   await text("当前会话 · 高清 · 575 Mbps · AVC P5").waitFor();
-  await page.getByText(/当前头显不支持 HEVC，本次使用 AVC/).waitFor();
-  assert.equal(await page.getByText(/编码格式将在下次新会话生效/).count(), 0);
+  await text("头显不支持 HEVC，本次使用 AVC").waitFor();
+  await checkHelp(page, "编码格式", /保留 HEVC 偏好/);
+  assert.equal(await page.getByText(/编码格式下次新会话生效/).count(), 0);
   assert.equal(await page.evaluate(() => window.testState.video.codec), "hevc");
   assert(await hevc.isChecked());
   assert.equal(await quality.inputValue(), "5");
   assert.equal(await text("正在应用…").count(), 0);
+  // Show the actual legacy stream while the saved preference remains HEVC.
+  await text("概览").click();
+  assert(await overviewVideo.getByText("2208 × 2208").isVisible());
+  assert(await overviewVideo.getByText("AVC").isVisible());
+  assert.equal(await overviewVideo.getByText("HEVC").count(), 0);
+  assert(await text("90.0 fps").isVisible());
+  assert(await text("1.3 ms").isVisible());
+  await back.click();
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await text("刷新状态").click();
-  await page.getByText(/头显待机，等待重连/).waitFor();
+  await text("自动保存，等待头显重新连接").waitFor();
+  assert.equal(await text("眼动跟随").count(), 0);
   await page.evaluate(() => {
     window.testState.phase = "streaming";
     window.testState.stream.video_error = "调整码率失败";
@@ -541,7 +615,7 @@ try {
   await page.waitForFunction(() => !!window.releasePoll);
   await rate.fill("625");
   await text("当前会话 · 超高清+ · 625 Mbps · HEVC P5").waitFor();
-  assert.equal(await page.getByText(/当前头显不支持 HEVC/).count(), 0);
+  assert.equal(await text("头显不支持 HEVC，本次使用 AVC").count(), 0);
   await page.evaluate(() => { window.pausePoll = false; window.releasePoll(); window.releasePoll = null; });
   assert.equal(await page.getByRole("alert").count(), 0);
 
@@ -570,9 +644,13 @@ try {
     state.uplink_active = true;
   });
   await text("刷新状态").click();
+  await text("概览").click();
+  assert(await overviewAudio.getByText("传输中").isVisible());
+  assert(await overviewAudio.getByText("原始采集").isVisible());
+  assert.equal(await overviewAudio.getByText("语音识别").count(), 0);
   await text("音频").click();
   await text("当前使用 Virtual mic · 原始采集").waitFor();
-  await text("新设置将在下次连接时使用。").waitFor();
+  await text("新设置下次连接生效").waitFor();
   assert.equal(await source.inputValue(), "VOICE_RECOGNITION");
   await page.evaluate(() => {
     window.testState.active_audio.mic_source = "VOICE_RECOGNITION";
@@ -600,7 +678,7 @@ try {
   const before = await page.evaluate(() => structuredClone(window.testState));
   const offset = await page.evaluate(() => window.calls.length);
   await text("设置").click();
-  await page.getByText(/Windows 登录会话.*共享内存.*授权.*双手关节与捏合强度/).waitFor();
+  await checkHelp(page, "共享输入数据", /Windows 登录会话.*共享内存.*授权.*双手关节与捏合强度/);
   assert.equal(await text("手势模块").count(), 0);
   assert.equal(await page.getByText(/注视点编码|双眼投影/).count(), 0);
   assert(!(await sharing.isChecked()));
@@ -674,12 +752,12 @@ try {
     window.testState.stream.error = "与头显的连接已中断。";
     window.rejectStop = true;
   });
-  await text("刷新状态").click();
+  await refreshStatus.click();
   await text("头显待机").waitFor();
-  assert(await page.getByText(/SteamVR 保持运行，等待原头显重连/).isVisible());
-  assert(await page.getByText(/停止串流或退出 PSVRP 会关闭/).isVisible());
-  assert.equal(await page.getByText(/30 秒|头显驱动已就绪/).count(), 0);
+  assert(await text("等待头显重新连接").isVisible());
+  assert.equal(await page.getByText(/休眠唤醒后|30 秒|头显驱动已就绪|192\.168\.1\.3|发送帧率|编码耗时/).count(), 0);
   const stop = text("停止串流");
+  assert.match(await stop.getAttribute("title"), /关闭.*SteamVR/);
   assert(await stop.isEnabled());
   assert(await stop.evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
   await stop.click();
@@ -702,11 +780,26 @@ try {
   server.httpServer.close();
 }
 
+async function checkHelp(page, label, pattern) {
+  const button = page.getByRole("button", { name: label + "说明", exact: true });
+  const tooltip = page.getByRole("tooltip");
+  await button.hover();
+  await tooltip.waitFor();
+  assert.match(await tooltip.innerText(), pattern);
+  assert.equal(await button.getAttribute("aria-describedby"), await tooltip.getAttribute("id"));
+  assert(await tooltip.evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight;
+  }));
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+}
+
 async function checkSteamVrMode(page, text, toggle, sharing) {
   const start = await page.evaluate(() => window.calls.length);
-  const pending = page.getByText(/在概览页停止串流，再开启服务并重新连接头显/);
+  const pending = page.getByText("下次启动 SteamVR 时生效", { exact: true });
   assert(!(await toggle.isChecked()));
-  assert(await page.getByText(/默认沿用.*SteamVR 设置、输入绑定和其他驱动.*跳过 PICO Connect 驱动.*外部驱动只加载 PSVRP/).isVisible());
+  await checkHelp(page, "私有 SteamVR 实例", /默认沿用.*SteamVR 设置、输入绑定和其他驱动.*跳过 PICO Connect 驱动.*外部驱动只加载 PSVRP/);
   assert(await page.getByText(/下次启动将使用个人环境/).isVisible());
   assert.equal(await page.getByText(/请先退出 SteamVR/).count(), 0);
   assert.equal(await pending.count(), 0);
@@ -735,7 +828,8 @@ async function checkSteamVrMode(page, text, toggle, sharing) {
   await page.evaluate(() => { window.pauseMode = false; window.releaseMode(); });
   await pending.waitFor();
   assert(await toggle.isChecked());
-  assert(await page.getByText(/本次使用个人环境.*下次启动 SteamVR 时将切换到私有实例/).isVisible());
+  assert(await page.getByText(/本次使用个人环境.*下次切换到私有实例/).isVisible());
+  await checkHelp(page, "切换环境", /在概览页停止串流，再开启服务并重新连接头显/);
   assert.equal(await page.getByRole("alert").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.testState), { ...before, private_steamvr: true });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -768,7 +862,7 @@ async function checkSteamVrMode(page, text, toggle, sharing) {
   assert.equal(await pending.count(), 0);
   await toggle.click();
   assert(!(await toggle.isChecked()));
-  assert(await page.getByText(/本次使用私有实例.*下次启动 SteamVR 时将切换到个人环境/).isVisible());
+  assert(await page.getByText(/本次使用私有实例.*下次切换到个人环境/).isVisible());
   assert(await pending.isVisible());
   assert.deepEqual(await page.evaluate(() => window.steamVrChanges), [
     { enabled: true }, { enabled: true }, { enabled: false },
@@ -790,7 +884,7 @@ async function checkAlignment(page, text) {
       private_steamvr: true, phase: "listening",
       alignment: {
         enabled: false, catalog_ready: false, cached: false, phase: "disabled", message: "", devices: 0,
-        saved: 1, applied: false, can_add: false, can_cancel: false, can_pause: false, can_resume: false,
+        saved: 1, applied: false, can_add: false, can_cancel: false, current: null, can_import: false,
         position_error_mm: null, angle_error_deg: null,
         station_universe: null, station_status_known: false, online_stations: 0, valid_stations: 0, stations: [],
         anchors: [{
@@ -819,7 +913,9 @@ async function checkAlignment(page, text) {
   const deleteAnchor = page.getByRole("button", { name: "删除锚点", exact: true });
   assert.equal(await deleteAnchor.count(), 0);
   assert.equal(await room.count(), 0);
-  assert(await page.getByText(/锚点和校准保存在头显上/).isVisible());
+  assert(await text("开启空间对齐后可用").isVisible());
+  await checkHelp(page, "空间对齐", /多点校准.*自动恢复对齐.*关闭后撤销偏移并停止同步.*旧版头显应用需更新/);
+  await checkHelp(page, "空间锚点", /添加、绑定或更新锚点.*当前变换.*保存到头显/);
   await page.evaluate(() => {
     window.testState.private_steamvr = false;
     window.rejectAlignment = true;
@@ -840,12 +936,28 @@ async function checkAlignment(page, text) {
   });
   await text("刷新状态").click();
   assert.equal(await room.count(), 0);
-  assert(await page.getByText(/旧版头显客户端请更新后重连/).isVisible());
+  assert(await toggle.isEnabled());
+  assert.equal(await page.getByText(/停止串流后可更改开关/).count(), 0);
+  assert(await text("等待头显同步锚点").isVisible());
+  await checkHelp(page, "空间锚点", /旧版头显客户端请更新后重连/);
+  // A permission prompt on the headset may keep the initial sync pending.
+  // It must be possible to turn the feature off without waiting for it.
+  await page.evaluate(() => {
+    Object.assign(window.testState.alignment, { phase: "syncing", catalog_ready: false });
+  });
+  await text("刷新状态").click();
+  assert(await toggle.isEnabled());
+  await toggle.click();
+  assert(!(await toggle.isChecked()));
+  assert.equal(await room.count(), 0);
+  await toggle.click();
+  assert(await toggle.isChecked());
   await page.evaluate(() => {
     Object.assign(window.testState.alignment, { phase: "syncing", catalog_ready: true });
   });
   await text("刷新状态").click();
   assert(await text("正在同步锚点").isVisible());
+  assert(await toggle.isEnabled());
   assert(await remove.isDisabled());
   assert(await room.getByRole("button", { name: "重命名" }).isDisabled());
   assert(await text("添加锚点").isDisabled());
@@ -853,17 +965,20 @@ async function checkAlignment(page, text) {
     Object.assign(window.testState.alignment, { phase: "ready", can_add: false });
   });
   await text("刷新状态").click();
-  assert(await toggle.isDisabled());
+  assert(await toggle.isEnabled());
   assert(await text("添加锚点").isDisabled());
   assert(await page.getByText(/保存锚点需要至少一台基站的有效位姿/).isVisible());
   await page.evaluate(() => {
-    Object.assign(window.testState.alignment, { can_add: true, valid_stations: 1 });
+    Object.assign(window.testState.alignment, { can_add: true, valid_stations: 1,
+      current: { source: "identity", transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] } });
   });
   await text("刷新状态").click();
   assert(await text("添加锚点").isEnabled());
   assert.equal(await page.getByText(/保存锚点需要至少一台基站/).count(), 0);
-  const staticHint = /请确认校准仍适用.*优先读取 Space Calibrator 已保存的静态档案.*无需打开应用.*若档案不匹配.*临时原点.*撤销外部偏移/;
-  assert(await page.getByText(staticHint).isVisible());
+  assert(await text("单位变换").isVisible());
+  assert(await text("使用当前变换").isVisible());
+  assert(await text("导入 Space Calibrator").isDisabled());
+  await checkHelp(page, "空间锚点", /添加、绑定或更新锚点.*当前变换.*保存到头显/);
   assert(await page.getByText(/等待 Lighthouse 设备上线并识别当前房间/).isVisible());
   assert.equal(await page.getByText(/当前基站在线|基站移动/).count(), 0);
   assert(await room.getByText("未定位").isVisible());
@@ -890,16 +1005,19 @@ async function checkAlignment(page, text) {
   assert.equal(await page.evaluate(() => window.testState.alignment.saved), 1);
   await text("添加锚点").click();
   await text("正在创建锚点").waitFor();
+  assert(await toggle.isDisabled());
+  assert(await text("取消操作").isEnabled());
   assert(await remove.isDisabled());
-  await page.evaluate(() => { window.testState.alignment.phase = "measuring"; });
-  await text("正在读取校准").waitFor({ timeout: 2500 }); // No manual refresh.
+  await page.evaluate(() => { window.testState.alignment.message = "等待头显确认新锚点"; });
+  await text("等待头显确认新锚点").waitFor({ timeout: 2500 }); // No manual refresh.
   await text("取消操作").click();
   await text("已就绪").waitFor();
 
   await page.evaluate(() => {
     const state = window.testState.alignment;
     Object.assign(state, {
-      phase: "active", can_pause: true, applied: true, can_add: false,
+      phase: "active", applied: true, can_add: false,
+      current: { source: "anchor", transform: [1, 0, 0, 1.25, 0, 1, 0, 0, 0, 0, 1, -1.5] },
       station_universe: "18446744073709551615", station_status_known: true, online_stations: 1, valid_stations: 0,
       stations: [
         { serial: "LHB-019ABE35", origin: true, connected: true, valid: false,
@@ -928,15 +1046,16 @@ async function checkAlignment(page, text) {
   assert(await text("当前使用").isVisible());
   assert(await room.getByText(/当前没有基站上报有效位姿/).isVisible());
   assert(await text("当前基站在线 1 台 · 位姿有效 0 台").isVisible());
-  assert(await page.getByText(/驱动暂未提供有效的位置和朝向/).isVisible());
+  assert(await text("部分基站在线，驱动位姿待上报").isVisible());
+  await checkHelp(page, "基站状态", /驱动暂未提供有效的位置和朝向/);
   assert(await text("已保存 3 台基站（保存时驱动位姿有效 2 台）").isVisible());
-  assert(await page.getByText(/旧版头显客户端请更新后重连/).isVisible());
+  assert.match(await text("暂时无法从头显删除锚点").getAttribute("title"), /旧版头显客户端请更新后重连/);
   assert.equal(await deleteAnchor.count(), 0);
   assert(await remove.isEnabled());
   assert(await text("添加锚点").isDisabled());
   assert(await page.getByText(/保存锚点需要至少一台基站的有效位姿/).isVisible());
   assert.equal(await text("绑定对齐").count(), 0);
-  assert.equal(await page.getByText(staticHint).count(), 0);
+  assert(await text("空间锚点 · " + longName).isVisible());
   const preview = page.getByRole("button", { name: "在头显中预览" });
   assert.equal(await preview.count(), 0); // Older connected headset.
   await page.evaluate(() => {
@@ -944,7 +1063,7 @@ async function checkAlignment(page, text) {
   });
   await text("刷新状态").click();
   assert.equal(await preview.count(), 2);
-  assert(await page.getByText(/预览会暂停串流.*退出预览后会自动恢复串流/).isVisible());
+  assert(await page.getByText(/预览会暂停串流.*退出预览后自动恢复/).isVisible());
   assert.match(await preview.first().getAttribute("title"), /预览会暂停串流.*退出预览后会自动恢复串流/);
   await row("abcd1234").getByRole("button", { name: "在头显中预览" }).click();
   await text("正在请求预览").waitFor();
@@ -957,23 +1076,44 @@ async function checkAlignment(page, text) {
   await checkAnchorComparison(page, room);
   await checkStations(page);
   assert(await text("添加锚点").isEnabled());
-  assert(await page.getByText(/新锚点将使用当前对齐/).isVisible());
+  assert(await text("使用当前变换").isVisible());
   assert.equal(await text("更新锚点").count(), 0);
   await text("绑定对齐").click();
-  assert(await page.getByRole("dialog").getByText(/将使用当前对齐.*仅保存当前位姿有效的基站.*位置和朝向/).isVisible());
+  assert(await page.getByRole("dialog").getByText(/将保存当前变换.*位姿有效的基站.*位置和朝向/).isVisible());
   await text("确认绑定").click();
   await text("共 2 个 · 已绑定 2 · 已定位 2").waitFor();
-  await text("暂停对齐").click();
-  await text("恢复自动对齐").click();
+  // One live switch controls both the active offset and anchor sync.
+  assert.equal(await page.getByRole("button", { name: /暂停对齐|恢复自动对齐/ }).count(), 0);
+  assert(await toggle.isChecked());
+  await toggle.click();
+  assert(!(await toggle.isChecked()));
+  assert(await text("上次同步 · 只读").isVisible());
+  assert(await text("基站状态").isVisible());
+  assert(await remove.isDisabled());
+  assert.equal(await preview.count(), 0);
+  assert.equal(await text("当前使用").count(), 0);
+  assert.equal(await text("重新校准").count(), 0);
+  await page.evaluate(() => { window.testState.alignment.message = "已撤销对齐。旧版头显仍在同步锚点，重新连接后停止同步。"; });
+  await text("刷新状态").click();
+  assert(await page.getByText(/旧版头显仍在同步锚点/).isVisible());
+  await text("概览").click();
+  assert.equal(await page.locator("#overview-environment").getByText("空间对齐", { exact: true })
+    .evaluate(label => label.nextElementSibling.innerText), "已关闭");
+  await text("环境").click();
+  await toggle.click();
+  assert(await toggle.isChecked());
+  assert(await text("已对齐").isVisible());
+  assert(await remove.isEnabled());
+  assert.equal(await page.evaluate(() => window.testState.phase), "streaming");
   await page.evaluate(() => {
     const state = window.testState.alignment;
     Object.assign(state, {
-      phase: "active", applied: true, can_add: true, can_pause: true,
+      phase: "active", applied: true, can_add: true,
       position_error_mm: 63.17, angle_error_deg: 4, message: "已按锚点对齐。", valid_stations: 1,
     });
     state.anchors.forEach(a => { a.can_delete = true; });
     state.stations[0].valid = true;
-    Object.assign(state.anchors[0], { selected: true, can_update: false, warning: "此锚点与其他锚点的对齐结果冲突。", station_summary: "" });
+    Object.assign(state.anchors[0], { selected: true, can_update: true, warning: "此锚点与其他锚点的对齐结果冲突。", station_summary: "" });
   });
   await text("刷新状态").click();
   await text("已对齐").waitFor();
@@ -983,39 +1123,44 @@ async function checkAlignment(page, text) {
   assert(await text("4.00°").isVisible());
   assert(await text("此锚点与其他锚点的对齐结果冲突。").isVisible());
   assert(await text("当前基站在线 1 台 · 位姿有效 1 台").isVisible());
-  assert.equal(await page.getByText(/驱动暂未提供有效的位置和朝向/).count(), 0);
+  assert.equal(await text("部分基站在线，驱动位姿待上报").count(), 0);
   assert(await text("已保存 3 台基站（保存时驱动位姿有效 2 台）").isVisible());
-  assert.equal(await page.getByText(/旧版头显客户端/).count(), 0);
+  assert.equal(await text("暂时无法从头显删除锚点").count(), 0);
   await text("概览").click();
-  assert(await page.getByRole("alert").filter({ hasText: "对齐仍生效。此锚点与其他锚点的对齐结果冲突。" }).isVisible());
+  const alignmentAlert = page.getByRole("alert").filter({ hasText: "对齐仍生效" });
+  assert(await alignmentAlert.isVisible());
+  assert.equal(await alignmentAlert.getAttribute("title"), "此锚点与其他锚点的对齐结果冲突。");
+  assert(await page.locator("#overview-environment").getByText("已对齐").isVisible());
   await text("查看锚点").click();
   assert.equal(await page.evaluate(() => document.activeElement.id), "anchors-title");
   assert(await text("空间锚点").evaluate(el => el.getBoundingClientRect().top < innerHeight));
-  await text("暂停对齐").click();
-  await page.evaluate(() => {
-    Object.assign(window.testState.alignment.anchors[0], { selected: false, can_update: true });
-  });
+  assert.equal(await text("重新校准").count(), 0);
+  assert(await toggle.isChecked());
+  assert(await room.getByRole("button", { name: "更新锚点" }).isEnabled());
   await text("刷新状态").click();
   for (const width of [1024, 700, 640]) {
     await page.setViewportSize({ width, height: 480 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
       [...document.querySelectorAll("main, main li")].every(e => e.scrollWidth <= e.clientWidth + 1)));
   }
-  await text("更新锚点").click();
+  await room.getByRole("button", { name: "更新锚点" }).click();
   assert(await page.getByText(/将替换此锚点的对齐和基站记录/).isVisible());
-  assert(await page.getByRole("dialog").getByText(staticHint).isVisible());
+  assert(await page.getByRole("dialog").getByText(/将保存当前变换/).isVisible());
   await text("确认更新").click();
   await text("此锚点与其他锚点的对齐结果冲突。").waitFor({ state: "detached" });
+  assert(await toggle.isChecked());
+  assert(await text("已对齐").isVisible());
   const second = row("abcd1234");
   const deleteSecond = second.getByRole("button", { name: "删除锚点" });
   await deleteSecond.click();
-  assert(await page.getByText(/永久删除头显中的空间锚点、名称和校准数据.*需要重新校准/).isVisible());
+  assert(await page.getByText(/永久删除头显中的空间锚点、名称和校准数据.*无法恢复/).isVisible());
   // The pending destructive action must close on loss of visibility or support.
   await page.evaluate(() => { window.testState.alignment.anchors[1].can_delete = false; });
   await text("确认删除锚点").waitFor({ state: "detached", timeout: 2500 });
   await page.evaluate(() => {
     const state = window.testState.alignment;
-    Object.assign(state, { phase: "ready", can_add: true, can_pause: true, message: "" });
+    Object.assign(state, { phase: "ready", applied: false, can_add: true, message: "" });
+    state.anchors[0].selected = false;
     state.anchors[1].can_delete = true;
     state.anchors.push({
       target: "4".repeat(32), anchor: "bef00461", name: "", saved: false, visible: false,
@@ -1026,6 +1171,7 @@ async function checkAlignment(page, text) {
   await deleteSecond.click();
   await text("确认删除锚点").click();
   await text("正在删除锚点").waitFor();
+  assert(await toggle.isDisabled());
   assert(await remove.isDisabled());
   assert(await text("添加锚点").isDisabled());
   assert(await second.isVisible());
@@ -1086,17 +1232,25 @@ async function checkAlignment(page, text) {
   });
   await dialog.waitFor({ state: "detached", timeout: 2500 });
   assert.equal(await room.count(), 0);
+  assert(await toggle.isEnabled());
+  await toggle.click();
+  assert(!(await toggle.isChecked()));
+  assert(await text("基站状态").isVisible());
+  await toggle.click();
+  assert(await toggle.isChecked());
+  assert.equal(await page.evaluate(() => window.testState.phase), "reconnecting");
   await checkCachedAnchors(page, text, room);
   assert.deepEqual(await page.evaluate(() => window.alignmentChanges), [
-    { enabled: true }, { enabled: true },
+    { enabled: true }, { enabled: true }, { enabled: false }, { enabled: true },
     { action: "rename", target: "1".repeat(32), name: longName },
     { action: "rename", target: "1".repeat(32), name: longName },
     { action: "add" }, { action: "cancel" },
     { action: "preview", target: "2".repeat(32) },
-    { action: "update", target: "2".repeat(32) }, { action: "pause" }, { action: "resume" }, { action: "pause" },
+    { action: "update", target: "2".repeat(32) }, { enabled: false }, { enabled: true },
     { action: "update", target: "1".repeat(32) }, { action: "delete", target: "2".repeat(32) },
     { action: "rename", target: "4".repeat(32), name: "另一间房" },
     { action: "delete", target: "4".repeat(32) }, { action: "forget", target: "3".repeat(32) },
+    { enabled: false }, { enabled: true },
   ]);
   assert(await page.evaluate(offset => window.calls.slice(offset)
     .every(cmd => ["status", "set_alignment", "alignment_action", "alignment_details"].includes(cmd)), start));
@@ -1113,45 +1267,88 @@ async function checkManualCalibration(page, text) {
     window.manualChanges = [];
     window.testState.phase = "streaming";
     Object.assign(window.testState.alignment, {
-      enabled: true, catalog_ready: true, cached: false, phase: "ready", can_manual: true,
-      message: "", valid_stations: 1, can_add: true, can_cancel: false,
+      enabled: true, catalog_ready: false, cached: false, phase: "syncing", can_manual: true, can_import: true,
+      current: { source: "identity", transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] },
+      position_error_mm: null, angle_error_deg: null, applied: false,
+      message: "", valid_stations: 0, can_add: false, can_cancel: false,
       targets: [
         { serial: "LHR-INDEX", role: "left", tracker: false, valid: false },
         { serial, role: "", tracker: true, valid: true },
       ],
-      anchors: [{ target, name: "测试", visible: true, saved: true, anchor: "aa", can_delete: true, can_update: true }],
+      anchors: [],
     });
   }, { serial, target });
   await text("刷新状态").click();
   const reply = state => page.evaluate(s => { window.manualReply = s; }, state);
+  const refresh = async state => {
+    await page.evaluate(s => { Object.assign(window.testState.alignment, s); }, state);
+    await text("刷新状态").click();
+  };
   const choose = page.getByLabel("Lighthouse 采样设备");
-  const origin = page.getByRole("combobox", { name: "起点" });
+  const importButton = text("导入 Space Calibrator");
   const start = text("开始校准");
   const sample = text("采样");
-  assert.equal(await origin.inputValue(), "current");
-  assert(await page.getByText(/外部粗校可保持生效.*缩放设为 1/).isVisible());
+  const alignment = page.getByRole("region", { name: "空间对齐", exact: true });
+  assert.deepEqual(await alignment.getByRole("heading", { level: 3 }).allTextContents(),
+    ["当前变换", "手动多点校准", "基站状态", "空间锚点"]);
+  assert.equal(await alignment.locator(".settings-card").count(), 0);
+  assert.equal(await page.getByRole("combobox", { name: "起点" }).count(), 0);
+  const current = page.getByRole("region", { name: "当前变换", exact: true });
+  await checkHelp(page, "当前变换", /Lighthouse 到 PICO.*调平.*静态档案并立即应用/);
+  await checkHelp(page, "手动多点校准", /从当前变换开始.*无需锚点.*手追接管.*实体手柄.*自动解除/);
+  assert(await current.getByText("单位变换").isVisible());
+  assert(await importButton.isEnabled());
+  assert(await text("添加锚点").isDisabled());
   assert(await start.isDisabled());
   await choose.selectOption("LHR-INDEX");
   assert(await choose.getByText(/左手柄.*LHR-INDEX.*未定位/).count());
   assert(await start.isDisabled());
   await choose.selectOption(serial);
-  const manual = { id, serial, offset_mm: [0, 0, 0], ready: true, fitted: false, external: true, points: [], message: "" };
-  await reply({ phase: "manual", can_manual: false, can_add: false,
-    manual: { ...manual, external: false, measuring: true, ready: false } });
+  assert(await start.isEnabled());
+  const manual = { id, serial, offset_mm: [0, 0, 0], ready: true, fitted: false, points: [], message: "" };
+  // Both commands work before permission or catalog sync. An automatic
+  // device choice on import must not replace the user's explicit selection.
+  await page.evaluate(() => { window.testState.alignment.targets[0].valid = true; });
+  const importing = { ...manual, id: 15, importing: true, serial: "LHR-INDEX", ready: false };
+  await reply({ manual: importing, can_manual: false, can_import: false });
+  await importButton.click();
+  assert(await text("正在导入 Space Calibrator，请放稳设备").isVisible());
+  assert(await text("取消导入").isEnabled());
+  assert(await importButton.isDisabled());
+  assert.equal(await sample.count(), 0);
+  assert.equal(await text("归零").count(), 0);
+  await reply({ manual: null, can_manual: true, can_import: true });
+  await text("取消导入").click();
+  assert(await current.getByText("单位变换").isVisible());
+  assert.equal(await choose.inputValue(), serial);
+  await reply({ manual: { ...importing, id: 16 }, can_manual: false, can_import: false });
+  await importButton.click();
+  const imported = { source: "imported", transform: [1, 0, 0, 1.234567, 0, 1, 0, -0.02, 0, 0, 1, -0.1] };
+  await refresh({ manual: null, phase: "active", applied: true, current: imported, can_manual: true, can_import: true });
+  assert(await text("Space Calibrator").isVisible());
+  assert(await text("已对齐").isVisible());
+  assert.equal(await choose.inputValue(), serial);
+  assert(await current.getByText(/X1.235/).isVisible());
+  await current.locator("summary").click();
+  assert.match(await current.locator("pre").innerText(), /1\.234567/);
+  await current.locator("summary").click();
+  await reply({ phase: "manual", can_manual: false, can_import: false,
+    manual: { ...manual, measuring: true, ready: false } });
   await start.click();
   assert.equal(await choose.count(), 0);
-  assert(await page.getByText(/正在读取粗校偏移/).isVisible());
-  assert(await text("结束校准").isEnabled());
+  assert(await alignment.getByRole("switch", { name: "空间对齐" }).isDisabled());
+  assert(await text("当前操作结束后可切换").isVisible());
+  assert(await text("正在准备校准，请放稳设备").isVisible());
+  assert(await text("取消校准").isEnabled());
   assert(await sample.isDisabled());
   assert(await text("归零").isDisabled());
   assert(await page.getByRole("button", { name: "X 轴加100 毫米" }).isDisabled());
   await page.evaluate(m => { window.testState.alignment.manual = m; }, manual);
-  await page.getByText(/起点 · 当前外部粗校.*归零/).waitFor();
-  assert(await page.getByText(/保存完整拟合结果后.*撤销外部偏移.*恢复自动对齐/).isVisible());
+  await text("正在准备校准，请放稳设备").waitFor({ state: "detached" });
+  assert.match(await text("归零").getAttribute("title"), /回到起点/);
+  await checkHelp(page, "手动多点校准", /对准实物.*不共线/);
   assert(await text("添加锚点").isDisabled());
-  assert(await text("解除绑定").isDisabled());
-  assert.equal(await text("删除锚点").count(), 0);
-  assert.equal(await text("更新锚点").count(), 0);
+  assert(await importButton.isDisabled());
   const x = page.getByLabel("X 轴偏移（毫米）");
   await reply({ manual: { ...manual, offset_mm: [100, 0, 0], ready: false } });
   await page.getByRole("button", { name: "X 轴加100 毫米" }).click();
@@ -1197,51 +1394,92 @@ async function checkManualCalibration(page, text) {
     await page.setViewportSize({ width, height: 560 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
-  await reply({ manual: { ...manual, fitted: true }, can_add: true });
+  await checkHelp(page, "拟合结果", /立即使用拟合结果.*自动解除手柄锁定/);
+  await reply({ manual: { ...manual, fitted: true } });
   await text("应用拟合").click();
+  assert(await text("正在确认拟合").isVisible());
+  assert(await text("取消校准").isEnabled());
   assert.equal(await sample.count(), 0);
+  assert.equal(await text("继续调整").count(), 0);
+  assert(await text("添加锚点").isDisabled());
+  const fitted = { source: "manual", transform: manual.fit.transform, external: true };
+  await refresh({ manual: null, current: fitted, phase: "active", can_manual: true, can_import: true });
+  assert.equal(await choose.inputValue(), serial);
+  assert(await start.isEnabled());
+  assert(await current.getByText("手动校准").isVisible());
+  assert(await current.getByText(/偏航90.00°/).isVisible());
+  assert(await current.getByText(/保持外部偏移不变.*恢复前请先撤销/).isVisible());
+  await checkHelp(page, "外部偏移", /锚点会记录完整结果.*避免重复应用/);
+  assert(await text("添加锚点").isDisabled());
+  await refresh({ phase: "error", message: "锚点档案无法同步" });
+  assert(await text("已对齐").isVisible());
+  assert(await text("锚点档案无法同步").isVisible());
+  assert(await start.isEnabled());
+  await refresh({ phase: "active", message: "" });
+
+  // Stale anchor selection or station polls cannot override a manual transform.
+  const targets = await page.evaluate(() => window.testState.alignment.targets);
+  await refresh({ station_universe: null, targets: [], can_manual: false });
+  assert(await start.isDisabled());
+  assert(await choose.isDisabled());
+  await refresh({ station_universe: "42", targets, can_manual: true });
+  assert.equal(await choose.inputValue(), serial);
+  assert(await start.isEnabled());
+  await refresh({ catalog_ready: true, can_add: true, valid_stations: 1,
+    anchors: [{ target, name: "测试", visible: true, saved: true, anchor: "aa", can_delete: true, can_update: true,
+      selected: true, stations: 1, live_stations: 1 }] });
+  assert.equal(await text("当前使用").count(), 0);
   assert(await text("添加锚点").isEnabled());
   await text("更新锚点").click();
-  assert(await page.getByRole("dialog").getByText(/将使用手动拟合结果/).isVisible());
-  assert(await page.getByRole("dialog").getByText(/保存后请先撤销外部偏移，再恢复自动对齐/).isVisible());
-  // Lost tracking must cancel the pending save and prevent new writes.
-  await page.evaluate(() => { window.testState.alignment.manual.ready = false; });
+  assert(await page.getByRole("dialog").getByText(/将保存当前变换/).isVisible());
+  // A confirmation must not silently save a different source.
+  await page.evaluate(value => { window.testState.alignment.current = value; }, imported);
   await text("确认更新").waitFor({ state: "detached", timeout: 2500 });
-  assert(await text("添加锚点").isDisabled());
-  await page.evaluate(() => { window.testState.alignment.manual.ready = true; });
+  await refresh({ current: fitted });
   await text("更新锚点").click();
   await text("确认更新").click();
   await text("添加锚点").click();
-  await reply({ manual, can_add: false });
-  await text("继续调整").click();
-  await page.getByRole("button", { name: "删除采样点 2" }).click();
-  await text("结束校准").click();
-  assert(await sample.isDisabled());
-  await reply({ manual: null, phase: "ready", can_manual: true });
-  await text("确认结束").click();
-  await choose.waitFor();
-  assert.equal(await choose.inputValue(), "");
-  await choose.selectOption(serial);
-  await origin.selectOption("saved");
-  assert(await page.getByText(/从 Space Calibrator 保存的静态档案开始微调/).isVisible());
-  await reply({ manual: { ...manual, id: id + 1, external: false, saved: true, points: [], fit: null }, phase: "manual" });
+  await text("取消操作").click();
+  assert.deepEqual(await page.evaluate(() => window.alignmentChanges.slice(-3)), [
+    { action: "update", target }, { action: "add" }, { action: "cancel" },
+  ]);
+  assert.equal(await choose.inputValue(), serial);
+  // A tracked physical controller is usable even while hand input is active.
+  await choose.selectOption("LHR-INDEX");
+  const second = { ...manual, id: id + 1, serial: "LHR-INDEX" };
+  await reply({ manual: second, phase: "manual", can_manual: false, can_import: false });
   await start.click();
-  assert(await page.getByText(/起点 · Space Calibrator 档案/).isVisible());
-  assert.equal(await page.getByText(/请保持外部粗校生效/).count(), 0);
-  assert(await text("结束校准").isVisible());
-  assert.equal(await text("确认结束").count(), 0);
+  assert(await text("添加锚点").isDisabled());
+  assert(await text("解除绑定").isDisabled());
+  assert.equal(await text("删除锚点").count(), 0);
+  assert.equal(await text("更新锚点").count(), 0);
+  await reply({ manual: { ...second, points: second.points.slice(0, 2), fit: null } });
+  await page.getByRole("button", { name: "删除采样点 2" }).click();
+  await text("取消校准").click();
+  assert(await sample.isDisabled());
+  await reply({ manual: null, phase: "active", can_manual: true, can_import: true });
+  await text("确认放弃").click();
+  await choose.waitFor();
+  assert.equal(await choose.inputValue(), second.serial);
+  assert(await current.getByText("手动校准").isVisible());
+  assert(await current.getByText(/偏航90.00°/).isVisible());
+  await reply({ manual: { ...second, id: id + 2, points: [], fit: null }, phase: "manual" });
+  await start.click();
+  assert(await text("取消校准").isVisible());
+  assert.equal(await text("确认放弃").count(), 0);
   assert(await text("采样点 · 0").isVisible());
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await text("刷新状态").click();
   assert.equal(await sample.count(), 0);
   assert.equal(await text("手动多点校准").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.manualChanges), [
+    { action: "import" }, { action: "end", id: 15 }, { action: "import" },
     { action: "start", serial }, { action: "offset", id, offset_mm: [100, 0, 0] },
     { action: "offset", id, offset_mm: [105.5, 0, 0] }, { action: "offset", id, offset_mm: [105.5, -10, 0] },
     { action: "offset", id, offset_mm: [105.5, -10, 1] }, { action: "offset", id, offset_mm: [0, 0, 0] }, { action: "center", id },
     ...Array(3).fill({ action: "sample", id }), { action: "apply", id },
-    { action: "save", id, target }, { action: "save", id }, { action: "adjust", id },
-    { action: "remove", id, index: 1 }, { action: "end", id }, { action: "start", serial, saved: true },
+    { action: "start", serial: second.serial }, { action: "remove", id: second.id, index: 1 },
+    { action: "end", id: second.id }, { action: "start", serial: second.serial },
   ]);
 }
 
@@ -1278,17 +1516,19 @@ async function checkAnchorComparison(page, room) {
       });
       return labels[n];
     }, count);
-    await page.getByText("刷新状态", { exact: true }).click();
+    await page.getByRole("button", { name: "刷新状态", exact: true }).click();
     assert(await room.getByText(summary).isVisible());
     assert.equal(await room.locator(".row-warning").count(), count === 2 ? 1 : 0);
     if (count === 2) {
       assert(await page.getByText("已对齐", { exact: true }).isVisible());
       assert(await room.getByText("当前使用").isVisible());
-      assert(await page.getByRole("button", { name: "暂停对齐" }).isEnabled());
+      assert(await page.getByRole("switch", { name: "空间对齐" }).isEnabled());
+      assert.equal(await room.getByRole("button", { name: "重新校准" }).count(), 0);
       const warning = await room.locator(".row-warning").innerText();
       await page.getByText("概览", { exact: true }).click();
-      const notice = page.getByRole("alert").filter({ hasText: "对齐仍生效。" + warning.trim() });
+      const notice = page.getByRole("alert").filter({ hasText: "对齐仍生效" });
       assert(await notice.isVisible());
+      assert.equal(await notice.getAttribute("title"), warning.trim());
       await notice.getByText("查看锚点").click();
     }
     await inspect.click();
@@ -1305,7 +1545,7 @@ async function checkAnchorComparison(page, room) {
   const rows = check.getByRole("listitem");
   assert.equal(await rows.count(), 4);
   assert.equal(await check.getByText("超限", { exact: true }).count(), 2);
-  assert(await check.getByText(/相对其他共同基站的最大位置和角度偏差/).isVisible());
+  await checkHelp(page, "基站比对", /相对其他共同基站的最大位置和角度偏差/);
   assert.match(await rows.first().innerText(), /相对位置差.*36\.0 mm.*相对角度差.*0\.60°.*与 LHB-5/s);
   assert.match(await rows.nth(1).innerText(), /与 LHB-3/);
   assert.equal(await check.getByText("未比对").count(), 2);
@@ -1332,7 +1572,7 @@ async function checkAnchorComparison(page, room) {
   assert.equal(await check.count(), 0);
   await page.keyboard.press("Escape");
   await page.evaluate(value => { window.testState.alignment = value; }, original);
-  await page.getByText("刷新状态", { exact: true }).click();
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
 }
 
 async function checkStations(page) {
@@ -1349,7 +1589,7 @@ async function checkStations(page) {
   assert(await first.getByText("待上报").isVisible());
   assert.equal(await first.getByRole("cell").nth(2).innerText(), "—");
   assert(await first.getByText("查看历史").isVisible());
-  assert(await page.getByText(/仅驱动上报的有效位姿参与比对/).isVisible());
+  await checkHelp(page, "基站状态", /仅驱动上报的有效位姿参与比对/);
   assert(await row("LHB-2").getByText("未连接").isVisible());
   assert(await row("LHB-2").getByText("离线").isVisible());
   assert.equal(await row("LHB-2").getByRole("cell").nth(2).innerText(), "—");
@@ -1418,7 +1658,8 @@ async function checkStations(page) {
   await first.getByText("约 0 mm", { exact: true }).waitFor({ timeout: 2500 });
   assert.equal(await header.count(), 1);
   assert.match(await header.innerText(), /数据库历史参考/);
-  assert(await page.getByText(/历史方差估算，不代表当前精度.*平方米.*尚未确认/).isVisible());
+  assert(await page.getByText(/历史估值仅供参考，无法确认当前精度/).isVisible());
+  await checkHelp(page, "历史不确定度", /历史方差估算，不代表当前精度.*平方米.*尚未确认/);
   const estimate = row("LHB-2").getByRole("cell").nth(2);
   assert.equal(await estimate.innerText(), "—");
   assert.equal(await estimate.getAttribute("title"), null);
@@ -1503,7 +1744,7 @@ async function checkAnchorDetails(page, room) {
   assert(await dialog.getByText("LHB-5").isVisible());
   assert.equal(await dialog.getByText("历史数据库", { exact: true }).count(), 2);
   assert.equal(await dialog.getByText("保存时驱动", { exact: true }).count(), 2);
-  assert(await dialog.getByText(/历史数据库坐标不参与比对/).isVisible());
+  await checkHelp(page, "基站位姿", /历史数据库坐标不参与比对/);
   const matrix = dialog.locator("details").filter({ hasText: "Lighthouse → 锚点" });
   const coordinates = await matrix.locator("summary").innerText();
   assert.match(coordinates, /-9\.010.*2\.123.*0\.187/s);
@@ -1538,7 +1779,7 @@ async function checkAnchorDetails(page, room) {
   assert(await dialog.getByText("校准中心").isVisible());
   assert.match(await dialog.locator(".center").innerText(), /X 0\.020.*Y 0\.000.*Z 0\.450/s);
   assert.equal(await dialog.getByText(/房间编号|原点基站|历史数据库|保存时驱动|Lighthouse → 锚点/).count(), 0);
-  assert(await dialog.getByText(/多台匹配时联合计算/).isVisible());
+  await checkHelp(page, "基站位姿", /多台匹配时联合计算/);
   const stationPoses = dialog.locator("details").filter({ hasText: "基站 → 锚点" });
   assert.equal(await stationPoses.count(), 2);
   const sample = stationPoses.first();
@@ -1580,7 +1821,7 @@ async function checkFusionPresets(page, text) {
   assert.deepEqual(await select.locator("option").allTextContents(), ["关闭", "自动识别", "本机手柄", "另一种手柄"]);
   assert.equal(await select.inputValue(), "off");
   assert.equal(await page.evaluate(() => window.calls.includes("set_fusion_preset")), false);
-  await page.getByText(/首次打开.*只匹配该型号.*自动识别.*学习未知手柄/).waitFor();
+  await checkHelp(page, "手柄自动融合", /只匹配该型号.*自动识别.*学习未知手柄/);
   await page.evaluate(() => { window.rejectFusion = true; });
   await select.selectOption("wand");
   await text("无法保存手柄预设。").waitFor();
@@ -1639,7 +1880,7 @@ async function checkHeadsetSetup(page, text) {
   const addPower = page.getByRole("button", { name: "通过 ADB 加入白名单" });
   const powerNote = page.locator("#dial-setup-note");
   const powerReady = text("「PSVRP 头显输入」已加入电池优化白名单。");
-  const refresh = () => text("刷新状态").click();
+  const refresh = () => page.getByRole("button", { name: "刷新状态", exact: true }).click();
   const report = async changes => {
     await page.evaluate(value => Object.assign(window.testState.stream.headset_input, value), changes);
     await refresh();
@@ -1677,12 +1918,14 @@ async function checkHeadsetSetup(page, text) {
   assert.match(await mismatch.innerText(), /正在同步/);
   await page.evaluate(() => { window.testState.headset_setup.arm_sync_needs_adb = true; });
   await refresh();
-  assert.match(await mismatch.innerText(), /与电脑设置不一致.*ADB.*无法修改/);
-  await page.getByText(/断开连接或关闭透视总开关后，自动恢复/).waitFor();
+  assert.match(await mismatch.innerText(), /连接 ADB 同步手臂透视/);
+  assert.match(await mismatch.getAttribute("title"), /与电脑设置不一致.*ADB.*无法修改/);
+  await checkHelp(page, "手臂透视", /关闭透视总开关或结束串流后恢复原值/);
   assert.equal(await page.getByText(/debug\.pxr\.seg\.mask/).count(), 0);
   assert.equal(await page.getByRole("button", { name: /立即应用|前往头显配置/ }).count(), 0);
   await text("概览").click();
-  assert.match(await armWarning.innerText(), /与电脑设置不一致.*ADB.*无法修改/);
+  assert.match(await armWarning.innerText(), /连接 ADB 同步手臂透视/);
+  assert.match(await armWarning.getAttribute("title"), /与电脑设置不一致.*ADB.*无法修改/);
   await jump.click();
   await mismatch.waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.id), "passthrough-title");
@@ -1693,7 +1936,8 @@ async function checkHeadsetSetup(page, text) {
     can_configure: false, arm_sync_needs_adb: false,
   }));
   await refresh();
-  assert.match(await mismatch.innerText(), /无法匹配头显.*重新连接串流/);
+  assert.match(await mismatch.innerText(), /未匹配到头显/);
+  assert.match(await mismatch.getAttribute("title"), /无法匹配头显.*重新连接串流/);
   await text("输入").click();
   await page.getByText(/无法匹配头显.*重新连接串流后再通过 ADB 开启无障碍服务/).waitFor();
   assert.equal(await configure.count(), 0);
@@ -1703,7 +1947,7 @@ async function checkHeadsetSetup(page, text) {
   assert.match(await powerNote.innerText(), /安装「PSVRP 头显输入」.*无障碍服务.*开启时仅将输入组件加入电池优化白名单.*待机耗电/s);
   assert.equal(await addPower.count(), 0);
   await report({ power_allowlisted: true });
-  await powerReady.waitFor();
+  assert.equal(await powerReady.count(), 0);
   assert(await configure.isEnabled());
   assert.doesNotMatch(await powerNote.innerText(), /加入电池优化白名单/);
   await report({ power_allowlisted: false });
@@ -1767,14 +2011,14 @@ async function checkHeadsetSetup(page, text) {
     error: null, message: "头显已确认配置。",
   }));
   await report({ power_allowlisted: true });
-  await powerReady.waitFor();
+  assert.equal(await powerReady.count(), 0);
   assert.equal(await addPower.count(), 0);
   assert.equal(await text("头显已确认配置。").count(), 0);
   assert(await text("无障碍服务已授权，正在等待服务绑定。").isVisible());
   await page.evaluate(() => { window.testState.headset_setup.message = null; });
   await text("环境").click();
-  await page.getByText(/前 5%.*10%.*手臂/).waitFor();
-  await page.getByText(/SteamVR 单独合成的浮窗和菜单.*游戏画面/).waitFor();
+  await checkHelp(page, "手臂透视", /debug\.pxr\.seg\.mask\.canopenbyapp=0\s+debug\.pxr\.seg\.mask\.enable=1\s+单独关闭时只将 enable 设为 0/);
+  await checkHelp(page, "浮窗保护", /SteamVR 单独合成的浮窗和菜单.*游戏画面/);
   await passthrough.click();
   await overlay.click();
   assert(await arms.isChecked());
@@ -1797,14 +2041,15 @@ async function checkHeadsetSetup(page, text) {
   await page.evaluate(() => { window.rejectPassthrough = false; });
   await passthrough.click();
   assert(await passthrough.isChecked());
-  await text("头显当前显示全虚拟画面。").waitFor();
+  await text("当前为全虚拟画面").waitFor();
   await text("输入").click();
   assert.equal(await text("前往「环境 → 透视」").count(), 0);
   await text("环境").click();
   await report({ passthrough: true, arm_active: true });
-  await text("手臂透视已生效。").waitFor();
+  await text("手臂透视已生效").waitFor();
   await report({ arm_active: false, arm_unavailable: true });
-  await page.getByText(/无法使用手臂透视，仍可使用全景透视/).waitFor();
+  await text("当前无法使用手臂透视").waitFor();
+  await checkHelp(page, "手臂透视", /无法使用手臂透视，仍可使用全景透视/);
   await text("概览").click();
   assert.match(await armWarning.innerText(), /无法使用手臂透视/);
   await back.click();
@@ -1812,7 +2057,7 @@ async function checkHeadsetSetup(page, text) {
   await report({ arm_supported: false, mask_enabled: false });
   await page.getByText(/不支持浮窗保护/).waitFor();
   await report({ extended: false });
-  await text("当前头显应用不回报画面状态。").waitFor();
+  await text("头显应用不回报画面状态").waitFor();
   await page.getByText(/不支持浮窗保护/).waitFor();
   await page.evaluate(() => {
     window.savedInput = window.testState.stream.headset_input;
@@ -1821,7 +2066,7 @@ async function checkHeadsetSetup(page, text) {
   });
   await refresh();
   await page.getByText(/当前头显应用不支持透视/).waitFor();
-  assert.equal(await text("等待头显回报画面状态。").count(), 0);
+  assert.equal(await text("等待头显回报画面状态").count(), 0);
   await page.evaluate(() => {
     window.testState.stream.headset_input = window.savedInput;
     window.testState.stream.passthrough_supported = true;
@@ -1866,23 +2111,24 @@ async function checkHeadsetSetup(page, text) {
   await text("环境").click();
   await arms.click();
   assert(!(await arms.isChecked()));
-  assert.match(await mismatch.innerText(), /ADB.*无法修改/);
+  assert.match(await mismatch.getAttribute("title"), /ADB.*无法修改/);
   await text("概览").click();
-  assert.match(await armWarning.innerText(), /ADB.*无法修改/);
+  assert.match(await armWarning.innerText(), /连接 ADB 同步手臂透视/);
+  assert.match(await armWarning.getAttribute("title"), /ADB.*无法修改/);
   await page.evaluate(() => Object.assign(window.testState.headset_setup, {
     arm_sync_busy: true, arm_sync_error: null, arm_sync_needs_adb: false,
   }));
   await refresh();
   await armWarning.waitFor({ state: "detached" });
   await text("环境").click();
-  await text("正在通过 ADB 应用手臂透视设置…").waitFor();
+  await text("正在通过 ADB 同步…").waitFor();
   await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_busy: false, arm_sync_pending: true }));
   await refresh();
-  await text("手臂透视设置已发送，等待头显确认…").waitFor();
+  await text("等待头显确认…").waitFor();
   await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_error: "请在头显中允许 USB 调试。" }));
   await refresh();
   await text("请在头显中允许 USB 调试。").waitFor();
-  assert.equal(await text("手臂透视设置已发送，等待头显确认…").count(), 0);
+  assert.equal(await text("等待头显确认…").count(), 0);
   await page.evaluate(() => Object.assign(window.testState.headset_setup, { arm_sync_pending: false, arm_sync_error: null }));
   await report({ mask_enabled: false });
   assert.equal(await mismatch.count(), 0);
@@ -1892,7 +2138,7 @@ async function checkHeadsetSetup(page, text) {
     await refresh();
   };
   assert(!(await projection.isChecked()));
-  await page.getByText(/仅适用于 B3110.*SteamVR 默认空间.*进入游戏前选好/).waitFor();
+  await checkHelp(page, "标定投影", /^开启后，虚拟画面将与透视画面对齐。$/);
   await passthrough.click();
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await driver(null);
@@ -1923,7 +2169,7 @@ async function checkHeadsetSetup(page, text) {
   assert(await overlay.isChecked());
   assert(!(await arms.isChecked()));
   await text("输入").click();
-  await page.getByText(/返回主菜单弹窗.*主菜单图标.*长按旋钮 3 秒/).waitFor();
+  await checkHelp(page, "接管返回主菜单", /返回主菜单弹窗.*主菜单图标.*长按旋钮 3 秒/);
   await home.click();
   await text("正在同步到头显…").waitFor();
   assert(await home.isChecked());
@@ -1989,7 +2235,7 @@ async function checkDial(page, text) {
   assert.equal(await rotation.inputValue(), "passthrough");
   await page.evaluate(() => { window.rejectDial = false; });
   await rotation.selectOption("brightness");
-  await dial.getByText(/顺时针调高串流亮度/).waitFor();
+  await checkHelp(page, "头显按键", /顺时针调高串流亮度/);
   assert.equal(await next.count(), 0);
   await rotation.selectOption("volume");
   await tap.click();
@@ -2049,14 +2295,16 @@ async function checkDial(page, text) {
   assert(await rotate.isChecked());
   await update({ failed: false, settings: 31, home: true, authorized: true, bound: true, rotating: true,
     intercept: 15, navigation: true, events: 8 });
-  await dial.getByText(/正在接管旋转控制.*旋转 8 次/).waitFor();
+  await text("已拦截系统菜单").waitFor();
+  assert.equal(await dial.getByText(/正在接管旋转控制|旋转 8 次/).count(), 0);
+  assert.equal(await pause.count(), 0);
+  assert.equal(await resume.count(), 0);
   await ai.click();
-  await pause.click();
   await update({ pending: false, failed: true });
   await dial.getByText(/头显尚未确认接管操作/).waitFor();
   assert.equal(await dial.getByText(/设置已保存，头显尚未确认/).count(), 0);
-  await pause.click();
-  await update({ pending: false, paused: true, rotating: false, intercept: 0, navigation: false });
+  // A long press on the headset can still pause capture. Only then offer resume.
+  await update({ pending: false, failed: false, paused: true, rotating: false, intercept: 0, navigation: false });
   await text("本次接管已暂停").waitFor();
   await rotate.click();
   assert(!(await rotate.isChecked()));
@@ -2064,12 +2312,13 @@ async function checkDial(page, text) {
   await dial.getByText("正在同步到头显…", { exact: true }).first().waitFor({ state: "detached" });
   await resume.click();
   assert(await resume.isDisabled());
-  assert.deepEqual(await page.evaluate(idx => window.dialChanges.slice(idx), before), [30, 31, 30, 32, 32, 14, 33]);
+  assert.deepEqual(await page.evaluate(idx => window.dialChanges.slice(idx), before), [30, 31, 30, 14, 33]);
   await update({ pending: false, paused: false, focused: false });
   await text("等待串流回到前台").waitFor();
   await update({ focused: true, intercept: 14, navigation: true, presses: 2 });
   await text("已拦截系统菜单").waitFor();
-  await dial.getByText(/旋钮按下 2 次/).waitFor();
+  assert.equal(await dial.getByText(/旋钮按下 2 次/).count(), 0);
+  assert.equal(await resume.count(), 0);
   await dial.locator(".capture").getByText(/长按旋钮 3 秒/).waitFor();
   assert(await dial.evaluate(el => el.scrollWidth <= el.clientWidth));
   await update({ live: false });
@@ -2096,8 +2345,7 @@ async function checkGestures(page, text) {
   });
   await text("刷新状态").click();
   await page.getByText(/请先在「设置」关闭私有/).waitFor();
-  await page.getByText(/个人环境.*手追.*Lighthouse.*只支持一种手柄型号/).waitFor();
-  await page.getByText(/Index 1.0 优先使用内置配置.*首次正常注册.*学习.*下次启动 SteamVR.*部分型号不兼容/).waitFor();
+  await checkHelp(page, "手柄自动融合", /个人环境.*手追.*Lighthouse.*只支持一种手柄型号.*Index 1.0 优先使用内置配置.*首次正常注册.*学习.*下次启动 SteamVR.*部分型号不兼容/);
   assert(await fusion.isDisabled());
   await page.evaluate(() => {
     window.testState.private_steamvr = false;
@@ -2191,9 +2439,14 @@ async function checkGestures(page, text) {
     };
   });
   await text("导入模块").waitFor({ timeout: 1500 });
-  assert(await text("左手已追踪").isVisible());
-  assert(await text("右手未追踪").isVisible());
-  assert(await text("眼动已就绪").isVisible());
+  assert.equal(await text("手部与眼动").count(), 0);
+  assert.equal(await text("左手已追踪").count(), 0);
+  const tracking = page.locator("#overview-input");
+  await text("概览").click();
+  assert(await tracking.getByText("左手已追踪").isVisible());
+  assert(await tracking.getByText("右手未追踪").isVisible());
+  assert(await tracking.getByText("已就绪").isVisible());
+  await text("输入").click();
   const toggle = name => page.getByRole("switch", { name: "启用" + name });
   const route = name => page.getByRole("button", { name: name + " 的目标" });
   const down = route("双指滑动 · 左手双指下滑");
@@ -2211,18 +2464,20 @@ async function checkGestures(page, text) {
     }
   };
   await checkHandDefaults();
-  assert(await page.getByText(/Dashboard 看向目标，左右手.*点击.*拖动/).isVisible());
-  assert(await page.getByText(/左右手各有一个虚拟摇杆.*Dashboard.*锁定光标.*连续滚动/).isVisible());
-  assert(await page.getByText(/VRChat.*左手移动（Move）.*右手转向（Turn，动作名 Rotate）.*实体手柄/).isVisible());
-  assert(await page.getByText(/下移或前伸为前推，上移或后收为后拉，左右同向，松手回中/).isVisible());
+  await checkHelp(page, "手势模块", /导入的 .wasm 模块默认停用.*多个目标.*SteamVR Input/);
+  await checkHelp(page, "双指滑动", /下滑打开 Dashboard.*上滑关闭/);
+  await checkHelp(page, "食指捏合", /Dashboard 看向目标，左右手.*点击.*拖动/);
+  await checkHelp(page, "中指捏合", /左右手各有一个虚拟摇杆.*Dashboard.*锁定光标.*连续滚动.*下移或前伸为前推，上移或后收为后拉，左右同向，松手回中.*VRChat.*左手移动（Move）.*右手转向（Turn，动作名 Rotate）.*实体手柄/);
   assert.equal(await page.getByRole("button", { name: /移除/ }).count(), 0);
   await page.evaluate(() => {
     window.testState.stream.hands_active = [false, true];
     window.testState.gestures.modules[1].outputs[0].active = true;
   });
-  await text("左手未追踪").waitFor({ timeout: 1500 });
-  assert(await text("右手已追踪").isVisible());
-  assert(await text("已触发").isVisible());
+  await text("已触发").waitFor({ timeout: 1500 });
+  await text("概览").click();
+  assert(await tracking.getByText("左手未追踪").isVisible());
+  assert(await tracking.getByText("右手已追踪").isVisible());
+  await text("输入").click();
   await toggle("食指捏合").click();
   assert(!(await toggle("食指捏合").isChecked()));
   await toggle("食指捏合").click();
@@ -2280,11 +2535,11 @@ async function checkGestures(page, text) {
   assert.equal(await target("PSVRP · 切换全屏透视").count(), 0);
   await target("PSVRP · 串流音量").check();
   await apply.click();
-  const scrollHint = dialog.locator("#scroll-hint");
+  const scrollHint = dialog.getByRole("button", { name: "摇杆与滚动说明" });
   assert.equal(await scrollHint.count(), 0);
   await route("中指捏合 · 右手中指捏合").click();
   assert(await scrollHint.isVisible());
-  assert.match(await scrollHint.innerText(), /右手中指捏合.*右手掌摇杆.*SteamVR 右手.*自然方向连续滚动.*VRChat.*转向.*Rotate.*SteamVR Input/);
+  await checkHelp(page, "摇杆与滚动", /右手中指捏合.*右手掌摇杆.*SteamVR 右手.*自然方向连续滚动.*VRChat.*转向.*Rotate.*SteamVR Input/);
   await text("取消").click();
   await route("中指捏合 · 右手掌摇杆").click();
   assert(await text("中指捏合 · 右手掌摇杆 · 摇杆").isVisible());
@@ -2299,7 +2554,7 @@ async function checkGestures(page, text) {
     { command: "bind_gesture", args: { id: "psvrp.middle", output: "movement", targets: ["steamvr.hmd"] } });
   assert.equal(await route("中指捏合 · 右手掌摇杆").innerText(), "SteamVR · 头显");
   await route("中指捏合 · 左手中指捏合").click();
-  assert.match(await scrollHint.innerText(), /左手中指捏合.*左手掌摇杆.*SteamVR 左手.*连续滚动.*VRChat.*移动（Move）/);
+  await checkHelp(page, "摇杆与滚动", /左手中指捏合.*左手掌摇杆.*SteamVR 左手.*连续滚动.*VRChat.*移动（Move）/);
   await text("取消").click();
   await route("中指捏合 · 左手掌摇杆").click();
   assert(await scrollHint.isVisible());

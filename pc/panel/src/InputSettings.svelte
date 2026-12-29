@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { ChevronDown, CircleAlert, Crosshair, FileUp, Gamepad2, RotateCcw, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
   import {
     currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type GestureChange, type Snapshot,
   } from "./model";
   import GestureTargets from "./GestureTargets.svelte";
+  import Help from "./Help.svelte";
   import DialSettings from "./DialSettings.svelte";
 
   let { core, busy, error, edit, dialError, showSection, fusionError, setFusion }: {
@@ -21,6 +22,20 @@
   const fusion = $derived(fusionNote(core));
   const presets = $derived(fusionOptions(core));
   const activeInputs = $derived(currentFusionSources(core));
+  const fusionHelp = $derived(
+    "在 SteamVR 个人环境开启 PICO 手追并配对 Lighthouse 手柄。识别左右手后可分别切换，每次会话只支持一种手柄型号。" +
+    (core.fusion_preset !== undefined
+      ? "指定预设只匹配该型号。自动识别会优先使用预设，再学习未知手柄的输入。"
+      : "Index 1.0 优先使用内置配置。其他型号首次正常注册时会学习输入，下次启动 SteamVR 生效。部分型号不兼容，保留普通输入。") +
+    "在 Dashboard 拿起手柄接管激光，放下恢复视线瞄准。扣扳机或捏合食指可换手点击，拖动时请先松开。更改融合不影响空间对齐。"
+  );
+  const gestureHints: Record<string, string> = {
+    "psvrp.index": "在 Dashboard 看向目标，左右手都能捏合拇指和食指来点击。捏住并移动手掌可拖动，松开后再换手。",
+    "psvrp.swipes": "左手伸直食指和中指，收起无名指和小指。默认掌心朝下下滑打开 Dashboard，掌心朝上上滑关闭。",
+    "psvrp.middle": "左右手各有一个虚拟摇杆。伸直食指，捏合拇指和中指。在 Dashboard 中可锁定光标，移动手掌连续滚动。" +
+      "捏合时的掌心位置为中心，下移或前伸为前推，上移或后收为后拉，左右同向，松手回中。" +
+      "VRChat 默认左手移动（Move）、右手转向（Turn，动作名 Rotate）。融合侧沿用实体手柄的游戏绑定。",
+  };
   const modules = $derived(core.gestures?.modules ?? []);
   const names = $derived(new Map(core.gestures?.destinations.map(d => [d.id, d.name])));
   const sources = $derived.by(() => {
@@ -40,94 +55,63 @@
   const output = $derived(selected?.outputs.find(o => o.id === editing?.output));
 </script>
 
-<div class="settings-card tracking">
-  <span class="tile"><Crosshair size={23} /></span>
-  <div>
-    <div class="tracking-title">
-      <h2>手部与眼动</h2>
-      <div class="signals">
-        {#if stream}
-          {#each ["左手", "右手"] as hand, side}
-            {const active = $derived(stream.hands_enabled && stream.hands_active[side])}
-            <span class={["badge", { online: active }]}><i class="dot"></i>{hand}{active ? "已追踪" : "未追踪"}</span>
-          {/each}
-          <span class={["badge", { online: stream.gaze_active }]}><i class="dot"></i>{stream.gaze_active ? "眼动已就绪" : "暂无眼动数据"}</span>
-        {:else}
-          <span class="badge"><i class="dot"></i>等待串流</span>
-        {/if}
-      </div>
-    </div>
-    <p>每项输出可发送给多个目标。选好 SteamVR 设备后，可在 SteamVR Input 中为各应用改绑动作。</p>
-    {#if stream && (!stream.hands_enabled || !stream.gaze_active)}
-      <p>请在头显上允许手部追踪和眼动追踪。更改权限后重新连接。</p>
-    {/if}
-  </div>
-</div>
-
 {#if core.fusion_preset !== undefined || core.index_fusion !== undefined}
-  <div class="settings-card tracking">
-    <span class="tile"><Gamepad2 size={23}/></span>
-    <div>
-      <div class="tracking-title">
-        <h3 id="fusion-label">手柄自动融合</h3>
-        {#if core.fusion_preset !== undefined}
-          <div class="preset">
-            <select aria-labelledby="fusion-label" aria-describedby="fusion-note" value={core.fusion_preset}
-              disabled={busy || (core.private_steamvr && core.fusion_preset === "off")}
-              onchange={(e) => {
-                const next = e.currentTarget.value;
-                // Keep the last saved value visible until the core confirms the change.
-                e.currentTarget.value = core.fusion_preset ?? "";
-                if (next !== core.fusion_preset) void setFusion(next);
-              }}>
-              {#each presets.names as [id, name] (id)}
-                <option value={id} disabled={(core.private_steamvr && id !== "off") || (presets.unavailable && id === core.fusion_preset)}>{name}</option>
-              {/each}
-            </select>
-            <ChevronDown size={15}/>
-          </div>
-        {:else}
-          <button class="switch" role="switch" aria-labelledby="fusion-label" aria-describedby="fusion-note"
-            aria-checked={core.index_fusion} disabled={busy || (core.private_steamvr && !core.index_fusion)}
-            onclick={() => setFusion()}></button>
-        {/if}
-      </div>
-      <div id="fusion-note">
-        {#if core.fusion_preset !== undefined}
+  <section class="settings-card fusion" aria-labelledby="fusion-label">
+    <div class="option">
+      <span class="tile"><Gamepad2 size={18}/></span>
+      <div class="fusion-info">
+        <div class="title-line">
+          <h2 id="fusion-label">手柄自动融合</h2>
+          <Help label="手柄自动融合" text={fusionHelp}/>
+        </div>
+        <div id="fusion-note">
           {#if presets.unavailable}
-            <p role="status">已保存的预设在本机不可用，请改选「自动识别」或「关闭」。</p>
+            <p role="status">已保存的预设在本机不可用，请重新选择</p>
           {/if}
-          <p>首次打开即可选择本机的 Lighthouse 手柄预设，选定后只匹配该型号。选择「自动识别」时会优先使用预设，再学习未知手柄的输入。</p>
-          <p>请在 SteamVR 个人环境中开启 PICO 手追。手柄配对且能确定左右手后，才会自动切换。每次会话只支持一种型号。</p>
-        {:else}
-          <p>在 SteamVR 个人环境中开启 PICO 手追后，左右手可分别在手追与兼容的 Lighthouse 手柄之间自动切换。每次会话只支持一种手柄型号。</p>
-          <p>Index 1.0 优先使用内置配置。其他手柄首次正常注册时，系统会学习它的输入。完整匹配后，下次启动 SteamVR 时启用融合。部分型号不兼容，会保留普通输入。</p>
-        {/if}
-        {#if core.fusion_preset !== undefined ? core.fusion_preset !== "off" : core.index_fusion}
-          <p>在 Dashboard 拿起手柄可接管激光，放下后同侧恢复视线瞄准。扣扳机或捏合食指可换手并点击，拖动时先松开再换手。</p>
-        {/if}
-        {#if core.private_steamvr}
-          <p>请先在「设置」关闭私有 SteamVR 实例。</p>
-        {:else}
-          <p>更改在下次启动 SteamVR 时生效，不影响空间对齐设置。</p>
-        {/if}
-        {#if fusion}<p role="status">{fusion}</p>{/if}
-        {#if activeInputs.length}
-          <div class="signals fusion-sources" role="status" aria-label="当前输入来源">
-            <span>当前输入</span>
-            {#each activeInputs as input (input.hand)}
-              <span class={["badge", { online: input.tracked }]}>
-                <i class="dot"></i>{input.hand} · {input.source}
-              </span>
-            {/each}
-          </div>
-        {/if}
+          {#if core.private_steamvr}
+            <p>请先在「设置」关闭私有 SteamVR 实例</p>
+          {:else if !fusion && !presets.unavailable}
+            <p>下次启动 SteamVR 时生效</p>
+          {/if}
+          {#if fusion}<p role="status">{fusion}</p>{/if}
+          {#if activeInputs.length}
+            <div class="fusion-sources" role="status" aria-label="当前输入来源">
+              <span>当前输入</span>
+              {#each activeInputs as input (input.hand)}
+                <span class={["badge", { online: input.tracked }]}>
+                  <i class="dot"></i>{input.hand} · {input.source}
+                </span>
+              {/each}
+            </div>
+          {/if}
+        </div>
       </div>
-      {#if fusionError}
-        <div class="notice" role="alert"><CircleAlert size={17}/>{fusionError}</div>
+      {#if core.fusion_preset !== undefined}
+        <div class="preset">
+          <select aria-labelledby="fusion-label" aria-describedby="fusion-note" value={core.fusion_preset}
+            disabled={busy || (core.private_steamvr && core.fusion_preset === "off")}
+            onchange={(e) => {
+              const next = e.currentTarget.value;
+              // Keep the last saved value visible until the core confirms the change.
+              e.currentTarget.value = core.fusion_preset ?? "";
+              if (next !== core.fusion_preset) void setFusion(next);
+            }}>
+            {#each presets.names as [id, name] (id)}
+              <option value={id} disabled={(core.private_steamvr && id !== "off") || (presets.unavailable && id === core.fusion_preset)}>{name}</option>
+            {/each}
+          </select>
+          <ChevronDown size={15}/>
+        </div>
+      {:else}
+        <button class="switch" role="switch" aria-labelledby="fusion-label" aria-describedby="fusion-note"
+          aria-checked={core.index_fusion} disabled={busy || (core.private_steamvr && !core.index_fusion)}
+          onclick={() => setFusion()}></button>
       {/if}
     </div>
-  </div>
+    {#if fusionError}
+      <div class="notice" role="alert"><CircleAlert size={17}/>{fusionError}</div>
+    {/if}
+  </section>
 {/if}
 
 {#if core.dial && core.capture}
@@ -136,7 +120,11 @@
 {/if}
 
 <div class="toolbar">
-  <h2>手势模块</h2>
+  <div class="card-title">
+    <span class="tile"><Hand size={18}/></span>
+    <h2>手势模块</h2>
+    <Help label="手势模块" text="导入的 .wasm 模块默认停用。点击输出右侧的目标，选择兼容的设备、功能或模块输入，再启用模块。每项输出可发送给多个目标。可在 SteamVR Input 中为各应用改绑动作。"/>
+  </div>
   {#if core.gestures}
     <button class="link" disabled={busy} onclick={() => confirming = "reset"}>
       <RotateCcw size={15}/>恢复默认
@@ -154,7 +142,9 @@
   </div>
 {/if}
 {#if core.gestures?.restart_required}
-  <div class="notice" role="status"><CircleAlert size={17}/>SteamVR 输入设备的配置已更改。退出游戏后，在概览页停止串流，再开启服务并连接头显。SteamVR 会自动重启。</div>
+  <div class="notice" role="status"><CircleAlert size={17}/>SteamVR 输入设备的配置已更改，请退出游戏并重启串流
+    <Help label="重启串流" text="退出游戏后，在概览页停止串流，再开启服务并连接头显。SteamVR 会自动重启。"/>
+  </div>
 {/if}
 {#if confirming === "reset"}
   <div class="notice confirm">
@@ -171,6 +161,9 @@
   <section class="settings-card module" aria-label={gesture.name}>
     <div class="module-top">
       <h3>{gesture.name}</h3>
+      {#if gesture.builtin && gestureHints[gesture.id]}
+        <Help label={gesture.name} text={gestureHints[gesture.id]}/>
+      {/if}
       <span class="source">{gesture.builtin ? "预装" : "导入"}</span>
       {#if !gesture.builtin}
         <span class="identifier">{gesture.id}</span>
@@ -195,15 +188,6 @@
           edit({ command: "remove_gesture", args: { id: gesture.id } });
         }}>确认移除</button>
       </div>
-    {/if}
-    {#if gesture.id === "psvrp.index"}
-      <p>在 Dashboard 看向目标，左右手都能捏合拇指和食指来点击。捏住并移动手掌可拖动，松开后再换手。</p>
-    {:else if gesture.id === "psvrp.swipes"}
-      <p>左手伸直食指和中指，收起无名指和小指。默认掌心朝下下滑打开 Dashboard，掌心朝上上滑关闭。</p>
-    {:else if gesture.id === "psvrp.middle"}
-      <p>左右手各有一个虚拟摇杆。伸直食指，捏合拇指和中指。在 Dashboard 中，捏合可锁定光标，移动手掌可连续滚动。</p>
-      <p>以捏合时的掌心位置为摇杆中心。下移或前伸为前推，上移或后收为后拉，左右同向，松手回中。</p>
-      <p>VRChat 默认用左手移动（Move）、右手转向（Turn，动作名 Rotate）。融合侧沿用实体手柄的游戏绑定。</p>
     {/if}
     {#each gesture.inputs as input (input.id)}
       <div class="input-port">
@@ -239,42 +223,35 @@
   </section>
 {/each}
 
-{#if core.gestures}
-  <div class="notes">
-    <p>导入的 .wasm 模块默认停用。点击输出右侧的目标，选择兼容的设备、功能或模块输入，再启用模块。</p>
-  </div>
-  {#if selected && output}
-    <GestureTargets gestures={core.gestures} module={selected} {output} {sources} {error} {busy} {edit}
-      close={() => editing = null} />
-  {/if}
+{#if core.gestures && selected && output}
+  <GestureTargets gestures={core.gestures} module={selected} {output} {sources} {error} {busy} {edit}
+    close={() => editing = null} />
 {/if}
 
 <style>
-  .tracking, .tracking-title, .signals, .module-top, .toolbar {
+  .fusion-sources, .module-top, .toolbar {
     display: flex; align-items: center; gap: 12px;
   }
-  .tracking, .module { padding: 16px clamp(18px, 2.6vw, 30px) }
-  .tracking { gap: 16px }
-  .tracking > div { flex: 1; min-width: 0 }
-  .preset { position: relative; width: min(220px, 100%); min-width: 0 }
+  .fusion-info { flex: 1; min-width: 0; overflow-wrap: anywhere }
+  .module { padding-block: 15px }
+  h2 { font-size: 16px }
+  .preset { position: relative; width: min(210px, 36%); min-width: 0 }
   .preset select {
-    appearance: none; width: 100%; padding: 8px 34px 8px 12px; font-size: 14px;
+    appearance: none; width: 100%; padding: 7px 34px 7px 12px; font-size: 13px;
     background: white; border: 1px solid #c9d2e2; border-radius: 9px; text-overflow: ellipsis;
   }
   .preset select:disabled { background: #f5f7fa; color: var(--secondary) }
   .preset :global(svg) { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none }
-  .tracking-title { flex-wrap: wrap; row-gap: 5px; justify-content: space-between }
-  .tracking-title h2 { font-size: 16px }
-  .signals { gap: 16px; flex-wrap: wrap }
-  .fusion-sources { gap: 6px 14px; margin-top: 9px; font-size: 13px }
+  .fusion-sources { gap: 6px 14px; margin-top: 6px; flex-wrap: wrap; font-size: 13px }
   .fusion-sources .badge { white-space: normal }
   .fusion-sources .dot { flex-shrink: 0 }
   .toolbar { margin: 20px 0 12px; gap: 18px }
-  .toolbar h2 { margin-right: auto }
+  .toolbar .card-title { margin-right: auto }
   .toolbar .primary { border-radius: 9px; padding: 8px 14px }
   .toolbar button:disabled, .remove:disabled, .targets:disabled { opacity: .55 }
   .module + .module { margin-top: 12px }
-  .module-top { gap: 9px }
+  .module-top { gap: 8px; margin-bottom: 5px }
+  .source { background: #f0f3fa; padding: 2px 7px; border-radius: 5px }
   .module-top h3, .identifier, .name { overflow-wrap: anywhere; min-width: 0 }
   .source, .kind { font-size: 12px; color: var(--secondary); flex-shrink: 0 }
   .identifier { font-size: 12px; color: var(--secondary) }
@@ -301,15 +278,13 @@
   .targets .empty { color: var(--secondary); background: transparent }
   .targets:hover:not(:disabled) { border-color: #7596e9 }
   .targets :global(svg) { position: absolute; right: 10px; color: var(--secondary) }
-  .notes { color: var(--secondary); font-size: 13px; margin-top: 13px; line-height: 1.65 }
   @media (max-width: 720px) {
-    .tracking .tile { display: none }
-    .signals { gap: 9px }
+    .fusion-sources { gap: 6px 9px }
     .identifier { display: none }
     .output { gap: 8px }
   }
   @media (max-height: 700px) {
-    .tracking, .module { padding-block: 12px }
+    .module { padding-block: 12px }
     .toolbar { margin: 14px 0 10px }
   }
 </style>

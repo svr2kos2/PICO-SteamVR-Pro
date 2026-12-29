@@ -34,7 +34,7 @@ fn drive(
             Video::default(),
             previous.map(|p| (p, optics())),
             &audio,
-            true,
+            Some(true),
         )?;
         if result.is_some() || done(pending) {
             return Ok(result);
@@ -102,6 +102,69 @@ fn complete(
 }
 
 #[test]
+fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Result<()> {
+    for prefix in [b"PSPQ", b"PSPR", b"PSPS", b"PSPT"] {
+        for policy in [None, Some(false), Some(true)] {
+            for resume in [false, true] {
+                let (mut client, mut pending) = pair(OLD)?;
+                if resume {
+                    client.write_all(b"RSM1")?;
+                    client.write_all(&ID.0)?;
+                } else {
+                    manual(&mut client, &mut pending, None)?;
+                }
+                client.write_all(prefix)?;
+                let end = Instant::now() + Duration::from_secs(2);
+                while !matches!(pending.step, Step::Projection(_)) {
+                    pending.advance(
+                        Video::default(),
+                        resume.then_some((RETAINED, optics())),
+                        &audio_live::Control::default(),
+                        policy,
+                    )?;
+                    assert!(Instant::now() < end);
+                    thread::yield_now();
+                }
+                if resume {
+                    let mut tag = [0; 4];
+                    client.read_exact(&mut tag)?;
+                    assert_eq!(&tag, b"OKR1");
+                }
+                let mut offer = [0; 88];
+                client.read_exact(&mut offer)?;
+                assert_eq!(&offer[80..87], b"XAS1\0\0\0");
+                assert_eq!(
+                    offer[87],
+                    match policy {
+                        None => 0,
+                        Some(false) => 2,
+                        Some(true) => 1,
+                    }
+                );
+                let caps = pending.caps;
+                assert!(caps.hands && caps.controls);
+                assert_eq!(caps.hevc, matches!(prefix, b"PSPR" | b"PSPT"));
+                assert_eq!(caps.extended, matches!(prefix, b"PSPS" | b"PSPT"));
+                assert_eq!(caps.dial, caps.extended);
+                assert_eq!(caps.anchors, policy.is_some());
+                assert_eq!(caps.anchor_preview, policy.is_some());
+                assert_eq!(caps.multi, policy.is_some());
+                let shared = Shared::default();
+                shared.preferences().private_steamvr = policy.is_some();
+                let launched = shared.connected(OLD, Video::default(), optics(), caps, None);
+                assert_eq!(launched.private_steamvr, policy.is_none());
+                assert_eq!(shared.preferences().private_steamvr, policy.is_some());
+                assert_eq!(
+                    caps.spatial,
+                    policy.map_or(alignment::Policy::Unavailable, alignment::Policy::Live)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result<()> {
     for prefix in [
         b"PSPG", b"PSPH", b"PSPK", b"PSPL", b"PSPM", b"PSPN", b"PSPO", b"PSPP",
@@ -123,7 +186,7 @@ fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result
                         Video::default(),
                         previous,
                         &audio_live::Control::default(),
-                        policy,
+                        Some(policy),
                     )?;
                     assert!(Instant::now() < end);
                     thread::yield_now();
@@ -137,7 +200,7 @@ fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result
                 client.read_exact(&mut offer)?;
                 assert_eq!(&offer[80..87], b"XAS1\0\0\0");
                 assert_eq!(offer[87], u8::from(policy));
-                assert_eq!(pending.caps.anchor_management, policy);
+                assert_eq!(pending.caps.spatial.available(), policy);
                 assert_eq!(
                     pending.caps.anchor_preview,
                     policy && matches!(prefix, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP")

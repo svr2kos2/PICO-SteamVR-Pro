@@ -1,5 +1,6 @@
 <script lang="ts">
   import { CircleAlert, Eye, Focus, Gauge, ScanLine } from "@lucide/svelte";
+  import Help from "./Help.svelte";
   import {
     applyingVideo, codecs, encoderPresets, gazeStatus, maxMbps, minMbps, picture, qualityLevels,
     type Snapshot, type Video,
@@ -44,31 +45,30 @@
 
 <section class="metrics" aria-label={active ? "当前会话" : "参数预览"}>
   <div class="headline">
-    <div>
+    <div class="title-line">
       <ScanLine size={16}/>
       {#if active}
-        当前会话 · {current?.name} · {active.mbps} Mbps · {active.codec.toUpperCase()} P{active.preset}
+        <span>当前会话 · {current?.name} · {active.mbps} Mbps · {active.codec.toUpperCase()} P{active.preset}</span>
       {:else}
-        参数预览
+        <span>参数预览</span>
       {/if}
+      <Help label="画面指标" text="连接前显示所选参数，连接后显示当前会话的实际参数。单眼分辨率是 SteamVR 推荐值，游戏可自行调整。PPD 按推荐宽度和水平视场估算。"/>
     </div>
-    {#if active}
-      <span><Eye size={16}/>{gazeStatus(stream)}</span>
-    {:else}
-      <span>连接头显后显示实际会话参数</span>
+    {#if active && core.phase === "streaming"}
+      <span class="gaze"><Eye size={16}/>{gazeStatus(stream)}</span>
     {/if}
   </div>
   <div class="stats">
     <div>
-      <span>推荐渲染 · 单眼</span>
+      <span>单眼推荐分辨率</span>
       <strong>{live.render}</strong>
     </div>
     <div>
-      <span>有效彩色区 · 单眼</span>
+      <span>单眼有效彩色区</span>
       <strong>{live.color}</strong>
     </div>
     <div>
-      <span>参考 PPD · 估算</span>
+      <span>估算 PPD</span>
       <strong>{live.ppd}</strong>
       <small>{live.measured ? "水平视场" : "参考视场"} {Number(live.degrees.toFixed(1))}°</small>
     </div>
@@ -78,11 +78,14 @@
 <div class="controls">
   <section class="settings-card">
     <div class="heading">
-      <h2><Focus size={18}/>画质与码率</h2>
-      <span>外围着色 · <span>{core.phase === "streaming" ? (stream?.vrs_supported ? "VRS 2 × 2" : "逐像素") : "自动"}</span></span>
+      <h2 class="card-title"><span class="tile"><Focus size={18}/></span>画质与码率</h2>
+      <span class="shading">外围着色 <span>{core.phase === "streaming" ? (stream?.vrs_supported ? "VRS 2 × 2" : "逐像素") : "自动"}</span></span>
     </div>
     <div class="line target">
-      <label for="quality">画质档位</label>
+      <div class="title-line">
+        <label for="quality">画质档位</label>
+        <Help label="画质档位" text="松开滑块后自动保存，换档不改变码率。部分游戏会沿用原渲染尺寸。支持 VRS 时，外围每 2 × 2 像素共享一次着色。"/>
+      </div>
       <strong>{quality.name} · {preview.render}</strong>
     </div>
     <div class="slider levels">
@@ -97,7 +100,10 @@
       </datalist>
     </div>
     <div class="line target">
-      <label for="rate">目标码率</label>
+      <div class="title-line">
+        <label for="rate">目标码率</label>
+        <Help label="目标码率" text="左右眼平分总码率。实际传输量随画面内容变化。串流时可以实时调整码率。"/>
+      </div>
       <strong>{video.mbps} Mbps</strong>
     </div>
     <div class="slider">
@@ -114,9 +120,14 @@
   </section>
 
   <section class="settings-card">
-    <div class="heading"><h2><Gauge size={18}/>视频编码</h2></div>
-    <fieldset>
-      <legend>编码格式</legend>
+    <div class="heading">
+      <h2 class="card-title"><span class="tile"><Gauge size={18}/></span>视频编码</h2>
+    </div>
+    <fieldset aria-labelledby="codec-label">
+      <legend class="title-line">
+        <span id="codec-label">编码格式</span>
+        <Help label="编码格式" text="头显不支持 HEVC 时，本次使用 AVC，保留 HEVC 偏好。切换编码格式时，头显会重新启动解码器。"/>
+      </legend>
       <div class="choices">
         {#each codecs as codec}
           <label>
@@ -127,8 +138,11 @@
         {/each}
       </div>
     </fieldset>
-    <fieldset>
-      <legend>编码质量</legend>
+    <fieldset aria-labelledby="preset-label">
+      <legend class="title-line">
+        <span id="preset-label">编码质量</span>
+        <Help label="编码质量" text="编码预设独立于画质档位和码率，串流中可实时调整。较高的预设可能增加编码耗时。"/>
+      </legend>
       <div class="choices">
         {#each encoderPresets as preset}
           <label>
@@ -144,42 +158,46 @@
 
 <div class="next" role="status">
   {#if core.phase === "reconnecting"}
-    头显待机，等待重连。设置自动保存。
+    自动保存，等待头显重新连接
   {:else if !active}
-    设置自动保存，下次串流时生效。
+    自动保存，下次串流生效
   {:else if stream?.dynamic_supported}
-    设置自动应用。切换画质档位或编码格式可能短暂黑屏，部分游戏会沿用原渲染尺寸。
+    实时应用，切换画质或编码格式可能短暂黑屏
   {:else}
-    码率和编码质量可实时调整。{fallback ? "画质档位" : "画质档位与编码格式"}将在下次新会话生效。
+    {fallback ? "画质档位" : "画质档位与编码格式"}下次新会话生效
   {/if}
   {#if applying && !error}<strong>正在应用…</strong>{/if}
-  {#if fallback}<strong>当前头显不支持 HEVC，本次使用 AVC，保留 HEVC 偏好。</strong>{/if}
+  {#if fallback}<strong>头显不支持 HEVC，本次使用 AVC</strong>{/if}
 </div>
 {#if error}<p class="invalid" role="alert"><CircleAlert size={16}/>{error}</p>{/if}
 
 <style>
   .metrics {
-    background: linear-gradient(107deg,#102042 3%,#1e3c72 74%,#274f93);
-    color: white; padding: 18px 26px 20px; border-radius: 17px;
+    --help-color: #c2d6f8;
+    background: linear-gradient(110deg, #102042, #1c3a70 68%, #2956a3);
+    color: white; padding: 16px clamp(20px, 2.6vw, 32px) 18px; border-radius: 17px;
     font-variant-numeric: tabular-nums;
   }
-  .headline, .headline div, .headline span, .heading, h2, .line, .invalid {
+  .headline, .gaze, .heading, .line, .invalid {
     display: flex; align-items: center; gap: 8px;
   }
-  .headline { justify-content: space-between; margin-bottom: 16px; flex-wrap: wrap }
-  .headline div { font-weight: 600 }
-  .headline span { color: #c0d8ff; font-size: 13px }
+  .headline { justify-content: space-between; margin-bottom: 13px; flex-wrap: wrap }
+  .headline .title-line { font-weight: 600 }
+  .gaze { color: #c2d6f8; font-size: 13px }
   .stats { display: grid; grid-template-columns: 1fr 1fr 1fr }
   .stats > div + div { border-left: 1px solid #ffffff2b; padding-left: clamp(16px,3vw,38px) }
-  .stats span { display: block; color: #c0d8ff; font-size: 13px; margin-bottom: 4px }
-  .stats strong { font-size: clamp(18px, 2.5vw, 27px); font-weight: 600; line-height: 1.2 }
-  .stats small { color: #c0d8ff; margin-left: 10px; font-size: 12px; white-space: nowrap }
-  .controls { --control-height: 55px; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 18px }
-  .controls .settings-card { padding: 21px 25px 23px; min-width: 0 }
-  .heading { justify-content: space-between; margin-bottom: 18px; flex-wrap: wrap }
-  .heading > span { font-size: 12px; color: var(--secondary) }
-  h2 { font-size: 16px }
-  h2 :global(svg) { color: var(--blue) }
+  .stats span { display: block; color: #c2d6f8; font-size: 13px; margin-bottom: 4px }
+  .stats strong { font-size: clamp(18px, 2.3vw, 25px); font-weight: 600; line-height: 1.2 }
+  .stats small { color: #c2d6f8; margin-left: 10px; font-size: 12px; white-space: nowrap }
+  .controls {
+    --control-height: 54px; --row-gap: 14px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px;
+  }
+  .controls .settings-card { padding-block: 16px 20px; margin: 0 }
+  .heading { justify-content: space-between; margin-bottom: var(--row-gap); flex-wrap: wrap }
+  .heading .tile { width: 30px; height: 30px }
+  .shading { font-size: 12px; color: var(--secondary) }
+  .shading span { color: #334662; margin-left: 4px }
   .line { justify-content: space-between; gap: 10px }
   .line strong { font-weight: 600; color: var(--blue); font-variant-numeric: tabular-nums }
   input[type="range"] {
@@ -189,11 +207,13 @@
   input[type="range"]:focus-visible, input[type="radio"]:focus-visible + span {
     outline: 3px solid #6ca6ff; outline-offset: 2px;
   }
-  .target { min-height: 26px }
-  .levels + .line, fieldset + fieldset { margin-top: 20px }
+  .target, legend { min-height: 22px }
   .controls p { margin-top: 6px; font-size: 12px }
   fieldset { margin: 0; padding: 0; border: none; min-width: 0 }
-  legend { padding: 0; line-height: 26px }
+  .levels, fieldset:first-of-type {
+    padding-bottom: var(--row-gap); border-bottom: 1px solid #e8ecf4; margin-bottom: var(--row-gap);
+  }
+  legend { padding: 0 }
   .slider, .choices { display: flex; margin-top: 7px }
   .slider { flex-direction: column; justify-content: center; min-height: var(--control-height) }
   .choices { gap: 8px }
@@ -210,7 +230,7 @@
   .choices input:hover + span { background: #f4f7ff; border-color: #9db7f4 }
   .choices input:checked + span { background: #edf3ff; border-color: var(--blue); color: var(--blue) }
   .choices input:checked + span small { color: inherit }
-  .levels { container-type: inline-size }
+  .levels { box-sizing: content-box; container-type: inline-size }
   .levels input { width: calc(87.5% + 16px); margin-inline: auto }
   datalist { display: grid; grid-template-columns: repeat(8, 1fr); margin-top: 6px }
   option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary) }
@@ -228,9 +248,13 @@
   .next strong { font-weight: 550; color: var(--blue) }
   @media (max-width: 820px) {
     .metrics { padding: 16px 18px }
-    .controls .settings-card { padding: 18px 16px }
-    .controls { gap: 12px }
+    .controls { gap: 12px; margin-top: 12px }
+    .controls .settings-card { padding-inline: 14px }
     .stats small { margin-left: 0; display: block; margin-top: 3px }
+  }
+  @media (max-width: 700px) {
+    .line { font-size: 13px; gap: 5px }
+    .shading span { margin-left: 0 }
   }
   @media (max-width: 600px) {
     .controls { grid-template-columns: 1fr }
@@ -241,21 +265,20 @@
   @media (max-height: 640px) {
     .metrics { padding-block: 10px }
     .headline { margin-bottom: 8px }
-    .controls { margin-top: 12px }
+    .controls { --row-gap: 9px; margin-top: 12px }
     .controls .settings-card { padding-block: 12px }
     .controls p { margin-top: 4px; line-height: 1.45 }
-    .heading { margin-bottom: 10px }
-    .next, .levels + .line, fieldset + fieldset { margin-top: 8px }
+    .next { margin-top: 8px }
   }
   @media (max-height: 600px) {
     .metrics { padding: 10px 16px }
-    .headline { margin-bottom: 8px; font-size: 13px }
+    .headline { font-size: 13px }
     .stats span { margin-bottom: 2px; font-size: 12px }
     .stats strong { font-size: 17px }
     .stats small { display: inline; margin-left: 6px; font-size: 11px }
     .controls { --control-height: 47px; margin-top: 10px }
-    .controls .settings-card { padding: 11px 14px 12px }
-    h2 { font-size: 15px }
+    .heading .tile { width: 26px; height: 26px }
+    .card-title { font-size: 15px }
     .slider, .choices { margin-top: 3px }
     .choices { gap: 5px }
     .choices span { gap: 0 }
@@ -263,8 +286,8 @@
   @media (max-height: 540px) {
     .metrics { padding-block: 6px }
     .headline { margin-bottom: 5px }
+    .controls { --row-gap: 5px }
     .controls .settings-card { padding-block: 8px }
-    .next, .levels + .line, fieldset + fieldset, datalist { margin-top: 4px }
-    .heading { margin-bottom: 5px }
+    .next, datalist { margin-top: 4px }
   }
 </style>

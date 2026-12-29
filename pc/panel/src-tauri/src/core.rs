@@ -63,6 +63,10 @@ struct Alignment {
     targets: Vec<manual::Target>,
     #[serde(default)]
     can_manual: bool,
+    #[serde(default)]
+    can_import: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<manual::Current>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manual: Option<manual::Calibration>,
     #[serde(default)]
@@ -891,7 +895,8 @@ mod tests {
         status["alignment"] = json!({
             "enabled":true, "catalog_ready":true, "cached":false, "phase":"conflict", "message":"当前可见的锚点相互冲突。",
             "devices":2, "saved":2, "applied":false, "can_add":false,
-            "can_manual":true,
+            "can_manual":true,"can_import":true,
+            "current":{"source":"manual","transform":[1.,0.,0.,0.75,0.,1.,0.,0.,0.,0.,1.,0.],"external":false},
             "targets":[{"serial":"LHR-42","tracker":true,"role":"","valid":true}],
             "station_universe":"18446744073709551615","station_status_known":true,"online_stations":1,"valid_stations":1,
             "station_source":"openhouse",
@@ -925,6 +930,8 @@ mod tests {
         let mut previous = status["alignment"].clone();
         for key in [
             "can_manual",
+            "can_import",
+            "current",
             "targets",
             "online_stations",
             "valid_stations",
@@ -942,6 +949,7 @@ mod tests {
         anchor.remove("can_preview");
         let old: Alignment = serde_json::from_value(previous).unwrap();
         assert!(!old.anchors[0].can_preview);
+        assert!(!old.can_import && old.current.is_none());
         assert!(!old.can_manual && old.targets.is_empty() && old.manual.is_none());
         assert!(!old.station_status_known && !old.anchors[0].can_delete && !old.catalog_ready);
         assert!(!old.cached && old.stations.is_empty() && old.station_universe.is_none());
@@ -982,7 +990,9 @@ mod tests {
         for change in [
             json!({"action":"offset","id":9,"offset_mm":[-5.5,1.0,0.0]}),
             json!({"action":"sample","id":9}),
-            json!({"action":"save","id":9,"target":"ad".repeat(16)}),
+            json!({"action":"apply","id":9}),
+            json!({"action":"import"}),
+            json!({"action":"start","serial":"tracker"}),
         ] {
             let command = Request::ManualCalibration {
                 change: serde_json::from_value(change.clone()).unwrap(),
@@ -994,6 +1004,8 @@ mod tests {
         }
         for bad in [
             json!({"action":"sample","id":9,"source_m":[0,0,0]}),
+            json!({"action":"save","id":9,"target":null}),
+            json!({"action":"start","serial":"tracker","saved":true}),
             json!({"action":"apply","id":9,"transform":vec![0;12]}),
             json!({"action":"sample"}),
             json!({"action":"offset","id":9,"offset_mm":[0,1]}),

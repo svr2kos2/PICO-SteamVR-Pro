@@ -17,6 +17,8 @@ mod rooms;
 mod selection;
 mod space_cal;
 mod stations;
+mod sync;
+pub(crate) use sync::Policy;
 mod transform;
 
 use agent::{Agent, Permit, Reply};
@@ -85,6 +87,15 @@ struct Anchor {
     can_preview: bool,
     warning: String,
 }
+/// The confirmed Lighthouse-to-PICO transform, including live driver levelling.
+/// Preview commands never replace this value until the fitting step is confirmed.
+#[derive(Clone, Copy, Serialize)]
+struct Current {
+    source: &'static str,
+    transform: Rigid,
+    external: bool,
+}
+
 #[derive(Default, Serialize, Clone)]
 pub struct Status {
     enabled: bool,
@@ -93,6 +104,9 @@ pub struct Status {
     devices: u32,
     targets: Vec<manual::Target>,
     can_manual: bool,
+    can_import: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<Current>,
     #[serde(skip)]
     manual_start: Option<manual::Start>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,7 +165,7 @@ impl Status {
                 .check(key)
                 .filter(|_| visible && p.is_some())
                 .map(|c| c.summary.clone()),
-            can_update: visible && self.can_add && (!self.applied || p.is_none()),
+            can_update: visible && self.can_add && managed,
             can_delete: visible && managed,
             can_preview: false,
             warning: self
@@ -167,6 +181,10 @@ impl Status {
 
 #[derive(Default)]
 struct State {
+    sync: sync::SpatialSync,
+    // A committed manual/imported correction belongs to this LOCAL space.
+    // Anchor visibility, catalog edits and writes cannot preempt it.
+    pinned: bool,
     catalog: Catalog,
     disconnected: bool,
     last: Option<(Report, Instant)>,
@@ -206,6 +224,9 @@ impl State {
         self.outbound = None;
         self.creating = None;
         self.preview = None;
+        self.pinned = false;
+        self.status.current = None;
+        self.status.selected = None;
         self.status.can_add = false;
         self.status.can_manual = false;
         self.manual = None;
@@ -213,9 +234,21 @@ impl State {
         self.status.checks.clear();
         self.status.warnings.clear();
     }
+    fn invalidate_anchors(&mut self) {
+        if !self.pinned && self.manual.is_none() {
+            self.invalidate();
+        }
+    }
+    fn live(&self, epoch: u64) -> bool {
+        !self.disconnected && self.sync.enabled() && epoch == self.epoch
+    }
+    fn can_drive(&self, epoch: u64) -> bool {
+        self.live(epoch) && (self.pinned || self.manual.is_some() || self.accepts(epoch))
+    }
     fn accepts(&self, epoch: u64) -> bool {
-        self.catalog.accepts()
-            && epoch == self.epoch
+        self.live(epoch)
+            && self.sync.receiving()
+            && self.catalog.accepts()
             && self.action.is_none()
             && self.deleting.as_ref().is_none_or(|op| !op.bound)
             && self.current().is_some_and(Report::ready)
@@ -228,6 +261,7 @@ impl State {
     }
     fn can_manage(&self) -> bool {
         self.manage_anchors
+            && self.sync.receiving()
             && !self.disconnected
             && self.catalog.ready()
             && self.manual.is_none()
@@ -240,7 +274,7 @@ impl State {
     }
     fn report(&mut self, r: Report) {
         if !self.catalog.observe(&r) {
-            self.invalidate();
+            self.invalidate_anchors();
             self.last = None;
             return;
         }
@@ -257,33 +291,37 @@ impl State {
         // A create acknowledgement may precede the first stable pose of the
         // new UUID. Only this *one* extra, not-yet-bound UUID is expected.
         let selected = self.status.selected.filter(|_| self.status.applied);
-        let same = self.current().is_some_and(|prev| {
-            prev.headset == r.headset
-                && prev.generation == r.generation
-                && prev.ready() == r.ready()
-                && if self.manual.is_some() {
-                    // A visual survey is tied to LOCAL, not to the currently
-                    // visible set of spatial anchors.
-                    true
-                } else if let Some(key) = selected {
-                    // Incoming anchors and their residuals are diagnostics.
-                    // Keep the running fit until its own reference is lost.
-                    prev.get(key).is_some() && r.get(key).is_some()
-                } else {
-                    prev.visible.iter().all(|&(k, p)| match r.get(k) {
-                        Some(q) => p.close(q),
-                        None => self
-                            .deleting
-                            .as_ref()
-                            .is_some_and(|op| op.removed_unbound(k)),
-                    }) && r.visible.iter().all(|&(k, _)| {
-                        prev.get(k).is_some()
-                            || self.creating == Some(r.request)
-                                && r.result == 2
-                                && k.anchor == r.created
-                    })
-                }
-        });
+        let same = if self.manual.is_some() || self.pinned {
+            // First authorization or a stale anchor heartbeat need not interrupt
+            // a local edit. An actual change of LOCAL reference always does.
+            self.last.as_ref().is_none_or(|(prev, _)| {
+                prev.headset == r.headset && prev.generation == r.generation
+            })
+        } else {
+            self.current().is_some_and(|prev| {
+                prev.headset == r.headset
+                    && prev.generation == r.generation
+                    && prev.ready() == r.ready()
+                    && if let Some(key) = selected {
+                        // Incoming anchors and their residuals are diagnostics.
+                        // Keep the running fit until its own reference is lost.
+                        prev.get(key).is_some() && r.get(key).is_some()
+                    } else {
+                        prev.visible.iter().all(|&(k, p)| match r.get(k) {
+                            Some(q) => p.close(q),
+                            None => self
+                                .deleting
+                                .as_ref()
+                                .is_some_and(|op| op.removed_unbound(k)),
+                        }) && r.visible.iter().all(|&(k, _)| {
+                            prev.get(k).is_some()
+                                || self.creating == Some(r.request)
+                                    && r.result == 2
+                                    && k.anchor == r.created
+                        })
+                    }
+            })
+        };
         if !same {
             self.invalidate();
         }
@@ -312,22 +350,46 @@ impl Control {
         let mut s = state.status.clone();
         s.enabled = enabled;
         if !enabled {
-            s.set("disabled", "未启用空间对齐。");
+            let message = if state.disconnected {
+                ""
+            } else {
+                state.sync.off_message()
+            };
+            s.set("disabled", message);
+            s.applied = false;
+            s.current = None;
+            s.can_add = false;
+            s.can_pause = false;
+            s.can_resume = false;
+            s.can_cancel = false;
         } else if s.phase.is_empty() {
             s.set("waiting", "请使用个人 SteamVR 环境连接头显，等待空间定位。");
         }
         if enabled && !state.disconnected {
             state.catalog.annotate(&mut s);
+            if !state.manage_anchors
+                && state.permit.is_some()
+                && !state.pinned
+                && state.manual.is_none()
+            {
+                s.set(
+                    "waiting",
+                    "本次连接仅支持手动校准。更新头显应用后可同步锚点。",
+                );
+            } else if state.sync.changing() {
+                s.set("syncing", "正在启用头显锚点同步。");
+                s.catalog_ready = false;
+            }
         }
         let report = state.current().filter(|_| enabled);
-        if state.disconnected {
+        if state.disconnected && enabled {
             s.set("waiting", "头显已断开，正在等待重新连接。");
             s.cached = !state.catalog.entries.is_empty();
             s.can_cancel = false;
             s.can_resume = false;
             s.can_pause = false;
             s.catalog_ready = false;
-        } else if state.deleting.is_some() || state.preview_pending() {
+        } else if enabled && (state.deleting.is_some() || state.preview_pending()) {
             if state.deleting.is_some() {
                 s.set("deleting", "正在删除头显上的本地锚点，等待头显确认。");
             } else {
@@ -337,13 +399,13 @@ impl Control {
             s.can_pause = false;
             s.can_resume = false;
             s.can_cancel = false;
-        } else if let Some(error) = state.delete_error {
+        } else if enabled && let Some(error) = state.delete_error {
             s.set("error", error);
         }
         let managed = enabled && s.catalog_ready && state.can_manage();
         let preview = enabled && s.catalog_ready && state.can_preview();
         state.describe_manual(&mut s);
-        s.can_add &= s.catalog_ready && report.is_some_and(Report::ready) && state.action.is_none();
+        s.can_add &= managed && report.is_some_and(Report::ready);
         if enabled && state.catalog.downloaded() {
             for entry in &state.catalog.entries {
                 let key = entry.key;
@@ -386,6 +448,7 @@ impl Control {
         }
         let mut state = self.state.lock().unwrap();
         if state.disconnected
+            || !state.sync.receiving()
             || !state.catalog.ready()
             || state.manual.is_some()
             || state.action.is_some()
@@ -414,7 +477,7 @@ impl Control {
                     return Err(CHANGED.into());
                 }
                 if state.current().is_some_and(|r| r.get(key).is_some()) {
-                    state.invalidate();
+                    state.invalidate_anchors();
                 }
                 Metadata::blank()
             };
@@ -438,8 +501,7 @@ impl Control {
             Action::Add | Action::Update => {
                 s.can_add
                     && state.current().is_some_and(Report::ready)
-                    && (action == Action::Add
-                        || key.is_some_and(|k| !s.applied || state.catalog.find(k).is_none()))
+                    && (action == Action::Add || key.is_some())
             }
             Action::Pause => s.can_pause,
             Action::Resume => s.can_resume,
@@ -449,7 +511,7 @@ impl Control {
         if !ok {
             return Err(CHANGED.into());
         }
-        if matches!(action, Action::Pause | Action::Cancel) {
+        if action == Action::Pause {
             state.invalidate();
         }
         state.status.can_manual = false;
@@ -458,6 +520,12 @@ impl Control {
     }
     pub fn take_request(&self) -> Option<Vec<u8>> {
         let mut s = self.state.lock().unwrap();
+        if let Some(packet) = s.sync.next_packet() {
+            return Some(packet);
+        }
+        if !s.sync.receiving() {
+            return None;
+        }
         if let Some(b) = s.catalog.take_packet() {
             return Some(b);
         }
@@ -476,6 +544,9 @@ impl Control {
     }
     pub fn report_at(&self, report: Report, position: [f32; 3]) {
         let mut state = self.state.lock().unwrap();
+        if !state.sync.receiving() || state.disconnected {
+            return;
+        }
         state.head_m = position
             .iter()
             .all(|v| v.is_finite())
@@ -491,8 +562,9 @@ impl Control {
     pub fn start(
         self: &Arc<Self>,
         source: Option<Source>,
-        managed: bool,
+        policy: Policy,
         preview: bool,
+        enabled: bool,
     ) -> Session {
         let mut session = Session {
             control: self.clone(),
@@ -500,6 +572,8 @@ impl Control {
             thread: None,
         };
         let mut state = self.state.lock().unwrap();
+        state.sync = sync::SpatialSync::new(policy, enabled);
+        let managed = policy.available();
         if !managed {
             state.status.set(
                 "waiting",
@@ -516,6 +590,9 @@ impl Control {
                     .status
                     .set("blocked", "已停用自动对齐，请检查定位代理和驱动冲突。");
             }
+        }
+        // Keep station monitoring alive even with no anchor-capable client.
+        if managed || source.is_some() {
             let control = self.clone();
             let stop = session.stop.clone();
             match thread::Builder::new()
@@ -716,8 +793,8 @@ mod tests {
                 .is_none()
         );
         let pending = Space::observe(&file("no-map"), 0, [4; 32], &[]).unwrap();
-        assert!(pending.newly_resolved(&room()));
-        assert!(!room().newly_resolved(&moved));
+        assert!(!pending.same_frame(&room()));
+        assert!(!room().same_frame(&moved));
     }
     #[test]
     fn adding_disagreeing_anchors_does_not_break_or_replace_the_active_lease() {
@@ -756,7 +833,7 @@ mod tests {
     #[test]
     fn live_station_deltas_only_appear_for_the_requested_visible_anchor() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, true, false);
+        let session = c.start(None, Policy::Fixed, false, true);
         let report = snapshot(2);
         let key = report.visible[0].0;
         let mut p = entry(key);
@@ -850,18 +927,18 @@ mod tests {
         assert_eq!(view.angle_error_deg, Some(0.));
         let mut jitter = room();
         jitter.reported.values_mut().next().unwrap().0[3] += 0.001;
-        assert!(room().still(&jitter));
+        assert!(room().same_frame(&jitter));
         let next = selection::compare(find, &report, &jitter, &mut Status::default(), None);
         assert!(!next.candidate.unwrap().1.close(ID));
     }
     #[test]
     fn old_or_unavailable_clients_do_not_enable_add() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, false, false);
+        let session = c.start(None, Policy::Unavailable, false, true);
         c.report(snapshot(1));
         drop(session);
         assert!(c.state.lock().unwrap().last.is_none());
-        let _s = c.start(None, true, false);
+        let _s = c.start(None, Policy::Fixed, false, true);
         let r = snapshot(1);
         catalog::install_for_test(&c, &r, entry(r.visible[0].0));
         assert_eq!(c.status(true).phase, "blocked");

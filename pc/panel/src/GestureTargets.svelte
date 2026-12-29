@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { CircleAlert } from "@lucide/svelte";
+  import Help from "./Help.svelte";
   import {
     gestureKinds, type GestureChange, type GestureModule, type GestureOutput, type Gestures,
   } from "./model";
@@ -64,21 +65,25 @@
   onMount(() => {
     const element = dialog;
     element.showModal();
+    // Keep focus on the choices instead of opening help as soon as the dialog appears.
+    element.querySelector<HTMLInputElement>("input:enabled")?.focus({ preventScroll: true });
     return () => element.close();
   });
 </script>
 
 <dialog bind:this={dialog} aria-labelledby="route-title"
-  aria-describedby={scrollHint ? "route-description scroll-hint" : "route-description"}
+  aria-describedby="route-description"
   oncancel={(e) => { e.preventDefault(); if (!busy) close(); }}>
   <div class="heading">
-    <h2 id="route-title">选择输出目标</h2>
+    <div class="title-line">
+      <h2 id="route-title">选择输出目标</h2>
+      {#if scrollHint}
+        <Help label="摇杆与滚动" text={`将「${scrollHint.hand}中指捏合」和「${scrollHint.hand}掌摇杆」都发给 SteamVR ${scrollHint.hand}，可在 Dashboard 锁定光标并按自然方向连续滚动。VRChat 默认用这只手${scrollHint.action}。可在 SteamVR Input 中改绑。`}/>
+      {/if}
+    </div>
     <p id="route-description">{module.name} · {output.name} · {gestureKinds[output.kind]}</p>
   </div>
   <div class="options">
-    {#if scrollHint}
-      <p id="scroll-hint">将「{scrollHint.hand}中指捏合」和「{scrollHint.hand}掌摇杆」都发给 SteamVR {scrollHint.hand}，可在 Dashboard 锁定光标并按自然方向连续滚动。VRChat 默认用这只手{scrollHint.action}。可在 SteamVR Input 中改绑。</p>
-    {/if}
     {#each groups as [section, group] (section)}
       <fieldset>
         <legend>{section}</legend>
@@ -122,7 +127,7 @@
   p { overflow-wrap: anywhere; color: var(--secondary); line-height: 1.5; font-size: 13px; margin-top: 5px }
   .heading p, .notice { max-height: 14vh; overflow: auto }
   .options { padding: 14px 23px; overflow: auto; overscroll-behavior: contain }
-  #scroll-hint { margin: 0 0 12px }
+  h2 { font-size: 16px }
   fieldset { min-width: 0; padding: 0; border: 0; margin: 0 }
   fieldset + fieldset { margin-top: 12px }
   legend { font-weight: 600; margin-bottom: 5px; color: var(--secondary); font-size: 13px }

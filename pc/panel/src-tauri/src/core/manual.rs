@@ -3,38 +3,22 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    Start {
-        serial: String,
-        #[serde(default)]
-        saved: bool,
-    },
-    Offset {
-        id: u32,
-        offset_mm: [f64; 3],
-    },
-    Center {
-        id: u32,
-    },
-    Sample {
-        id: u32,
-    },
-    Remove {
-        id: u32,
-        index: usize,
-    },
-    Apply {
-        id: u32,
-    },
-    Adjust {
-        id: u32,
-    },
-    Save {
-        id: u32,
-        target: Option<String>,
-    },
-    End {
-        id: u32,
-    },
+    Start { serial: String },
+    Import,
+    Offset { id: u32, offset_mm: [f64; 3] },
+    Center { id: u32 },
+    Sample { id: u32 },
+    Remove { id: u32, index: usize },
+    Apply { id: u32 },
+    End { id: u32 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Current {
+    source: String,
+    transform: [f64; 12],
+    #[serde(default)]
+    external: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,7 +38,8 @@ pub(super) struct Calibration {
     fitted: bool,
     measuring: bool,
     external: bool,
-    saved: bool,
+    #[serde(default)]
+    importing: bool,
     points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fit: Option<Fit>,

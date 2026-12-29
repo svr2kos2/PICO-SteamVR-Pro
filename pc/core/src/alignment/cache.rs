@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn while_waiting_for_reconnect_only_station_status_remains_live() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, true, false);
+        let session = c.start(None, Policy::Fixed, false, true);
         let r = snapshot(1);
         let key = r.visible[0].0;
         catalog::install_for_test(&c, &r, entry(key));
@@ -131,7 +131,7 @@ mod tests {
         p.name = "书房".into();
         {
             let c = Arc::new(Control::new(path.clone()));
-            let _session = c.start(None, true, false);
+            let _session = c.start(None, Policy::Fixed, false, true);
             catalog::install_for_test(&c, &r, p);
             c.report(r.clone());
             assert!(!c.status(true).cached);
@@ -153,7 +153,7 @@ mod tests {
             c.action(Action::Rename, Some(&key.target()), Some("拒绝"))
                 .is_err()
         );
-        let session = c.start(None, true, false);
+        let session = c.start(None, Policy::Fixed, false, true);
         assert!(c.status(true).cached);
         assert!(c.state.lock().unwrap().catalog.find(key).is_none());
         assert!(c.take_request().is_none());

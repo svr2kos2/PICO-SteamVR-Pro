@@ -35,9 +35,9 @@ impl State {
             return Err("当前锚点不可删除，请检查头显连接和定位。".into());
         }
         // Dropping an unbound marker cannot affect the active transform.
-        // A bound reference must always revoke the current lease first.
+        // Only anchor-driven corrections depend on a bound reference.
         if bound {
-            self.invalidate();
+            self.invalidate_anchors();
         }
         self.deleting = Some(Deletion {
             key,

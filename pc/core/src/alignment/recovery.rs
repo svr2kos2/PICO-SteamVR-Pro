@@ -1,46 +1,57 @@
 use super::*;
+#[cfg(test)]
+mod lifecycle_tests;
+use agent::Driver;
 
 struct Pending {
     id: u32,
     deadline: Instant,
     space: Space,
-    calibration: Calibration,
+    transform: Rigid,
 }
-struct Calibration {
-    delta: Rigid,
-    source: CalibrationSource,
+
+/// The driver receives only the correction it owns. The session and anchor
+/// store use the entire transform, including any measured external offset.
+#[derive(Clone, Copy)]
+enum Basis {
+    Anchor(Key),
+    Local { imported: bool, outside: Rigid },
 }
-#[derive(PartialEq, Debug)]
-enum CalibrationSource {
-    Active,
-    Profile,
-    Origin,
-    Manual,
-    ManualWithExternal,
-}
-impl Calibration {
-    // Only called for an explicit add/update. Recovery never consults the
-    // registry, and a running PSVRP correction always takes precedence.
-    fn preferred(active: Option<Rigid>, read: impl FnOnce() -> Option<Rigid>) -> Option<Self> {
-        if let Some(delta) = active {
-            return Some(Self {
-                delta,
-                source: CalibrationSource::Active,
-            });
+impl Basis {
+    fn key(self) -> Option<Key> {
+        match self {
+            Self::Anchor(key) => Some(key),
+            Self::Local { .. } => None,
         }
-        read().map(|delta| Self {
-            delta,
-            source: CalibrationSource::Profile,
-        })
+    }
+    fn current(self, effective: Rigid) -> Current {
+        let (source, outside) = match self {
+            Self::Anchor(_) => ("anchor", rooms::ID),
+            Self::Local { imported, outside } => {
+                (if imported { "imported" } else { "manual" }, outside)
+            }
+        };
+        Current {
+            source,
+            transform: outside.compose(effective),
+            external: outside != rooms::ID,
+        }
     }
 }
+
 #[derive(Default)]
 struct Mode {
     paused: bool,
     pending: Option<Pending>,
     active: Option<Active>,
-    manual: Option<Rigid>, // Last acknowledged manual transform before OpenHouse trim.
+    preview: Option<Preview>,
     note: Option<String>,
+}
+struct Preview {
+    desired: Rigid,
+    // Effective proxy correction before the first preview. The underlying
+    // committed transform remains unchanged throughout the survey.
+    before: Rigid,
 }
 #[derive(Debug, PartialEq)]
 struct Correction {
@@ -50,9 +61,9 @@ struct Correction {
 }
 
 struct Active {
-    key: Key,
+    basis: Basis,
     initial: Space,
-    delta: Rigid, // Full rotation fit, excluding subsequent driver levelling.
+    delta: Rigid, // Anchor fit before levelling, or latest confirmed local correction.
     sources: Vec<String>,
     pending_fit: Option<(Vec<String>, Rigid)>,
 }
@@ -213,7 +224,7 @@ impl Recovery<'_> {
         )
     }
     fn current(&self) -> bool {
-        self.control.state.lock().unwrap().accepts(self.epoch)
+        self.control.state.lock().unwrap().can_drive(self.epoch)
     }
     fn publish(&self, view: Status) {
         let mut s = self.control.state.lock().unwrap();
@@ -221,13 +232,19 @@ impl Recovery<'_> {
             s.status = view;
         }
     }
-    fn reset(&mut self, agent: &mut Agent, paused: bool) -> io::Result<()> {
+    fn reset(&mut self, agent: &mut impl Driver, paused: bool) -> io::Result<()> {
         {
             let mut state = self.control.state.lock().unwrap();
             state.revoke();
             state.creating = None;
             state.outbound = None;
             state.manual = None;
+            state.pinned = false;
+            state.status.current = None;
+            state.status.applied = false;
+            state.status.selected = None;
+            state.status.can_add = false;
+            state.status.can_cancel = false;
             state.status.can_manual = false;
         }
         self.mode = Mode {
@@ -239,44 +256,47 @@ impl Recovery<'_> {
         }
         Ok(())
     }
-    fn tick(&mut self, agent: &mut Agent) -> io::Result<()> {
-        let (report, epoch, cmd, manual) = {
-            let mut s = self.control.state.lock().unwrap();
+    fn tick(&mut self, agent: &mut impl Driver) -> io::Result<()> {
+        let (report, epoch, cmd, manual, enabled) = {
+            let mut state = self.control.state.lock().unwrap();
+            let epoch = state.epoch;
+            let cmd = state.action.take();
             (
-                s.current().cloned(),
-                s.epoch,
-                s.action.take(),
-                s.manual.as_ref().map(|m| m.serial.clone()),
+                state
+                    .current()
+                    .filter(|r| r.ready() && state.accepts(epoch))
+                    .cloned(),
+                epoch,
+                cmd,
+                state.manual.as_ref().map(|m| m.serial.clone()),
+                state.live(epoch),
             )
         };
-        let action = cmd.and_then(|(a, key, e)| {
-            (epoch == e || matches!(a, Action::Pause | Action::Cancel)).then_some((a, key))
-        });
+        let action = cmd.and_then(|(a, key, e)| (e == epoch).then_some((a, key)));
         let mut s = Status::default();
-        if self.epoch != epoch
-            || report.is_none()
-                && (self.mode.pending.is_some() || self.mode.active.is_some() || manual.is_some())
-        {
-            let was_active = self.mode.active.is_some();
-            let creating = self.mode.pending.is_some();
+        if self.epoch != epoch {
             self.epoch = epoch;
-            self.reset(
-                agent,
-                self.mode.paused
-                    || creating
-                    || matches!(action, Some((Action::Pause | Action::Cancel, _))),
-            )?;
-            if creating {
-                self.mode.note = Some("定位参考已变化或操作已取消，未保存新档案。".into());
-            }
-            if was_active {
-                s.set("waiting", "正在重新核对定位。");
-                self.publish(s);
-                return Ok(());
-            }
+            self.reset(agent, false)?;
         }
-        if let Some((a @ (Action::Pause | Action::Resume | Action::Cancel), _)) = action {
-            self.reset(agent, a != Action::Resume)?;
+        if let Some((a @ (Action::Pause | Action::Resume), _)) = action {
+            self.reset(agent, a == Action::Pause)?;
+        }
+        if matches!(action, Some((Action::Cancel, _)))
+            || report.is_none() && self.mode.pending.is_some()
+        {
+            self.cancel_create();
+        }
+        // A lost anchor can invalidate an anchor-based correction, never
+        // an independent manual/imported correction or an in-progress edit.
+        if report.is_none()
+            && manual.is_none()
+            && self
+                .mode
+                .active
+                .as_ref()
+                .is_some_and(|a| a.basis.key().is_some())
+        {
+            self.reset(agent, false)?;
         }
         let polled = Instant::now();
         let reply = match &manual {
@@ -284,8 +304,6 @@ impl Recovery<'_> {
             None => agent.request("status")?,
         };
         let observed = self.observe(&reply);
-        // A verified publisher also identifies older builds. Never switch
-        // sources on a lost heartbeat or an individual missing station.
         self.openhouse |= !reply.openhouse_bases.is_empty();
         s.station_source = Some(if self.openhouse {
             "openhouse"
@@ -293,30 +311,53 @@ impl Recovery<'_> {
             "database"
         });
         stations::describe(&mut s, &reply, observed.as_ref().ok());
-        let Some(r) = report.filter(Report::ready) else {
-            let unavailable = self
-                .control
-                .state
-                .lock()
-                .unwrap()
-                .current()
-                .is_some_and(|r| r.state == 4);
-            s.set(
-                "waiting",
-                if unavailable {
-                    "空间数据不可用，请检查头显权限和系统支持。"
-                } else {
-                    "等待头显完成空间定位。"
-                },
-            );
+        if !enabled || !self.control.state.lock().unwrap().live(epoch) {
             self.publish(s);
             return Ok(());
-        };
+        }
         s.devices = reply.devices;
-        if !reply.ok || reply.applied != (self.mode.active.is_some() || self.mode.manual.is_some())
+        if !reply.applied
+            && let Some(active) = self.mode.active.as_mut()
+            && active.basis.key().is_none()
         {
-            self.reset(agent, self.mode.paused)?;
-            self.mode.note = Some(reply.error.clone());
+            // A changed device roster ends the native lease. Keep a local
+            // commit until a fresh enumeration verifies this very same
+            // room and origin. Never resend a preview or select an old anchor.
+            {
+                let mut state = self.control.state.lock().unwrap();
+                state.revoke();
+                state.manual = None;
+            }
+            self.mode.preview = None;
+            if self.mode.pending.take().is_some() {
+                let mut state = self.control.state.lock().unwrap();
+                state.creating = None;
+                state.outbound = None;
+            }
+            if let Ok(room) = &observed
+                && room.universe > 1
+            {
+                if !active.same_room(room) {
+                    self.reset(agent, false)?;
+                    s.set("waiting", "Lighthouse 房间已变化，正在重新核对。");
+                } else if reply.ok && reply.devices > 0 {
+                    let correction = active.delta;
+                    if !self.send_correction(agent, room, correction)? {
+                        return Ok(());
+                    }
+                    s.set("applying", "正在恢复当前变换。");
+                } else {
+                    s.set("waiting", "等待 Lighthouse 设备重新定位。");
+                }
+            } else {
+                s.set("waiting", "等待确认 Lighthouse 房间。");
+            }
+            self.publish(s);
+            return Ok(());
+        }
+        if !reply.ok || reply.applied != (self.mode.active.is_some() || self.mode.preview.is_some())
+        {
+            self.reset(agent, false)?;
             s.set(
                 "blocked",
                 if reply.error.is_empty() {
@@ -331,7 +372,7 @@ impl Recovery<'_> {
         let space = match observed {
             Ok(space) => space,
             Err(err) => {
-                self.reset(agent, self.mode.paused)?;
+                self.reset(agent, false)?;
                 s.set("blocked", err.to_string());
                 self.publish(s);
                 return Ok(());
@@ -341,82 +382,45 @@ impl Recovery<'_> {
             .mode
             .active
             .as_mut()
-            .is_some_and(|active| !active.same_room(&space))
+            .is_some_and(|a| !a.same_room(&space))
         {
             self.reset(agent, false)?;
             s.set("waiting", "Lighthouse 房间或原点已变化，正在重新核对对齐。");
             self.publish(s);
             return Ok(());
         }
-        if !self.current() {
-            return Ok(());
-        }
         s.describe_targets(&reply, &space);
         if let Some(serial) = manual {
-            let (step, measuring, external) = {
-                let mut state = self.control.state.lock().unwrap();
-                let Some(m) = &mut state.manual else {
+            return self.survey(agent, s, &space, &reply, serial, polled);
+        }
+        if self.mode.preview.is_some() {
+            return self.restore_preview(agent, &space, &reply);
+        }
+        // Read back the effective transform exactly once per poll. Every
+        // consumer, including a pending anchor capture, uses this value.
+        s.current = match &mut self.mode.active {
+            Some(active) => {
+                s.selected = active.basis.key();
+                s.applied = true;
+                let Some(effective) = reply.effective.filter(|m| m.valid()) else {
+                    s.set("waiting", "等待驱动确认当前变换。");
+                    self.publish(s);
                     return Ok(());
                 };
-                let step = m.step(&reply, &space, self.mode.manual, polled);
-                (step, m.measuring, m.external)
-            };
-            if external {
-                // Ending a live external survey must not reactivate a
-                // previously selected anchor on top of the external offset.
-                self.mode.paused = true;
+                if active.basis.key().is_none() {
+                    // No subsequent joint solve for a local edit. Its last
+                    // confirmed correction includes OpenHouse levelling.
+                    active.delta = effective;
+                }
+                Some(active.basis.current(effective))
             }
-            match step {
-                Err(message) => {
-                    self.reset(agent, self.mode.paused)?;
-                    s.set("blocked", message);
-                }
-                Ok(manual::Step::Apply { desired, command }) => {
-                    if !self.send_correction(agent, &space, command)? {
-                        return Ok(());
-                    }
-                    self.mode.active = None;
-                    self.mode.manual = Some(desired);
-                    s.set("manual", "已发送临时偏移，正在确认设备位姿。");
-                }
-                Ok(manual::Step::Wait) => {
-                    let valid = s.targets.iter().any(|t| t.serial == serial && t.valid);
-                    s.set(
-                        "manual",
-                        if !valid {
-                            "请保持头显和所选设备可追踪，融合手柄须切换到实体手柄。"
-                        } else if measuring {
-                            "正在读取 SteamVR 中生效的粗校，请放稳所选设备。"
-                        } else if !reply.marker {
-                            "暂时无法显示追踪原点标记，请对照 SteamVR 设备模型。"
-                        } else {
-                            "临时偏移作用于全部 Lighthouse 设备，准星标记所选设备的追踪原点。"
-                        },
-                    );
-                }
-                Ok(manual::Step::Save {
-                    key,
-                    effective,
-                    external,
-                }) => {
-                    // Do not fall through to any automatic or external source.
-                    if key.is_none() {
-                        self.reset(agent, true)?;
-                    }
-                    let calibration = Calibration {
-                        delta: effective,
-                        source: if external {
-                            CalibrationSource::ManualWithExternal
-                        } else {
-                            CalibrationSource::Manual
-                        },
-                    };
-                    return self.store(agent, s, space, &r, key, calibration);
-                }
-            }
-            self.publish(s);
-            return Ok(());
-        }
+            None => Some(Current {
+                source: "identity",
+                transform: rooms::ID,
+                external: false,
+            }),
+        };
+        s.can_manual = s.manual_start.is_some();
         let mut leveled = space.clone();
         if let Some(active) = &self.mode.active {
             let trim = active.trim(&reply);
@@ -424,49 +428,52 @@ impl Recovery<'_> {
                 *pose = trim.compose(*pose);
             }
         }
-        let selected = {
+        let selected = if let Some(r) = &report {
             let state = self.control.state.lock().unwrap();
-            let active = self.mode.active.as_ref().map(|a| (a.key, a.delta));
-            selection::compare(|k| state.catalog.find(k), &r, &leveled, &mut s, active)
+            let active = self
+                .mode
+                .active
+                .as_ref()
+                .and_then(|a| a.basis.key().map(|key| (key, a.delta)));
+            selection::compare(|k| state.catalog.find(k), r, &leveled, &mut s, active)
+        } else {
+            selection::Selection::default()
         };
-        s.applied = reply.applied;
-        s.selected = selected.candidate.map(|c| c.0);
-        if self.mode.active.is_some() && selected.candidate.is_none() {
+
+        if let Some(r) = &report {
+            if self.mode.pending.is_some() {
+                return self.finish_create(s, &space, r);
+            }
+            if let Some((Action::Add | Action::Update, key)) = action {
+                return self.capture(s, space, r, key);
+            }
+            s.can_add = space.live_count() > 0;
+            s.can_pause = !self.mode.paused;
+            s.can_resume = self.mode.paused;
+        }
+        if let Some(active) = &self.mode.active
+            && active.basis.key().is_none()
+        {
+            // Keep station/anchor diagnostics above, but never let an old
+            // saved fit take ownership back from an explicit user edit.
+            if space
+                .level_reference()
+                .is_some_and(|(id, _)| reply.level_serial.as_ref() != Some(&id))
+                && !self.send_correction(agent, &space, reply.effective.unwrap())?
+            {
+                return Ok(());
+            }
+            s.set("active", "");
+        } else if self.mode.active.is_some() && selected.candidate.is_none() {
             self.reset(agent, false)?;
-            s.applied = false;
-        }
-        if self.mode.pending.is_some() {
-            return self.finish_create(agent, s, &space, &r);
-        }
-        if let Some((Action::Add | Action::Update, key)) = action {
-            let effective = self.mode.active.as_ref().map(|active| {
-                reply
-                    .effective
-                    .filter(|m| m.valid())
-                    .unwrap_or(active.delta)
-            });
-            return self.begin(agent, s, space, &r, key, effective);
-        }
-        s.can_add = space.live_count() > 0;
-        s.can_manual = s.manual_start.is_some();
-        s.can_pause = !self.mode.paused;
-        s.can_resume = self.mode.paused;
-        if self.mode.paused {
-            s.set(
-                "paused",
-                self.mode
-                    .note
-                    .as_deref()
-                    .unwrap_or("已暂停自动对齐，可重新校准并更新锚点。"),
-            );
+            return Ok(());
+        } else if self.mode.paused {
+            s.set("paused", "");
         } else if space.universe <= 1 && !s.checks.is_empty() {
             s.set("waiting", "已定位锚点，正在等待 Lighthouse 设备确认房间。");
         } else if let Some((key, delta)) = selected.candidate {
             if reply.devices == 0 {
-                s.set(
-                    "waiting",
-                    "已匹配锚点，等待 Lighthouse 设备上线后核对房间并应用对齐。",
-                );
+                s.set("waiting", "已匹配锚点，等待 Lighthouse 设备上线。");
             } else if let Some(active) = &mut self.mode.active {
                 if let Some(next) = active.update(delta, &selected.sources, &space, &reply) {
                     return self.activate(agent, key, space, next);
@@ -502,106 +509,188 @@ impl Recovery<'_> {
                     },
                 );
             }
-        } else if !s.checks.is_empty() {
-            s.set(
-                "waiting",
-                "没有可用于对齐的共同基站，请查看锚点下方的基站信息。",
-            );
-        } else if !s.can_add {
-            s.set("waiting", "请等待至少一台基站上报有效位姿，再添加锚点。");
+        } else if report.is_none() {
+            s.set("waiting", "可手动校准，等待头显同步锚点。");
         } else {
-            s.set("ready", "可添加新锚点，或为已定位的锚点绑定外部校准。");
+            s.set("ready", "尚未校准。");
+        }
+        if let Some(note) = self.mode.note.take() {
+            s.set("error", note);
         }
         self.publish(s);
         Ok(())
     }
-    fn begin(
+    fn restore_preview(
         &mut self,
-        agent: &mut Agent,
-        mut s: Status,
-        mut space: Space,
-        r: &Report,
-        key: Option<Key>,
-        effective: Option<Rigid>,
+        agent: &mut impl Driver,
+        space: &Space,
+        reply: &Reply,
     ) -> io::Result<()> {
-        if space.live_count() == 0 {
-            s.set("waiting", "未收到有效基站位姿，未创建或改写锚点。");
-            self.publish(s);
-            return Ok(());
-        }
-        let calibration =
-            if let Some(value) = Calibration::preferred(effective, space_cal::read_saved) {
-                value
-            } else {
-                s.can_cancel = true;
-                s.set(
-                    "measuring",
-                    "未找到匹配的静态档案，正在读取 Lighthouse 临时原点。请保持外部校准工具运行。",
-                );
-                self.publish(s.clone());
-                if !self.current() {
-                    return Ok(());
-                }
-                let mut result = agent.origin(|| self.current())?;
-                // The first device may identify the room while the virtual origin
-                // is being measured. Repeat against the resolved map once, never
-                // cross two known universes or accept a changed calibration.
-                if result.ok
-                    && !result.applied
-                    && self.current()
-                    && let Ok(now) = self.observe(&result)
-                    && space.newly_resolved(&now)
-                {
-                    let first = result.delta;
-                    space = now;
-                    result = agent.origin(|| self.current())?;
-                    if result.ok
-                        && !first
-                            .zip(result.delta)
-                            .is_some_and(|(a, b)| a.valid() && a.close(b))
-                    {
-                        result.ok = false;
-                        result.error = "两次读取的校准不同，请保持静态偏移后重试。".into();
-                    }
-                }
-                if !self.current() {
-                    return Ok(());
-                }
-                let valid = result.ok
-                    && !result.applied
-                    && self.observe(&result).is_ok_and(|now| space.still(&now));
-                let Some(delta) = result.delta.filter(|d| valid && d.valid()) else {
-                    let message = if result.error.is_empty() {
-                        "基站或定位参考已改变，请重新读取。".into()
-                    } else {
-                        result.error
-                    };
-                    self.reset(agent, true)?;
-                    self.mode.note = Some(message);
+        if let Some(preview) = self.mode.preview.take() {
+            // Cancel: carry the OpenHouse level change through the rollback.
+            if self.mode.active.is_some() {
+                let Some(now) = reply.effective.filter(|m| m.valid()) else {
+                    self.mode.preview = Some(preview);
                     return Ok(());
                 };
-                Calibration {
-                    delta,
-                    source: CalibrationSource::Origin,
-                }
-            };
-        self.store(agent, s, space, r, key, calibration)
+                let rollback = preview
+                    .before
+                    .compose(preview.desired.inverse().compose(now));
+                self.send_correction(agent, space, rollback)?;
+            } else {
+                self.reset(agent, false)?;
+            }
+        }
+        Ok(())
     }
-    fn store(
+
+    fn same_edit(&self, id: u32) -> bool {
+        let s = self.control.state.lock().unwrap();
+        s.live(self.epoch) && s.manual.as_ref().is_some_and(|m| m.id == id)
+    }
+
+    fn survey(
         &mut self,
-        agent: &mut Agent,
+        agent: &mut impl Driver,
+        mut s: Status,
+        space: &Space,
+        reply: &Reply,
+        serial: String,
+        polled: Instant,
+    ) -> io::Result<()> {
+        let (step, measuring, id) = {
+            let mut state = self.control.state.lock().unwrap();
+            if state.epoch != self.epoch {
+                return Ok(());
+            }
+            s.current = state.status.current;
+            let Some(m) = &mut state.manual else {
+                return Ok(());
+            };
+            let step = m.step(
+                reply,
+                space,
+                self.mode.preview.as_ref().map(|p| p.desired),
+                polled,
+            );
+            (step, m.measuring, m.id)
+        };
+        match step {
+            Err(message) => {
+                // Release the selected hand even if the sampling device
+                // vanished. A room change invalidates the preview frame.
+                self.reset(agent, false)?;
+                s.current = None;
+                s.set("blocked", message);
+            }
+            Ok(manual::Step::Apply { desired, command }) => {
+                let before = self
+                    .mode
+                    .preview
+                    .as_ref()
+                    .map_or_else(|| reply.effective.unwrap_or(rooms::ID), |p| p.before);
+                if !self.same_edit(id) || !self.send_correction(agent, space, command)? {
+                    return Ok(());
+                }
+                self.mode.preview = Some(Preview { before, desired });
+                if !self.same_edit(id) {
+                    let released = agent.request("status")?;
+                    return self.restore_preview(agent, space, &released);
+                }
+                s.set("manual", "正在确认设备位姿。");
+            }
+            Ok(manual::Step::Wait) => {
+                let valid = s.targets.iter().any(|t| t.serial == serial && t.valid);
+                s.set(
+                    "manual",
+                    if !valid {
+                        "等待实体设备恢复追踪。"
+                    } else if measuring {
+                        "请放稳设备。"
+                    } else if !reply.marker {
+                        "请对照 SteamVR 设备模型。"
+                    } else {
+                        ""
+                    },
+                );
+            }
+            Ok(manual::Step::Commit {
+                effective,
+                outside,
+                imported,
+            }) => {
+                // Renew the lease and release the controller lock *before*
+                // advertising a committed transform or accepting another edit.
+                let released = agent.request("status")?;
+                if !released.ok || !released.applied || released.universe != space.universe {
+                    return Err(io::Error::other("失去对齐许可，无法确认当前变换。"));
+                }
+                let mut state = self.control.state.lock().unwrap();
+                if !state.live(self.epoch) || !state.manual.as_ref().is_some_and(|m| m.id == id) {
+                    drop(state);
+                    return self.restore_preview(agent, space, &released);
+                }
+                let basis = Basis::Local { imported, outside };
+                let proxy = reply
+                    .effective
+                    .expect("commit requires confirmed correction");
+                self.mode = Mode {
+                    active: Some(Active {
+                        basis,
+                        initial: space.clone(),
+                        delta: proxy,
+                        sources: Vec::new(),
+                        pending_fit: None,
+                    }),
+                    ..Default::default()
+                };
+                state.manual = None;
+                state.pinned = true;
+                s.current = Some(Current {
+                    transform: effective,
+                    ..basis.current(proxy)
+                });
+                s.applied = true;
+                s.can_add = space.live_count() > 0;
+                s.can_manual = s.manual_start.is_some();
+                s.set("active", "");
+                state.status = s;
+                return Ok(());
+            }
+        }
+        self.publish(s);
+        Ok(())
+    }
+
+    fn cancel_create(&mut self) {
+        self.mode.pending = None;
+        let mut state = self.control.state.lock().unwrap();
+        state.creating = None;
+        state.outbound = None;
+        state.status.can_cancel = false;
+    }
+
+    fn capture(
+        &mut self,
         mut s: Status,
         space: Space,
         r: &Report,
         key: Option<Key>,
-        calibration: Calibration,
     ) -> io::Result<()> {
+        let Some(current) = s
+            .current
+            .filter(|c| c.transform.valid() && space.live_count() > 0)
+        else {
+            s.set("waiting", "等待驱动确认变换和基站位姿。");
+            self.publish(s);
+            return Ok(());
+        };
         if let Some(key) = key {
-            return self.save(agent, space, r, key, calibration, false);
+            return self.save(space, r, key, current.transform);
         }
         let id = request_id();
         let mut state = self.control.state.lock().unwrap();
-        if !state.accepts(self.epoch) {
+        if !state.accepts(self.epoch) || state.manual.is_some() {
             return Ok(());
         }
         state.outbound = Some(id);
@@ -610,32 +699,26 @@ impl Recovery<'_> {
             id,
             deadline: Instant::now() + Duration::from_secs(25),
             space,
-            calibration,
+            transform: current.transform,
         });
-        s.set("creating", "正在头显上创建并定位锚点，请保持空间追踪。");
+        s.set("creating", "正在创建锚点。");
         s.can_cancel = true;
+        s.can_manual = false;
         state.status = s;
         Ok(())
     }
-    fn finish_create(
-        &mut self,
-        agent: &mut Agent,
-        mut s: Status,
-        space: &Space,
-        r: &Report,
-    ) -> io::Result<()> {
+
+    fn finish_create(&mut self, mut s: Status, space: &Space, r: &Report) -> io::Result<()> {
         let pending = self.mode.pending.as_ref().unwrap();
-        // The captured poses and calibration are already paired. Station
-        // learning while OpenXR persists the anchor cannot invalidate them.
+        // Snapshot the entire transform and the corresponding live bases
+        // together. The anchor may take several frames to localize.
         if !pending.space.same_driver(space)
             || !pending.space.same_frame(space)
             || Instant::now() > pending.deadline
             || r.request == pending.id && r.result == 3
         {
-            self.reset(agent, true)?;
-            self.mode.note = Some(
-                "头显创建或定位失败、超时或房间已变化。未保存档案，可重新绑定已创建的锚点。".into(),
-            );
+            self.cancel_create();
+            s.set("error", "锚点创建失败或房间已变化，未保存。");
         } else if r.request == pending.id
             && r.result == 2
             && r.visible.iter().any(|(k, _)| k.anchor == r.created)
@@ -644,101 +727,63 @@ impl Recovery<'_> {
                 headset: r.headset,
                 anchor: r.created,
             };
-            let pending = self.mode.pending.take().unwrap();
-            return self.save(agent, pending.space, r, key, pending.calibration, true);
+            let p = self.mode.pending.take().unwrap();
+            return self.save(p.space, r, key, p.transform);
         } else {
-            s.set("creating", "正在等待头显保存锚点并完成稳定定位。");
+            s.set("creating", "正在等待头显定位新锚点。");
             s.can_cancel = true;
-            self.publish(s);
         }
+        s.can_manual = false;
+        self.publish(s);
         Ok(())
     }
-    fn save(
-        &mut self,
-        agent: &mut Agent,
-        space: Space,
-        r: &Report,
-        key: Key,
-        calibration: Calibration,
-        new: bool,
-    ) -> io::Result<()> {
-        let mut guard = self.control.state.lock().unwrap();
-        if !guard.accepts(self.epoch) {
+
+    fn save(&mut self, space: Space, r: &Report, key: Key, transform: Rigid) -> io::Result<()> {
+        let mut state = self.control.state.lock().unwrap();
+        state.creating = None;
+        state.outbound = None;
+        state.status.can_cancel = false;
+        if !state.accepts(self.epoch) || state.manual.is_some() {
             return Ok(());
         }
-        // A survey survives changes to unrelated anchors. Re-read the
-        // destination under the write lock before consuming the survey.
-        let anchor = if matches!(
-            calibration.source,
-            CalibrationSource::Manual | CalibrationSource::ManualWithExternal
-        ) && !new
-        {
-            guard.current().and_then(|now| now.get(key))
-        } else {
-            r.get(key)
-        };
-        let Some(anchor) = anchor else {
-            if let Some(m) = &mut guard.manual {
-                m.lost_anchor();
-            }
+        let Some(anchor) = r
+            .get(key)
+            .filter(|_| state.current().and_then(|now| now.get(key)).is_some())
+        else {
+            state.status.set("error", "锚点已失去定位，未保存。");
             return Ok(());
         };
-        let old = guard.catalog.find(key);
-        let note = if old.is_some() && (new || self.mode.active.is_some()) {
-            "不能用当前对齐覆盖已有锚点，请暂停后重新校准。"
-        } else if space.live_count() == 0 {
-            "驱动尚未提供有效基站位姿，未写入档案。"
-        } else {
-            let anchor_from_pico = anchor.inverse();
-            let center_m = guard
-                .head_m
-                .map(|position| fit::point(anchor_from_pico, position))
-                .unwrap_or(rooms::CREATION_CENTER);
-            let name = guard
-                .catalog
-                .entry(key)
-                .map(|e| e.name().to_string())
-                .unwrap_or_default();
-            let profile = Profile::capture(
-                key,
-                name,
-                center_m,
-                &space,
-                anchor_from_pico.compose(calibration.delta),
-            );
-            if guard
-                .catalog
-                .queue(key, Metadata::calibration(profile))
-                .is_err()
-            {
-                "写入锚点档案失败，已保留原档案。"
-            } else if self.mode.active.is_some() {
-                guard.creating = None;
-                return Ok(());
-            } else if calibration.source == CalibrationSource::ManualWithExternal {
-                "已保存包含外部粗校的完整拟合结果。请先撤销外部偏移，再点「恢复自动对齐」，避免重复应用。"
-            } else if calibration.source == CalibrationSource::Manual {
-                "已保存手动校准。点「恢复自动对齐」即可按锚点恢复。"
-            } else if calibration.source == CalibrationSource::Profile {
-                "已从 Space Calibrator 静态档案保存对齐。确认外部偏移未生效后，可恢复自动对齐。"
-            } else {
-                "已保存对齐。请先在外部工具中撤销偏移，再恢复自动对齐。"
-            }
-        };
-        drop(guard);
-        self.reset(agent, true)?;
-        self.mode.note = Some(note.into());
+        let anchor_from_pico = anchor.inverse();
+        let center_m = state
+            .head_m
+            .map(|position| fit::point(anchor_from_pico, position))
+            .unwrap_or(rooms::CREATION_CENTER);
+        let name = state
+            .catalog
+            .entry(key)
+            .map(|e| e.name().to_string())
+            .unwrap_or_default();
+        let profile = Profile::capture(
+            key,
+            name,
+            center_m,
+            &space,
+            anchor_from_pico.compose(transform),
+        );
+        if let Err(message) = state.catalog.queue(key, Metadata::calibration(profile)) {
+            state.status.set("error", message);
+        }
         Ok(())
     }
     fn send_correction(
         &mut self,
-        agent: &mut Agent,
+        agent: &mut impl Driver,
         space: &Space,
         command: Rigid,
     ) -> io::Result<bool> {
         {
             let state = self.control.state.lock().unwrap();
-            if !state.accepts(self.epoch) {
+            if !state.can_drive(self.epoch) {
                 return Ok(false);
             }
             state
@@ -751,7 +796,7 @@ impl Recovery<'_> {
             // No new packets also means a lost anchor, even if a blocking
             // verification has not yet returned to the regular tick loop.
             let state = self.control.state.lock().unwrap();
-            if !state.accepts(self.epoch) {
+            if !state.can_drive(self.epoch) {
                 state.revoke();
             }
         })?;
@@ -772,7 +817,7 @@ impl Recovery<'_> {
     }
     fn activate(
         &mut self,
-        agent: &mut Agent,
+        agent: &mut impl Driver,
         key: Key,
         space: Space,
         correction: Correction,
@@ -782,7 +827,7 @@ impl Recovery<'_> {
         }
         self.mode = Mode {
             active: Some(Active {
-                key,
+                basis: Basis::Anchor(key),
                 initial: space,
                 delta: correction.fit,
                 sources: correction.sources,
@@ -819,7 +864,7 @@ mod tests {
         let (_, delta) = initial.candidate.unwrap();
         assert!(delta.close(x(4.3)));
         let mut lease = Active {
-            key,
+            basis: Basis::Anchor(key),
             initial: room.clone(),
             delta,
             sources: initial.sources,
@@ -895,7 +940,7 @@ mod tests {
         let tilt = Rigid::pose([0., 0., 0., 0.04_f64.sin(), 0., 0., 0.04_f64.cos()]).unwrap();
         base.reported.insert(a.clone(), tilt);
         let mut active = Active {
-            key,
+            basis: Basis::Anchor(key),
             initial: base.clone(),
             delta: offset,
             sources: vec![a.clone()],
@@ -926,21 +971,5 @@ mod tests {
         };
         assert!(active.trim(&updated).compose(tilt).close(rooms::ID));
         assert!(active.update(offset, &sources, &base, &updated).is_none());
-    }
-
-    #[test]
-    fn active_then_profile_then_virtual_origin() {
-        let mut current = rooms::ID;
-        current.0[3] = 1.;
-        let using = Calibration::preferred(Some(current), || {
-            panic!("must not read registry during takeover")
-        })
-        .unwrap();
-        assert_eq!(using.delta, current);
-        assert_eq!(using.source, CalibrationSource::Active);
-        let saved = Calibration::preferred(None, || Some(current)).unwrap();
-        assert_eq!(saved.source, CalibrationSource::Profile);
-        assert_eq!(saved.delta, current);
-        assert!(Calibration::preferred(None, || None).is_none());
     }
 }

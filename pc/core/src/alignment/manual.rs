@@ -10,38 +10,14 @@ const MAX_POINTS: usize = 128;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
-    Start {
-        serial: String,
-        #[serde(default)]
-        saved: bool,
-    },
-    Offset {
-        id: u32,
-        offset_mm: Position,
-    },
-    Center {
-        id: u32,
-    },
-    Sample {
-        id: u32,
-    },
-    Remove {
-        id: u32,
-        index: usize,
-    },
-    Apply {
-        id: u32,
-    },
-    Adjust {
-        id: u32,
-    },
-    Save {
-        id: u32,
-        target: Option<String>,
-    },
-    End {
-        id: u32,
-    },
+    Start { serial: String },
+    Import,
+    Offset { id: u32, offset_mm: Position },
+    Center { id: u32 },
+    Sample { id: u32 },
+    Remove { id: u32, index: usize },
+    Apply { id: u32 },
+    End { id: u32 },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -82,18 +58,17 @@ struct Fit {
 enum Pending {
     Center,
     Sample,
-    Save(Option<Key>),
 }
 
 #[derive(Clone, Serialize)]
 pub(super) struct Calibration {
-    id: u32,
+    pub id: u32,
     pub serial: String,
     offset_mm: Position,
     ready: bool,
     fitted: bool,
     pub external: bool,
-    saved: bool,
+    importing: bool,
     pub measuring: bool,
     points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,23 +113,24 @@ impl Status {
 impl State {
     pub(super) fn describe_manual(&self, s: &mut Status) {
         let available = s.enabled
-            && s.catalog_ready
-            && self.accepts(self.epoch)
+            && self.live(self.epoch)
+            && self.action.is_none()
+            && self.creating.is_none()
             && self.deleting.is_none()
-            && !self.preview_pending()
-            && !self.disconnected;
+            && !self.catalog.writing()
+            && !self.preview_pending();
         s.can_manual &= available;
+        s.can_import = s.can_manual;
         if !available {
             s.targets.clear();
             return;
         }
         let Some(m) = &self.manual else { return };
         s.can_manual = false;
+        s.can_import = false;
         s.can_pause = false;
         s.can_resume = false;
-        s.applied = false;
-        s.selected = None;
-        s.can_add = m.fitted && m.ready && s.valid_stations > 0;
+        s.can_add = false;
         if s.phase != "manual" {
             s.set("manual", "正在准备手动校准。");
         }
@@ -164,23 +140,44 @@ impl State {
 
 impl Control {
     pub fn manual_calibration(&self, change: Change) -> Result<(), String> {
-        // A saved static file is a requested starting transform, never proof
-        // that a SteamVR driver is (or is not) applying that transform.
-        let profile = if matches!(change, Change::Start { saved: true, .. }) {
-            Some(space_cal::read_saved().ok_or("未找到匹配的 Space Calibrator 静态档案，请检查参考设备和缩放设置，或选择当前对齐。")?)
+        // Only this explicit operation may read the Windows profile. Resolve
+        // the physical target under the same lock as a user-started survey.
+        self.edit_calibration(change, space_cal::read_saved)
+    }
+
+    pub(super) fn edit_calibration(
+        &self,
+        change: Change,
+        read: impl FnOnce() -> Option<Rigid>,
+    ) -> Result<(), String> {
+        let import = matches!(change, Change::Import);
+        let profile = if import {
+            Some(read().ok_or("没有匹配的 Space Calibrator 静态档案，请检查参考设备和缩放设置。")?)
         } else {
             None
         };
         let mut s = self.state.lock().unwrap();
-        if s.disconnected
-            || !s.catalog.ready()
+        if !s.live(s.epoch)
+            || s.action.is_some()
+            || s.creating.is_some()
+            || s.catalog.writing()
             || s.deleting.is_some()
             || s.preview_pending()
-            || !s.accepts(s.epoch)
         {
             return Err(CHANGED.into());
         }
-        if let Change::Start { serial, saved } = change {
+        if matches!(change, Change::Start { .. } | Change::Import) {
+            let serial = if let Change::Start { serial } = change {
+                serial
+            } else {
+                s.status
+                    .targets
+                    .iter()
+                    .find(|t| t.valid)
+                    .ok_or("请先连接并放稳一台 Lighthouse 设备。")?
+                    .serial
+                    .clone()
+            };
             let mut start = s.status.manual_start.ok_or(CHANGED)?;
             if let Some(base) = profile {
                 start.base = base;
@@ -205,7 +202,7 @@ impl Control {
                 ready: false,
                 fitted: false,
                 measuring: true,
-                saved,
+                importing: import,
                 external: false,
                 outside: rooms::ID,
                 measurement: coarse::Measurement::default(),
@@ -215,6 +212,7 @@ impl Control {
                 message: String::new(),
             });
             s.status.can_manual = false;
+            s.status.can_add = false;
             s.delete_error = None;
             return Ok(());
         }
@@ -223,12 +221,15 @@ impl Control {
             if id != m.id {
                 return Err(CHANGED.into());
             }
-            // Drop the permit immediately. Recovery will restart in the
-            // previous automatic/paused mode on its next epoch.
-            s.invalidate();
-            s.status
-                .set("waiting", "已结束手动校准，正在恢复之前的对齐模式。");
+            // The worker keeps the committed transform while the preview
+            // is live. Restore it (including levelling) on the next poll.
+            s.manual = None;
+            s.status.can_manual = false;
+            s.status.set("waiting", "正在恢复当前变换。");
             return Ok(());
+        }
+        if m.importing || m.fitted {
+            return Err("正在确认变换。".into());
         }
         if m.measuring {
             return Err("请先放稳设备，等待读取当前粗校。".into());
@@ -236,21 +237,6 @@ impl Control {
         if m.pending.is_some() {
             return Err("正在读取设备位姿，请稍候。".into());
         }
-        let key = if let Change::Save {
-            target: Some(target),
-            ..
-        } = &change
-        {
-            Some(
-                s.current()
-                    .and_then(|r| r.visible.iter().find(|(key, _)| key.target() == *target))
-                    .map(|(key, _)| *key)
-                    .ok_or("该锚点尚未定位。")?,
-            )
-        } else {
-            None
-        };
-        let can_save = s.status.valid_stations > 0;
         let m = s.manual.as_mut().unwrap();
         match change {
             Change::Offset { id, offset_mm } if id == m.id && !m.fitted => m.offset(offset_mm)?,
@@ -271,13 +257,6 @@ impl Control {
                 m.fitted = true;
                 m.ready = false;
             }
-            Change::Adjust { id } if id == m.id && m.fitted => {
-                m.fitted = false;
-                m.ready = false;
-            }
-            Change::Save { id, .. } if id == m.id && m.fitted && m.ready && can_save => {
-                m.request(Pending::Save(key))
-            }
             _ => return Err(CHANGED.into()),
         }
         Ok(())
@@ -290,17 +269,14 @@ pub(super) enum Step {
         desired: Rigid,
         command: Rigid,
     },
-    Save {
-        key: Option<Key>,
+    Commit {
         effective: Rigid,
-        external: bool,
+        outside: Rigid,
+        imported: bool,
     },
 }
 
 impl Calibration {
-    pub fn lost_anchor(&mut self) {
-        self.message = "锚点已失去定位，未保存校准。请等待重新定位后重试。".into();
-    }
     fn request(&mut self, op: Pending) {
         self.pending = Some((op, Instant::now()));
         self.ready = false;
@@ -421,10 +397,11 @@ impl Calibration {
             };
             self.outside = outside;
             self.external = outside != rooms::ID;
-            // A live external calibration already maps Lighthouse to PICO.
-            // Do not stack the previously active anchor on top of it.
-            if !self.saved {
-                self.start.base = if self.external { outside } else { current };
+            // Start from the effective current pose. An explicit import
+            // supplies the desired total instead. Deduct any live external
+            // correction only at dispatch so it is never applied twice.
+            if !self.importing {
+                self.start.base = outside.compose(current);
             }
             self.measuring = false;
         }
@@ -466,6 +443,16 @@ impl Calibration {
         if self.message == MISMATCH {
             self.message.clear();
         }
+        if self.fitted || self.importing {
+            // Only a confirmed proxy command *and* its SteamVR readback end
+            // the edit. The committed value requires neither a UUID nor a
+            // currently visible station.
+            return Ok(Step::Commit {
+                effective: total,
+                outside: self.outside,
+                imported: self.importing,
+            });
+        }
         self.ready = true;
         let Some((op, time)) = request else {
             return Ok(Step::Wait);
@@ -499,17 +486,6 @@ impl Calibration {
                     error_mm: None,
                 });
                 self.solve();
-            }
-            Pending::Save(key) => {
-                if space.live_count() > 0 {
-                    self.ready = false;
-                    return Ok(Step::Save {
-                        key,
-                        effective: total,
-                        external: self.external,
-                    });
-                }
-                self.message = "基站位姿已失效，未保存校准。".into();
             }
         }
         Ok(Step::Wait)
@@ -554,14 +530,12 @@ mod tests {
             control
                 .manual_calibration(Change::Start {
                     serial: "lost".into(),
-                    saved: false
                 })
                 .is_err()
         );
         control
             .manual_calibration(Change::Start {
                 serial: "tracker".into(),
-                saved: false,
             })
             .unwrap();
         let id = control.status(true).manual.unwrap().id;
@@ -590,9 +564,8 @@ mod tests {
 
     #[test]
     fn fine_tuning_leaves_live_coarse_in_place_and_persists_the_whole_fit() {
-        // A four-metre coarse correction with a quarter turn. Our old
-        // anchor must not be applied along with the external calibration.
-        let previous = at([3., 0., 0.]);
+        // A four-metre external correction with a quarter turn.
+        let previous = ID;
         let coarse = Rigid([0., 0., 1., 4., 0., 1., 0., 0.5, -1., 0., 0., -1.]);
         let (c, id, room, mut r) = create(previous);
         r.targets[1].display = Some(coarse.compose(previous));
@@ -646,25 +619,20 @@ mod tests {
         r.effective = Some(command);
         let raw = r.targets[1].pose.unwrap();
         r.targets[1].display = Some(actual.compose(raw));
-        poll(&c, &room, &r, Some(command));
-        c.manual_calibration(Change::Save { id, target: None })
-            .unwrap();
-        // External calibration vanishes between click and save.
+        // Never commit if the external offset disappeared before readback.
         r.targets[1].display = Some(command.compose(raw));
         assert!(matches!(poll(&c, &room, &r, Some(command)), Step::Wait));
         assert!(!c.status(true).can_add);
         r.targets[1].display = Some(actual.compose(raw));
-        poll(&c, &room, &r, Some(command));
-        c.manual_calibration(Change::Save { id, target: None })
-            .unwrap();
-        let Step::Save {
+        let Step::Commit {
             effective,
-            external: true,
-            ..
+            outside,
+            imported: false,
         } = poll(&c, &room, &r, Some(command))
         else {
             panic!()
         };
+        assert!(outside.close(coarse));
         assert!(effective.close(actual));
     }
 
@@ -676,7 +644,7 @@ mod tests {
             {
                 let mut s = c.state.lock().unwrap();
                 let m = s.manual.as_mut().unwrap();
-                m.saved = true;
+                m.importing = true;
                 m.start.base = saved;
             }
             r.applied = false;
@@ -689,11 +657,23 @@ mod tests {
                 panic!()
             };
             assert!(outside.compose(command).close(saved));
+            r.applied = true;
+            r.effective = Some(command);
+            r.targets[1].display = Some(saved);
+            let Step::Commit {
+                effective,
+                imported: true,
+                ..
+            } = poll(&c, &room, &r, Some(command))
+            else {
+                panic!()
+            };
+            assert!(effective.close(saved));
         }
     }
 
     #[test]
-    fn visual_pairs_fit_preview_and_explicit_save_in_a_levelled_room() {
+    fn visual_pairs_commit_before_optional_save_in_a_levelled_room() {
         let base = Rigid::pose([0.4, -0.2, 1., 0., 0.6, 0., 0.8]).unwrap();
         let actual = Rigid::pose([1., 2., 3., 0.2, -0.4, 0.8, 0.4]).unwrap();
         let (c, id, mut room, mut reply) = survey(base);
@@ -734,11 +714,6 @@ mod tests {
         let result = m.fit.unwrap();
         assert!(result.transform.close(actual) && result.max_mm < 1e-8);
         let key = snapshot(1).visible[0].0;
-        let save = || Change::Save {
-            id,
-            target: Some(key.target()),
-        };
-        assert!(c.manual_calibration(save()).is_err());
         assert!(c.action(Action::Add, None, None).is_err());
         c.manual_calibration(Change::Apply { id }).unwrap();
         let Step::Apply { desired, command } = poll(&c, &room, &reply, last) else {
@@ -748,30 +723,20 @@ mod tests {
         assert!(c.take_request().is_none());
         reply.effective = Some(command);
         reply.targets[1].display = Some(command.compose(reply.targets[1].pose.unwrap()));
-        poll(&c, &room, &reply, Some(desired));
-        assert!(c.status(true).can_add);
-        c.manual_calibration(save()).unwrap();
-        let Step::Save {
-            key: Some(target),
+        let Step::Commit {
             effective,
-            external: false,
+            outside,
+            imported: false,
         } = poll(&c, &room, &reply, Some(desired))
         else {
             panic!()
         };
-        assert_eq!(target, key);
+        assert_eq!(outside, ID);
         assert_eq!(effective, command);
         let profile = Profile::capture(key, String::new(), [0.; 3], &room, effective);
         let recovered =
             fit::solve(ID, profile.center_m, &profile.stations, &room.reported).unwrap();
         assert!(recovered.delta.close(command));
-        c.manual_calibration(Change::Adjust { id }).unwrap();
-        c.manual_calibration(Change::Remove { id, index: 1 })
-            .unwrap();
-        c.manual_calibration(Change::Remove { id, index: 1 })
-            .unwrap();
-        let m = c.status(true).manual.unwrap();
-        assert!(m.fit.is_none() && m.points.iter().all(|p| p.error_mm.is_none()));
     }
 
     #[test]

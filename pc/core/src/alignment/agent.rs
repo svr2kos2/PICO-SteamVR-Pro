@@ -67,7 +67,6 @@ pub(super) struct Reply {
     pub applied: bool,
     pub effective: Option<Rigid>,
     pub level_serial: Option<String>,
-    pub delta: Option<Rigid>,
     pub stations: Vec<super::rooms::Station>,
     pub station_states: Vec<super::stations::Device>,
     pub openhouse_bases: Vec<super::stations::Base>,
@@ -119,27 +118,26 @@ impl Agent {
             })?;
         Ok(agent)
     }
-    pub fn request(&mut self, command: &str) -> io::Result<Reply> {
+}
+pub(super) trait Driver {
+    fn request(&mut self, command: &str) -> io::Result<Reply>;
+    fn apply(
+        &mut self,
+        universe: u64,
+        pose: Rigid,
+        level: Option<(String, Rigid)>,
+        check: impl Fn(),
+    ) -> io::Result<Reply>;
+}
+
+impl Driver for Agent {
+    fn request(&mut self, command: &str) -> io::Result<Reply> {
         writeln!(self.input.as_mut().unwrap(), "{command}")?;
         self.replies
             .recv_timeout(Duration::from_secs(5))
             .map_err(io::Error::other)
     }
-    pub fn origin(&mut self, valid: impl Fn() -> bool) -> io::Result<Reply> {
-        writeln!(self.input.as_mut().unwrap(), "origin")?;
-        let deadline = Instant::now() + Duration::from_secs(18);
-        loop {
-            match self.replies.recv_timeout(Duration::from_millis(75)) {
-                Ok(reply) => return Ok(reply),
-                Err(mpsc::RecvTimeoutError::Timeout) if !valid() => {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-                Err(e) => return Err(io::Error::other(e)),
-            }
-        }
-    }
-    pub fn apply(
+    fn apply(
         &mut self,
         universe: u64,
         pose: Rigid,

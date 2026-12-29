@@ -240,6 +240,9 @@ impl Catalog {
     pub fn downloaded(&self) -> bool {
         self.headset.is_some()
     }
+    pub fn writing(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn accepts(&self) -> bool {
         self.started.is_none()
             || self.headset.is_some()
@@ -283,7 +286,7 @@ impl Catalog {
         s.catalog_ready = self.ready();
         if let Some(e) = self.error {
             s.set("error", e);
-        } else if self.headset.is_none() {
+        } else if self.headset.is_none() && !s.applied && s.phase != "manual" {
             if start.elapsed() < Duration::from_secs(6) {
                 s.set("syncing", "正在从头显读取空间锚点。");
             } else {
@@ -356,7 +359,7 @@ impl Catalog {
             self.error = Some(if ack.status == 2 {
                 "头显中的锚点已更新，请重新连接下载最新档案。"
             } else {
-                "头显未确认保存，已停止自动对齐。请检查空间权限和存储后重连。"
+                "头显未确认保存，请检查空间权限和存储后重连。"
             });
         }
     }
@@ -365,16 +368,19 @@ impl Catalog {
 impl Control {
     pub fn inventory(&self, inventory: Inventory) {
         let mut s = self.state.lock().unwrap();
+        if s.disconnected || !s.sync.expects_catalog() {
+            return;
+        }
         s.catalog.install(inventory);
         if s.catalog.error.is_some() {
-            s.invalidate();
+            s.invalidate_anchors();
         }
     }
     pub fn ack(&self, ack: Ack) {
         let mut s = self.state.lock().unwrap();
         s.catalog.ack(ack);
         if s.catalog.error.is_some() {
-            s.invalidate();
+            s.invalidate_anchors();
         }
     }
     pub(super) fn poll_catalog(&self) {
@@ -386,7 +392,7 @@ impl Control {
         {
             s.catalog.pending = None;
             s.catalog.error = Some("等待头显保存超时，请重新连接核对档案。");
-            s.invalidate();
+            s.invalidate_anchors();
         }
         // Called by the recovery worker or after it has been joined. No disk
         // IO on the transport thread, and pending edits never enter the cache.
@@ -457,7 +463,7 @@ mod tests {
         p.name = "客厅".into();
         p.stations.values_mut().next().unwrap().0[3] = -1.9036402645913624;
         let c = Arc::new(Control::default());
-        let session = c.start(None, true, false);
+        let session = c.start(None, Policy::Fixed, false, true);
         assert!(c.status(true).anchors.is_empty());
         c.inventory(inventory(key, 0, &[]));
         assert!(c.status(true).catalog_ready && c.take_request().is_none());

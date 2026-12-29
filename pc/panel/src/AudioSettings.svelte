@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ChevronDown, Mic, Volume2 } from "@lucide/svelte";
+  import Help from "./Help.svelte";
   import { direction, hasDevice, micSources, pendingAudio, type Audio, type Snapshot } from "./model";
 
   let { core, audio, busy, edit }: {
@@ -19,12 +20,15 @@
   const activeInput = $derived(core?.devices.find(d => d.id === active?.device_id)?.name ?? "原录音设备");
 </script>
 
-<div class="routes audio">
+<div class="routes">
   <section class="settings-card" aria-labelledby="sound-label">
     <div class="option">
-      <span class="tile"><Volume2 size={23}/></span>
+      <span class="tile"><Volume2 size={18}/></span>
       <div>
-        <h3 id="sound-label">音频输出</h3>
+        <div class="title-line">
+          <h2 id="sound-label">音频输出</h2>
+          <Help label="音频输出" text="头显可听到所选播放设备的全部声音。电脑继续播放，Windows 默认设备保持不变。请仅在可信局域网开启。" />
+        </div>
         <p>电脑 → 头显</p>
       </div>
       <button class="switch" role="switch" aria-labelledby="sound-label" aria-describedby="output-note"
@@ -33,7 +37,7 @@
     </div>
     <label for="output">Windows 播放设备</label>
     <div class="select-wrap">
-      <select id="output" disabled={disabled} value={core ? audio.output_id ?? "" : ""}
+      <select id="output" title={core?.outputs.find(d => d.id === audio.output_id)?.name} disabled={disabled} value={core ? audio.output_id ?? "" : ""}
         onchange={(e) => edit({ output_id: e.currentTarget.value || null })}>
         <option value="">{core ? "系统默认播放设备" : "等待核心连接"}</option>
         {#if core && missingOutput}<option value={audio.output_id} disabled>原播放设备不可用</option>{/if}
@@ -44,24 +48,26 @@
       <ChevronDown size={16}/>
     </div>
     {#if core && missingOutput}
-      <p class="warning">原播放设备已离线。请重新连接或选择其他设备。</p>
+      <p class="warning">播放设备已离线，请重新选择</p>
     {/if}
-    <p id="output-note">仅在可信局域网开启。头显可听到所选设备播放的全部声音。</p>
-    <p>电脑会继续播放声音，Windows 默认设备保持不变。</p>
-    <div class="current">
+    <p id="output-note">头显将收到此设备的全部声音</p>
+    <div class="current" role="status">
       <span class={["badge", { online: core?.downlink_active }]}>
-        当前状态<span class="dot"></span><span>{direction(core, "downlink")}</span>
+        <span class="dot"></span><span>{direction(core, "downlink")}</span>
       </span>
       {#if core?.downlink_active}<p>当前使用 {activeOutput}</p>{/if}
-      {#if core?.downlink_active && pendingAudio(core, "downlink")}<p>新设备将在下次连接时使用。</p>{/if}
+      {#if core?.downlink_active && pendingAudio(core, "downlink")}<p>新设备下次连接生效</p>{/if}
     </div>
   </section>
 
   <section class="settings-card" aria-labelledby="mic-label">
     <div class="option">
-      <span class="tile mic"><Mic size={23}/></span>
+      <span class="tile"><Mic size={18}/></span>
       <div>
-        <h3 id="mic-label">音频输入</h3>
+        <div class="title-line">
+          <h2 id="mic-label">音频输入</h2>
+          <Help label="音频输入" text="在头显上允许录音，并在 VRChat 或 Discord 中选择同名录音设备。可启用 PICO 或 Steam 虚拟麦克风，也可安装 VB-CABLE 后刷新设备列表。&#10;https://vb-audio.com/Cable/" />
+        </div>
         <p>头显 → 电脑</p>
       </div>
       <button class="switch" role="switch" aria-labelledby="mic-label" aria-describedby="input-note"
@@ -70,7 +76,8 @@
     </div>
     <label for="device">Windows 录音设备</label>
     <div class="select-wrap">
-      <select id="device" disabled={disabled || !core?.devices.length}
+      <select id="device" title={core?.devices.find(d => d.id === audio.device_id)?.name}
+        disabled={disabled || !core?.devices.length}
         value={core ? audio.device_id ?? "" : ""}
         onchange={(e) => edit({ device_id: e.currentTarget.value || null })}>
         <option value="" disabled={audio.uplink}>
@@ -85,56 +92,68 @@
       </select>
       <ChevronDown size={16}/>
     </div>
-    {#if core && !core.devices.length}
-      <p class="warning">请启用 PICO 或 Steam 虚拟麦克风，或安装 VB-CABLE 后点「重新检测」。</p>
-      <p><code>https://vb-audio.com/Cable/</code></p>
-    {:else if core && !chosen}
-      <p class={{ warning: !!audio.device_id }}>请先选择可用的虚拟麦克风，再开启音频输入。</p>
-    {/if}
-    <label for="mic-source">麦克风处理模式</label>
+    <p id="input-note" class={{ warning: core && !chosen && (audio.device_id || !core.devices.length) }}>
+      {#if !core}等待连接
+      {:else if !core.devices.length}请启用虚拟麦克风后刷新
+      {:else if !chosen}{audio.device_id ? "录音设备已离线，请重新选择" : "请先选择虚拟麦克风"}
+      {:else}需在头显上允许录音{/if}
+    </p>
+    <div class="title-line">
+      <label for="mic-source">麦克风处理模式</label>
+      <Help label="处理模式" text="原始采集会请求未经处理的声音。其他模式使用头显系统对应的音频处理，实际效果取决于系统。&#10;所选模式 · {audio.mic_source}" />
+    </div>
     <div class="select-wrap">
-      <select id="mic-source" disabled={disabled} value={audio.mic_source}
+      <select id="mic-source" title={audio.mic_source} disabled={disabled} value={audio.mic_source}
         onchange={(e) => edit({ mic_source: e.currentTarget.value as Audio["mic_source"] })}>
         {#each Object.entries(micSources) as [value, label]}
-          <option {value}>{label} · {value}</option>
+          <option {value}>{label}</option>
         {/each}
       </select>
       <ChevronDown size={16}/>
     </div>
-    <p id="input-note">请在头显系统中允许录音。在 VRChat 或 Discord 中选择同名录音设备。</p>
-    <div class="current">
+    <div class="current" role="status">
       <span class={["badge", { online: core?.uplink_active }]}>
-        当前状态<span class="dot"></span><span>{direction(core, "uplink")}</span>
+        <span class="dot"></span><span>{direction(core, "uplink")}</span>
       </span>
       {#if core?.uplink_active && active}<p>当前使用 {activeInput} · {micSources[active.mic_source]}</p>{/if}
-      {#if core?.uplink_active && pendingAudio(core, "uplink")}<p>新设置将在下次连接时使用。</p>{/if}
+      {#if core?.uplink_active && pendingAudio(core, "uplink")}<p>新设置下次连接生效</p>{/if}
     </div>
   </section>
 </div>
-<p class="timing">保存后，关闭的方向立即停止，另一方向可能短暂中断。其他更改在头显下次连接时生效。</p>
-
 <style>
+  .routes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--card-gap) }
   .settings-card {
-    display: flex; flex-direction: column; min-width: 0; padding: 0 clamp(18px, 2.4vw, 30px);
+    display: flex; flex-direction: column; gap: 6px;
     overflow-wrap: anywhere;
   }
-  .option p { margin-top: 4px }
-  label { font-size: 13px; font-weight: 550; margin-bottom: 8px }
-  p + label, .select-wrap + label { margin-top: 17px }
+  .option { border-bottom: 1px solid #e8ecf4; margin-bottom: 10px }
+  .option p { margin-top: 1px }
+  label { font-size: 13px; font-weight: 550; line-height: 20px }
+  p + .title-line { margin-top: 8px }
   .select-wrap { position: relative }
   select {
     width: 100%; appearance: none; border: 1px solid #c9d2e2; background: white;
-    border-radius: 9px; padding: 10px 36px 10px 13px; line-height: 1.5; text-overflow: ellipsis;
+    border-radius: 9px; padding: 8px 34px 8px 11px; line-height: 1.5; text-overflow: ellipsis;
   }
-  .select-wrap :global(svg) { position: absolute; top: 50%; transform: translateY(-50%); right: 14px; pointer-events: none }
+  select:hover:enabled { border-color: #9db7f4 }
+  .select-wrap :global(svg) { position: absolute; top: 50%; transform: translateY(-50%); right: 12px; pointer-events: none }
   select:disabled { background: #f5f7fa; color: var(--secondary) }
-  code { color: var(--blue); user-select: all }
+  .settings-card > p { margin: 0; font-size: 12px }
   .settings-card .warning { color: #915017 }
-  .current { border-top: 1px solid #e8ecf4; margin: auto 0 0; padding: 15px 0 }
-  p:has(+ .current) { margin-bottom: 18px }
-  .current p { font-size: 12px; margin-top: 4px }
-  .timing { margin-top: 16px; color: var(--secondary); font-size: 13px; line-height: 1.6 }
-  @media (max-width: 740px) {
-    .audio { grid-template-columns: minmax(0,1fr) }
+  .current {
+    display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center;
+    border-top: 1px solid #e8ecf4; margin-top: auto; padding: 12px 0;
+  }
+  .select-wrap:has(#mic-source) { margin-bottom: 10px }
+  .current p { font-size: 12px; margin: 0 }
+  @media (max-width: 600px) {
+    .routes { grid-template-columns: minmax(0,1fr) }
+  }
+  @media (max-height: 560px) {
+    .settings-card { gap: 4px }
+    .option { margin-bottom: 4px }
+    p + .title-line { margin-top: 3px }
+    .current { padding: 9px 0 }
+    select { padding-block: 6px }
   }
 </style>

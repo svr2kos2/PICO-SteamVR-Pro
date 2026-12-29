@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { CircleAlert, LoaderCircle, X } from "@lucide/svelte";
+  import { CircleAlert, LoaderCircle, MapPin, X } from "@lucide/svelte";
+  import Help from "./Help.svelte";
   import PoseRow from "./PoseRow.svelte";
   import { positionPreview, type AnchorDetails, type SpatialAnchor } from "./model";
 
@@ -23,7 +24,10 @@
 
 <dialog bind:this={dialog} aria-labelledby="details-title" oncancel={close}>
   <div class="heading">
-    <h2 id="details-title">锚点详细信息</h2>
+    <div class="card-title">
+      <span class="tile"><MapPin size={18}/></span>
+      <h2 id="details-title">锚点详细信息</h2>
+    </div>
     <button class="close" aria-label="关闭详细信息" onclick={close}><X size={19}/></button>
   </div>
   <div class="scroll">
@@ -58,12 +62,11 @@
           <dt>原点基站</dt><dd>{info.origin ?? "未记录"}</dd>
         {/if}
         {#if info.anchor_from_lighthouse || info.stations.length}
-          <dt>欧拉角</dt><dd>Y-X-Z 内旋 · 偏航绕 Y，俯仰绕 X，滚转绕 Z</dd>
+          <dt>欧拉角</dt><dd title="偏航绕 Y，俯仰绕 X，滚转绕 Z">Y-X-Z 内旋</dd>
         {/if}
       </dl>
       {#if info.anchor_from_lighthouse}
-        <h3>相对变换</h3>
-        <p>Lighthouse 坐标系在锚点空间中的位置（米）和朝向</p>
+        <h3>相对变换 <Help label="相对变换" text="Lighthouse 坐标系在锚点空间中的位置（米）和朝向。"/></h3>
         <div class="card">
           <PoseRow source="Lighthouse → 锚点" matrix={info.anchor_from_lighthouse}/>
         </div>
@@ -72,9 +75,10 @@
       {/if}
       {#if compare && info.station_check}
         <section aria-labelledby="station-check-title">
-          <h3 id="station-check-title">基站比对 <span>查看时快照</span></h3>
+          <h3 id="station-check-title">基站比对 <span>查看时快照</span>
+            <Help label="基站比对" text="仅比对保存时和当前都有有效驱动位姿的基站。每台显示它相对其他共同基站的最大位置和角度偏差。"/>
+          </h3>
           <p>{info.station_check.summary}</p>
-          <p>仅比对保存时和当前都有有效驱动位姿的基站。每台显示它相对其他共同基站的最大位置和角度偏差。</p>
           {#if info.station_check.rows.length}
             <ul class="card checks">
               {#each info.station_check.rows as row (row.serial)}
@@ -96,12 +100,12 @@
         </section>
       {/if}
       {#if info.stations.length || anchor.saved}
-        <h3>基站位姿 <span>共 {info.stations.length} 台</span></h3>
-        {#if info.format === "calibration_v2"}
-          <p>各基站相对于此锚点的位置和朝向。恢复时按序列号匹配基站，多台匹配时联合计算对齐。</p>
-        {:else}
-          <p>{info.stations.length ? "保存时在 Lighthouse 空间中的位置（米）和朝向。历史数据库坐标不参与比对。" : "保存时未获取到基站坐标。"}</p>
-        {/if}
+        <h3>基站位姿 <span>共 {info.stations.length} 台</span>
+          <Help label="基站位姿" text={info.format === "calibration_v2"
+            ? "各基站相对于此锚点的位置和朝向。恢复时按序列号匹配基站，多台匹配时联合计算对齐。"
+            : "保存时在 Lighthouse 空间中的位置（米）和朝向。历史数据库坐标不参与比对。"}/>
+        </h3>
+        {#if !info.stations.length}<p>保存时未获取到基站坐标。</p>{/if}
         {#each info.stations as station (station.serial)}
           <div class="card">
             <div class="serial">
@@ -131,7 +135,7 @@
 
 <style>
   dialog {
-    border: 1px solid var(--border); padding: 0; border-radius: 17px; color: inherit;
+    border: 1px solid var(--border); padding: 0; border-radius: 16px; color: inherit;
     width: min(684px, calc(100vw - 48px)); max-height: min(760px, calc(100vh - 50px));
     overflow: hidden; overflow-wrap: anywhere; box-shadow: 0 20px 65px #10265030;
     font-variant-numeric: tabular-nums;
@@ -139,10 +143,11 @@
   dialog[open] { display: flex; flex-direction: column }
   dialog::backdrop { background: #10265066 }
   .heading, .name, .serial, .loading, h3 { display: flex; align-items: center; gap: 10px }
-  .heading { justify-content: space-between; padding: 14px 18px 14px 24px; border-bottom: 1px solid var(--border) }
+  h2 { font-size: 16px }
+  .heading { justify-content: space-between; padding: 12px 16px 12px 20px; border-bottom: 1px solid var(--border) }
   .close { color: var(--secondary); padding: 7px; border-radius: 8px }
   .close:hover { color: var(--blue); background: #eef3ff }
-  .scroll { overflow: auto; padding: 18px 24px 24px; overscroll-behavior: contain }
+  .scroll { overflow: auto; padding: 16px 20px 20px; overscroll-behavior: contain }
   .name { justify-content: space-between; flex-wrap: wrap; font-size: 16px }
   .loading, .notice, dl { margin: 13px 0 0 }
   .loading, dd, dt, p, .name span, h3 span { font-size: 13px }
@@ -152,7 +157,7 @@
   .version, .center { display: flex; flex-wrap: wrap; gap: 5px 18px }
   p.missing { margin: 10px 14px }
   .version span + span { color: var(--secondary) }
-  h3 { margin-top: 21px; font-size: 15px }
+  h3 { margin-top: 16px; font-size: 15px }
   p { margin-top: 5px }
   .card { margin-top: 10px; border-radius: 10px; border: 1px solid var(--border); overflow: hidden }
   .checks { padding: 0; margin-bottom: 0; list-style: none; user-select: text }

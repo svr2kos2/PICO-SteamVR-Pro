@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pause, Pencil, Play, Plus, Trash2, View } from "@lucide/svelte";
-  import { alignmentPhases, calibrationHint, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
+  import { Axis3d, CircleAlert, FileInput, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pencil, Plus, Trash2, View } from "@lucide/svelte";
+  import { alignmentPhase, alignmentPhases, transformSources, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
   import AnchorDialog from "./AnchorDialog.svelte";
   import AnchorDetailsDialog from "./AnchorDetailsDialog.svelte";
+  import Help from "./Help.svelte";
   import ManualCalibration from "./ManualCalibration.svelte";
+  import PoseRow from "./PoseRow.svelte";
   import StationTable from "./StationTable.svelte";
 
   let { alignment, session, steamVrRunning, privateMode, busy, error, edit, readDetails }: {
@@ -17,28 +19,43 @@
     readDetails: (target: string) => Promise<AnchorDetails>;
   } = $props();
 
-  const inSession = $derived(!["idle", "listening", "error"].includes(session));
   const live = $derived(session === "streaming" && alignment.enabled && !privateMode);
   const syncing = $derived(alignment.phase === "syncing");
   const cached = $derived(alignment.cached);
   const ready = $derived(live && alignment.catalog_ready && !cached);
   const anchors = $derived(cached || ready || (live && syncing) ? alignment.anchors : []);
-  const working = $derived(syncing || alignment.can_cancel || ["creating", "measuring", "applying", "deleting", "previewing"].includes(alignment.phase));
-  const phase = $derived(alignment.applied && alignment.phase === "conflict" ? "active" : alignment.phase);
+  const working = $derived(syncing || alignment.can_cancel || ["creating", "applying", "deleting", "previewing"].includes(alignment.phase));
+  const phase = $derived(alignmentPhase(alignment));
+  const current = $derived(alignment.current);
+  const catalogNote = $derived(phase === "active" && !alignment.catalog_ready &&
+    alignment.phase !== phase && alignment.phase !== "conflict" ? alignment.message : "");
   const warning = $derived(["blocked", "error", "conflict"].includes(phase));
   const visible = $derived(anchors.filter(a => a.visible).length);
   const manageable = $derived(ready && !working);
   const manual = $derived(alignment.manual);
+  // Initial anchor sync can be waiting for consent. Allow switching off,
+  // and let the core reject a concurrent write if one is actually pending.
+  const locked = $derived(live && (!!manual || (working && !syncing)));
   const canEditAnchors = $derived(manageable && !manual);
-  const canSave = $derived(manageable && (!manual ||
-    (!manual.measuring && manual.fit && manual.fitted && manual.ready && alignment.can_add)));
-  const canAdd = $derived(canSave && alignment.can_add);
-  const canUpdate = (a: SpatialAnchor) => canSave && a.visible && a.can_update;
+  const canAdd = $derived(canEditAnchors && alignment.can_add);
+  const canUpdate = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_update;
   const canDelete = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_delete;
   const canPreview = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_preview;
   const previewNote = "预览会暂停串流，SteamVR 将继续运行。在头显中退出预览后会自动恢复串流。";
   const noHeadsetDelete = $derived(canEditAnchors && visible > 0 && !anchors.some(canDelete));
-  const useCurrent = $derived(alignment.applied || alignment.phase === "active");
+  const activeAnchor = $derived(!cached && current?.source === "anchor" ? anchors.find(a => a.selected) : undefined);
+  const anchorGuide = $derived.by(() => {
+    const storage = "添加、绑定或更新锚点时，将当前变换和位姿有效的基站记录保存到头显。下次定位到锚点后可自动恢复对齐。";
+    if (cached) return { text: "", help: "当前显示上次同步到这台电脑的锚点。连接头显并完成同步后可编辑。" };
+    if (!live) return { text: alignment.enabled && !privateMode ? "连接头显后同步" : "开启空间对齐后可用", help: storage };
+    if (!ready) return { text: catalogNote || (syncing ? "" : "等待头显同步锚点"), help: "同步完成前也可以校准或导入。旧版头显客户端请更新后重连。" };
+    if (manual) return { text: "本次操作结束后可保存", help: storage };
+    if (manageable && !canAdd && !alignment.valid_stations) {
+      return { text: "保存锚点需要至少一台基站的有效位姿", help: "请打开手柄或 Tracker，放到基站能看到的位置。" };
+    }
+    if (!canAdd && !anchors.some(canUpdate)) return { text: !working && !anchors.length ? "头显中暂无锚点" : "", help: storage };
+    return { text: "使用当前变换", help: storage };
+  });
 
   let details = $state.raw<{ target: string; request: Promise<AnchorDetails>; compare: boolean } | null>(null);
   const inspected = $derived(anchors.find(a => a.target === details?.target));
@@ -53,8 +70,8 @@
   let dialog = $state<{
     action: "rename" | "forget" | "update" | "delete";
     anchor: SpatialAnchor;
-    current?: boolean;
-    manualId?: number;
+    source?: NonNullable<Alignment["current"]>["source"];
+    activeTarget?: string;
   } | null>(null);
 
   // Keep a draft over status polls. Never transfer a pending change to another
@@ -62,228 +79,235 @@
   $effect(() => {
     if (!dialog) return;
     const { action, anchor } = dialog;
-    const current = anchors.find(a => a.target === anchor.target);
-    if (!manageable || !current || current.name !== anchor.name || current.saved !== anchor.saved ||
-        dialog.manualId !== manual?.id ||
-        (action === "delete" && !canDelete(current)) ||
-        (action === "update" && (!canUpdate(current) || dialog.current !== useCurrent))) dialog = null;
+    const item = anchors.find(a => a.target === anchor.target);
+    if (!canEditAnchors || !item || item.name !== anchor.name || item.saved !== anchor.saved ||
+        (action === "delete" && !canDelete(item)) ||
+        (action === "update" && (!canUpdate(item) || dialog.source !== current?.source ||
+          dialog.activeTarget !== activeAnchor?.target))) dialog = null;
   });
 </script>
 
 <section class="settings-card alignment" aria-labelledby="alignment-label">
   <div class="option">
-    <span class="tile"><LocateFixed size={23}/></span>
+    <span class="tile"><LocateFixed size={18}/></span>
     <div>
-      <h3 id="alignment-label">空间对齐</h3>
-      <div id="alignment-note">
-        <p>串流时可以手动多点校准。将各台基站的位置和朝向保存到 PICO 锚点后，回到房间即可自动恢复对齐。</p>
-        {#if alignment.enabled && !privateMode && alignment.station_source === "openhouse"}
-          <p>本次使用 PSVRP 独立的 OpenHouse 房间地图。首次校准请在此会话中完成。</p>
-        {/if}
-        {#if privateMode}
-          <p>请在「设置」中关闭「使用私有 SteamVR 实例」，再重新连接头显。</p>
-        {:else if inSession}
-          <p>更改开关前，请在概览页停止串流。</p>
-        {:else}
-          <p>开启后，在头显上点选这台电脑，按系统提示允许访问空间数据。</p>
-        {/if}
-      </div>
-    </div>
-    <button class="switch" role="switch" aria-labelledby="alignment-label"
-      aria-describedby="alignment-note" aria-checked={alignment.enabled}
-      disabled={busy || inSession || (privateMode && !alignment.enabled)}
-      onclick={() => edit({ command: "set_alignment", args: { enabled: !alignment.enabled } })}></button>
-  </div>
-
-  {#if (alignment.enabled && !privateMode) || alignment.phase === "error"}
-    <div class="status-row">
-      <div class={["state", { warning }]} role={warning ? "alert" : "status"}>
-        <div class="line">
-          <span class={["badge", { online: alignment.applied }]}>
+      <div class="title-line">
+        <h2 id="alignment-label">空间对齐</h2>
+        <Help label="空间对齐" text="开启后可手动多点校准或导入变换。头显锚点可自动恢复对齐，未授权锚点也能校准。关闭后撤销偏移并停止同步，独立的 OpenHouse 地图保持不变。旧版头显应用需更新后才能实时切换。"/>
+        {#if alignment.enabled && !privateMode}
+          <span class={["badge", { online: alignment.applied, warning }]} role="status">
             {#if warning}<CircleAlert size={16}/>
-            {:else if working}<LoaderCircle class="spin" size={16}/>
+            {:else if working && phase !== "active"}<LoaderCircle class="spin" size={16}/>
             {:else}<i class="dot"></i>{/if}
             {alignmentPhases[phase] ?? "状态未知"}
           </span>
+        {/if}
+        {#if steamVrRunning && !privateMode && alignment.station_source === "openhouse"}
+          <span class="tag" title="本次使用 PSVRP 独立的 OpenHouse 房间地图。首次校准请在此会话中完成。">OpenHouse</span>
+        {/if}
+      </div>
+      <div id="alignment-note" class={{ warning }} role={warning ? "alert" : "status"}>
+        {#if privateMode}
+          <p>私有 SteamVR 实例不支持空间对齐</p>
+        {:else if !alignment.enabled}
+          {#if alignment.message}<p class="warning">{alignment.message}</p>{/if}
+        {:else}
+          {#if locked}
+            <p>当前操作结束后可切换</p>
+          {/if}
+          {#if alignment.message && !manual && !catalogNote}
+            <p>{alignment.message}</p>
+          {/if}
           {#if !cached && (alignment.position_error_mm != null || alignment.angle_error_deg != null)}
-            <span class="difference">
+            <p class="difference">
               锚点间偏差
               {#if alignment.position_error_mm != null}<b>{alignment.position_error_mm.toFixed(1)} mm</b>{/if}
               {#if alignment.angle_error_deg != null}<b>{alignment.angle_error_deg.toFixed(2)}°</b>{/if}
-            </span>
+            </p>
           {/if}
-        </div>
-        {#if alignment.message}<p>{alignment.message}</p>{/if}
+        {/if}
       </div>
-      {#if ready && !syncing && alignment.can_cancel}
-        <button class="secondary" disabled={busy}
-          onclick={() => edit({ command: "alignment_action", args: { action: "cancel" } })}>取消操作</button>
-      {:else if canEditAnchors && alignment.can_pause}
-        <button class="secondary" disabled={busy}
-          onclick={() => edit({ command: "alignment_action", args: { action: "pause" } })}>
-          <Pause size={15}/>暂停对齐
-        </button>
-      {:else if canEditAnchors && alignment.can_resume}
-        <button class="secondary" disabled={busy}
-          onclick={() => edit({ command: "alignment_action", args: { action: "resume" } })}>
-          <Play size={15}/>恢复自动对齐
-        </button>
-      {/if}
     </div>
-  {/if}
+    {#if ready && !syncing && alignment.can_cancel}
+      <button class="secondary" disabled={busy}
+        onclick={() => edit({ command: "alignment_action", args: { action: "cancel" } })}>取消操作</button>
+    {/if}
+    <button class="switch" role="switch" aria-labelledby="alignment-label"
+      aria-describedby="alignment-note" aria-checked={alignment.enabled}
+      disabled={busy || locked || (privateMode && !alignment.enabled)}
+      onclick={() => edit({ command: "set_alignment", args: { enabled: !alignment.enabled } })}></button>
+  </div>
   {#if error && !dialog && !manual}
     <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
   {/if}
-</section>
 
-{#if live && (manual || alignment.can_manual !== undefined)}
-  {#key manual?.id ?? alignment.station_universe}
-    <ManualCalibration {alignment} {busy} {edit} {manageable} error={manual && !dialog ? error : ""}/>
-  {/key}
-{/if}
-
-{#if steamVrRunning}
-  {#key alignment.station_universe}
-    <StationTable {alignment}/>
-  {/key}
-{/if}
-
-<section class="settings-card anchors" id="anchors-settings" aria-labelledby="anchors-title">
-  <div class="list-heading">
-    <div class="line">
-      <h3 id="anchors-title" tabindex="-1">空间锚点</h3>
-      {#if cached}
-        <span class="tag pending-location">上次同步 · 只读</span>
-        <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved}</span>
-      {:else if ready}
-        <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved} · 已定位 {visible}</span>
-      {/if}
-    </div>
-    <button class="primary" disabled={busy || !canAdd}
-      onclick={() => edit(manual
-        ? { command: "manual_calibration", args: { change: { action: "save", id: manual.id } } }
-        : { command: "alignment_action", args: { action: "add" } })}>
-      <Plus size={17}/>添加锚点
-    </button>
-  </div>
-  {#if cached}
-    <p class="hint">当前显示上次同步到这台电脑的锚点。连接头显并完成同步后可编辑。</p>
-  {:else if !live}
-    <p class="hint">锚点和校准保存在头显上。开启空间对齐并连接头显后，可查看全部锚点。</p>
-  {:else if !ready && !syncing}
-    <p class="hint">等待头显同步锚点。旧版头显客户端请更新后重连。</p>
-  {:else if manual && !manual.fitted}
-    <p class="hint">应用拟合结果后，可将它保存到新锚点或已定位的锚点。</p>
-  {:else if manageable && !canAdd && !alignment.valid_stations}
-    <p class="hint">保存锚点需要至少一台基站的有效位姿。请打开手柄或 Tracker，放到基站能看到的位置。</p>
-  {:else if canAdd || anchors.some(canUpdate)}
-    {#if manual}
-      <p class="hint">保存将使用手动拟合结果并结束校准。{manual.external
-        ? "同步完成后请先撤销外部偏移，再恢复自动对齐。" : "同步完成后可恢复自动对齐。"}</p>
-    {:else if useCurrent}
-      <p class="hint">新锚点将使用当前对齐，只保存位姿有效的基站。要用外部工具重新校准，请先暂停对齐。</p>
-    {:else}
-      <p class="hint">{calibrationHint}</p>
-    {/if}
-  {:else if ready && !working && !anchors.length}
-    <p class="hint">头显中暂无锚点。</p>
-  {/if}
-  {#if noHeadsetDelete}
-    <p class="hint">暂时无法从头显删除锚点。旧版头显客户端请更新后重连。</p>
-  {/if}
-  {#if anchors.some(canPreview)}
-    <p class="hint" id="anchor-preview-note">{previewNote}</p>
-  {/if}
-  {#if anchors.length}
-    <ul>
-      {#each anchors as item (item.target)}
-        <li>
-          <div class="entry">
-            <span class={["pin", { selected: !cached && item.selected }]}>
-              {#if !cached && item.selected}<MapPinCheck size={19}/>{:else}<MapPin size={19}/>{/if}
-            </span>
-            <div class="description">
-              <div class="line">
-                <strong>{item.name || "锚点 " + item.anchor}</strong>
-                {#if !cached && item.selected}
-                  <span class="tag selected">当前使用</span>
-                {:else if !cached && item.visible}
-                  <span class="tag">已定位</span>
-                {:else if !cached}
-                  <span class="tag pending-location" title="定位后可更新或删除锚点">未定位</span>
-                {/if}
-              </div>
-              <div class="metadata">
-                {#if item.name}<span>{item.anchor}</span>{/if}
-                {#if item.saved}
-                  <span>已保存 {item.stations} 台基站{#if item.stations > item.live_stations}（保存时驱动位姿有效 {item.live_stations} 台）{/if}</span>
-                {:else}
-                  <span>未绑定对齐</span>
-                {/if}
-              </div>
-            </div>
-            <div class="tools">
-              {#if canPreview(item)}
-                <button class="link" disabled={busy} title={previewNote} aria-describedby="anchor-preview-note"
-                  onclick={() => edit({ command: "alignment_action", args: { action: "preview", target: item.target } })}>
-                  <View size={15}/>在头显中预览
-                </button>
-              {/if}
-              <button class="link" disabled={busy || (!cached && (!ready || syncing))}
-                onclick={() => details = { target: item.target, request: readDetails(item.target), compare: canCompare(item) }}>详细信息</button>
-              {#if canUpdate(item)}
-                <button class="link" disabled={busy}
-                  onclick={() => dialog = { action: "update", anchor: item, current: useCurrent, manualId: manual?.id }}>
-                  {item.saved ? "更新锚点" : "绑定对齐"}
-                </button>
-              {/if}
-              <button class="icon" title="重命名" aria-label="重命名" disabled={busy || !canEditAnchors}
-                onclick={() => dialog = { action: "rename", anchor: item }}><Pencil size={16}/></button>
-              {#if item.saved}
-                <button class="local" disabled={busy || !canEditAnchors}
-                  onclick={() => dialog = { action: "forget", anchor: item }}>解除绑定</button>
-              {/if}
-              {#if canDelete(item)}
-                <button class="remove" disabled={busy}
-                  onclick={() => dialog = { action: "delete", anchor: item }}><Trash2 size={15}/>删除锚点</button>
-              {/if}
-            </div>
+  {#if live}
+    <section class="transform" aria-labelledby="transform-title">
+      <div class="list-heading">
+        <div class="line">
+          <div class="card-title">
+            <span class="tile"><Axis3d size={17}/></span>
+            <h3 id="transform-title">当前变换</h3>
+            <Help label="当前变换" text="本次会话从 Lighthouse 到 PICO 的变换，已计入调平补偿。旋转按偏航、俯仰、滚转（Y、X、Z）显示。导入会读取 Space Calibrator 已保存的静态档案并立即应用，不修改锚点。"/>
           </div>
-          {#if canCompare(item) && item.station_summary}
-            <p class="row-summary">{item.station_summary}</p>
+          {#if current}
+            <span class="tag" title={activeAnchor?.name || undefined}>{transformSources[current.source]}{activeAnchor ? " · " + (activeAnchor.name || activeAnchor.anchor) : ""}</span>
+          {:else}
+            <span class="counts">等待定位</span>
           {/if}
-          {#if !cached && item.warning}
-            <p class="row-warning"><CircleAlert size={15}/>{item.warning}</p>
-          {/if}
-        </li>
-      {/each}
-    </ul>
+        </div>
+        <button class="secondary" disabled={busy || !!manual || !alignment.can_import}
+          title="读取静态档案并应用到本次会话。请放稳已定位的手柄或 Tracker，以核对外部偏移。"
+          onclick={() => edit({ command: "manual_calibration", args: { change: { action: "import" } } })}>
+          <FileInput size={16}/>导入 Space Calibrator
+        </button>
+      </div>
+      {#if current}
+        <div class="matrix"><PoseRow source="当前变换" matrix={current.transform} components/></div>
+        {#if current.external}
+          <p class="warning title-line">本次保持外部偏移不变，下次按锚点恢复前请先撤销。
+            <Help label="外部偏移" text="当前变换已包含外部工具施加的偏移。保存锚点会记录完整结果，下次使用锚点前请撤销外部偏移，避免重复应用。"/>
+          </p>
+        {/if}
+      {/if}
+    </section>
+    {#if manual || alignment.can_manual !== undefined}
+      <ManualCalibration {alignment} {busy} {edit} error={manual && !dialog ? error : ""}/>
+    {/if}
   {/if}
+
+  {#if steamVrRunning}
+    {#key alignment.station_universe}
+      <StationTable {alignment}/>
+    {/key}
+  {/if}
+
+  <section class="anchors" id="anchors-settings" aria-labelledby="anchors-title">
+    <div class="list-heading">
+      <div class="line">
+        <div class="card-title">
+          <span class="tile"><MapPin size={16}/></span>
+          <h3 id="anchors-title" tabindex="-1">空间锚点</h3>
+          <Help label="空间锚点" text={anchorGuide.help}/>
+        </div>
+        {#if cached}
+          <span class="tag pending-location">上次同步 · 只读</span>
+          <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved}</span>
+        {:else if ready}
+          <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved} · 已定位 {visible}</span>
+        {/if}
+      </div>
+      <button class="primary" disabled={busy || !canAdd}
+        onclick={() => edit({ command: "alignment_action", args: { action: "add" } })}>
+        <Plus size={17}/>添加锚点
+      </button>
+    </div>
+    {#if anchorGuide.text}<p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>{anchorGuide.text}</p>{/if}
+    {#if noHeadsetDelete}
+      <p class="hint" title="旧版头显客户端请更新后重连。">暂时无法从头显删除锚点</p>
+    {/if}
+    {#if anchors.some(canPreview)}
+      <p class="hint" id="anchor-preview-note" title={previewNote}>预览会暂停串流，退出预览后自动恢复</p>
+    {/if}
+    {#if anchors.length}
+      <ul>
+        {#each anchors as item (item.target)}
+          <li>
+            <div class="entry">
+              <span class={["pin", { selected: item === activeAnchor }]}>
+                {#if item === activeAnchor}<MapPinCheck size={19}/>{:else}<MapPin size={19}/>{/if}
+              </span>
+              <div class="description">
+                <div class="line">
+                  <strong>{item.name || "锚点 " + item.anchor}</strong>
+                  {#if item === activeAnchor}
+                    <span class="tag selected">当前使用</span>
+                  {:else if !cached && item.visible}
+                    <span class="tag">已定位</span>
+                  {:else if !cached}
+                    <span class="tag pending-location" title="定位后可更新或删除锚点">未定位</span>
+                  {/if}
+                </div>
+                <div class="metadata">
+                  {#if item.name}<span>{item.anchor}</span>{/if}
+                  {#if item.saved}
+                    <span>已保存 {item.stations} 台基站{#if item.stations > item.live_stations}（保存时驱动位姿有效 {item.live_stations} 台）{/if}</span>
+                  {:else}
+                    <span>未绑定对齐</span>
+                  {/if}
+                </div>
+              </div>
+              <div class="tools">
+                {#if canPreview(item)}
+                  <button class="link" disabled={busy} title={previewNote} aria-describedby="anchor-preview-note"
+                    onclick={() => edit({ command: "alignment_action", args: { action: "preview", target: item.target } })}>
+                    <View size={15}/>在头显中预览
+                  </button>
+                {/if}
+                <button class="link" disabled={busy || (!cached && (!ready || syncing))}
+                  onclick={() => details = { target: item.target, request: readDetails(item.target), compare: canCompare(item) }}>详细信息</button>
+                {#if canUpdate(item)}
+                  <button class="link" disabled={busy}
+                    onclick={() => dialog = { action: "update", anchor: item, source: current?.source, activeTarget: activeAnchor?.target }}>
+                    {item.saved ? "更新锚点" : "绑定对齐"}
+                  </button>
+                {/if}
+                <button class="icon" title="重命名" aria-label="重命名" disabled={busy || !canEditAnchors}
+                  onclick={() => dialog = { action: "rename", anchor: item }}><Pencil size={16}/></button>
+                {#if item.saved}
+                  <button class="local" disabled={busy || !canEditAnchors}
+                    onclick={() => dialog = { action: "forget", anchor: item }}>解除绑定</button>
+                {/if}
+                {#if canDelete(item)}
+                  <button class="remove" disabled={busy}
+                    onclick={() => dialog = { action: "delete", anchor: item }}><Trash2 size={15}/>删除锚点</button>
+                {/if}
+              </div>
+            </div>
+            {#if canCompare(item) && item.station_summary}
+              <p class="row-summary">{item.station_summary}</p>
+            {/if}
+            {#if !cached && item.warning}
+              <p class="row-warning"><CircleAlert size={15}/>{item.warning}</p>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
 </section>
 
 {#if dialog}
-  <AnchorDialog {...dialog} {busy} {error} {edit} {useCurrent} external={manual?.external} close={() => dialog = null}/>
+  <AnchorDialog {...dialog} {busy} {error} {edit} close={() => dialog = null}/>
 {:else if details && inspected}
   <AnchorDetailsDialog anchor={inspected} {cached} request={details.request}
     compare={details.compare && canCompare(inspected)} close={() => details = null}/>
 {/if}
 
 <style>
-  .status-row, .entry, .list-heading, .line, .tools, .metadata { display: flex; align-items: center }
-  .status-row, .entry, .list-heading { justify-content: space-between; gap: 14px }
-  .status-row { border-top: 1px solid var(--border); padding: 16px 0 }
-  .state, .description { min-width: 0; overflow-wrap: anywhere }
+  .entry, .list-heading, .line, .tools, .metadata { display: flex; align-items: center }
+  .entry, .list-heading { justify-content: space-between; gap: 14px }
+  .option .title-line { flex-wrap: wrap }
+  .option .secondary { margin-left: auto }
+  .secondary + .switch { margin-left: 0 }
+  .alignment > :global(section) { padding-block: 16px; border-top: 1px solid var(--border) }
+  .alignment :global(.card-title h3) { font-size: 14px }
+  .alignment :global(.card-title .tile) { width: 18px; height: 18px; background: none }
+  #alignment-note p { margin-top: 4px }
+  .option > div, .description { min-width: 0; overflow-wrap: anywhere }
   .line, .metadata { flex-wrap: wrap; gap: 6px 12px }
+  .transform .line { min-width: 0 }
+  .transform .tag { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+  .matrix { margin-top: 10px; border-radius: 9px; background: #f5f8ff; font-variant-numeric: tabular-nums; overflow: auto }
   .metadata, .counts, .difference { font-size: 13px; color: var(--secondary); font-variant-numeric: tabular-nums }
   .difference b { color: #273a5b; margin-left: 4px; white-space: nowrap }
   .badge { color: #314460; font-weight: 600; font-size: 14px }
-  .warning :is(.badge, p, b), p.row-warning { color: #965208 }
+  .badge.warning, p.warning, .warning :is(p, b), p.row-warning { color: #965208 }
   .primary, .secondary { padding: 7px 14px; border-radius: 9px; min-height: 35px; font-size: 13px; white-space: nowrap }
   button:disabled { opacity: .5 }
-  .anchors { padding-block: 19px }
-  p.hint { margin: 9px 0 0 }
-  ul { padding: 0; margin: 16px 0 0; list-style: none }
-  li { border-top: 1px solid var(--border); padding: 15px 0 }
+  p.hint { margin: 6px 0 0 }
+  ul { padding: 0; margin: 12px 0 0; list-style: none }
+  li { border-top: 1px solid var(--border); padding: 12px 0 }
   li:last-child { padding-bottom: 0 }
   .pin { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: #f0f3f9; color: #637089; flex-shrink: 0 }
   .description { flex: 1 }
@@ -310,8 +334,8 @@
     p.row-warning, p.row-summary { margin-left: 46px }
   }
   @media (max-height: 600px) {
-    .status-row, li { padding-block: 11px }
-    .anchors { padding-block: 13px }
+    .alignment > :global(section) { padding-block: 12px }
+    li { padding-block: 11px }
     ul { margin-top: 10px }
   }
 </style>

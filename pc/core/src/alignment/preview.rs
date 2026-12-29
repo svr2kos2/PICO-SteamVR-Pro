@@ -75,7 +75,7 @@ mod tests {
 
     fn setup(preview: bool) -> (Arc<Control>, Session, Report) {
         let c = Arc::new(Control::default());
-        let session = c.start(None, true, preview);
+        let session = c.start(None, Policy::Fixed, preview, true);
         let mut r = snapshot(2);
         r.visible[1].0.anchor = std::array::from_fn(|i| i as u8);
         catalog::install_for_test(&c, &r, entry(r.visible[0].0));

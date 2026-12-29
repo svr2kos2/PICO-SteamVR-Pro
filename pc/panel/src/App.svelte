@@ -2,17 +2,19 @@
   import { onMount, tick } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
-    ArrowLeft, ArrowRight, Box, CircleAlert, Check, Play, Square, Headphones, LayoutDashboard,
-    Hand, Mic, Monitor, PanelBottom, RefreshCw, Scan, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
+    ArrowLeft, ArrowRight, Box, CircleAlert, Check, LayoutDashboard,
+    Hand, Monitor, RefreshCw, Scan, Settings, Share2, SlidersHorizontal,
   } from "@lucide/svelte";
   import {
-    applyingVideo, canApply, changed, direction, headsetReport, phases, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
+    alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
     validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type GestureChange, type HeadsetChange, type Snapshot, type Video,
   } from "./model";
   import AlignmentSettings from "./AlignmentSettings.svelte";
   import AudioSettings from "./AudioSettings.svelte";
-  import Headset from "./Headset.svelte";
+  import Help from "./Help.svelte";
   import InputSettings from "./InputSettings.svelte";
+  import Overview from "./Overview.svelte";
+  import SessionCard from "./SessionCard.svelte";
   import PassthroughSettings from "./PassthroughSettings.svelte";
   import VideoSettings from "./VideoSettings.svelte";
   import mark from "../app-icon.svg";
@@ -44,12 +46,17 @@
   let alignmentError = $state("");
   const alignmentAlert = $derived.by(() => {
     const state = core?.alignment;
-    if (!state?.enabled || core?.phase !== "streaming") return "";
-    if (state.cached && state.phase !== "error" && state.phase !== "blocked") return "";
-    if (state.phase === "error" || state.phase === "blocked") return state.message || "暂时无法恢复空间对齐。";
+    if (!state?.enabled || core?.phase !== "streaming") return null;
+    if (state.phase === "error" || state.phase === "blocked") {
+      const text = alignmentPhase(state) === "active" ? "锚点同步失败，对齐仍生效" : "空间对齐暂不可用";
+      return { text, detail: state.message };
+    }
+    if (state.cached) return null;
     const warning = state.anchors.find(a => a.visible && a.warning)?.warning ||
       (state.phase === "conflict" ? "检测到锚点冲突，请检查房间和基站位置。" : "");
-    return warning && state.applied ? "对齐仍生效。" + warning : warning;
+    if (!warning) return null;
+    const text = state.phase === "conflict" ? "锚点冲突" : "请核对锚点和基站";
+    return { text: state.applied ? text + "，对齐仍生效" : text, detail: warning };
   });
   let gestureError = $state("");
   let dialError = $state("");
@@ -63,7 +70,6 @@
   let saved = $state(false);
   let ticket = 0;
   let dirty = $derived(!!core && changed(core, audio));
-  let session = $derived(core ? phases[core.phase] ?? ["未知会话状态", "请检查面板与核心的版本。"] : null);
   const version = __APP_VERSION__;
 
   function applySnapshot(value: Snapshot, reset = false) {
@@ -415,101 +421,41 @@
   </div>
 </header>
 
+{#snippet settingsHeader(id: string, title: string)}
+  <div class="section-title">
+    <h1 {id}>{title}</h1>
+    <button class={core ? "read-status" : "link"}
+      aria-label={core ? (page === "audio" ? "重新检测" : "刷新状态") : "重新连接"}
+      title={core ? "重新读取串流状态、设置和音频设备" : "重新连接本机核心"}
+      disabled={loading || saving || switching} onclick={() => refresh(true)}>
+      <span class={{ spin: loading }}><RefreshCw size={16} /></span>
+      {#if !core}重新连接{/if}
+    </button>
+  </div>
+{/snippet}
+
 <main>
   {#if page === "overview"}
+    <SessionCard {core} {canStart} {loading} busy={saving || switching}
+      {failed} {streamError} {exitReminder} {toggleStream} refresh={() => refresh(true)} />
     {#if alignmentAlert}
-      <div class="notice alignment-alert" role="alert">
-        <CircleAlert size={17}/>{alignmentAlert}
+      <div class="notice alignment-alert" role="alert" title={alignmentAlert.detail}>
+        <CircleAlert size={17}/>{alignmentAlert.text}
         <button id="overview-anchors-link" class="link" onclick={() => showSection("anchors")}>查看锚点 <ArrowRight size={15}/></button>
       </div>
     {/if}
-    {#if armAlert}
-      <div class="notice arm-alert" role="alert">
-        <CircleAlert size={17}/><span>{armAlert}</span>
+    {#if armAlert && headset?.armHint}
+      <div class="notice arm-alert" role="alert" title={armAlert}>
+        <CircleAlert size={17}/>{headset.armHint}
         <button id="overview-arms-link" class="link" onclick={() => showSection("passthrough")}>查看透视设置 <ArrowRight size={15}/></button>
       </div>
     {/if}
-    <section class="hero" aria-labelledby="session-title">
-      <div class="art"><Headset live={core?.phase === "streaming"}/></div>
-      <div class="copy">
-        <div class="eyebrow"><Wifi size={17} /> 局域网串流</div>
-        <h1 id="session-title">{session?.[0] ?? (lastCheck ? "尚未连接核心" : "正在连接核心")}</h1>
-        {#if core?.phase === "reconnecting"}
-          <p role="status">{session?.[1]}</p>
-          {#if streamError || core.stream?.error}<p role="alert">{streamError || core.stream?.error}</p>{/if}
-        {:else}
-          <p role="status">{streamError || core?.stream?.error || exitReminder || session?.[1] || failed || "正在读取本机串流状态。"}</p>
-        {/if}
-        {#if core?.phase === "listening" && core.stream?.address}
-          <p class="metrics">本机地址　{core.stream.address}</p>
-        {:else if core?.peer && core.phase !== "reconnecting"}
-          <p class="metrics">{core.peer}
-            {#if core.phase === "streaming" && core.stream}
-              · {core.stream.fps.toFixed(1)} fps · 编码 {(core.stream.encode_us/1000).toFixed(1)} ms
-            {:else if core.stream?.server_pid} · 头显驱动已就绪{/if}
-          </p>
-        {/if}
-        <div class="session-actions">
-          {#if core}
-            <button class="refresh" disabled={switching || saving || core.phase === "stopping"} onclick={toggleStream}>
-              {#if canStart}
-                <Play size={16} />开启服务
-              {:else}
-                <Square size={15} />{core.phase === "listening" ? "关闭服务" : "停止串流"}
-              {/if}
-            </button>
-          {/if}
-          <button class={core ? "check-status" : "refresh"} disabled={loading || switching || saving} onclick={() => refresh(true)}>
-            <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-            {core ? "刷新状态" : "重新连接"}
-          </button>
-        </div>
-        {#if core?.phase === "reconnecting"}
-          <p class="trust">停止串流或退出 PSVRP 会关闭本次启动的 SteamVR。</p>
-        {:else if core}
-          <p class="trust">仅在可信局域网开启服务，同网段设备可直接连接。</p>
-        {/if}
-      </div>
-    </section>
-
-    <div class="section-title">
-      <h2>双向音频</h2>
-      <button class="link" onclick={() => navigate("audio")}>音频设置 <ArrowRight size={16} /></button>
-    </div>
-    <div class="routes">
-      {#each [true, false] as output}
-        <article>
-          <div class="row">
-            <span class={["tile", { mic: !output }]}>
-              {#if output}<Volume2 size={23}/>{:else}<Mic size={23}/>{/if}
-            </span>
-            <div>
-              <h3>{output ? "音频输出" : "音频输入"}</h3>
-              <div class="path">
-                {#if output}
-                  <Monitor size={15}/>电脑 <ArrowRight size={14}/> <Headphones size={15}/>头显
-                {:else}
-                  <Headphones size={15}/>头显 <ArrowRight size={14}/> <Monitor size={15}/>电脑
-                {/if}
-              </div>
-            </div>
-          </div>
-          <span class={["badge", { online: output ? core?.downlink_active : core?.uplink_active }]}>
-            <span class="dot"></span>
-            {direction(core, output ? "downlink" : "uplink")}
-          </span>
-        </article>
-      {/each}
-    </div>
+    {#if core}
+      <Overview {core} {headset} {steamVr} {navigate} />
+    {/if}
   {:else if page === "video"}
     <section class="settings picture" aria-labelledby="video-title">
-      <div class="section-title">
-        <h1 id="video-title">画面设置</h1>
-        <button class="link" disabled={loading || saving || switching} onclick={() => refresh(true)}>
-          <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-          {core ? "刷新状态" : "重新连接"}
-        </button>
-      </div>
+      {@render settingsHeader("video-title", "画面设置")}
       {#if core}
         <VideoSettings
           video={videoDraft ?? core.video} {core}
@@ -521,12 +467,7 @@
     </section>
   {:else if page === "input"}
     <section class="settings input" aria-labelledby="input-title">
-      <div class="section-title">
-        <h1 id="input-title">输入设置</h1>
-        <button class="link" disabled={saving || switching} onclick={() => refresh(true)}>
-          <RefreshCw size={16} />{core ? "刷新状态" : "重新连接"}
-        </button>
-      </div>
+      {@render settingsHeader("input-title", "输入设置")}
       {#if core}
         <InputSettings {core} error={gestureError} {dialError} busy={saving || switching} edit={editInput}
           {showSection}
@@ -537,13 +478,7 @@
     </section>
   {:else if page === "environment"}
     <section class="settings environment" aria-labelledby="environment-title">
-      <div class="section-title">
-        <h1 id="environment-title">环境设置</h1>
-        <button class="link" disabled={loading || saving || switching} onclick={() => refresh(true)}>
-          <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-          {core ? "刷新状态" : "重新连接"}
-        </button>
-      </div>
+      {@render settingsHeader("environment-title", "环境设置")}
       {#if core?.passthrough && headset}
         <PassthroughSettings settings={core.passthrough} {headset} projection={projectionStatus(core)}
           streaming={core.phase === "streaming"}
@@ -559,37 +494,28 @@
       {/if}
     </section>
   {:else if page === "settings"}
-    <section class="settings" aria-labelledby="settings-title">
-      <div class="section-title">
-        <h1 id="settings-title">通用设置</h1>
-        <button class="link" disabled={loading || saving || switching} onclick={() => refresh(true)}>
-          <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-          {core ? "刷新状态" : "重新连接"}
-        </button>
-      </div>
+    <section class="settings general" aria-labelledby="settings-title">
+      {@render settingsHeader("settings-title", "通用设置")}
       {#if !core}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取设置。"}</div>
       {:else}
         <div class="settings-card">
           <div class="option">
-            <span class="tile"><Box size={23}/></span>
+            <span class="tile"><Box size={18}/></span>
             <div>
-              <h3 id="steamvr-label">使用私有 SteamVR 实例</h3>
-              <div id="steamvr-note">
-                <p>默认沿用你的 SteamVR 设置、输入绑定和其他驱动。本次启动会跳过 PICO Connect 驱动。开启私有实例后使用独立设置，外部驱动只加载 PSVRP。</p>
-                <p role="status">
-                  {#if steamVr.active === null}
-                    下次启动将使用{steamVr.saved ? "私有实例" : "个人环境"}。{exitReminder}
-                  {:else}
-                    本次使用{steamVr.active ? "私有实例" : "个人环境"}。
-                    {#if steamVr.pending}
-                      下次启动 SteamVR 时将切换到{steamVr.saved ? "私有实例" : "个人环境"}。
-                    {:else}
-                      更改在下次启动 SteamVR 时生效，不会中断串流。
-                    {/if}
-                  {/if}
-                </p>
+              <div class="title-line">
+                <h2 id="steamvr-label">使用私有 SteamVR 实例</h2>
+                <Help label="私有 SteamVR 实例"
+                  text="默认沿用你的 SteamVR 设置、输入绑定和其他驱动，跳过 PICO Connect 驱动。私有实例使用独立设置，外部驱动只加载 PSVRP。更改在下次启动 SteamVR 时生效，不会中断串流。" />
               </div>
+              <p id="steamvr-note" role="status">
+                {#if steamVr.active === null}
+                  下次启动将使用{steamVr.saved ? "私有实例" : "个人环境"}{#if exitReminder} · {exitReminder}{/if}
+                {:else}
+                  本次使用{steamVr.active ? "私有实例" : "个人环境"}
+                  {#if steamVr.pending} · 下次切换到{steamVr.saved ? "私有实例" : "个人环境"}{/if}
+                {/if}
+              </p>
             </div>
             <button class="switch" role="switch" aria-labelledby="steamvr-label"
               aria-describedby="steamvr-note" aria-checked={steamVr.saved}
@@ -598,18 +524,22 @@
           {#if settingErrors.private_steamvr}
             <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.private_steamvr}</div>
           {:else if steamVr.pending}
-            <div class="notice" role="status"><CircleAlert size={17}/>退出游戏后，在概览页停止串流，再开启服务并重新连接头显。</div>
+            <div class="notice" role="status">
+              <CircleAlert size={16}/>下次启动 SteamVR 时生效
+              <Help label="切换环境" text="要立即切换，请退出游戏，在概览页停止串流，再开启服务并重新连接头显。" />
+            </div>
           {/if}
         </div>
         <div class="settings-card">
           <div class="option">
-            <span class="tile"><Share2 size={23}/></span>
+            <span class="tile"><Share2 size={18}/></span>
             <div>
-              <h3 id="sharing-label">共享输入数据</h3>
-              <div id="sharing-note">
-                <p>串流时，同一 Windows 登录会话的应用可通过共享内存读取头部位姿、瞳距和经头显授权的视线方向、双手关节与捏合强度。</p>
-                <p>更改立即保存并生效。关闭共享不影响 SteamVR 手追、眼动或串流。</p>
+              <div class="title-line">
+                <h2 id="sharing-label">共享输入数据</h2>
+                <Help label="共享输入数据"
+                  text="串流时，同一 Windows 登录会话的应用可通过共享内存读取头部位姿、瞳距和经头显授权的视线方向、双手关节与捏合强度。更改立即生效，关闭不影响 SteamVR 手追、眼动或串流。" />
               </div>
+              <p id="sharing-note">允许本机应用读取头部、手部和已授权的眼动数据</p>
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"
               aria-describedby="sharing-note" aria-checked={core.share_inputs}
@@ -622,14 +552,8 @@
       {/if}
     </section>
   {:else}
-    <section class="settings" aria-labelledby="audio-title">
-      <div class="section-title">
-        <h1 id="audio-title">音频设置</h1>
-        <button class="link" disabled={loading || saving || switching} onclick={() => refresh(true)}>
-          <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-          {core ? "重新检测" : "重新连接"}
-        </button>
-      </div>
+    <section class="settings audio" aria-labelledby="audio-title">
+      {@render settingsHeader("audio-title", "音频设置")}
       {#if !core && failed}
         <div class="notice" role="status"><CircleAlert size={17} />{failed}</div>
       {:else if core?.audio_error}
@@ -640,12 +564,19 @@
       />
 
       <div class="actions">
-        <span role="status" class={{ success: saved }}>
+        <div class={["feedback", { success: saved, error: message && !saved }]} role="status">
           {#if message}
             {#if saved}<Check size={16}/>{:else}<CircleAlert size={16}/>{/if}
             {message}
+          {:else if core}
+            {#if (core.downlink && !audio.downlink) || (core.uplink && !audio.uplink)}
+              关闭立即生效，另一方向可能短暂中断
+            {:else}
+              保存后，下次连接生效
+            {/if}
+            <Help label="音频生效时间" text="保存后，关闭的方向立即停止，另一方向可能短暂中断。更换设备、处理模式或开启传输会在头显下次连接时生效。" />
           {/if}
-        </span>
+        </div>
         <button class="secondary" disabled={!dirty || saving || switching} onclick={reset}>还原</button>
         <button class="primary" disabled={!canApply(core, audio) || saving || switching} onclick={save}>
           {saving ? "保存中…" : "保存设置"}
@@ -655,7 +586,6 @@
   {/if}
 
   <footer>
-    <span><PanelBottom size={16}/>关闭窗口后，可从系统托盘重新打开。</span>
-    <span>{#if lastCheck}上次检测 {lastCheck} · {/if}v{version}</span>
+    {#if lastCheck}上次检测 {lastCheck} · {/if}v{version}
   </footer>
 </main>
