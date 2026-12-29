@@ -10,7 +10,7 @@ pub(super) struct Selection {
     pub conflict: bool,
 }
 
-// Each anchor is an independent Lab fit. Compare the fits only after all
+// Each anchor is an independent rigid fit. Compare the fits only after all
 // their corresponding stations have been expressed in the same live frame.
 pub(super) fn compare<'a>(
     find: impl Fn(Key) -> Option<&'a Profile>,

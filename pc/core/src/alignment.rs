@@ -3,11 +3,14 @@
 mod agent;
 mod cache;
 mod catalog;
+mod coarse;
 mod comparison;
 pub(crate) use catalog::{Ack, Inventory};
 use catalog::{Catalog, Metadata};
 mod deletion;
 mod fit;
+mod manual;
+mod point_fit;
 mod recovery;
 mod rooms;
 mod selection;
@@ -17,6 +20,7 @@ mod transform;
 
 use agent::{Agent, Permit, Reply};
 use deletion::Deletion;
+pub(crate) use manual::Change as ManualChange;
 use recovery::worker;
 use rooms::{Profile, Space};
 use serde::{Deserialize, Serialize};
@@ -84,6 +88,12 @@ pub struct Status {
     phase: &'static str,
     message: String,
     devices: u32,
+    targets: Vec<manual::Target>,
+    can_manual: bool,
+    #[serde(skip)]
+    manual_start: Option<manual::Start>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual: Option<manual::Calibration>,
     catalog_ready: bool,
     cached: bool,
     stations: Vec<stations::DisplayStation>,
@@ -160,6 +170,7 @@ struct State {
     epoch: u64,
     permit: Option<Permit>,
     status: Status,
+    manual: Option<manual::Calibration>,
     action: Option<(Action, Option<Key>, u64)>,
     outbound: Option<u32>,
     creating: Option<u32>,
@@ -189,6 +200,8 @@ impl State {
         self.outbound = None;
         self.creating = None;
         self.status.can_add = false;
+        self.status.can_manual = false;
+        self.manual = None;
         self.status.applied = false;
         self.status.checks.clear();
         self.status.warnings.clear();
@@ -222,7 +235,11 @@ impl State {
             prev.headset == r.headset
                 && prev.generation == r.generation
                 && prev.ready() == r.ready()
-                && if let Some(key) = selected {
+                && if self.manual.is_some() {
+                    // A visual survey is tied to LOCAL, not to the currently
+                    // visible set of spatial anchors.
+                    true
+                } else if let Some(key) = selected {
                     // Incoming anchors and their residuals are diagnostics.
                     // Keep the running fit until its own reference is lost.
                     prev.get(key).is_some() && r.get(key).is_some()
@@ -293,7 +310,8 @@ impl Control {
         } else if let Some(error) = state.delete_error {
             s.set("error", error);
         }
-        let managed = state.can_delete() && enabled && s.catalog_ready;
+        let managed = state.can_delete() && enabled && s.catalog_ready && state.manual.is_none();
+        state.describe_manual(&mut s);
         s.can_add &= s.catalog_ready && report.is_some_and(Report::ready) && state.action.is_none();
         if enabled && state.catalog.downloaded() {
             for entry in &state.catalog.entries {
@@ -336,6 +354,7 @@ impl Control {
         let mut state = self.state.lock().unwrap();
         if state.disconnected
             || !state.catalog.ready()
+            || state.manual.is_some()
             || state.action.is_some()
             || state.deleting.is_some()
         {
@@ -396,6 +415,7 @@ impl Control {
         if matches!(action, Action::Pause | Action::Cancel) {
             state.invalidate();
         }
+        state.status.can_manual = false;
         state.action = Some((action, key, state.epoch));
         Ok(())
     }

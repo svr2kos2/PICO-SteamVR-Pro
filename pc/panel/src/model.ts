@@ -214,7 +214,7 @@ export const alignmentPhases = {
   disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
   creating: "正在创建锚点", measuring: "正在读取校准", applying: "正在接管",
   conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
-  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", paused: "已暂停",
+  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", paused: "已暂停", manual: "手动校准中",
 } as const;
 
 export const calibrationHint = "请确认校准仍适用。优先读取 Space Calibrator 已保存的静态档案，无需打开应用。若档案不匹配，请保持外部工具运行至保存完成，以便通过临时原点读取。恢复自动对齐前请撤销外部偏移。";
@@ -239,6 +239,29 @@ export type Matrix3x4 = [
   number, number, number, number,
   number, number, number, number,
 ];
+
+type XYZ = [number, number, number];
+export type ManualTarget = { serial: string; tracker: boolean; role: string; valid: boolean };
+export type ManualCalibration = {
+  id: number;
+  serial: string;
+  external?: boolean;
+  saved?: boolean;
+  measuring?: boolean;
+  offset_mm: XYZ;
+  ready: boolean;
+  fitted: boolean;
+  points: { source_m: XYZ; target_m: XYZ; error_mm?: number }[];
+  fit?: { transform: Matrix3x4; rms_mm: number; max_mm: number };
+  message: string;
+};
+
+export type ManualChange =
+  | { action: "start"; serial: string; saved?: boolean }
+  | { action: "offset"; id: number; offset_mm: XYZ }
+  | { action: "remove"; id: number; index: number }
+  | { action: "save"; id: number; target?: string }
+  | { action: "center" | "sample" | "apply" | "adjust" | "end"; id: number };
 
 function fixed(value: number, digits: number) {
   const text = value.toFixed(digits);
@@ -352,6 +375,9 @@ export type Alignment = {
   can_pause: boolean;
   can_resume: boolean;
   can_cancel: boolean;
+  targets?: ManualTarget[];
+  can_manual?: boolean;
+  manual?: ManualCalibration;
   anchors: SpatialAnchor[];
   details?: AnchorDetails;
   position_error_mm: number | null;
@@ -360,6 +386,7 @@ export type Alignment = {
 
 export type AlignmentChange =
   | { command: "set_alignment"; args: { enabled: boolean } }
+  | { command: "manual_calibration"; args: { change: ManualChange } }
   | { command: "alignment_action"; args:
     | { action: "add" | "pause" | "resume" | "cancel" }
     | { action: "update" | "forget" | "delete"; target: string }

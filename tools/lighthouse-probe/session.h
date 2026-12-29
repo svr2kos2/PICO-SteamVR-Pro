@@ -12,6 +12,8 @@ struct Reply {
     uint64_t universe=0;
     size_t devices=0;
     size_t onlineStations=0;
+    std::optional<Matrix> head;
+    std::vector<CalibrationTarget> targets;
     std::vector<Station> stations;
     std::vector<StationState> stationStates;
     std::optional<Matrix> delta;
@@ -22,6 +24,8 @@ struct Reply {
         universe=r.universe;
         devices=r.serials.size();
         onlineStations=r.onlineStations;
+        head=r.head;
+        targets=r.targets;
         stations=r.stations;
         stationStates=r.stationStates;
     }

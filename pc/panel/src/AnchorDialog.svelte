@@ -3,10 +3,12 @@
   import { CircleAlert } from "@lucide/svelte";
   import { calibrationHint, type AlignmentChange, type SpatialAnchor } from "./model";
 
-  let { action, anchor, useCurrent, busy, error, edit, close }: {
+  let { action, anchor, useCurrent, manualId, external, busy, error, edit, close }: {
     action: "rename" | "update" | "forget" | "delete";
     anchor: SpatialAnchor;
     useCurrent: boolean;
+    manualId?: number;
+    external?: boolean;
     busy: boolean;
     error: string;
     edit: (change: AlignmentChange) => Promise<boolean>;
@@ -39,7 +41,10 @@
     if (busy || invalid) return;
     const target = anchor.target;
     failed = false;
-    const ok = await edit({
+    const ok = await edit(action === "update" && manualId !== undefined ? {
+      command: "manual_calibration",
+      args: { change: { action: "save", id: manualId, target } },
+    } : {
       command: "alignment_action",
       args: action === "rename" ? { action, target, name: draft.trim() } : { action, target },
     });
@@ -70,9 +75,11 @@
           将清除头显中此锚点的名称、校准数据和基站记录。空间锚点本身会保留，之后可重新绑定。
         {:else}
           {#if anchor.saved}将替换此锚点的对齐和基站记录。{/if}
-          {#if useCurrent}将使用当前对齐。{/if}
+          {#if manualId !== undefined}将使用手动拟合结果并结束校准。
+            {#if external}保存后请先撤销外部偏移，再恢复自动对齐。{/if}
+          {:else if useCurrent}将使用当前对齐。{/if}
           仅保存当前位姿有效的基站，记录其相对于此锚点的位置和朝向。
-          {#if !useCurrent}{calibrationHint}{/if}
+          {#if !useCurrent && manualId === undefined}{calibrationHint}{/if}
         {/if}
       </p>
     {/if}

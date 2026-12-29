@@ -143,6 +143,9 @@ enum Request {
     AlignmentDetails {
         target: String,
     },
+    ManualCalibration {
+        change: crate::alignment::ManualChange,
+    },
     AlignmentAction {
         action: crate::alignment::Action,
         target: Option<String>,
@@ -208,6 +211,7 @@ fn dispatch(data: &[u8], audio: &mut Audio, path: &Path, stream: &mut Controller
         Request::SetIndexFusion { enabled } => stream.save_index_fusion(enabled),
         Request::SetFusionPreset { preset } => stream.save_fusion_preset(preset),
         Request::SetAlignment { enabled } => stream.save_alignment(enabled),
+        Request::ManualCalibration { change } => stream.manual_calibration(change),
         Request::AlignmentDetails { target } => stream
             .alignment_snapshot(&target)
             .map(|a| alignment = Some(a)),

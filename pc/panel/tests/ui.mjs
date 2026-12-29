@@ -183,6 +183,10 @@ try {
             });
           }
           return result;
+        } else if (command === "manual_calibration") {
+          window.manualChanges.push(args.change);
+          if (window.manualReply) Object.assign(window.testState.alignment, window.manualReply);
+          window.manualReply = null;
         } else if (command === "set_alignment" || command === "alignment_action") {
           window.alignmentChanges.push(args);
           if (window.rejectAlignment) throw "未找到空间对齐模块。";
@@ -806,6 +810,7 @@ async function checkAlignment(page, text) {
   await text("环境").click();
   assert(await toggle.isDisabled());
   assert(await text("添加锚点").isDisabled());
+  assert.equal(await text("开始校准").count(), 0);
   const row = (name) => page.getByRole("listitem").filter({ hasText: name });
   const room = row("0a36fd28");
   const remove = room.getByRole("button", { name: "解除绑定" });
@@ -1074,8 +1079,149 @@ async function checkAlignment(page, text) {
   ]);
   assert(await page.evaluate(offset => window.calls.slice(offset)
     .every(cmd => ["status", "set_alignment", "alignment_action", "alignment_details"].includes(cmd)), start));
+  await checkManualCalibration(page, text);
   await page.evaluate(() => { window.testState = window.beforeAlignment; });
   await text("刷新状态").click();
+}
+
+async function checkManualCalibration(page, text) {
+  const serial = "LHR-TRACKER";
+  const id = 17;
+  const target = "a".repeat(32);
+  await page.evaluate(({ serial, target }) => {
+    window.manualChanges = [];
+    window.testState.phase = "streaming";
+    Object.assign(window.testState.alignment, {
+      enabled: true, catalog_ready: true, cached: false, phase: "ready", can_manual: true,
+      message: "", valid_stations: 1, can_add: true, can_cancel: false,
+      targets: [
+        { serial: "LHR-INDEX", role: "left", tracker: false, valid: false },
+        { serial, role: "", tracker: true, valid: true },
+      ],
+      anchors: [{ target, name: "测试", visible: true, saved: true, anchor: "aa", can_delete: true, can_update: true }],
+    });
+  }, { serial, target });
+  await text("刷新状态").click();
+  const reply = state => page.evaluate(s => { window.manualReply = s; }, state);
+  const choose = page.getByLabel("Lighthouse 采样设备");
+  const origin = page.getByRole("combobox", { name: "起点" });
+  const start = text("开始校准");
+  const sample = text("采样");
+  assert.equal(await origin.inputValue(), "current");
+  assert(await page.getByText(/外部粗校可保持生效.*缩放设为 1/).isVisible());
+  assert(await start.isDisabled());
+  await choose.selectOption("LHR-INDEX");
+  assert(await choose.getByText(/左手柄.*LHR-INDEX.*未定位/).count());
+  assert(await start.isDisabled());
+  await choose.selectOption(serial);
+  const manual = { id, serial, offset_mm: [0, 0, 0], ready: true, fitted: false, external: true, points: [], message: "" };
+  await reply({ phase: "manual", can_manual: false, can_add: false,
+    manual: { ...manual, external: false, measuring: true, ready: false } });
+  await start.click();
+  assert.equal(await choose.count(), 0);
+  assert(await page.getByText(/正在读取粗校偏移/).isVisible());
+  assert(await text("结束校准").isEnabled());
+  assert(await sample.isDisabled());
+  assert(await text("归零").isDisabled());
+  assert(await page.getByRole("button", { name: "X 轴加100 毫米" }).isDisabled());
+  await page.evaluate(m => { window.testState.alignment.manual = m; }, manual);
+  await page.getByText(/起点 · 当前外部粗校.*归零/).waitFor();
+  assert(await page.getByText(/保存完整拟合结果后.*撤销外部偏移.*恢复自动对齐/).isVisible());
+  assert(await text("添加锚点").isDisabled());
+  assert(await text("解除绑定").isDisabled());
+  assert.equal(await text("删除锚点").count(), 0);
+  assert.equal(await text("更新锚点").count(), 0);
+  const x = page.getByLabel("X 轴偏移（毫米）");
+  await reply({ manual: { ...manual, offset_mm: [100, 0, 0], ready: false } });
+  await page.getByRole("button", { name: "X 轴加100 毫米" }).click();
+  assert.equal(await x.inputValue(), "100");
+  assert(await sample.isDisabled()); // Agent has not acknowledged this offset.
+  assert(await text("移到眼前").isDisabled());
+  manual.offset_mm = [105.5, 0, 0];
+  await reply({ manual });
+  await x.fill("105.5");
+  await page.waitForFunction(from => window.calls.slice(from).includes("status"), await page.evaluate(() => window.calls.length));
+  assert.equal(await x.inputValue(), "105.5"); // Polls must not overwrite unfinished typing.
+  await x.press("Enter");
+  manual.offset_mm = [105.5, -10, 0];
+  await reply({ manual });
+  await page.getByRole("button", { name: "Y 轴减10 毫米" }).click();
+  manual.offset_mm = [105.5, -10, 1];
+  await reply({ manual });
+  await page.getByRole("button", { name: "Z 轴加1 毫米" }).click();
+  manual.offset_mm = [0, 0, 0];
+  await reply({ manual });
+  await text("归零").click();
+  assert.equal(await x.inputValue(), "0");
+  manual.offset_mm = [95, 5, -2];
+  await reply({ manual });
+  await text("移到眼前").click();
+  assert.equal(await x.inputValue(), "95");
+  manual.points.push({ source_m: [0, 0, 0], target_m: [0.095, 0.005, -0.002] });
+  await reply({ manual });
+  await sample.click();
+  await text("采样点 · 1").waitFor();
+  assert.equal(await text("应用拟合").count(), 0);
+  manual.points.push({ source_m: [1, 0, 0], target_m: [0.097, 0.005, -1] });
+  await reply({ manual });
+  await sample.click();
+  manual.points.push({ source_m: [0, 1, 0], target_m: [0.094, 1.005, 0], error_mm: 1.6 });
+  manual.fit = { transform: [0, 0, 1, 0.095, 0, 1, 0, 0.005, -1, 0, 0, -0.002], rms_mm: 1.23, max_mm: 1.57 };
+  await reply({ manual });
+  await sample.click();
+  await text("均方根 1.2 mm").waitFor();
+  assert(await text("最大 1.6 mm").isVisible());
+  assert(await page.getByText(/偏航90.00°/).isVisible());
+  for (const width of [640, 1024]) {
+    await page.setViewportSize({ width, height: 560 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await reply({ manual: { ...manual, fitted: true }, can_add: true });
+  await text("应用拟合").click();
+  assert.equal(await sample.count(), 0);
+  assert(await text("添加锚点").isEnabled());
+  await text("更新锚点").click();
+  assert(await page.getByRole("dialog").getByText(/将使用手动拟合结果/).isVisible());
+  assert(await page.getByRole("dialog").getByText(/保存后请先撤销外部偏移，再恢复自动对齐/).isVisible());
+  // Lost tracking must cancel the pending save and prevent new writes.
+  await page.evaluate(() => { window.testState.alignment.manual.ready = false; });
+  await text("确认更新").waitFor({ state: "detached", timeout: 2500 });
+  assert(await text("添加锚点").isDisabled());
+  await page.evaluate(() => { window.testState.alignment.manual.ready = true; });
+  await text("更新锚点").click();
+  await text("确认更新").click();
+  await text("添加锚点").click();
+  await reply({ manual, can_add: false });
+  await text("继续调整").click();
+  await page.getByRole("button", { name: "删除采样点 2" }).click();
+  await text("结束校准").click();
+  assert(await sample.isDisabled());
+  await reply({ manual: null, phase: "ready", can_manual: true });
+  await text("确认结束").click();
+  await choose.waitFor();
+  assert.equal(await choose.inputValue(), "");
+  await choose.selectOption(serial);
+  await origin.selectOption("saved");
+  assert(await page.getByText(/从 Space Calibrator 保存的静态档案开始微调/).isVisible());
+  await reply({ manual: { ...manual, id: id + 1, external: false, saved: true, points: [], fit: null }, phase: "manual" });
+  await start.click();
+  assert(await page.getByText(/起点 · Space Calibrator 档案/).isVisible());
+  assert.equal(await page.getByText(/请保持外部粗校生效/).count(), 0);
+  assert(await text("结束校准").isVisible());
+  assert.equal(await text("确认结束").count(), 0);
+  assert(await text("采样点 · 0").isVisible());
+  await page.evaluate(() => { window.testState.phase = "reconnecting"; });
+  await text("刷新状态").click();
+  assert.equal(await sample.count(), 0);
+  assert.equal(await text("手动多点校准").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.manualChanges), [
+    { action: "start", serial }, { action: "offset", id, offset_mm: [100, 0, 0] },
+    { action: "offset", id, offset_mm: [105.5, 0, 0] }, { action: "offset", id, offset_mm: [105.5, -10, 0] },
+    { action: "offset", id, offset_mm: [105.5, -10, 1] }, { action: "offset", id, offset_mm: [0, 0, 0] }, { action: "center", id },
+    ...Array(3).fill({ action: "sample", id }), { action: "apply", id },
+    { action: "save", id, target }, { action: "save", id }, { action: "adjust", id },
+    { action: "remove", id, index: 1 }, { action: "end", id }, { action: "start", serial, saved: true },
+  ]);
 }
 
 async function checkAnchorComparison(page, room) {

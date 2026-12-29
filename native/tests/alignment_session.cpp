@@ -1,4 +1,5 @@
 #include "../../tools/lighthouse-probe/session.h"
+#include "../../tools/lighthouse-probe/manual_marker.h"
 #include "../../tools/lighthouse-probe/openhouse.h"
 #include <cstdio>
 #include <limits>
@@ -7,8 +8,7 @@ namespace {
 using namespace psvrp::alignment;
 constexpr Matrix turn{{{0,0,1,.25},{0,1,0,.5},{-1,0,0,.75}}};
 constexpr auto apply="apply 42 0 0 1 0.25 0 1 0 0.5 -1 0 0 0.75";
-// The production session needs device identities and station states only.
-// Deliberately expose no sampling API for the HMD, controllers or trackers.
+// The application lease depends only on the roster, never on a valid sample.
 struct Rig {
     Roster devices{42,(1ull<<3)|(1ull<<7),{"tracker","index"},{}};
     Matrix external=identity;
@@ -96,6 +96,173 @@ void testSession() {
     r=session.execute("reset");
     check(!r.applied && !r.devices && !r.universe,"reset");
     fail(apply);
+}
+
+void testManualTargets() {
+    Rig rig;
+    Session session(rig,rig,[&]{ return rig.external; });
+    TrackedDevicePose_t runtime{};
+    runtime.bPoseIsValid=runtime.bDeviceIsConnected=true;
+    runtime.eTrackingResult=TrackingResult_Running_OK;
+    for (int i=0;i<3;++i) for (int j=0;j<4;++j)
+        runtime.mDeviceToAbsoluteTracking.m[i][j]=static_cast<float>(turn[i][j]);
+    Sample sample{};
+    sample.sequence=1;
+    sample.valid=true;
+    sample.tick=100;
+    sample.world[3]=sample.body[3]=sample.head[3]=1;
+    sample.world[0]=1;
+    sample.body[1]=2;
+    sample.head[2]=3;
+    auto raw=identity;
+    raw[0][3]=1; raw[1][3]=2; raw[2][3]=3;
+    check(livePose(sample,runtime,148)==raw,"target pose used runtime correction or omitted transform");
+    check(!livePose(sample,runtime,149) && !livePose(sample,runtime,99),"stale or future sample");
+    auto invalid=sample;
+    invalid.valid=false;
+    check(!livePose(invalid,runtime,100),"invalid sample");
+    invalid=sample;
+    invalid.body[3]=0;
+    check(!livePose(invalid,runtime,100),"invalid upstream quaternion");
+    auto lost=runtime;
+    lost.bPoseIsValid=false;
+    check(!livePose(sample,lost,100),"invalid runtime tracking");
+
+    const auto original=rig.devices;
+    auto roster=[&](bool headset,bool selected) {
+        Roster room{};
+        room.universe=42;
+        if (headset) room.head=livePose(sample,runtime,110);
+        room.addDevice(3,"tracker",TrackedDeviceClass_GenericTracker,TrackedControllerRole_Invalid,true,sample,runtime,110);
+        room.addDevice(7,"index",TrackedDeviceClass_Controller,TrackedControllerRole_RightHand,selected,sample,runtime,110);
+        check(original==room,"sampling changed lease identity");
+        return room;
+    };
+    rig.devices=roster(true,true);
+    auto r=session.execute(apply);
+    check(r.applied && r.head==raw && r.targets.size()==2 &&
+          r.targets[0].tracker && r.targets[0].role.empty() && r.targets[0].pose==raw &&
+          !r.targets[1].tracker && r.targets[1].role=="right" && r.targets[1].pose==raw,
+          "missing or corrected calibration target");
+    rig.devices=roster(true,false);
+    r=session.execute("status");
+    check(r.applied && r.targets.size()==2 && r.targets[0].pose && !r.targets[1].pose,
+          "fused optical hand sampled as a physical device");
+    rig.devices=roster(false,true);
+    r=session.execute("status");
+    check(r.applied && !r.head && r.targets.size()==2 && !r.targets[0].pose && !r.targets[1].pose,
+          "head tracking loss allowed manual sampling or invalidated lease");
+    auto room=roster(true,true);
+    room.addDevice(8,"index",TrackedDeviceClass_Controller,TrackedControllerRole_LeftHand,true,sample,runtime,110);
+    room.addDevice(9,"bad\nserial",TrackedDeviceClass_Controller,TrackedControllerRole_LeftHand,true,sample,runtime,110);
+    check(room.serials.size()==4 && room.targets.size()==1 && room.targets[0].serial=="tracker",
+          "ambiguous or unsafe manual target");
+
+    const auto trackedPose=[](const Matrix& m) {
+        TrackedDevicePose_t p{};
+        p.bPoseIsValid=p.bDeviceIsConnected=true;
+        p.eTrackingResult=TrackingResult_Running_OK;
+        for (int i=0;i<3;++i) for (int j=0;j<4;++j)
+            p.mDeviceToAbsoluteTracking.m[i][j]=static_cast<float>(m[i][j]);
+        return p;
+    };
+    Poses poses{};
+    const auto standing=trackedPose(turn).mDeviceToAbsoluteTracking;
+    const auto display=compose(turn,raw);
+    poses[0]=trackedPose(compose(turn,raw));
+    poses[3]=poses[7]=trackedPose(compose(turn,display));
+    rig.devices=roster(true,false);
+    rig.devices.readDisplays(poses,standing,standing,32);
+    r=session.execute("status");
+    check(r.applied && r.targets[0].pose==raw && r.targets[0].display==display && !r.targets[1].display,
+          "display mixed Standing, upstream pose or optical hand");
+    auto changed=standing;
+    changed.m[0][3]+=.001f;
+    rig.devices.readDisplays(poses,standing,changed,1);
+    check(!rig.devices.targets[0].display,"changed Standing retained a stale display pose");
+    rig.devices.readDisplays(poses,standing,standing,33);
+    check(!rig.devices.targets[0].display,"slow comparison accepted");
+    poses[0].mDeviceToAbsoluteTracking.m[0][3]+=.02f;
+    rig.devices.readDisplays(poses,standing,standing,1);
+    r=session.execute("status");
+    check(r.applied && r.targets[0].pose==raw && !r.targets[0].display,
+          "HMD mismatch exposed display or revoked raw pose or lease");
+    poses[0]=trackedPose(compose(turn,raw));
+    rig.devices=roster(true,true);
+    poses[7].bPoseIsValid=false;
+    rig.devices.readDisplays(poses,standing,standing,1);
+    check(rig.devices.targets[0].display==display && !rig.devices.targets[1].display,
+          "lost target invalidated another device or retained its display");
+}
+
+struct Overlays {
+    bool open=false,shown=false,fail=false;
+    uint32_t slot=0,uploads=0;
+    Matrix local{};
+    int CreateOverlay(const char*,const char*,VROverlayHandle_t* handle) {
+        check(!open,"marker leaked");
+        open=true;
+        *handle=1;
+        return 0;
+    }
+    int SetOverlayFlag(uint64_t,VROverlayFlags,bool) { return 0; }
+    int SetOverlayInputMethod(uint64_t,VROverlayInputMethod method) { return method!=VROverlayInputMethod_None; }
+    int SetOverlayWidthInMeters(uint64_t,float) { return 0; }
+    int SetOverlayRaw(uint64_t,void*,uint32_t,uint32_t,uint32_t) { ++uploads; return fail; }
+    int SetOverlayTransformTrackedDeviceRelative(uint64_t,uint32_t id,const HmdMatrix34_t* pose) {
+        slot=id;
+        local=matrix(*pose);
+        return 0;
+    }
+    int ShowOverlay(uint64_t) { shown=true; return 0; }
+    bool IsOverlayVisible(uint64_t) { return shown; }
+    void HideOverlay(uint64_t) { shown=false; }
+    void DestroyOverlay(uint64_t) { check(!shown,"destroyed visible marker"); open=false; }
+};
+
+void testManualMarker() {
+    Rig rig;
+    rig.devices.head=identity;
+    rig.devices.targets={{"tracker",true,"",identity,3},{"index",false,"right",identity,7}};
+    Session session(rig,rig,[&]{ return rig.external; });
+    Overlays overlays;
+    {
+        ManualMarker marker(&overlays);
+        auto send=[&](std::string command) {
+            marker.route(command);
+            const auto r=session.execute(command);
+            check(r.error.empty(),"overlay command reached session");
+            return marker.update(r);
+        };
+        check(!send("manual tracker") && !rig.writes && !overlays.open,"marker started a lease");
+        check(send(apply) && overlays.slot==3 && send("manual tracker") && overlays.uploads==1,
+              "marker missing after apply or repeated texture upload");
+        auto visible=compose(turn,overlays.local);
+        check(metres(visible,turn)==0,"device origin not preserved");
+        for (int i=0;i<3;++i)
+            check(std::abs(visible[i][2]+turn[i][3]/metres(turn,identity))<1e-6,"marker facing away");
+        auto display=identity;
+        display[2][3]=-1;
+        rig.devices.targets[0].display=display;
+        check(send("manual tracker") && overlays.local==identity,
+              "marker ignored external rotation in display readback");
+        rig.devices.targets[0].display.reset();
+        check(send("manual tracker") && overlays.local==identity,"transient readback loss flipped marker");
+        rig.devices.head=turn;
+        rig.devices.head->at(1)[3]-=1;
+        check(send("manual index") && overlays.slot==7 && overlays.uploads==2 &&
+              compose(turn,overlays.local)[1][2]==-1.,"vertical marker or target switch");
+        rig.devices.targets[1].pose.reset();
+        check(!send("manual index") && !overlays.open && rig.actor==turn,"lost pose retained marker");
+        overlays.fail=true;
+        check(!send("manual tracker") && !overlays.open && rig.actor==turn,"overlay failure broke lease");
+        overlays.fail=false;
+        check(send("manual tracker") && !send("status") && !overlays.open &&
+              !send(apply) && !overlays.open,"automatic status retained manual selection");
+        check(send("manual tracker") && !send("reset") && !overlays.open,"reset retained marker");
+        check(!send(apply) && send("manual tracker"),"final marker");
+    }
+    check(!overlays.open,"EOF retained marker");
 }
 
 void testApplyStationChanges() {
@@ -382,6 +549,8 @@ void testRoomTelemetry() {
 
 int main() try {
     testSession();
+    testManualTargets();
+    testManualMarker();
     testApplyStationChanges();
     testLevelReference();
     testCancellation();

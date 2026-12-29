@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub mod gestures;
+mod manual;
+pub use manual::Change as ManualChange;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Device {
@@ -57,6 +59,12 @@ struct Alignment {
     phase: String,
     message: String,
     devices: usize,
+    #[serde(default)]
+    targets: Vec<manual::Target>,
+    #[serde(default)]
+    can_manual: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual: Option<manual::Calibration>,
     #[serde(default)]
     station_status_known: bool,
     station_universe: Option<String>,
@@ -413,6 +421,9 @@ enum Request {
     AlignmentDetails {
         target: String,
     },
+    ManualCalibration {
+        change: ManualChange,
+    },
     AlignmentAction {
         action: AlignmentAction,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -748,6 +759,14 @@ pub async fn alignment_details(
 }
 
 #[tauri::command]
+pub async fn manual_calibration(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    change: ManualChange,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::ManualCalibration { change }).await
+}
+
+#[tauri::command]
 pub async fn alignment_action(
     core: tauri::State<'_, crate::lifecycle::Core>,
     action: AlignmentAction,
@@ -866,6 +885,8 @@ mod tests {
         status["alignment"] = json!({
             "enabled":true, "catalog_ready":true, "cached":false, "phase":"conflict", "message":"当前可见的锚点相互冲突。",
             "devices":2, "saved":2, "applied":false, "can_add":false,
+            "can_manual":true,
+            "targets":[{"serial":"LHR-42","tracker":true,"role":"","valid":true}],
             "station_universe":"18446744073709551615","station_status_known":true,"online_stations":1,"valid_stations":1,
             "station_source":"openhouse",
             "stations":[
@@ -897,6 +918,8 @@ mod tests {
         // Older cores don't report station availability or headset deletion.
         let mut previous = status["alignment"].clone();
         for key in [
+            "can_manual",
+            "targets",
             "online_stations",
             "valid_stations",
             "station_universe",
@@ -913,6 +936,7 @@ mod tests {
             .unwrap()
             .remove("can_delete");
         let old: Alignment = serde_json::from_value(previous).unwrap();
+        assert!(!old.can_manual && old.targets.is_empty() && old.manual.is_none());
         assert!(!old.station_status_known && !old.anchors[0].can_delete && !old.catalog_ready);
         assert!(!old.cached && old.stations.is_empty() && old.station_universe.is_none());
         assert!(old.station_source.is_none() && old.anchors[1].station_summary.is_none());
@@ -943,6 +967,32 @@ mod tests {
         }
         for old in ["capture", "verify", "reset", "clear_all"] {
             assert!(serde_json::from_value::<AlignmentAction>(json!(old)).is_err());
+        }
+    }
+
+    #[test]
+    fn manual_commands_cannot_inject_sample_positions() {
+        use serde_json::json;
+        for change in [
+            json!({"action":"offset","id":9,"offset_mm":[-5.5,1.0,0.0]}),
+            json!({"action":"sample","id":9}),
+            json!({"action":"save","id":9,"target":"ad".repeat(16)}),
+        ] {
+            let command = Request::ManualCalibration {
+                change: serde_json::from_value(change.clone()).unwrap(),
+            };
+            assert_eq!(
+                serde_json::to_value(command).unwrap(),
+                json!({"op":"manual_calibration","change":change})
+            );
+        }
+        for bad in [
+            json!({"action":"sample","id":9,"source_m":[0,0,0]}),
+            json!({"action":"apply","id":9,"transform":vec![0;12]}),
+            json!({"action":"sample"}),
+            json!({"action":"offset","id":9,"offset_mm":[0,1]}),
+        ] {
+            assert!(serde_json::from_value::<ManualChange>(bad).is_err());
         }
     }
 

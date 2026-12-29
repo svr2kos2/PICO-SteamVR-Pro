@@ -1,6 +1,6 @@
-//! Lab's station fit in metres. Each base supplies one heading and one
-//! estimate of the calibration centre in the current Lighthouse frame.
-use super::Rigid;
+//! Each base predicts a calibration centre (metres) and a rotation in the
+//! live Lighthouse frame. All axes contribute to the joint rotation.
+use super::{Rigid, point_fit};
 use std::collections::BTreeMap;
 
 pub(super) struct Fit {
@@ -16,11 +16,6 @@ pub(super) fn point(m: Rigid, [x, y, z]: [f64; 3]) -> [f64; 3] {
     })
 }
 
-fn yaw(angle: f64) -> Rigid {
-    let (s, c) = angle.sin_cos();
-    Rigid([c, 0., s, 0., 0., 1., 0., 0., -s, 0., c, 0.])
-}
-
 pub(super) fn solve(
     pico_from_anchor: Rigid,
     center_m: [f64; 3],
@@ -33,7 +28,6 @@ pub(super) fn solve(
     let center = point(pico_from_anchor, center_m);
     let mut matches = Vec::new();
     let mut sum = [0.; 3];
-    let (mut sin, mut cos) = (0., 0.);
     let mut worst_tilt = ("", 0.);
     for (id, &saved) in anchor_from_station {
         let Some(&now) = live.get(id) else { continue };
@@ -43,8 +37,8 @@ pub(super) fn solve(
         let pico_from_base = pico_from_anchor.compose(saved);
         let to_lighthouse = now.compose(pico_from_base.inverse());
         let m = to_lighthouse.0;
-        let heading = (m[2] - m[8]).atan2(m[0] + m[10]);
-        let tilt = to_lighthouse.distance(yaw(heading)).1;
+        // Compare transformed +Y with +Y for diagnostics only.
+        let tilt = m[1].hypot(m[9]).atan2(m[5]).to_degrees();
         if tilt > worst_tilt.1 {
             worst_tilt = (id.as_str(), tilt);
         }
@@ -55,12 +49,9 @@ pub(super) fn solve(
         for (total, value) in sum.iter_mut().zip(estimate) {
             *total += value;
         }
-        let (s, c) = heading.sin_cos();
-        sin += s;
-        cos += c;
-        matches.push((id, heading, estimate));
+        matches.push((id, estimate, to_lighthouse));
     }
-    let &(first, fallback, _) = matches.first()?;
+    let &(first, _, reference) = matches.first()?;
     let count = matches.len();
     let mean = sum.map(|v| v / count as f64);
     let mut warnings = vec![];
@@ -72,30 +63,35 @@ pub(super) fn solve(
     }
     let mut spread = 0_f64;
     let mut turn = 0_f64;
-    for (i, &(_, a, p)) in matches.iter().enumerate() {
-        for &(_, b, q) in &matches[..i] {
+    for (i, &(_, p, ra)) in matches.iter().enumerate() {
+        for &(_, q, rb) in &matches[..i] {
             let dist = (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2]);
-            let (s, c) = (a - b).sin_cos();
             spread = spread.max(dist * 1000.);
-            turn = turn.max(s.atan2(c).abs().to_degrees());
+            turn = turn.max(ra.distance(rb).1);
         }
     }
     if spread > 35. || turn > 1. {
         warnings.push(format!(
-            "各基站推算的校准中心最大相差 {spread:.1} mm，偏航角最大相差 {turn:.2}°。"
+            "各基站推算的校准中心最大相差 {spread:.1} mm，旋转角最大相差 {turn:.2}°。"
         ));
     }
-    let heading = if sin.hypot(cos) <= 1e-8 * count as f64 {
-        // An undefined circular mean must not amplify floating point
-        // noise. BTreeMap keeps the fallback stable across reports.
-        warnings.push(format!("基站偏航方向相互抵消，采用 {first} 的偏航角。"));
-        fallback
-    } else {
-        sin.atan2(cos)
-    };
+    // Each Lighthouse-from-PICO matrix contributes its three columns
+    // as sources paired with the PICO unit axes. Horn thus projects
+    // the mean inverse rotation onto SO(3), with equal station weights.
+    let cov = std::array::from_fn(|i| {
+        std::array::from_fn(|j| matches.iter().map(|(_, _, r)| r.0[4 * i + j]).sum())
+    });
+    let (mut delta, gap) = point_fit::rotation(cov)?;
+    // Perfectly agreeing rotations have a gap of 4 per station.
+    // BTreeMap keeps the fallback stable when the mean is ambiguous.
+    if gap <= 4e-8 * count as f64 {
+        warnings.push(format!("基站旋转无法唯一确定，采用 {first} 的旋转。"));
+        delta = reference.inverse();
+        for i in [3, 7, 11] {
+            delta.0[i] = 0.;
+        }
+    }
 
-    // Invert Lab's PICO-to-Lighthouse fit about the two matched centres.
-    let mut delta = yaw(-heading);
     let rotated = point(delta, mean);
     for i in 0..3 {
         delta.0[4 * i + 3] = center[i] - rotated[i];
@@ -110,6 +106,11 @@ pub(super) fn solve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn yaw(angle: f64) -> Rigid {
+        let (s, c) = angle.sin_cos();
+        Rigid([c, 0., s, 0., 0., 1., 0., 0., -s, 0., c, 0.])
+    }
 
     fn at(mut m: Rigid, [x, y, z]: [f64; 3]) -> Rigid {
         m.0[3] = x;
@@ -157,7 +158,7 @@ mod tests {
         let live = BTreeMap::from([("A".into(), tilted.compose(base))]);
         let fit = solve(yaw(0.), center, &saved, &live).unwrap();
         assert!(fit.warning.unwrap().contains("5.00°"));
-        assert!(fit.delta.distance(yaw(-0.7)).1 < 1e-9);
+        near(fit.delta, tilted.inverse());
         let recovered = point(fit.delta, point(tilted, center));
         for (a, b) in recovered.into_iter().zip(center) {
             assert!((a - b).abs() < 1e-9);
@@ -195,5 +196,71 @@ mod tests {
         let warning = fit.warning.unwrap();
         assert!(warning.contains("180.00°") && warning.contains("采用 A"));
         near(fit.delta, at(yaw(-0.4), [0., -0.01, 0.]));
+    }
+
+    #[test]
+    fn restores_all_axes_with_one_or_multiple_stations() {
+        let anchor = at(yaw(0.2).compose(pitch(15.)), [1., 0.5, -2.]);
+        let saved = BTreeMap::from([
+            ("A".into(), at(pitch(-20.), [1., 2., -4.])),
+            ("B".into(), at(yaw(1.3).compose(pitch(15.)), [-1., 3., 2.])),
+        ]);
+        let center = [0.2, 1.5, -1.3];
+        let actual = Rigid::pose([1., -0.5, 2., 0.2, -0.4, 0.8, 0.4]).unwrap();
+        let mut live = BTreeMap::new();
+        assert!(solve(anchor, center, &saved, &live).is_none());
+        for (id, &base) in &saved {
+            live.insert(id.clone(), actual.inverse().compose(anchor).compose(base));
+            let fit = solve(anchor, center, &saved, &live).unwrap();
+            assert_eq!(fit.count, live.len());
+            assert!(fit.warning.unwrap().contains("重力方向偏差"));
+            near(fit.delta, actual);
+        }
+    }
+
+    #[test]
+    fn averages_rotations_and_projected_centres_and_warns_on_pitch() {
+        let saved = BTreeMap::from([("A".into(), yaw(0.)), ("B".into(), yaw(0.))]);
+        let center = [1., 2., 3.];
+        let mean = yaw(0.7).compose(pitch(15.));
+        let station = |tilt, dx| {
+            let r = mean.compose(pitch(tilt));
+            let p = point(r, center);
+            at(r, [dx - p[0], 1. - p[1], 2. - p[2]])
+        };
+        let live = BTreeMap::from([
+            ("A".into(), station(-3., -0.03)),
+            ("B".into(), station(3., 0.03)),
+        ]);
+        let fit = solve(yaw(0.), center, &saved, &live).unwrap();
+        let warning = fit.warning.unwrap();
+        assert!(warning.contains("60.0 mm") && warning.contains("6.00°"));
+        near(fit.delta, station(0., 0.).inverse());
+    }
+
+    #[test]
+    fn pure_roll_disagreement_warns_even_below_gravity_threshold() {
+        let saved = BTreeMap::from([("A".into(), yaw(0.)), ("B".into(), yaw(0.))]);
+        let (s, c) = (0.75_f64.to_radians() / 2.).sin_cos();
+        let roll = Rigid::pose([0., 0., 0., 0., 0., s, c]).unwrap();
+        let live = BTreeMap::from([("A".into(), roll), ("B".into(), roll.inverse())]);
+        let fit = solve(yaw(0.), [0.; 3], &saved, &live).unwrap();
+        let warning = fit.warning.unwrap();
+        assert!(warning.contains("1.50°") && !warning.contains("重力方向偏差"));
+        near(fit.delta, yaw(0.));
+    }
+
+    #[test]
+    fn opposing_rotations_fall_back_to_first_serial_around_mean_centre() {
+        let saved = BTreeMap::from([("A".into(), yaw(0.)), ("B".into(), yaw(0.))]);
+        let reference = yaw(0.2).compose(pitch(30.));
+        let live = BTreeMap::from([
+            ("B".into(), at(reference.compose(pitch(180.)), [1., 3., 1.])),
+            ("A".into(), at(reference, [1., 1., 1.])),
+        ]);
+        let fit = solve(yaw(0.), [0.; 3], &saved, &live).unwrap();
+        let warning = fit.warning.unwrap();
+        assert!(warning.contains("180.00°") && warning.contains("采用 A"));
+        near(fit.delta, at(reference, [1., 2., 1.]).inverse());
     }
 }

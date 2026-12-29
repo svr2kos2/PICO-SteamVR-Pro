@@ -3,6 +3,7 @@
   import { alignmentPhases, calibrationHint, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
   import AnchorDialog from "./AnchorDialog.svelte";
   import AnchorDetailsDialog from "./AnchorDetailsDialog.svelte";
+  import ManualCalibration from "./ManualCalibration.svelte";
   import StationTable from "./StationTable.svelte";
 
   let { alignment, session, steamVrRunning, privateMode, busy, error, edit, readDetails }: {
@@ -27,10 +28,14 @@
   const warning = $derived(["blocked", "error", "conflict"].includes(phase));
   const visible = $derived(anchors.filter(a => a.visible).length);
   const manageable = $derived(ready && !working);
-  const canAdd = $derived(manageable && alignment.can_add);
-  const canUpdate = (a: SpatialAnchor) => manageable && a.visible && a.can_update;
-  const canDelete = (a: SpatialAnchor) => manageable && a.visible && a.can_delete;
-  const noHeadsetDelete = $derived(manageable && visible > 0 && !anchors.some(canDelete));
+  const manual = $derived(alignment.manual);
+  const canEditAnchors = $derived(manageable && !manual);
+  const canSave = $derived(manageable && (!manual ||
+    (!manual.measuring && manual.fit && manual.fitted && manual.ready && alignment.can_add)));
+  const canAdd = $derived(canSave && alignment.can_add);
+  const canUpdate = (a: SpatialAnchor) => canSave && a.visible && a.can_update;
+  const canDelete = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_delete;
+  const noHeadsetDelete = $derived(canEditAnchors && visible > 0 && !anchors.some(canDelete));
   const useCurrent = $derived(alignment.applied || alignment.phase === "active");
 
   let details = $state.raw<{ target: string; request: Promise<AnchorDetails>; compare: boolean } | null>(null);
@@ -47,6 +52,7 @@
     action: "rename" | "forget" | "update" | "delete";
     anchor: SpatialAnchor;
     current?: boolean;
+    manualId?: number;
   } | null>(null);
 
   // Keep a draft over status polls. Never transfer a pending change to another
@@ -56,6 +62,7 @@
     const { action, anchor } = dialog;
     const current = anchors.find(a => a.target === anchor.target);
     if (!manageable || !current || current.name !== anchor.name || current.saved !== anchor.saved ||
+        dialog.manualId !== manual?.id ||
         (action === "delete" && !canDelete(current)) ||
         (action === "update" && (!canUpdate(current) || dialog.current !== useCurrent))) dialog = null;
   });
@@ -67,7 +74,7 @@
     <div>
       <h3 id="alignment-label">空间对齐</h3>
       <div id="alignment-note">
-        <p>保存各台基站相对于 PICO 锚点的位置和朝向。回到房间后，自动匹配基站并恢复对齐。</p>
+        <p>串流时可以手动多点校准。将各台基站的位置和朝向保存到 PICO 锚点后，回到房间即可自动恢复对齐。</p>
         {#if alignment.enabled && !privateMode && alignment.station_source === "openhouse"}
           <p>本次使用 PSVRP 独立的 OpenHouse 房间地图。首次校准请在此会话中完成。</p>
         {/if}
@@ -109,12 +116,12 @@
       {#if ready && !syncing && alignment.can_cancel}
         <button class="secondary" disabled={busy}
           onclick={() => edit({ command: "alignment_action", args: { action: "cancel" } })}>取消操作</button>
-      {:else if manageable && alignment.can_pause}
+      {:else if canEditAnchors && alignment.can_pause}
         <button class="secondary" disabled={busy}
           onclick={() => edit({ command: "alignment_action", args: { action: "pause" } })}>
           <Pause size={15}/>暂停对齐
         </button>
-      {:else if manageable && alignment.can_resume}
+      {:else if canEditAnchors && alignment.can_resume}
         <button class="secondary" disabled={busy}
           onclick={() => edit({ command: "alignment_action", args: { action: "resume" } })}>
           <Play size={15}/>恢复自动对齐
@@ -122,10 +129,16 @@
       {/if}
     </div>
   {/if}
-  {#if error && !dialog}
+  {#if error && !dialog && !manual}
     <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
   {/if}
 </section>
+
+{#if live && (manual || alignment.can_manual !== undefined)}
+  {#key manual?.id ?? alignment.station_universe}
+    <ManualCalibration {alignment} {busy} {edit} {manageable} error={manual && !dialog ? error : ""}/>
+  {/key}
+{/if}
 
 {#if steamVrRunning}
   {#key alignment.station_universe}
@@ -145,7 +158,9 @@
       {/if}
     </div>
     <button class="primary" disabled={busy || !canAdd}
-      onclick={() => edit({ command: "alignment_action", args: { action: "add" } })}>
+      onclick={() => edit(manual
+        ? { command: "manual_calibration", args: { change: { action: "save", id: manual.id } } }
+        : { command: "alignment_action", args: { action: "add" } })}>
       <Plus size={17}/>添加锚点
     </button>
   </div>
@@ -155,11 +170,16 @@
     <p class="hint">锚点和校准保存在头显上。开启空间对齐并连接头显后，可查看全部锚点。</p>
   {:else if !ready && !syncing}
     <p class="hint">等待头显同步锚点。旧版头显客户端请更新后重连。</p>
+  {:else if manual && !manual.fitted}
+    <p class="hint">应用拟合结果后，可将它保存到新锚点或已定位的锚点。</p>
   {:else if manageable && !canAdd && !alignment.valid_stations}
     <p class="hint">保存锚点需要至少一台基站的有效位姿。请打开手柄或 Tracker，放到基站能看到的位置。</p>
   {:else if canAdd || anchors.some(canUpdate)}
-    {#if useCurrent}
-      <p class="hint">新锚点将使用当前对齐，只保存位姿有效的基站。要重新校准，请先暂停对齐。</p>
+    {#if manual}
+      <p class="hint">保存将使用手动拟合结果并结束校准。{manual.external
+        ? "同步完成后请先撤销外部偏移，再恢复自动对齐。" : "同步完成后可恢复自动对齐。"}</p>
+    {:else if useCurrent}
+      <p class="hint">新锚点将使用当前对齐，只保存位姿有效的基站。要用外部工具重新校准，请先暂停对齐。</p>
     {:else}
       <p class="hint">{calibrationHint}</p>
     {/if}
@@ -202,14 +222,14 @@
                 onclick={() => details = { target: item.target, request: readDetails(item.target), compare: canCompare(item) }}>详细信息</button>
               {#if canUpdate(item)}
                 <button class="link" disabled={busy}
-                  onclick={() => dialog = { action: "update", anchor: item, current: useCurrent }}>
+                  onclick={() => dialog = { action: "update", anchor: item, current: useCurrent, manualId: manual?.id }}>
                   {item.saved ? "更新锚点" : "绑定对齐"}
                 </button>
               {/if}
-              <button class="icon" title="重命名" aria-label="重命名" disabled={busy || !manageable}
+              <button class="icon" title="重命名" aria-label="重命名" disabled={busy || !canEditAnchors}
                 onclick={() => dialog = { action: "rename", anchor: item }}><Pencil size={16}/></button>
               {#if item.saved}
-                <button class="local" disabled={busy || !manageable}
+                <button class="local" disabled={busy || !canEditAnchors}
                   onclick={() => dialog = { action: "forget", anchor: item }}>解除绑定</button>
               {/if}
               {#if canDelete(item)}
@@ -231,7 +251,7 @@
 </section>
 
 {#if dialog}
-  <AnchorDialog {...dialog} {busy} {error} {edit} {useCurrent} close={() => dialog = null}/>
+  <AnchorDialog {...dialog} {busy} {error} {edit} {useCurrent} external={manual?.external} close={() => dialog = null}/>
 {:else if details && inspected}
   <AnchorDetailsDialog anchor={inspected} {cached} request={details.request}
     compare={details.compare && canCompare(inspected)} close={() => details = null}/>

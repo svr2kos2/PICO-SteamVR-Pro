@@ -503,8 +503,7 @@ mod tests {
     fn old_payload_derives_only_reported_stations_without_automatic_writeback() {
         let key = snapshot(1).visible[0].0;
         let mut space = Space::from_driver(37, [4; 32], &[]).unwrap();
-        let mut transform = rooms::ID;
-        transform.0[3] = 1.8;
+        let transform = Rigid::pose([1.8, 0.1, 0., 0.2, -0.4, 0.8, 0.4]).unwrap();
         space.reported.insert(rooms::serial(1), rooms::ID);
         space.database.insert(rooms::serial(2), rooms::ID);
         let payload = serde_json::to_vec(&serde_json::json!({"kind":"calibration_v1","profile": {
@@ -519,6 +518,9 @@ mod tests {
         assert_eq!(p.stations.len(), 1);
         assert_eq!(p.stations[&rooms::serial(1)], transform);
         assert_eq!(p.center_m, rooms::CREATION_CENTER);
+        let restored = fit::solve(rooms::ID, p.center_m, &p.stations, &space.reported).unwrap();
+        assert!(restored.delta.close(transform));
+        assert!(restored.warning.is_some());
         let raw = &catalog.entry(key).unwrap().data;
         let renamed = raw.renamed("新备注").unwrap();
         assert_eq!(renamed.profile().unwrap().name, "新备注");

@@ -45,6 +45,28 @@ struct StationState {
     std::optional<Matrix> standing; // Display only, never saved as a driver pose.
 };
 
+// Check runtime tracking, but sample the upstream slot before Standing and
+// our correction. A target losing tracking must not revoke an active lease.
+inline std::optional<Matrix> livePose(const std::optional<Sample>& sample,
+                                      const TrackedDevicePose_t& runtime,uint64_t now) {
+    if (!sample || !sample->valid || !sample->sequence || now-sample->tick>48) return {};
+    try {
+        tracked(runtime);
+        auto pose=compose(fromPose(sample->world),compose(fromPose(sample->body),fromPose(sample->head)));
+        requireRigid(pose);
+        return pose;
+    } catch (const std::runtime_error&) { return {}; }
+}
+
+struct CalibrationTarget {
+    std::string serial;
+    bool tracker;
+    std::string role;
+    std::optional<Matrix> pose;
+    uint32_t slot;
+    std::optional<Matrix> display; // Runtime readback with Standing removed.
+};
+
 struct Roster {
     uint64_t universe{},mask{};
     std::vector<std::string> serials;
@@ -52,6 +74,8 @@ struct Roster {
     size_t onlineStations=0;
     std::vector<StationState> stationStates;
     uint64_t stationMask{};
+    std::optional<Matrix> head;
+    std::vector<CalibrationTarget> targets;
 
     // Controllers and trackers identify the session. The set of visible
     // station models can change independently without restarting alignment.
@@ -69,6 +93,46 @@ struct Roster {
         if (universe && universe!=id)
             throw std::runtime_error("设备所在的 Lighthouse 房间不一致");
         universe=id;
+    }
+    void addDevice(uint32_t id,const std::string& serial,ETrackedDeviceClass type,ETrackedControllerRole role,
+                   bool selected,const std::optional<Sample>& sample,const TrackedDevicePose_t& runtime,uint64_t now) {
+        const bool tracker=type==TrackedDeviceClass_GenericTracker;
+        if (!id || id>=k_unMaxTrackedDeviceCount || (!tracker && type!=TrackedDeviceClass_Controller)) return;
+        // Preserve the lease roster even if a device cannot be sampled.
+        mask|=uint64_t{1}<<id;
+        serials.push_back(serial);
+        if (serial.empty() || serial==originSerial || serial=="PSVRP-PRO-HMD-1" ||
+            !std::all_of(serial.begin(),serial.end(),[](unsigned char c){return c>32 && c<127;})) return;
+        if (std::count(serials.begin(),serials.end(),serial)>1) {
+            std::erase_if(targets,[&](const auto& t){return t.serial==serial;});
+            return;
+        }
+        const char* side=role==TrackedControllerRole_LeftHand ? "left" :
+                         role==TrackedControllerRole_RightHand ? "right" : "";
+        // A fused controller can be online while showing an optical palm.
+        targets.push_back({serial,tracker,tracker ? "" : side,{},id,{}});
+        if (head && selected) targets.back().pose=livePose(sample,runtime,now);
+    }
+    // A moving Standing reference or an unverified HMD invalidates only
+    // the display readback. Neither affects the raw pose or the lease.
+    void readDisplays(const Poses& runtime,const HmdMatrix34_t& before,const HmdMatrix34_t& after,uint64_t elapsed) {
+        for (auto& t:targets) t.display.reset();
+        if (!head || elapsed>32) return;
+        Matrix picoFromStanding;
+        try {
+            const auto standing=matrix(before);
+            if (!closePose(standing,matrix(after),.0005,.03)) return;
+            Frame{standing,*head,{}}.validate(tracked(runtime[0]));
+            picoFromStanding=inverse(standing);
+        } catch (const std::runtime_error&) { return; }
+        for (auto& t:targets) {
+            if (!t.pose) continue;
+            try {
+                auto m=compose(picoFromStanding,tracked(runtime[t.slot]));
+                requireRigid(m);
+                t.display=m;
+            } catch (const std::runtime_error&) { continue; }
+        }
     }
     // The UI can also show registrations with no current pose. These must
     // never supply a universe ID, authorize a write or enter the saved map.
@@ -195,8 +259,19 @@ public:
             throw std::runtime_error("当前串流未连接对齐代理");
         Roster result;
         bool unresolved=false;
+        // Bracket a single runtime read and the matching upstream samples
+        // before any of the per-device property calls. Exclude fusion handoffs.
+        std::array<bool,k_unMaxTrackedDeviceCount> optical{};
+        for (uint32_t i=1;i<optical.size();++i) optical[i]=reader.fused(i) && !reader.selected(i);
         Poses effective{};
+        std::array<std::optional<Sample>,k_unMaxTrackedDeviceCount> samples{};
+        const auto start=GetTickCount64();
+        const auto before=system.GetRawZeroPoseToStandingAbsoluteTrackingPose();
         system.GetDeviceToAbsoluteTrackingPose(TrackingUniverseStanding,0,effective.data(),k_unMaxTrackedDeviceCount);
+        for (uint32_t i=0;i<samples.size();++i) samples[i]=reader.read(i);
+        const auto after=system.GetRawZeroPoseToStandingAbsoluteTrackingPose();
+        const auto now=GetTickCount64();
+        result.head=livePose(samples[0],effective[0],now);
         for (uint32_t i=1;i<k_unMaxTrackedDeviceCount;++i) {
             auto type=system.GetTrackedDeviceClass(i);
             const bool station=type==TrackedDeviceClass_TrackingReference;
@@ -234,9 +309,12 @@ public:
             const auto id=system.GetUint64TrackedDeviceProperty(i,Prop_CurrentUniverseId_Uint64,&error);
             if (error==TrackedProp_Success && id>1) result.noteUniverse(id);
             else unresolved=true;
-            result.mask|=uint64_t{1}<<i;
-            result.serials.push_back(property(system,i,Prop_SerialNumber_String));
+            const auto serial=property(system,i,Prop_SerialNumber_String);
+            const auto role=system.GetControllerRoleForTrackedDeviceIndex(i);
+            const bool selected=!optical[i] && (!reader.fused(i) || reader.selected(i));
+            result.addDevice(i,serial,type,role,selected,samples[i],effective[i],now);
         }
+        result.readDisplays(effective,before,after,GetTickCount64()-start);
         // An origin can be read without a resolved physical room. A station
         // alone cannot authorize a write to a still-unidentified controller.
         if (unresolved) result.universe=0;

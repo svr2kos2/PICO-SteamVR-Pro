@@ -371,7 +371,7 @@
     if (!stations && !headset) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
-    }, 750);
+    }, core?.alignment?.manual ? 200 : 750);
     return () => window.clearInterval(timer);
   });
 </script>

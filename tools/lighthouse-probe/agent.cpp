@@ -1,6 +1,7 @@
 // Local pipe client of the desktop core. Only an explicit apply command can
 // start a lease. EOF, expiry and driver shutdown release it independently.
 #include "session.h"
+#include "manual_marker.h"
 #include "origin_probe.h"
 #include "openhouse.h"
 #include <charconv>
@@ -31,13 +32,13 @@ std::string_view message(std::string_view text) {
     return text;
 }
 
-std::string json(const Reply& result,const std::vector<openhouse::Base>& bases) {
+std::string json(const Reply& result,const std::vector<openhouse::Base>& bases,bool marker) {
     std::ostringstream line;
     line<<std::boolalpha<<std::setprecision(17)
         <<"{\"ok\":"<<result.error.empty()<<",\"universe\":"<<result.universe
         <<",\"devices\":"<<result.devices
         <<",\"online_stations\":"<<result.onlineStations
-        <<",\"applied\":"<<result.applied;
+        <<",\"applied\":"<<result.applied<<",\"marker\":"<<marker;
     if (!result.error.empty()) line<<",\"error\":"<<std::quoted(message(result.error));
     const auto writeMatrix=[&](const Matrix& pose) {
         line<<'[';
@@ -54,8 +55,28 @@ std::string json(const Reply& result,const std::vector<openhouse::Base>& bases) 
         writeMatrix(*result.effective);
     }
     if (!result.levelSerial.empty()) line<<",\"level_serial\":"<<std::quoted(result.levelSerial);
-    line<<",\"stations\":[";
+    if (result.head) {
+        line<<",\"head\":";
+        writeMatrix(*result.head);
+    }
+    line<<",\"targets\":[";
     const char* sep="";
+    for (const auto& target:result.targets) {
+        line<<sep<<"{\"serial\":"<<std::quoted(target.serial)<<",\"tracker\":"<<target.tracker
+            <<",\"role\":"<<std::quoted(target.role);
+        if (target.pose) {
+            line<<",\"pose\":";
+            writeMatrix(*target.pose);
+        }
+        if (target.display) {
+            line<<",\"display\":";
+            writeMatrix(*target.display);
+        }
+        line<<'}';
+        sep=",";
+    }
+    line<<"],\"stations\":[";
+    sep="";
     for (const auto& station:result.stations) {
         line<<sep<<"{\"serial\":"<<std::quoted(station.serial)<<",\"pose\":";
         writeMatrix(station.pose);
@@ -107,11 +128,14 @@ int main(int argc,char** argv) try {
     Target sender;
     sender.connect(pid);
     Session session(observer,sender,[&] { return captureOrigin(*system,ready,pid); });
+    ManualMarker marker{vr::VROverlay()};
     std::string line;
     while (std::getline(std::cin,line)) {
+        marker.route(line);
         const auto result=session.execute(line);
+        const bool visible=marker.update(result);
         if (!result.error.empty()) std::cerr<<"Alignment: "<<result.error<<'\n';
-        if (!(std::cout<<json(result,openhouse::readRoom(pid,result.universe))<<std::endl)) break;
+        if (!(std::cout<<json(result,openhouse::readRoom(pid,result.universe),visible)<<std::endl)) break;
     }
     return 0;
 } catch (const std::exception& error) {

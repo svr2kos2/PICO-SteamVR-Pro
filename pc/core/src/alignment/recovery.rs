@@ -8,7 +8,15 @@ struct Pending {
 }
 struct Calibration {
     delta: Rigid,
-    from_profile: bool,
+    source: CalibrationSource,
+}
+#[derive(PartialEq, Debug)]
+enum CalibrationSource {
+    Active,
+    Profile,
+    Origin,
+    Manual,
+    ManualWithExternal,
 }
 impl Calibration {
     // Only called for an explicit add/update. Recovery never consults the
@@ -17,12 +25,12 @@ impl Calibration {
         if let Some(delta) = active {
             return Some(Self {
                 delta,
-                from_profile: false,
+                source: CalibrationSource::Active,
             });
         }
         read().map(|delta| Self {
             delta,
-            from_profile: true,
+            source: CalibrationSource::Profile,
         })
     }
 }
@@ -31,6 +39,7 @@ struct Mode {
     paused: bool,
     pending: Option<Pending>,
     active: Option<Active>,
+    manual: Option<Rigid>, // Last acknowledged manual transform before OpenHouse trim.
     note: Option<String>,
 }
 #[derive(Debug, PartialEq)]
@@ -43,7 +52,7 @@ struct Correction {
 struct Active {
     key: Key,
     initial: Space,
-    delta: Rigid, // horizontal Lab fit, excluding any published tilt
+    delta: Rigid, // Full rotation fit, excluding subsequent driver levelling.
     sources: Vec<String>,
     pending_fit: Option<(Vec<String>, Rigid)>,
 }
@@ -60,7 +69,7 @@ impl Active {
         self.initial.same_frame(space)
     }
 
-    // Remove only the horizontal fit, leaving all accumulated level
+    // Remove only the anchor fit, leaving all accumulated level
     // compensation. Fit all observations in that level frame. On publication
     // pair the correction with the new raw reference exactly once.
     fn trim(&self, reply: &Reply) -> Rigid {
@@ -175,7 +184,8 @@ pub(super) fn worker(control: &Control, stop: &AtomicBool, source: Source) -> io
             drop(state);
             thread::park_timeout(Duration::from_secs(1));
         } else {
-            thread::park_timeout(Duration::from_millis(175));
+            let manual = control.state.lock().unwrap().manual.is_some();
+            thread::park_timeout(Duration::from_millis(if manual { 50 } else { 175 }));
         }
     }
     Ok(())
@@ -217,6 +227,8 @@ impl Recovery<'_> {
             state.revoke();
             state.creating = None;
             state.outbound = None;
+            state.manual = None;
+            state.status.can_manual = false;
         }
         self.mode = Mode {
             paused,
@@ -228,16 +240,22 @@ impl Recovery<'_> {
         Ok(())
     }
     fn tick(&mut self, agent: &mut Agent) -> io::Result<()> {
-        let (report, epoch, cmd) = {
+        let (report, epoch, cmd, manual) = {
             let mut s = self.control.state.lock().unwrap();
-            (s.current().cloned(), s.epoch, s.action.take())
+            (
+                s.current().cloned(),
+                s.epoch,
+                s.action.take(),
+                s.manual.as_ref().map(|m| m.serial.clone()),
+            )
         };
         let action = cmd.and_then(|(a, key, e)| {
             (epoch == e || matches!(a, Action::Pause | Action::Cancel)).then_some((a, key))
         });
         let mut s = Status::default();
         if self.epoch != epoch
-            || report.is_none() && (self.mode.pending.is_some() || self.mode.active.is_some())
+            || report.is_none()
+                && (self.mode.pending.is_some() || self.mode.active.is_some() || manual.is_some())
         {
             let was_active = self.mode.active.is_some();
             let creating = self.mode.pending.is_some();
@@ -260,7 +278,11 @@ impl Recovery<'_> {
         if let Some((a @ (Action::Pause | Action::Resume | Action::Cancel), _)) = action {
             self.reset(agent, a != Action::Resume)?;
         }
-        let reply = agent.request("status")?;
+        let polled = Instant::now();
+        let reply = match &manual {
+            Some(serial) => agent.request(&format!("manual {serial}"))?,
+            None => agent.request("status")?,
+        };
         let observed = self.observe(&reply);
         // A verified publisher also identifies older builds. Never switch
         // sources on a lost heartbeat or an individual missing station.
@@ -291,7 +313,8 @@ impl Recovery<'_> {
             return Ok(());
         };
         s.devices = reply.devices;
-        if !reply.ok || reply.applied != self.mode.active.is_some() {
+        if !reply.ok || reply.applied != (self.mode.active.is_some() || self.mode.manual.is_some())
+        {
             self.reset(agent, self.mode.paused)?;
             self.mode.note = Some(reply.error.clone());
             s.set(
@@ -328,6 +351,72 @@ impl Recovery<'_> {
         if !self.current() {
             return Ok(());
         }
+        s.describe_targets(&reply, &space);
+        if let Some(serial) = manual {
+            let (step, measuring, external) = {
+                let mut state = self.control.state.lock().unwrap();
+                let Some(m) = &mut state.manual else {
+                    return Ok(());
+                };
+                let step = m.step(&reply, &space, self.mode.manual, polled);
+                (step, m.measuring, m.external)
+            };
+            if external {
+                // Ending a live external survey must not reactivate a
+                // previously selected anchor on top of the external offset.
+                self.mode.paused = true;
+            }
+            match step {
+                Err(message) => {
+                    self.reset(agent, self.mode.paused)?;
+                    s.set("blocked", message);
+                }
+                Ok(manual::Step::Apply { desired, command }) => {
+                    if !self.send_correction(agent, &space, command)? {
+                        return Ok(());
+                    }
+                    self.mode.active = None;
+                    self.mode.manual = Some(desired);
+                    s.set("manual", "已发送临时偏移，正在确认设备位姿。");
+                }
+                Ok(manual::Step::Wait) => {
+                    let valid = s.targets.iter().any(|t| t.serial == serial && t.valid);
+                    s.set(
+                        "manual",
+                        if !valid {
+                            "请保持头显和所选设备可追踪，融合手柄须切换到实体手柄。"
+                        } else if measuring {
+                            "正在读取 SteamVR 中生效的粗校，请放稳所选设备。"
+                        } else if !reply.marker {
+                            "暂时无法显示追踪原点标记，请对照 SteamVR 设备模型。"
+                        } else {
+                            "临时偏移作用于全部 Lighthouse 设备，准星标记所选设备的追踪原点。"
+                        },
+                    );
+                }
+                Ok(manual::Step::Save {
+                    key,
+                    effective,
+                    external,
+                }) => {
+                    // Do not fall through to any automatic or external source.
+                    if key.is_none() {
+                        self.reset(agent, true)?;
+                    }
+                    let calibration = Calibration {
+                        delta: effective,
+                        source: if external {
+                            CalibrationSource::ManualWithExternal
+                        } else {
+                            CalibrationSource::Manual
+                        },
+                    };
+                    return self.store(agent, s, space, &r, key, calibration);
+                }
+            }
+            self.publish(s);
+            return Ok(());
+        }
         let mut leveled = space.clone();
         if let Some(active) = &self.mode.active {
             let trim = active.trim(&reply);
@@ -359,6 +448,7 @@ impl Recovery<'_> {
             return self.begin(agent, s, space, &r, key, effective);
         }
         s.can_add = space.live_count() > 0;
+        s.can_manual = s.manual_start.is_some();
         s.can_pause = !self.mode.paused;
         s.can_resume = self.mode.paused;
         if self.mode.paused {
@@ -398,6 +488,7 @@ impl Recovery<'_> {
                 s.set("active", message);
             } else {
                 s.can_add = false;
+                s.can_manual = false;
                 s.set("applying", "正在应用锚点对齐。");
                 self.publish(s);
                 return self.activate(
@@ -491,9 +582,20 @@ impl Recovery<'_> {
                 };
                 Calibration {
                     delta,
-                    from_profile: false,
+                    source: CalibrationSource::Origin,
                 }
             };
+        self.store(agent, s, space, r, key, calibration)
+    }
+    fn store(
+        &mut self,
+        agent: &mut Agent,
+        mut s: Status,
+        space: Space,
+        r: &Report,
+        key: Option<Key>,
+        calibration: Calibration,
+    ) -> io::Result<()> {
         if let Some(key) = key {
             return self.save(agent, space, r, key, calibration, false);
         }
@@ -564,10 +666,24 @@ impl Recovery<'_> {
         if !guard.accepts(self.epoch) {
             return Ok(());
         }
-        let old = guard.catalog.find(key);
-        let Some(anchor) = r.get(key) else {
+        // A survey survives changes to unrelated anchors. Re-read the
+        // destination under the write lock before consuming the survey.
+        let anchor = if matches!(
+            calibration.source,
+            CalibrationSource::Manual | CalibrationSource::ManualWithExternal
+        ) && !new
+        {
+            guard.current().and_then(|now| now.get(key))
+        } else {
+            r.get(key)
+        };
+        let Some(anchor) = anchor else {
+            if let Some(m) = &mut guard.manual {
+                m.lost_anchor();
+            }
             return Ok(());
         };
+        let old = guard.catalog.find(key);
         let note = if old.is_some() && (new || self.mode.active.is_some()) {
             "不能用当前对齐覆盖已有锚点，请暂停后重新校准。"
         } else if space.live_count() == 0 {
@@ -599,7 +715,11 @@ impl Recovery<'_> {
             } else if self.mode.active.is_some() {
                 guard.creating = None;
                 return Ok(());
-            } else if calibration.from_profile {
+            } else if calibration.source == CalibrationSource::ManualWithExternal {
+                "已保存包含外部粗校的完整拟合结果。请先撤销外部偏移，再点「恢复自动对齐」，避免重复应用。"
+            } else if calibration.source == CalibrationSource::Manual {
+                "已保存手动校准。点「恢复自动对齐」即可按锚点恢复。"
+            } else if calibration.source == CalibrationSource::Profile {
                 "已从 Space Calibrator 静态档案保存对齐。确认外部偏移未生效后，可恢复自动对齐。"
             } else {
                 "已保存对齐。请先在外部工具中撤销偏移，再恢复自动对齐。"
@@ -610,17 +730,16 @@ impl Recovery<'_> {
         self.mode.note = Some(note.into());
         Ok(())
     }
-    fn activate(
+    fn send_correction(
         &mut self,
         agent: &mut Agent,
-        key: Key,
-        space: Space,
-        correction: Correction,
-    ) -> io::Result<()> {
+        space: &Space,
+        command: Rigid,
+    ) -> io::Result<bool> {
         {
             let state = self.control.state.lock().unwrap();
             if !state.accepts(self.epoch) {
-                return Ok(());
+                return Ok(false);
             }
             state
                 .permit
@@ -628,22 +747,17 @@ impl Recovery<'_> {
                 .ok_or_else(|| io::Error::other("no alignment permit"))?
                 .allow()?;
         }
-        let reply = agent.apply(
-            space.universe,
-            correction.command,
-            space.level_reference(),
-            || {
-                // No new packets also means a lost anchor, even if a blocking
-                // verification has not yet returned to the regular tick loop.
-                let state = self.control.state.lock().unwrap();
-                if !state.accepts(self.epoch) {
-                    state.revoke();
-                }
-            },
-        )?;
+        let reply = agent.apply(space.universe, command, space.level_reference(), || {
+            // No new packets also means a lost anchor, even if a blocking
+            // verification has not yet returned to the regular tick loop.
+            let state = self.control.state.lock().unwrap();
+            if !state.accepts(self.epoch) {
+                state.revoke();
+            }
+        })?;
         if !self.current() {
-            self.reset(agent, false)?;
-            return Ok(());
+            self.reset(agent, self.mode.paused)?;
+            return Ok(false);
         }
         if !reply.ok || !reply.applied || reply.universe != space.universe {
             self.reset(agent, true)?;
@@ -652,6 +766,18 @@ impl Recovery<'_> {
             } else {
                 reply.error
             });
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    fn activate(
+        &mut self,
+        agent: &mut Agent,
+        key: Key,
+        space: Space,
+        correction: Correction,
+    ) -> io::Result<()> {
+        if !self.send_correction(agent, &space, correction.command)? {
             return Ok(());
         }
         self.mode = Mode {
@@ -717,7 +843,12 @@ mod tests {
             assert!(!choice.conflict);
             assert!(status.warnings[0].1.contains("36.0 mm / 0.60°"));
             let (_, proposed) = choice.candidate.unwrap();
-            assert!(proposed.close(x(4.282))); // Both references have equal weight.
+            // The two centre estimates are -4.300 and -4.264 along X.
+            // Invert their mean rotation (0° and +0.6° around that same axis).
+            let half = -t / 2.;
+            let expected = Rigid::pose([4.282, 0., 0., half.sin(), 0., 0., half.cos()]).unwrap();
+            let (metres, degrees) = proposed.distance(expected);
+            assert!(metres < 1e-9 && degrees < 1e-9);
             assert_eq!(choice.sources.len(), 2);
             assert_eq!(lease.update(proposed, &choice.sources, &room, &reply), None);
             assert!(
@@ -760,8 +891,7 @@ mod tests {
         base.origin = 1;
         let a = rooms::serial(1);
         let b = rooms::serial(2);
-        let mut offset = rooms::ID;
-        offset.0[3] = 2.;
+        let offset = Rigid::pose([2., 1., 0., 0.2, -0.4, 0.8, 0.4]).unwrap();
         let tilt = Rigid::pose([0., 0., 0., 0.04_f64.sin(), 0., 0., 0.04_f64.cos()]).unwrap();
         base.reported.insert(a.clone(), tilt);
         let mut active = Active {
@@ -807,9 +937,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(using.delta, current);
-        assert!(!using.from_profile);
+        assert_eq!(using.source, CalibrationSource::Active);
         let saved = Calibration::preferred(None, || Some(current)).unwrap();
-        assert!(saved.from_profile);
+        assert_eq!(saved.source, CalibrationSource::Profile);
         assert_eq!(saved.delta, current);
         assert!(Calibration::preferred(None, || None).is_none());
     }

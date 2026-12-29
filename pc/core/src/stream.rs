@@ -489,6 +489,13 @@ impl Controller {
             Err("空间对齐未启用。".into())
         }
     }
+    pub fn manual_calibration(&self, change: alignment::ManualChange) -> Result<(), String> {
+        if self.shared.preferences().alignment && self.status().phase == "streaming" {
+            self.shared.alignment.manual_calibration(change)
+        } else {
+            Err("请在启用空间对齐后连接头显。".into())
+        }
+    }
     pub fn save_alignment(&mut self, enabled: bool) -> Result<(), String> {
         if matches!(
             self.status().phase,

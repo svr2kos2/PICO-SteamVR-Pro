@@ -60,6 +60,7 @@ fn main() -> tauri::Result<()> {
             core::set_passthrough,
             core::set_alignment,
             core::alignment_details,
+            core::manual_calibration,
             core::alignment_action,
             core::gestures::import_gesture,
             core::gestures::enable_gesture,
