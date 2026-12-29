@@ -37,7 +37,7 @@ while :; do
             echo PSVRP_SENT
             exit 0
         fi
-        pid=$(pidof dev.svr2k.psvrp.headset) || exit 1
+        pid=$(pidof moe.svr.psvrp.headset) || exit 1
         [ -d "/proc/$pid" ] || exit 1
         : >owner
         # Only the device takes a rollback snapshot. No property is used

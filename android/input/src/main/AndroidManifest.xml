@@ -1,12 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <permission android:name="dev.svr2k.psvrp.input.BIND" android:protectionLevel="signature" />
+    <permission android:name="moe.svr.psvrp.input.BIND" android:protectionLevel="signature" />
     <queries>
-        <package android:name="dev.svr2k.psvrp.headset" />
-        <package android:name="dev.svr2k.psvrp.legend" />
+        <package android:name="moe.svr.psvrp.headset" />
     </queries>
     <application android:label="@string/crown_service" android:allowBackup="false">
         <service android:name=".InputBridge" android:exported="true"
-            android:permission="dev.svr2k.psvrp.input.BIND" />
+            android:permission="moe.svr.psvrp.input.BIND" />
         <service android:name=".CrownService" android:exported="true"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

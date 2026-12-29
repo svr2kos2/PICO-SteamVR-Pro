@@ -65,11 +65,11 @@ fn power_setup_is_separate_guarded_and_can_run_after_accessibility() {
         assert_eq!(calls.len(), if mask == POWER_ALLOWLIST { 1 } else { 2 });
         for call in calls.iter() {
             assert!(call.starts_with(&t.input_command("")));
-            assert!(call.contains("/Android/data/dev.svr2k.psvrp.headset/files/psvrp-session-id"));
+            assert!(call.contains("/Android/data/moe.svr.psvrp.headset/files/psvrp-session-id"));
             assert!(call.contains("${session%/*}/psvrp-input-id"));
-            assert!(call.contains("pkg=dev.svr2k.psvrp.input\n"));
-            assert!(!call.contains("pkg=dev.svr2k.psvrp.headset"));
-            assert!(!call.contains("dev.svr2k.psvrpinput"));
+            assert!(call.contains("pkg=moe.svr.psvrp.input\n"));
+            assert!(!call.contains("pkg=moe.svr.psvrp.headset"));
+            assert!(!call.contains("moe.svr.psvrpinput"));
         }
         if mask & ACCESSIBILITY != 0 {
             assert!(calls[0].contains("enabled_accessibility_services"));
@@ -128,7 +128,7 @@ exec 3>&2
 session=/fake/psvrp-session-id
 am() { echo 10; }
 cmd() {
-    [ "$*" = 'package query-services --components --user 10 -a android.accessibilityservice.AccessibilityService -p dev.svr2k.psvrp.input' ] || return 1
+    [ "$*" = 'package query-services --components --user 10 -a android.accessibilityservice.AccessibilityService -p moe.svr.psvrp.input' ] || return 1
     echo "$FOUND"
 }
 cat() {
@@ -150,7 +150,7 @@ dumpsys() {
     if [ "$#" = 2 ]; then
         printf '%s\n' "$ROWS"
     else
-        echo "Added: dev.svr2k.psvrp.input"
+        echo "Added: moe.svr.psvrp.input"
         ROWS=$AFTER
     fi
 }
@@ -162,7 +162,7 @@ fn mock_input_command(action: &str) -> std::process::Command {
     let mut process = std::process::Command::new(sh);
     process
         .args(["-c", &cmd])
-        .env("FOUND", "dev.svr2k.psvrp.input/.CrownService")
+        .env("FOUND", "moe.svr.psvrp.input/.CrownService")
         .env("INPUT_ID", "current")
         .env("SESSION", "current");
     process
@@ -171,15 +171,15 @@ fn mock_input_command(action: &str) -> std::process::Command {
 #[test]
 #[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
 fn input_script_requires_the_companion_and_preserves_other_services() {
-    let short = "dev.svr2k.psvrp.input/.CrownService";
-    let full = "dev.svr2k.psvrp.input/dev.svr2k.psvrp.input.CrownService";
+    let short = "moe.svr.psvrp.input/.CrownService";
+    let full = "moe.svr.psvrp.input/moe.svr.psvrp.input.CrownService";
     for (found, marker) in [
         (short, ""),
         (short, "stale"),
         ("No services found", "current"),
-        ("dev.svr2k.psvrpinput/.HeadsetService", "current"),
-        ("dev.svr2k.psvrp.headset/.CrownService", "current"),
-        ("dev.svr2k.psvrp.input/.CrownServiceExtra", "current"),
+        ("moe.svr.psvrpinput/.HeadsetService", "current"),
+        ("moe.svr.psvrp.headset/.CrownService", "current"),
+        ("moe.svr.psvrp.input/.CrownServiceExtra", "current"),
     ] {
         for script in [ADD_SERVICE, ADD_POWER_ALLOWLIST] {
             let out = mock_input_command(script)
@@ -194,7 +194,7 @@ fn input_script_requires_the_companion_and_preserves_other_services() {
             );
         }
     }
-    let other = "dev.svr2k.psvrpinput/.HeadsetService:example/.Other";
+    let other = "moe.svr.psvrpinput/.HeadsetService:example/.Other";
     let write = "--user 10 put secure enabled_accessibility_services";
     for (services, session, trace) in [
         ("null", "current", format!("{write} {full}\n")),
@@ -222,14 +222,14 @@ fn input_script_requires_the_companion_and_preserves_other_services() {
 #[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
 fn power_script_checks_exact_full_exemption_and_reads_back_after_add() {
     let check = "deviceidle whitelist\n";
-    let write = "deviceidle whitelist +dev.svr2k.psvrp.input\n";
+    let write = "deviceidle whitelist +moe.svr.psvrp.input\n";
     let add = format!("{check}{write}{check}");
-    let ready = "user,dev.svr2k.psvrp.input,10118";
-    let other = "user,dev.svr2k.psvrpinput,10101\nuser,dev.svr2k.psvrp.headset,10117\nuser,dev.svr2k.psvrp.input.extra,10102\nsystem-excidle,dev.svr2k.psvrp.input,10118";
+    let ready = "user,moe.svr.psvrp.input,10118";
+    let other = "user,moe.svr.psvrpinput,10101\nuser,moe.svr.psvrp.headset,10117\nuser,moe.svr.psvrp.input.extra,10102\nsystem-excidle,moe.svr.psvrp.input,10118";
     for (rows, after, session, trace, success) in [
         (ready, "", "current", check, true),
         (
-            "system,dev.svr2k.psvrp.input,10118",
+            "system,moe.svr.psvrp.input,10118",
             "",
             "current",
             check,
@@ -285,6 +285,7 @@ fn only_missing_values_are_written_no_adb_readback() {
             if arms { 2 } else { 0 }
         );
         if arms {
+            assert!(s.contains("pid=$(pidof moe.svr.psvrp.headset)"));
             assert!(s.contains("can=$(getprop debug.pxr.seg.mask.canopenbyapp)"));
             assert!(s.contains("mask=$(getprop debug.pxr.seg.mask.enable)"));
             assert!(s.contains("restore=0\n"));

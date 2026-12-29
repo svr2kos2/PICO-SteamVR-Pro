@@ -777,7 +777,7 @@ static_assert(armFlagStatus("1",'1')==2 && armFlagStatus("0",'1')==1);
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_dev_svr2k_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,jint predictionMs,jboolean probe,
+Java_moe_svr_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,jint predictionMs,jboolean probe,
         jboolean gaze,jboolean hands,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,jboolean narrowAtlas,
         jboolean legend,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers,
         jboolean controls) {
@@ -816,7 +816,7 @@ Java_dev_svr2k_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,
 
 // Only the two status codes leave the headset.
 extern "C" JNIEXPORT jint JNICALL
-Java_dev_svr2k_psvrp_headset_HeadsetSetup_maskStatus(JNIEnv*,jobject) {
+Java_moe_svr_psvrp_headset_HeadsetSetup_maskStatus(JNIEnv*,jobject) {
     auto match=[](const char* key,char expected) {
         const auto* info=__system_property_find(key);
         if (!info) return 0;

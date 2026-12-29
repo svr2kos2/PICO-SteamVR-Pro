@@ -121,7 +121,7 @@ PSPK / PSPL 的状态固定为 72 字节。前 52 字节沿用 XHI1 格式，标
 - **XAL1** 的标记后是应用安装 UUID 和条目数 N（0 至 128）。随后每项为锚点 UUID、当前修订号、载荷长度 L、L 字节载荷，单项合计 24 + L 字节。UUID 不得重复。目录只发一次，新建或删除在本次会话中通过 XRA3 的请求结果更新。
 - **XAW1** 的标记后依次为非零请求 ID、目标锚点 UUID、预期修订号、L 和载荷。电脑逐条发出写入，同一时间只等待一条确认。头显只接受目录中的锚点，核对预期修订号，持久化成功后修订号加一，禁止回绕。
 - **XAK1** 的状态 1 表示保存成功，2 表示修订号冲突，3 表示无法写入。回执带头显当前修订号，目标缺失时为 0。电脑仅在请求 ID 匹配、状态为 1 且修订号恰好加一时采用新数据。写入失败或等待超过 12 秒时暂停自动对齐，重连后以头显目录为准。
-- **档案载荷**上限为 32,768 字节。修订号 0 只允许空载荷，表示尚未写入。非零修订号的空载荷表示已解除绑定。非空载荷为 UTF-8 JSON，头显保留原字节。结构见 [catalog.rs](../pc/core/src/alignment/catalog.rs)、[rooms.rs](../pc/core/src/alignment/rooms.rs) 和 [AnchorCatalog.kt](../android/src/main/kotlin/dev/svr2k/psvrp/headset/protocol/AnchorCatalog.kt)。
+- **档案载荷**上限为 32,768 字节。修订号 0 只允许空载荷，表示尚未写入。非零修订号的空载荷表示已解除绑定。非空载荷为 UTF-8 JSON，头显保留原字节。结构见 [catalog.rs](../pc/core/src/alignment/catalog.rs)、[rooms.rs](../pc/core/src/alignment/rooms.rs) 和 [AnchorCatalog.kt](../android/src/main/kotlin/moe/svr/psvrp/headset/protocol/AnchorCatalog.kt)。
   - `note_v1` 带 `name`，只保存备注。
   - `calibration_v2` 带 `profile`，包括安装及锚点标识 `key`、名称 `name`、锚点坐标系下的校准中心 `center_m`（XYZ，单位为米）和 `stations`。后者按基站序列号索引，包含 1 至 128 台有效基站。每个值为行优先的 3 × 4 刚体变换，以 12 个浮点数表示从该基站局部坐标到锚点坐标的旋转与平移，平移单位为米。
   - `calibration_v1` 保留旧 `profile` 的房间、基站记录和整体校准变换。电脑仅在内存中转换有效的驱动记录，不自动发出写入请求。重命名保留原格式，主动更新校准才切换到新版。详见[档案版本](../docs/alignment.md#档案版本)。

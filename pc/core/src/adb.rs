@@ -15,7 +15,7 @@ pub(crate) const MASK_OFF: u8 = 8;
 pub(crate) const RESTORE: u8 = 16;
 pub(crate) const POWER_ALLOWLIST: u8 = 32;
 const ARM_SESSION: &str = include_str!("adb/arm-session.sh");
-const MATCH: &str = r#"session=/sdcard/Android/data/dev.svr2k.psvrp.headset/files/psvrp-session-id
+const MATCH: &str = r#"session=/sdcard/Android/data/moe.svr.psvrp.headset/files/psvrp-session-id
 [ "$(getprop ro.product.model)" = B3110 ] || exit 1
 [ "$(cat "$session" 2>/dev/null)" = '@nonce@' ] || exit 1
 "#;
@@ -25,7 +25,7 @@ const MATCH: &str = r#"session=/sdcard/Android/data/dev.svr2k.psvrp.headset/file
 const INPUT_SERVICE: &str = r#"[ "$(cat "${session%/*}/psvrp-input-id" 2>/dev/null)" = '@nonce@' ] || { echo PSVRP_NO_INPUT; exit 0; }
 user=$(am get-current-user) || exit 1
 case "$user" in ''|*[!0-9]*) exit 1;; esac
-pkg=dev.svr2k.psvrp.input
+pkg=moe.svr.psvrp.input
 component="$pkg/$pkg.CrownService"
 found=$(cmd package query-services --components --user "$user" -a android.accessibilityservice.AccessibilityService -p "$pkg" 2>/dev/null) || found=''
 case "$found" in

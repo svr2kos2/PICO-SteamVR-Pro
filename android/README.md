@@ -1,6 +1,6 @@
 # PICO SteamVR Pro 头显端
 
-主 APK 使用 `dev.svr2k.psvrp.headset`，面向 Android 15（API 35）的 PICO arm64 设备。连接页和离线自检使用 Kotlin 原生控件。串流在独立的 OpenXR Activity 中运行。头显接收双路 H.264（AVC）或 H.265（HEVC）视频，完成 AADT 逆映射，通过一个双眼投影层提交给 OpenXR。支持头部位姿、眼动、双手关节与捏合、电脑声音播放和头显麦克风采集。
+主 APK 使用 `moe.svr.psvrp.headset`，面向 Android 15（API 35）的 PICO arm64 设备。连接页和离线自检使用 Kotlin 原生控件。串流在独立的 OpenXR Activity 中运行。头显接收双路 H.264（AVC）或 H.265（HEVC）视频，完成 AADT 逆映射，通过一个双眼投影层提交给 OpenXR。支持头部位姿、眼动、双手关节与捏合、电脑声音播放和头显麦克风采集。
 
 ## 连接与退出
 
@@ -58,10 +58,10 @@
 
 ## 头显配置与按键
 
-无障碍服务由无图标的「PSVRP 头显输入」独立提供，包名 `dev.svr2k.psvrp.input`。它和主程序分别安装，使用同一签名。主窗口被系统关闭时，独立输入服务可以继续保持系统绑定。在头显连接页主动点选电脑后，应用即可接收该电脑的控制设置。实际接管输入仍需要系统无障碍授权和服务绑定。未授权、服务未绑定、系统属性无法读取或连接旧版电脑时，仍可正常串流。
+无障碍服务由无图标的「PSVRP 头显输入」独立提供，包名 `moe.svr.psvrp.input`。它和主程序分别安装，使用同一签名。主窗口被系统关闭时，独立输入服务可以继续保持系统绑定。在头显连接页主动点选电脑后，应用即可接收该电脑的控制设置。实际接管输入仍需要系统无障碍授权和服务绑定。未授权、服务未绑定、系统属性无法读取或连接旧版电脑时，仍可正常串流。
 
 1. 在头显连接页核对并点选可信电脑。应用只为本次选择的地址和端口发放一次会话许可。电脑可以查看头显配置，并在连接后同步输入设置。
-2. B3110 没有无障碍设置入口。串流时连接同一台头显的 ADB，在电脑「输入 → 头显按键」中点「通过 ADB 开启」。电脑启用 `dev.svr2k.psvrp.input/.CrownService`，只将输入组件加入电池优化白名单，保留其他服务和已有例外。白名单可能增加待机耗电。主 APK 分别回报输入组件的系统授权、实际绑定和白名单状态。
+2. B3110 没有无障碍设置入口。串流时连接同一台头显的 ADB，在电脑「输入 → 头显按键」中点「通过 ADB 开启」。电脑启用 `moe.svr.psvrp.input/.CrownService`，只将输入组件加入电池优化白名单，保留其他服务和已有例外。白名单可能增加待机耗电。主 APK 分别回报输入组件的系统授权、实际绑定和白名单状态。
 3. 在「头显按键」中勾选「旋转控制」或「拦截旋钮按下」后，可编辑对应的旋转或短按动作。AI 键和音量键可单独拦截。若需屏蔽按下旋钮时的主菜单弹窗和看向手掌时出现的主菜单图标，在同一卡片中单独开启「接管返回主菜单」。按键组合不会自动开启它。关闭它也会保留所有按键和旋转设置。头显保留上次确认的选择，收到电脑的新设置后更新。
 4. **接管旋钮按下或返回主菜单时，长按旋钮 3 秒可暂停本次接管。** 也可在电脑「输入」中暂停或恢复。重新获得焦点、同步设置或从休眠恢复都不会撤销暂停。退出后重新点选电脑开始新会话。要长期停用，请在电脑上关闭相应的接管项。关闭接管项目会保留系统授权。
 
@@ -130,7 +130,7 @@ adb -s <序列号> install -r .\android\input\build\outputs\apk\debug\input-debu
 adb -s <序列号> install -r .\android\build\outputs\apk\debug\psvrp-headset-debug.apk
 ```
 
-从单 APK 升级后，在串流时点「通过 ADB 开启」为新组件授权。确认新组件已绑定后，如曾专为旧版输入接管添加主程序电池例外，可执行 `adb -s <序列号> shell dumpsys deviceidle whitelist -dev.svr2k.psvrp.headset` 撤销该旧例外。后续仅更新主程序时，输入组件版本兼容即可保留。
+从旧包名迁移时，Android 会将两个 APK 作为新应用安装。旧版应用和数据会保留，新版需要重新连接电脑并按需授权。使用头显按键时，在新版串流中点「通过 ADB 开启」为新输入组件授权。后续仅更新主程序时，输入组件版本兼容即可保留。
 
 发布构建分别生成 `android/build/outputs/apk/release/psvrp-headset-release-unsigned.apk` 和 `android/input/build/outputs/apk/release/input-release-unsigned.apk`，须用同一证书签名。只有主 APK 包含 PICO 加载器、当前项目编译的 `libpsvrp_headset.so` 和四份[合成样本](../protocol/fixtures/)。公开分发前需核对 PICO 加载器的再分发条款和声明。
 
@@ -144,7 +144,7 @@ gradle -p android clean testDebugUnitTest assembleDebug testReleaseUnitTest asse
 
 ### 单层 AADT 与双眼配对
 
-正式应用与测试包共用 [VID4](../protocol/README.md) 视频流程。构建时可用 `-LegendPlus` 生成独立测试包 `dev.svr2k.psvrp.legend`，方便在同一台设备保留测试配置。
+主程序通过 [VID4](../protocol/README.md) 协商双眼视频布局和画质档位。
 
 - 手动连接先发 `NEW1` 获取恢复标识。仅当旧电脑在回复首字节前关闭或重置连接，才另开连接直接协商视频版本。自动恢复发送 `RSM1` 加原标识，收到 `OKR1` 后才能发送视频版本。
 - 用户从连接页发起串流时，默认从 `PSPL`（HEVC）或 `PSPK`（AVC）开始。旧主机在回复视频首字节前关闭连接时，分别按 PSPJ → PSPH → PSP9 → PSP7 → PSP5 → PSP4 → PSP3 或 PSPI → PSPG → PSP8 → PSP6 → PSP4 → PSP3 顺序降级。收到部分回复、超时或明确停止时不降级。
@@ -192,7 +192,7 @@ gradle -p android clean testDebugUnitTest assembleDebug testReleaseUnitTest asse
 应用内启动和拥有 `android.permission.DUMP` 的调试 shell 可显式进入串流 Activity。仅在已获授权的测试设备上使用。下方 IP 为演示值。
 
 ```powershell
-adb shell am start -W -n dev.svr2k.psvrp.headset/.StreamActivity --es host 192.168.1.2 --ei port 9944 --ei seconds 20
+adb shell am start -W -n moe.svr.psvrp.headset/.StreamActivity --es host 192.168.1.2 --ei port 9944 --ei seconds 20
 adb logcat -s PVS
 ```
 
@@ -246,9 +246,9 @@ VID4 和 90 Hz 下，调试包可以在应用私有目录创建一次性标记 `
 下列命令使用 PowerShell 7.4 及以上。先执行第一行，在头显完成对照并断开后再执行最后两行。若连接多个设备，为每条命令加同一 `-s` 设备参数。
 
 ```powershell
-adb shell run-as dev.svr2k.psvrp.headset touch files/xr-pairs.once
-adb exec-out run-as dev.svr2k.psvrp.headset cat files/pick.csv > pick.csv
-adb exec-out run-as dev.svr2k.psvrp.headset cat files/decode.csv > decode.csv
+adb shell run-as moe.svr.psvrp.headset touch files/xr-pairs.once
+adb exec-out run-as moe.svr.psvrp.headset cat files/pick.csv > pick.csv
+adb exec-out run-as moe.svr.psvrp.headset cat files/decode.csv > decode.csv
 ```
 
 两张表都使用头显单调时钟。通过 `pts`（微秒）关联解码输出和取到的图像。其余时间戳为纳秒，`pcUs`、`encodeUs` 是电脑端耗时（微秒）。`output` 表示拿到解码输出，`before` 和 `after` 包围 `releaseOutputBuffer` 调用。返回时间只能近似估计图像何时可取。`pick.csv` 中 `start` 在等待上次 GPU 工作完成之后，`picked` 在取帧返回时，`submitted` 在 `xrEndFrame` 返回后，`display` 是预计显示时刻。用有焦点且有图层的 `fresh` 计数除以经过时间，剔除预热、每段首秒和 `block=-1`。计数反映应用提交的新图像，无法直接测出头显实际出光时间。两张表分别最多保存 15000 行，下一次对照会覆盖同名文件。

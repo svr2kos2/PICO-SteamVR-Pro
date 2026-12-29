@@ -32,7 +32,7 @@ impl Shell for Sandbox {
         let script = command
             .replace("/data/local/tmp/psvrp-arm-v1", &self.dir)
             .replace(
-                "/sdcard/Android/data/dev.svr2k.psvrp.headset/files/psvrp-session-id",
+                "/sdcard/Android/data/moe.svr.psvrp.headset/files/psvrp-session-id",
                 &format!("{}/session", self.dir),
             )
             .replace("getprop debug.pxr.seg.mask.canopenbyapp", "cat can")
@@ -63,7 +63,7 @@ fn on_device_rollback_with_file_backed_properties() {
         deadline: Instant::now() + Duration::from_secs(20),
     };
     let dir = bridge
-        .run(r#"[ "$(getprop ro.product.model)" = B3110 ] && pidof dev.svr2k.psvrp.headset >/dev/null && mktemp -d /data/local/tmp/psvrp-test.XXXXXX"#)
+        .run(r#"[ "$(getprop ro.product.model)" = B3110 ] && pidof moe.svr.psvrp.headset >/dev/null && mktemp -d /data/local/tmp/psvrp-test.XXXXXX"#)
         .unwrap().trim().to_owned();
     let suffix = dir.strip_prefix("/data/local/tmp/psvrp-test.").unwrap();
     assert!(suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));

@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.svr2k.psvrp.input"
+    namespace = "moe.svr.psvrp.input"
     compileSdk = 35
     sourceSets["main"].java.srcDir("../shared/src/main/kotlin")
     defaultConfig {
-        applicationId = "dev.svr2k.psvrp.input"
+        applicationId = "moe.svr.psvrp.input"
         minSdk = 35
         targetSdk = 35
         versionCode = 1

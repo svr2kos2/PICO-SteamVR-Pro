@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
     [switch]$Offline,
-    [switch]$LegendPlus,
     [switch]$Release,
     [ValidateRange(1, 65535)][int]$ProbePort = 37695,
     [ValidateRange(1, 65535)][int]$AudioProbePort,
@@ -46,14 +45,12 @@ try {
     $variant = if ($Release) { 'Release' } else { 'Debug' }
     $options = @('-p', $PSScriptRoot, '--console=plain')
     if ($Offline) { $options += '--offline' }
-    if ($LegendPlus) { $options += '-PlegendPlus=true' }
     if (!$ProbeOnly) {
         # Unqualified Gradle tasks cover the headset and :input modules.
         & $gradle @options "test$($variant)UnitTest" "assemble$variant"
         if ($LASTEXITCODE) { throw 'Headset tests or APK build failed.' }
-        $appId = if ($LegendPlus) { 'dev.svr2k.psvrp.legend' } else { 'dev.svr2k.psvrp.headset' }
-        $apk = Get-VariantApk $PSScriptRoot $variant $appId
-        $inputApk = Get-VariantApk "$PSScriptRoot\input" $variant 'dev.svr2k.psvrp.input'
+        $apk = Get-VariantApk $PSScriptRoot $variant 'moe.svr.psvrp.headset'
+        $inputApk = Get-VariantApk "$PSScriptRoot\input" $variant 'moe.svr.psvrp.input'
         $archive = [IO.Compression.ZipFile]::OpenRead($apk)
         try {
             foreach ($name in 'libopenxr_loader.so','libpsvrp_headset.so') {

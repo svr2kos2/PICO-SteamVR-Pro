@@ -29,16 +29,14 @@ androidComponents.onVariants { variant ->
     variant.sources.assets!!.addGeneratedSourceDirectory(stage, StageProbeSamples::output)
 }
 
-val legendBuild = providers.gradleProperty("legendPlus").orNull == "true"
 android {
-    namespace = "dev.svr2k.psvrp.headset"
+    namespace = "moe.svr.psvrp.headset"
     sourceSets["main"].java.srcDir("shared/src/main/kotlin")
     compileSdk = 35
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = if (legendBuild) "dev.svr2k.psvrp.legend" else "dev.svr2k.psvrp.headset"
-        manifestPlaceholders["appLabel"] = if (legendBuild) "PSVRP Legend+" else "@string/app_name"
+        applicationId = "moe.svr.psvrp.headset"
         minSdk = 35
         targetSdk = 35
         versionCode = 1
