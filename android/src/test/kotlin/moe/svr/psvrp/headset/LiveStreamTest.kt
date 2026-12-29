@@ -137,16 +137,18 @@ class LiveStreamTest {
     @Test fun everyVersionAndProjectionRetryRepeatsTheCorrectSessionHandshake() {
         for (wake in listOf(false, true)) {
             fun reply(n: Int) = if (wake) resumed else resume + ByteArray(16) { n.toByte() }
+            val dynamic = Peer(reply(1))
             val preview = Peer(reply(1))
             val unsupported = Peer(reply(1))
             val interrupted = Peer(reply(2) + vid4())
             val accepted = Peer(reply(3) + vid4() + eyes)
-            val peers = ArrayDeque(listOf(preview, unsupported, interrupted, accepted))
+            val peers = ArrayDeque(listOf(dynamic, preview, unsupported, interrupted, accepted))
             Startup(request) { peers.removeFirst() }.use { startup ->
                 val id = sessionId.copyOf().takeIf { wake }
                 val offer = startup.negotiate(hevc = true, anchors = true, resumable = true, resumeId = id)
                 assertEquals(Stream.Version.PSP9, offer.version)
                 val header = if (wake) resume + sessionId else newSession
+                assertArrayEquals(header + "PSPR".toByteArray(), dynamic.sent.toByteArray())
                 assertArrayEquals(header + "PSPN".toByteArray(), preview.sent.toByteArray())
                 assertArrayEquals(header + "PSPH".toByteArray(), unsupported.sent.toByteArray())
                 assertArrayEquals(id ?: ByteArray(16) { 2 }, startup.resumeId)
@@ -507,7 +509,7 @@ class LiveStreamTest {
             val active = Peer(resume + sessionId + offer + preview(target) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)))
             val id = Startup(request) { active }.use { startup ->
                 val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
-                    crown = version.crown, setup = version.setup)
+                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors)
                 assertEquals(version, negotiated.version)
                 val stream = startup.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
@@ -520,10 +522,232 @@ class LiveStreamTest {
             val back = Peer(resumed + offer)
             Startup(request) { back }.use {
                 it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
-                    crown = version.crown, setup = version.setup)
+                    crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors)
                 assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
             }
         }
+    }
+
+    @Test fun liveAnchorNegotiationFallsBackToMatchingPreviewAndRetainsResumeId() {
+        val versions = mapOf(Stream.Version.PSPQ to Stream.Version.PSPM, Stream.Version.PSPR to Stream.Version.PSPN,
+            Stream.Version.PSPS to Stream.Version.PSPO, Stream.Version.PSPT to Stream.Version.PSPP)
+        for ((first, previous) in versions) {
+            val unsupported = Peer(resumed)
+            val accepted = Peer(resumed + vid4() + spatial(1) + eyes)
+            val peers = ArrayDeque(listOf(unsupported, accepted))
+            Startup(request) { peers.removeFirst() }.use {
+                val offer = it.negotiate(hevc = first.dualHevc, anchors = true, resumeId = sessionId,
+                    crown = first.crown, setup = first.setup)
+                assertArrayEquals(resume + sessionId + first.name.toByteArray(), unsupported.sent.toByteArray())
+                assertArrayEquals(resume + sessionId + previous.name.toByteArray(), accepted.sent.toByteArray())
+                assertEquals(previous, offer.version)
+                assertTrue(offer.anchors)
+                assertFalse(offer.switchableAnchors)
+                assertArrayEquals(sessionId, it.resumeId)
+            }
+        }
+    }
+
+    @Test fun projectionRetryCanChangeAlignmentButCannotChangeConsent() {
+        for ((initial, retry) in listOf(1 to 2, 2 to 1, 0 to 1, 2 to 0)) {
+            val first = Peer(resumed + vid4() + spatial(initial))
+            val second = Peer(resumed + vid4() + spatial(retry) + eyes)
+            val peers = ArrayDeque(listOf(first, second))
+            Startup(request) { peers.removeFirst() }.use {
+                val offer = it.negotiate(anchors = true, resumeId = sessionId)
+                assertEquals(initial == 1, offer.anchors)
+                if (initial == 0 || retry == 0) {
+                    assertThrows(IllegalArgumentException::class.java) { it.accept(Probe.optics) }
+                } else {
+                    val stream = it.accept(Probe.optics)
+                    assertEquals(retry == 1, stream.activeAnchorEpoch != 0)
+                    assertArrayEquals(first.sent.toByteArray(), second.sent.toByteArray())
+                    assertArrayEquals(sessionId, it.resumeId)
+                }
+            }
+        }
+    }
+
+    private fun confirmed(value: Int) = ByteBuffer.allocate(8).put("XAT1".toByteArray()).putInt(value).array()
+
+    @Test fun lateEnableAndRapidTogglePreserveVideoAndSeparateOldObservations() {
+        val installation = UUID.randomUUID()
+        val catalog = AnchorCatalog(installation, emptyMap()).bytes()
+        val old = AnchorReport(2, 1, installation)
+        // Pausing sync drops prior samples but leaves the LOCAL frame intact.
+        val fresh = AnchorReport(0, 1, installation)
+        val ack = AnchorAck(13, 1, 3)
+        for (version in Stream.Version.entries.filter { it.liveAnchors }) {
+            val input = vid4() + spatial(2) + eyes + spatial(1) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)) +
+                spatial(0) + stereoFrame(2) + spatial(1) + stereoFrame(3)
+            val peer = Peer(resume + sessionId + input)
+            Startup(request) { peer }.use { startup ->
+                val offer = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
+                    crown = version.crown, setup = version.setup)
+                assertFalse(offer.anchors)
+                assertTrue(offer.switchableAnchors)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
+                peer.sent.reset()
+                stream.sendCatalog(catalog)
+                assertFalse(stream.catalogSent)
+                val transitions = mutableListOf<Boolean>()
+                val changed: (Boolean) -> Unit = { transitions.add(it) }
+                assertEquals(1L, stream.readLiveFrame(onAnchorSync = changed).id)
+                assertArrayEquals(confirmed(1), peer.sent.toByteArray())
+                stream.sendCatalog(catalog)
+                val epoch = stream.activeAnchorEpoch
+                stream.sendAnchor(old, epoch)
+                assertEquals(2L, stream.readLiveFrame(onAnchorSync = changed).id)
+                assertEquals(0, stream.activeAnchorEpoch)
+                stream.sendAnchor(old, epoch)
+                stream.sendAck(ack)
+                assertEquals(3L, stream.readLiveFrame(onAnchorSync = changed).id)
+                assertNotEquals(epoch, stream.activeAnchorEpoch)
+                stream.sendAnchor(old, epoch)
+                stream.sendAnchor(fresh)
+                assertThrows(IllegalStateException::class.java) { stream.sendCatalog(catalog) }
+                assertEquals(listOf(true, false, true), transitions)
+                assertArrayEquals(confirmed(1) + catalog + old.bytes() + confirmed(0) + ack.bytes() +
+                    confirmed(1) + fresh.bytes(), peer.sent.toByteArray())
+            }
+        }
+    }
+
+    @Test fun wakeAfterDesktopEnablesAlignmentRequestsPermissionOnceForTheSelectedPC() {
+        var prompts = 0
+        val permission = AnchorPermission { prompts++ }
+        fun connect(id: ByteArray?, policy: Int): ByteArray {
+            val response = if (id == null) resume + sessionId else resumed
+            val peer = Peer(response + vid4() + spatial(policy) + eyes)
+            return Startup(request) { peer }.use { startup ->
+                val offer = startup.negotiate(anchors = true, resumable = true, resumeId = id)
+                assertTrue(offer.switchableAnchors)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose)
+                val access = LiveAnchorAccess<ByteArray>(
+                    ui = { it.run() },
+                    wanted = { stream.activeAnchorEpoch != 0 },
+                    allowed = { false },
+                    permission = permission,
+                    open = { error("No permission to open storage") },
+                    attach = stream::sendCatalog,
+                    failed = { fail() },
+                )
+                access()
+                assertFalse(stream.catalogSent)
+                checkNotNull(startup.resumeId)
+            }
+        }
+        val id = connect(null, 2)
+        assertEquals(0, prompts)
+        assertArrayEquals(id, connect(id, 1))
+        assertEquals(1, prompts)
+        permission.decision.complete(false)
+        assertArrayEquals(id, connect(id, 1))
+        assertEquals(1, prompts)
+    }
+
+    @Test fun queuedEnableAfterPermissionCompletesWhileOffIsNotLost() {
+        val ui = ArrayDeque<Runnable>()
+        val permission = AnchorPermission {}
+        var enabled = true
+        var granted = false
+        var reads = 0
+        var published = 0
+        val access = LiveAnchorAccess(
+            ui = { ui.addLast(it) },
+            wanted = { enabled },
+            allowed = { granted },
+            permission = permission,
+            open = { reads++; CompletableFuture.completedFuture(Unit) },
+            attach = { published++ },
+            failed = { fail() },
+        )
+        access()
+        ui.removeFirst().run()
+        enabled = false
+        granted = true
+        permission.decision.complete(true)
+        // The switch task is already queued when the permission callback observes OFF.
+        ui.addLast { enabled = true }
+        access()
+        ui.removeFirst().run()
+        assertEquals(0, reads)
+        while (ui.isNotEmpty()) ui.removeFirst().run()
+        assertEquals(1, reads)
+        assertEquals(1, published)
+    }
+
+    @Test fun permissionAndDiskCannotHoldUpFramesOrPublishDataAfterCancellation() {
+        val installation = UUID.randomUUID()
+        val catalog = AnchorCatalog(installation, emptyMap()).bytes()
+        val unavailable = AnchorReport(4, 1, installation)
+        for (result in listOf("denied", "cancelled", "disabled", "revoked", "disk failure", "XR unavailable")) {
+            val peer = Peer(resume + sessionId + vid4() + spatial(2) + eyes +
+                spatial(1) + stereoFrame(1, stereoPayload(avcLeft, avcLeft)) + spatial(0) + stereoFrame(2) +
+                spatial(1) + stereoFrame(3) + stereoFrame(4) + spatial(0) + stereoFrame(5))
+            Startup(request) { peer }.use { startup ->
+                startup.negotiate(anchors = true, resumable = true)
+                val stream = startup.accept(Probe.optics)
+                stream.sendPose(Probe.pose)
+                peer.sent.reset()
+                val disk = CompletableFuture<ByteArray>()
+                var requests = 0
+                val permission = AnchorPermission { requests++ }
+                var reads = 0
+                var allowed = false
+                var failures = 0
+                val access = LiveAnchorAccess(
+                    ui = { it.run() },
+                    wanted = { stream.activeAnchorEpoch != 0 && !stream.catalogSent },
+                    allowed = { allowed },
+                    permission = permission,
+                    open = { reads++; disk },
+                    attach = stream::sendCatalog,
+                    failed = { failures++ },
+                )
+                fun frame(id: Long) = assertEquals(id, stream.readLiveFrame(onAnchorSync = { if (it) access() }).id)
+                frame(1)
+                frame(2)
+                frame(3)
+                val switches = confirmed(1) + confirmed(0) + confirmed(1)
+                assertArrayEquals(switches, peer.sent.toByteArray())
+                assertEquals(1, requests)
+                assertEquals(0, reads)
+                allowed = result != "denied" && result != "cancelled"
+                if (result == "cancelled") permission.decision.cancel(false) else permission.decision.complete(allowed)
+                assertEquals(if (allowed) 1 else 0, reads)
+                frame(4)
+                assertFalse(stream.catalogSent)
+                if (result == "disabled") frame(5)
+                if (result == "revoked") allowed = false
+                if (result == "disk failure") disk.completeExceptionally(IOException()) else disk.complete(catalog)
+                assertEquals(if (result == "disk failure" || result == "cancelled") 1 else 0, failures)
+                val shared = result == "XR unavailable"
+                assertEquals(shared, stream.catalogSent)
+                if (shared) stream.sendAnchor(unavailable)
+                if (result != "disabled") frame(5)
+                val sent = if (shared) catalog + unavailable.bytes() else byteArrayOf()
+                assertArrayEquals(switches + sent + confirmed(0), peer.sent.toByteArray())
+            }
+        }
+    }
+
+    @Test fun unnegotiatedOrMalformedAnchorSwitchCannotStartDataSharing() {
+        fun receive(version: Stream.Version, initial: Int, packet: ByteArray) {
+            val wire = vid4() + spatial(initial) + eyes + packet
+            val stream = request.negotiate(DataInputStream(wire.inputStream()), output, version).accept(Probe.optics)
+            stream.sendPose(Probe.pose)
+            stream.readLiveFrame(onAnchorSync = { fail() }, onAnchorRequest = { fail() })
+        }
+        for ((version, policy, packet) in listOf(
+            Triple(Stream.Version.PSPM, 1, spatial(1)), Triple(Stream.Version.PSPM, 2, spatial(1)),
+            Triple(Stream.Version.PSPQ, 0, spatial(1)), Triple(Stream.Version.PSPQ, 3, spatial(1)),
+            Triple(Stream.Version.PSPQ, 2, spatial(2)), Triple(Stream.Version.PSPQ, 1, spatial(-1)),
+            Triple(Stream.Version.PSPQ, 2, create(3)), Triple(Stream.Version.PSPQ, 1, create(3)),
+        )) assertThrows(IllegalArgumentException::class.java) { receive(version, policy, packet) }
+        assertThrows(EOFException::class.java) { receive(Stream.Version.PSPQ, 2, spatial(1).copyOf(7)) }
     }
 
     @Test fun previewRequiresNegotiationPermissionAndACompleteNonzeroUuid() {

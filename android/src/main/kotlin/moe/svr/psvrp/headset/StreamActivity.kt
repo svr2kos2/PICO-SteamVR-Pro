@@ -28,6 +28,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 private const val EYE_PERMISSION = "com.picovr.permission.EYE_TRACKING"
@@ -51,8 +52,7 @@ class StreamActivity : Activity() {
     @Volatile private var hidden = false
     private val eyeDecision = CompletableFuture<Boolean>()
     private val handDecision = CompletableFuture<Boolean>()
-    private val spatialDecision = CompletableFuture<Boolean>()
-    private lateinit var anchorStore: AnchorStore
+    private val spatial = AnchorPermission { requestPermissions(arrayOf(SPATIAL_PERMISSION), REQUEST_SPATIAL) }
     private var anchorMode = 0
     private var lastAnchorStatus: String? = null
     private val micDecision = CompletableFuture<Boolean>()
@@ -155,17 +155,30 @@ class StreamActivity : Activity() {
             var problem: Exception? = null
             try {
                 streamUntilExit(synthetic, resumable) attempt@{ video, resumeId ->
-                    val offer = video.negotiate(anchors, resumable, resumeId, allowCrown)
+                    val offer = video.negotiate(anchors, resumable, resumeId, allowCrown, liveAnchors = granted)
                     val layout = requireNotNull(offer.layout)
                     val gaze = layout.eyeTracking && !forceCenter &&
                         allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
                     val hands = offer.version?.hands == true && !skipHands &&
                         allow(video, HAND_PERMISSION, REQUEST_HAND, handDecision)
-                    if (anchors && offer.anchors &&
-                        allow(video, SPATIAL_PERMISSION, REQUEST_SPATIAL, spatialDecision)) {
+                    if (anchors && offer.switchableAnchors) {
+                        // Instance extensions must be selected before the first frame.
+                        // Permission, storage and the XR provider can wait until requested.
+                        anchorMode = 1
+                        video.onAnchorsNeeded = LiveAnchorAccess(
+                            ui = mainExecutor,
+                            wanted = { !closed && !isFinishing && client === video && video.wantsAnchors &&
+                                video.anchorStore == null },
+                            allowed = ::anchorAllowed,
+                            permission = spatial,
+                            open = { openAnchors(video) },
+                            attach = { video.anchorStore = it },
+                            failed = { Log.w(TAG, "Anchor catalog unavailable; continuing without spatial data") },
+                        )
+                    } else if (anchors && offer.anchors &&
+                        allow(video, SPATIAL_PERMISSION, REQUEST_SPATIAL, spatial.decision)) {
                         try {
-                            anchorStore = AnchorStore.open(this) { !closed && anchorAllowed() }
-                            video.anchorStore = anchorStore
+                            video.anchorStore = openAnchors(video).get(5, TimeUnit.SECONDS)
                             anchorMode = 1
                         } catch (_: Exception) {
                             Log.w(TAG, "Anchor catalog unavailable; continuing without spatial data")
@@ -209,7 +222,7 @@ class StreamActivity : Activity() {
             } finally {
                 eyeDecision.complete(false)
                 handDecision.complete(false)
-                spatialDecision.complete(false)
+                spatial.decision.complete(false)
                 micDecision.complete(false)
                 if (problem != null) Log.e(TAG, "XR session failed", problem)
                 runOnUiThread {
@@ -374,14 +387,25 @@ class StreamActivity : Activity() {
     private fun eyePermission() = checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
     private fun handPermission() = checkSelfPermission(HAND_PERMISSION) == PackageManager.PERMISSION_GRANTED
     private fun anchorMode() = anchorMode
-    private fun anchorAllowed() = checkSelfPermission(SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    private fun anchorAllowed() = try {
+        checkSelfPermission(SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    } catch (_: SecurityException) {
+        false
+    }
+    private fun anchorEpoch() = client?.anchorEpoch ?: 0
+    private fun openAnchors(video: VideoClient) =
+        AnchorStore.openAsync(this) { !closed && client === video && anchorAllowed() }
+
     private fun anchorRequest() = client?.takeAnchorRequest()
-    private fun anchorIds() = anchorStore.ids
-    private fun anchorSaved(uuid: ByteArray) = anchorStore.updateKey(uuid.anchorId(), add = true)
-    private fun anchorRemoved(uuid: ByteArray) = anchorStore.updateKey(uuid.anchorId(), add = false)
-    private fun anchorKeyResult() = anchorStore.keyResult()
-    private fun anchorReport(state: Int, generation: Int, request: Int, result: Int,
+    private fun anchorIds() = checkNotNull(client?.anchorStore).ids
+    private fun anchorSaved(uuid: ByteArray) = checkNotNull(client?.anchorStore).updateKey(uuid.anchorId(), add = true)
+    private fun anchorRemoved(uuid: ByteArray) = checkNotNull(client?.anchorStore).updateKey(uuid.anchorId(), add = false)
+    private fun anchorKeyResult() = checkNotNull(client?.anchorStore).keyResult()
+    private fun anchorReport(epoch: Int, state: Int, generation: Int, request: Int, result: Int,
                              ids: ByteArray, poses: FloatArray) {
+        val video = client ?: return
+        if (epoch == 0 || epoch != video.anchorEpoch) return
+        val anchorStore = video.anchorStore ?: return
         // Slot zero is reserved for the most recently persisted UUID.
         val visible = List(poses.size / 7) { i ->
             VisibleAnchor(ids.anchorId(16 * (i + 1)), poses.copyOfRange(7 * i, 7 * i + 7).transform())
@@ -393,7 +417,7 @@ class StreamActivity : Activity() {
             Log.i(TAG, status)
             lastAnchorStatus = status
         }
-        client?.onAnchor(report)
+        video.onAnchor(epoch, report)
     }
 
     private fun allow(video: VideoClient, permission: String, code: Int, decision: CompletableFuture<Boolean>): Boolean {
@@ -422,7 +446,7 @@ class StreamActivity : Activity() {
             handDecision.complete(!closed && permissions.firstOrNull() == HAND_PERMISSION &&
                 results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         } else if (requestCode == REQUEST_SPATIAL) {
-            spatialDecision.complete(!closed && permissions.firstOrNull() == SPATIAL_PERMISSION &&
+            spatial.decision.complete(!closed && permissions.firstOrNull() == SPATIAL_PERMISSION &&
                 results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
         } else if (requestCode == REQUEST_MIC) {
             micDecision.complete(!closed && permissions.firstOrNull() == Manifest.permission.RECORD_AUDIO &&
@@ -540,7 +564,7 @@ class StreamActivity : Activity() {
         if (screenRegistered) unregisterReceiver(screen)
         eyeDecision.complete(false)
         handDecision.complete(false)
-        spatialDecision.complete(false)
+        spatial.decision.complete(false)
         micDecision.complete(false)
         client?.stop()
         super.onDestroy()

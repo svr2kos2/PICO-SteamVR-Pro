@@ -74,11 +74,16 @@ internal class VideoClient(
     private val optics = CompletableFuture<Projection>()
     private data class Motion(val pose: Pose, val gaze: Gaze?, val hands: Hands?)
     private val latestPose = AtomicReference<Motion?>()
-    var anchorStore: AnchorStore? = null
+    @Volatile private var accepted: Stream? = null
+    @Volatile var anchorStore: AnchorStore? = null
+    var onAnchorsNeeded: (() -> Unit)? = null
+    val wantsAnchors get() = !stopped.get() && (accepted?.activeAnchorEpoch ?: 0) != 0
+    val anchorEpoch get() = if (anchorStore?.revoked != false || stopped.get()) 0 else accepted?.activeAnchorEpoch ?: 0
+    private data class Sample(val epoch: Int, val report: AnchorReport)
     private val acknowledgements = ConcurrentLinkedQueue<AnchorAck>()
     private val anchorRequests = ConcurrentLinkedQueue<AnchorRequest>()
-    private val latestAnchor = AtomicReference<AnchorReport?>()
-    @Volatile private var observation: AnchorReport? = null
+    private val latestAnchor = AtomicReference<Sample?>()
+    @Volatile private var observation: Sample? = null
     private val crownReports = CrownOutbox()
     var handshake: CrownHandshake? = null
     @Volatile var passthroughShown: PassthroughReport? = null
@@ -122,7 +127,8 @@ internal class VideoClient(
     val preview = AtomicReference<UUID?>()
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
-    fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?, crown: Boolean): Stream.Offer {
+    fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?, crown: Boolean,
+                  liveAnchors: Boolean): Stream.Offer {
         // Advertise dual HEVC only when a regular decoder exists. Actual instance
         // and resolution limits are checked when the two codecs are configured.
         val hevc = try {
@@ -134,7 +140,7 @@ internal class VideoClient(
             false
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
-            resumable = resumable, resumeId = resumeId, crown = crown, setup = crown)
+            resumable = resumable, resumeId = resumeId, crown = crown, setup = crown, liveAnchors = liveAnchors)
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -203,18 +209,19 @@ internal class VideoClient(
     }
 
     private fun sendPoses(stream: Stream) {
-        var spatial = false
         fun sendReports() {
-            // At most one baseline and one cumulative update per wake. The first
-            // POS1 (+ EYE1) and optional catalog always precede headset inputs.
-            if (offer.version?.crown == true) repeat(2) { crownReports.poll()?.let(stream::sendCrown) }
-            if (!spatial || (latestAnchor.get() == null && acknowledgements.isEmpty())) return
-            if (anchorStore?.hasAccess() != true) {
-                spatial = false
-                return
+            // On live enable, storage may be ready long after the first POS1.
+            val store = anchorStore
+            if (store != null && !stream.catalogSent && stream.activeAnchorEpoch != 0 && store.hasAccess()) {
+                stream.sendCatalog(store.catalog)
+                if (stream.catalogSent) Log.i(TAG, "XAL1 count=" + store.ids.size / 16)
             }
+            if (offer.version?.crown == true) repeat(2) { crownReports.poll()?.let(stream::sendCrown) }
+            if (!stream.catalogSent || (latestAnchor.get() == null && acknowledgements.isEmpty())) return
+            if (store?.hasAccess() != true) return
+            // A write already committed before the switch still needs an acknowledgement.
             while (true) stream.sendAck(acknowledgements.poll() ?: break)
-            latestAnchor.getAndSet(null)?.let(stream::sendAnchor)
+            latestAnchor.getAndSet(null)?.let { stream.sendAnchor(it.report, it.epoch) }
         }
         while (!stopped.get()) {
             wake.take()
@@ -224,12 +231,7 @@ internal class VideoClient(
             val sample = latestPose.getAndSet(null) ?: continue
             stream.sendPose(sample.pose, sample.gaze, sample.hands, if (sent == 0L) handshake?.initial else null)
             if (++sent == 1L) {
-                anchorStore?.takeIf { it.hasAccess() }?.let {
-                    stream.sendCatalog(it.catalog)
-                    spatial = true
-                    Log.i(TAG, "XAL1 count=" + it.ids.size / 16)
-                    sendReports()
-                }
+                sendReports()
                 Log.i(TAG, "POS1 started id=" + sample.pose.id)
                 stream.audio?.let { audio.start(connection.address.address, it) }
             }
@@ -238,9 +240,22 @@ internal class VideoClient(
 
     fun takeAnchorRequest() = anchorRequests.poll()?.bytes()
 
-    fun onAnchor(report: AnchorReport) {
-        observation = report
-        latestAnchor.set(report)
+    fun onAnchor(epoch: Int, report: AnchorReport) {
+        if (epoch == 0 || epoch != anchorEpoch) return
+        val sample = Sample(epoch, report)
+        observation = sample
+        latestAnchor.set(sample)
+        wake.offer(Unit)
+    }
+
+    private fun anchorSync(enabled: Boolean) {
+        if (enabled) {
+            if (anchorStore == null) onAnchorsNeeded?.invoke()
+        } else {
+            observation = null
+            latestAnchor.set(null)
+            anchorRequests.clear()
+        }
         wake.offer(Unit)
     }
 
@@ -349,6 +364,10 @@ internal class VideoClient(
                 handsReady = request.handsReady) {
                 Log.w(TAG, "Projection interrupted (${it.javaClass.simpleName}), retrying ${offer.version}")
             }
+            accepted = stream
+            // Use the accepted policy even after a projection retry, wake or preview.
+            // The live client checks both the current switch and consent on the UI thread.
+            onAnchorsNeeded?.invoke()
             val socket = startup.socket
             val applied = requireNotNull(stream.optics)
             val config = stream.config
@@ -378,9 +397,10 @@ internal class VideoClient(
                 val frame = stream.readLiveFrame(controls, {
                     if (anchorStore?.hasAccess() == true) anchorRequests.add(it)
                 }, ::writeProfile, { word -> crownCommands.offer(word) }, onPreview = { id ->
-                    if (resumeId != null && anchorStore?.hasAccess() == true && observation?.canPreview(id) == true)
+                    if (resumeId != null && anchorStore?.hasAccess() == true &&
+                        observation?.let { it.epoch == anchorEpoch && it.report.canPreview(id) } == true)
                         preview.compareAndSet(null, id)
-                }, resize = resize)
+                }, onAnchorSync = ::anchorSync, resize = resize)
                 if (offer.version?.crown == true) lastVideoMs = SystemClock.elapsedRealtime()
                 val receivedNs = if (timing != null) System.nanoTime() else 0L
                 latestFrame = frame.id

@@ -1,6 +1,7 @@
 #pragma once
 #include <openxr/openxr.h>
 #include <cmath>
+#include <cstdint>
 
 // Filter each UUID independently. A newly discovered room must never inherit
 // another anchor's stability window, even if the poses happen to coincide.
@@ -53,5 +54,32 @@ struct AnchorTracking {
         }
         visible=validSince && t-validSince>=250000000LL;
         return before!=visible;
+    }
+};
+
+// XRA3 identifies the floor-shifted LOCAL frame used by POS1. Losing the
+// last visible anchor changes the snapshot, not this coordinate system.
+struct AnchorReports {
+    using State=AnchorTracking::State;
+    State last=State::Pending;
+    XrTime next=0;
+    int32_t generation=1;
+
+    bool publish(State state,XrTime at) {
+        if (state==last && at<next) return false;
+        next=at+100000000LL;
+        last=state;
+        return true;
+    }
+    // Focus loss or a sync pause only invalidates the visible set. The
+    // floor sample is taken once, so STAGE changes do not move our world.
+    bool invalidate(const XrEventDataReferenceSpaceChangePending* change=nullptr) {
+        if (change) {
+            if (change->referenceSpaceType!=XR_REFERENCE_SPACE_TYPE_LOCAL) return false;
+            generation=generation==INT32_MAX?1:generation+1;
+        }
+        last=State::Pending;
+        next=0;
+        return true;
     }
 };

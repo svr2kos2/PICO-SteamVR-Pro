@@ -37,6 +37,48 @@ XrResult XRAPI_CALL complete(XrSenseDataProviderBD p,XrFutureEXT future,XrFuture
     return finishStatus;
 }
 
+void testReferenceGeneration() {
+    using enum AnchorTracking::State;
+    AnchorReports reports;
+    const auto frame=reports.generation;
+    assert(frame>0);
+    // Starting empty, creating an anchor, briefly losing the last one,
+    // rediscovering it and deleting it all use the original LOCAL frame.
+    for (auto state: {Missing,Tracked,Pending,Tracked,Missing,Tracked,Unavailable}) {
+        assert(reports.publish(state,ms));
+        assert(!reports.publish(state,2*ms));
+        assert(reports.generation==frame);
+    }
+    reports.invalidate(); // focus lost
+    assert(reports.publish(Pending,0));
+    reports.invalidate(); // sync suspended and resumed
+    assert(reports.publish(Pending,0));
+    assert(reports.generation==frame);
+    assert(reports.publish(Tracked,ms));
+    for (unsigned count:{2u,1u}) {
+        reports.next=0; // A UUID was added or removed, another stays visible.
+        assert(reports.publish(AnchorTracking::aggregate(count,false,reports.last),2*ms));
+        assert(reports.last==Tracked && reports.generation==frame);
+    }
+    XrEventDataReferenceSpaceChangePending change{};
+    change.type=XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING;
+    change.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_STAGE;
+    assert(!reports.invalidate(&change));
+    assert(reports.last==Tracked && reports.generation==frame);
+    change.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_LOCAL;
+    assert(reports.invalidate(&change));
+    assert(reports.last==Pending && reports.generation==frame+1);
+    assert(reports.publish(Pending,0));
+    // A second recenter during loss of focus is still a real reset.
+    assert(reports.invalidate(&change));
+    assert(reports.publish(Pending,0));
+    assert(reports.generation==frame+2);
+    reports.generation=INT32_MAX;
+    assert(reports.invalidate(&change));
+    assert(reports.publish(Unavailable,0));
+    assert(reports.generation==1);
+}
+
 void testPreviewLabel() {
     const XrVector3f head{.4f,1.65f,-.7f};
     const auto label=previewLabel({1.2f,2.2f,-2.5f},head,.088f);
@@ -97,6 +139,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateSpace(XrSpace space,XrSpace origin,XrTime
 
 int main() {
     testDelete();
+    testReferenceGeneration();
     testPreviewLabel();
     PreviewExit exit;
     assert(exit.update(ms,true,-1)==0 && !exit.armed);

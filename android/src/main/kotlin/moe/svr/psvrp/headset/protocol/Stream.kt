@@ -16,6 +16,7 @@ private const val CTL1 = 0x43544c31
 private const val XHC1 = 0x58484331
 private const val XHC2 = 0x58484332
 private const val XAS1 = 0x58415331
+private const val XAT1 = 0x58415431
 private const val XAC1 = 0x58414331
 private const val XAD1 = 0x58414431
 private const val XAW1 = 0x58415731
@@ -211,7 +212,7 @@ private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
     config: Config, val optics: Optics?, layout: VideoLayout?,
-    val audio: AudioOffer?, private val version: Version?, private val anchors: Boolean,
+    val audio: AudioOffer?, private val version: Version?, anchors: Boolean, private val switchableAnchors: Boolean,
     private val vrsSupported: Boolean, private val dynamic: Boolean, private val handsEnabled: Boolean,
 ) {
     var config = config
@@ -220,14 +221,20 @@ internal class Stream private constructor(
     private val eyeTracking = layout?.eyeTracking == true
     private val anchorRequests = mutableSetOf<Int>()
     private val anchorWrites = mutableSetOf<Int>()
-    @Volatile private var catalogSent = false
+    @Volatile var catalogSent = false
+        private set
+    // Odd epochs are active. An XR sample taken before a rapid off/on pair
+    // must not be sent as a fresh observation after the second XAT1.
+    @Volatile private var anchorEpoch = if (anchors) 1 else 0
+    val activeAnchorEpoch: Int get() = anchorEpoch.let { if (it and 1 != 0) it else 0 }
     private var lastFrame = 0L
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
     enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
-                       val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false) {
+                       val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
+                       val liveAnchors: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -239,7 +246,11 @@ internal class Stream private constructor(
         PSPM(hands = true, controls = true, spatialOptions = true, preview = true),
         PSPN(dualHevc = true, hands = true, controls = true, spatialOptions = true, preview = true),
         PSPO(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true),
-        PSPP(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true);
+        PSPP(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true),
+        PSPQ(hands = true, controls = true, spatialOptions = true, preview = true, liveAnchors = true),
+        PSPR(dualHevc = true, hands = true, controls = true, spatialOptions = true, preview = true, liveAnchors = true),
+        PSPS(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
+        PSPT(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -248,6 +259,7 @@ internal class Stream private constructor(
         private val input: DataInputStream, private val output: OutputStream,
         val config: Config, val layout: VideoLayout?,
         val audio: AudioOffer? = null, val version: Version? = null, val anchors: Boolean = false,
+        val switchableAnchors: Boolean = false,
     ) {
         companion object {
             fun live(input: DataInputStream, output: OutputStream, version: Version): Offer {
@@ -255,15 +267,13 @@ internal class Stream private constructor(
                 require(video.stereo) { "A live stream requires XRF2" }
                 val layout = VideoLayout.read(input, video, version)
                 val audio = AudioOffer.read(input)
-                val anchors = if (version.spatialOptions) {
+                val policy = if (version.spatialOptions) {
                     require(input.readInt() == XAS1) { "Expected XAS1" }
-                    when (input.readInt()) {
-                        0 -> false
-                        1 -> true
-                        else -> throw IllegalArgumentException("Invalid XAS1")
+                    input.readInt().also {
+                        require(it in 0..1 || (version.liveAnchors && it == 2)) { "Invalid XAS1" }
                     }
-                } else false
-                return Offer(input, output, video, layout, audio, version, anchors)
+                } else 0
+                return Offer(input, output, video, layout, audio, version, policy == 1, version.liveAnchors && policy != 0)
             }
         }
 
@@ -280,7 +290,7 @@ internal class Stream private constructor(
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied, layout, audio, version, anchors,
+            return Stream(input, output, config, applied, layout, audio, version, anchors, switchableAnchors,
                 advertiseVrs, advertiseDynamic, advertiseHands)
         }
     }
@@ -304,8 +314,19 @@ internal class Stream private constructor(
         output.flush()
     }
 
+    @Synchronized private fun switchAnchors(value: Int) {
+        require(switchableAnchors && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XAS1" }
+        // The output lock puts the acknowledgement after all old reports and
+        // before any new ones, without waiting for permissions or disk access.
+        if (anchorEpoch and 1 != value) anchorEpoch++
+        output.write(ByteBuffer.allocate(8).putInt(XAT1).putInt(value).array())
+        output.flush()
+    }
+
     @Synchronized fun sendCatalog(catalog: ByteArray) {
-        check(anchors && lastPose != 0L && !catalogSent)
+        check(lastPose != 0L && !catalogSent)
+        if (activeAnchorEpoch == 0 && switchableAnchors) return
+        check(activeAnchorEpoch != 0)
         output.write(catalog)
         output.flush()
         catalogSent = true
@@ -317,8 +338,9 @@ internal class Stream private constructor(
         output.flush()
     }
 
-    @Synchronized fun sendAnchor(report: AnchorReport) {
+    @Synchronized fun sendAnchor(report: AnchorReport, epoch: Int = activeAnchorEpoch) {
         check(catalogSent)
+        if (epoch == 0 || epoch != activeAnchorEpoch) return
         output.write(report.bytes())
         output.flush()
     }
@@ -349,8 +371,9 @@ internal class Stream private constructor(
                       onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
                       onCrown: ((Int) -> Unit)? = null,
                       onPreview: ((UUID) -> Unit)? = null,
+                      onAnchorSync: ((Boolean) -> Unit)? = null,
                       resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
-        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown, onPreview)
+        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown, onPreview, onAnchorSync)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
@@ -376,13 +399,19 @@ internal class Stream private constructor(
                           onAnchorRequest: ((AnchorRequest) -> Unit)? = null,
                           onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
                           onCrown: ((Int) -> Unit)? = null,
-                          onPreview: ((UUID) -> Unit)? = null): Frame = with(input) {
+                          onPreview: ((UUID) -> Unit)? = null,
+                          onAnchorSync: ((Boolean) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
         while (type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
-            type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1) {
-            if (type == XAP1) {
-                require(version?.preview == true && catalogSent && onPreview != null) { "Unnegotiated anchor preview" }
+            type == XAS1 || type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1) {
+            if (type == XAS1) {
+                require(switchableAnchors && onAnchorSync != null) { "Unnegotiated XAS1" }
+                val value = readInt()
+                switchAnchors(value)
+                onAnchorSync(value == 1)
+            } else if (type == XAP1) {
+                require(version?.preview == true && activeAnchorEpoch != 0 && catalogSent && onPreview != null) { "Unnegotiated anchor preview" }
                 val target = UUID(readLong(), readLong())
                 require(target != UUID(0, 0)) { "Invalid preview UUID" }
                 onPreview(target)
@@ -395,14 +424,14 @@ internal class Stream private constructor(
                 require(command ushr 6 in 1..65535 && command and 63 <= last) { "Invalid headset command" }
                 onCrown(command)
             } else if (type == XAW1) {
-                require(catalogSent && onAnchorWrite != null) { "Unnegotiated anchor write" }
+                require(activeAnchorEpoch != 0 && catalogSent && onAnchorWrite != null) { "Unnegotiated anchor write" }
                 val command = AnchorWrite.read(input)
                 if (anchorWrites.add(command.request)) {
                     require(anchorWrites.size <= 1024) { "Too many anchor writes" }
                     onAnchorWrite(command)
                 }
             } else if (type == XAC1 || type == XAD1) {
-                require(anchors && onAnchorRequest != null) { "Unnegotiated anchor request" }
+                require(activeAnchorEpoch != 0 && (!switchableAnchors || catalogSent) && onAnchorRequest != null) { "Unnegotiated anchor request" }
                 val id = readInt()
                 val command = AnchorRequest(id, if (type == XAD1) UUID(readLong(), readLong()) else null)
                 // Always consume the full command, including a retransmitted delete's UUID.

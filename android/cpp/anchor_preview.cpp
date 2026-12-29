@@ -278,7 +278,7 @@ struct Preview {
             if (event.type==XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) return false;
             if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
                 const auto& change=*reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
-                if (change.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) anchors.invalidate(change.changeTime);
+                anchors.invalidate(&change);
             }
             if (event.type!=XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
             const auto state=reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state;

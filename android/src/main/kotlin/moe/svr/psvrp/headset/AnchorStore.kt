@@ -91,7 +91,7 @@ internal class AnchorRecords(initial: AnchorCatalog, private val save: (AnchorCa
 internal class AnchorStore private constructor(
     private val records: AnchorRecords, private val allowed: () -> Boolean,
 ) {
-    // Prepare both buffers on the disk worker, before starting the XR frame loop.
+    // Prepare both buffers on the disk worker, including during a live enable.
     val installation = records.current.installation
     val catalog = records.current.bytes()
     val ids = ByteBuffer.allocate(16 * records.current.profiles.size).apply {
@@ -99,7 +99,8 @@ internal class AnchorStore private constructor(
     }.array()
     private var keyCommit: CompletableFuture<Int>? = null
 
-    @Volatile private var revoked = false
+    @Volatile var revoked = false
+        private set
 
     fun hasAccess(): Boolean {
         if (!revoked && !allowed()) revoked = true
@@ -144,16 +145,16 @@ internal class AnchorStore private constructor(
                 .get(5, TimeUnit.SECONDS)
         }
 
-        fun open(context: Context, allowed: () -> Boolean): AnchorStore {
+        fun openAsync(context: Context, allowed: () -> Boolean): CompletableFuture<AnchorStore> {
             val app = context.applicationContext
-            // This runs during preflight alongside permission setup, before the OpenXR instance exists.
             return CompletableFuture.supplyAsync({
+                check(allowed()) { "Spatial permission unavailable" }
                 val mounted = records ?: run {
                     val file = file(app)
                     AnchorRecords(file.open(), file::save).also { records = it }
                 }
                 AnchorStore(mounted, allowed)
-            }, disk).get(5, TimeUnit.SECONDS)
+            }, disk)
         }
     }
 }

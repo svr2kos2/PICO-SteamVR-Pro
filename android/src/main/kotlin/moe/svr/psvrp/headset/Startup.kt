@@ -60,10 +60,10 @@ internal class Startup(
     }
 
     private fun withoutPreview(version: Stream.Version) = when (version) {
-        Stream.Version.PSPP -> Stream.Version.PSPL
-        Stream.Version.PSPO -> Stream.Version.PSPK
-        Stream.Version.PSPN -> Stream.Version.PSPH
-        Stream.Version.PSPM -> Stream.Version.PSPG
+        Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
+        Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
+        Stream.Version.PSPR, Stream.Version.PSPN -> Stream.Version.PSPH
+        Stream.Version.PSPQ, Stream.Version.PSPM -> Stream.Version.PSPG
         else -> version
     }
 
@@ -79,11 +79,13 @@ internal class Startup(
 
     fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false,
                   anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null,
-                  crown: Boolean = false, setup: Boolean = false): Stream.Offer {
+                  crown: Boolean = false, setup: Boolean = false, liveAnchors: Boolean = anchors): Stream.Offer {
         requestSession = resumable || resumeId != null
         requestedId = resumeId?.copyOf()
         val preview = anchors && requestSession
         val first = when {
+            preview && liveAnchors && setup -> if (hevc) Stream.Version.PSPT else Stream.Version.PSPS
+            preview && liveAnchors && !crown -> if (hevc) Stream.Version.PSPR else Stream.Version.PSPQ
             preview && setup -> if (hevc) Stream.Version.PSPP else Stream.Version.PSPO
             preview && !crown -> if (hevc) Stream.Version.PSPN else Stream.Version.PSPM
             setup && hevc -> Stream.Version.PSPL
@@ -107,6 +109,10 @@ internal class Startup(
             } catch (e: Connection.NoReply) {
                 val tried = if (requestSession) version else withoutPreview(version)
                 version = when (tried) {
+                    Stream.Version.PSPT -> Stream.Version.PSPP
+                    Stream.Version.PSPS -> Stream.Version.PSPO
+                    Stream.Version.PSPR -> Stream.Version.PSPN
+                    Stream.Version.PSPQ -> Stream.Version.PSPM
                     Stream.Version.PSPP, Stream.Version.PSPO, Stream.Version.PSPN, Stream.Version.PSPM -> withoutPreview(tried)
                     Stream.Version.PSPL -> Stream.Version.PSPJ
                     Stream.Version.PSPK -> Stream.Version.PSPI
@@ -174,7 +180,9 @@ internal class Startup(
             replaceSocket()
             onRetry(error)
             val next = connect(checkNotNull(original.version), retry = true)
-            require(next.config == original.config && next.layout == original.layout && next.anchors == original.anchors) {
+            require(next.config == original.config && next.layout == original.layout &&
+                next.switchableAnchors == original.switchableAnchors &&
+                (original.switchableAnchors || next.anchors == original.anchors)) {
                 "电脑端画面、眼动或空间对齐设置已更改，请重新连接"
             }
             if (input.available() > 0) checkStop()

@@ -28,25 +28,22 @@ class SpatialAnchors {
     std::vector<Candidate> candidates;
     JNIEnv* env{};
     jobject activity{};
-    jmethodID report{},ids{},saved{},removed{},keyResult{},allowed{},request{};
-    int generation=1;
-    State lastState=Pending;
+    jmethodID report{},ids{},saved{},removed{},keyResult{},allowed{},request{},activeEpoch{};
+    jint epoch=0;
+    AnchorReports reports;
     jint requestId=0;
     Result result=Idle;
     XrUuidEXT lastCreated{};
     bool enabled=false,started=false,preview=false;
     unsigned queries=0;
-    XrTime next=0,deadline=0,queryAt=0,settle=0,permissionAt=0,createBy=0;
+    XrTime deadline=0,queryAt=0,settle=0,permissionAt=0,createBy=0;
 
     static bool same(const XrUuidEXT& a,const XrUuidEXT& b) {
         return !memcmp(a.data,b.data,16);
     }
     void send(State state,XrTime t) {
-        if (state==lastState && t<next) return;
-        next=t+100000000LL;
-        if (state!=Tracked && lastState==Tracked) advanceGeneration();
-        lastState=state;
-        if (preview) return; // Read-only, no reports leave this XR session.
+        if (!reports.publish(state,t)) return;
+        if (preview || !epoch) return; // No reports leave a preview or suspended session.
         // A complete snapshot, never a delta. Slot zero is independent of visibility.
         std::vector<XrUuidEXT> uuids{lastCreated};
         std::vector<float> poses;
@@ -67,12 +64,11 @@ class SpatialAnchors {
         require(uid && data,"Anchor report allocation");
         env->SetByteArrayRegion(uid,0,16*uuids.size(),reinterpret_cast<const jbyte*>(uuids.data()));
         if (!poses.empty()) env->SetFloatArrayRegion(data,0,poses.size(),poses.data());
-        env->CallVoidMethod(activity,report,jint(state),jint(generation),requestId,jint(result),uid,data);
+        env->CallVoidMethod(activity,report,epoch,jint(state),jint(reports.generation),requestId,jint(result),uid,data);
         env->DeleteLocalRef(data);
         env->DeleteLocalRef(uid);
         require(!env->ExceptionCheck(),"Anchor report");
     }
-    void advanceGeneration() { generation=generation==INT32_MAX?1:generation+1; }
     void loadKeys() {
         auto bytes=static_cast<jbyteArray>(env->CallObjectMethod(activity,ids));
         require(bytes && !env->ExceptionCheck(),"Anchor keys");
@@ -173,11 +169,11 @@ class SpatialAnchors {
             candidates.erase(hit);
             // Deliberately removing the last visible UUID is not tracking loss.
             if (visible && std::none_of(candidates.begin(),candidates.end(),
-                                        [](const auto& c){return c.tracking.visible;})) lastState=Missing;
+                                        [](const auto& c){return c.tracking.visible;})) reports.last=Missing;
         }
         release(temporary);
         result=Deleted;
-        next=0;
+        reports.next=0;
         INFO("PICO spatial anchor unpersisted locally");
     }
     void cancelJob() {
@@ -255,7 +251,7 @@ class SpatialAnchors {
             queryAt=0;
         }
         result=Persisted;
-        next=0;
+        reports.next=0;
     }
     void advance(XrSpace world,XrSpace head,XrTime t) {
         if (job==SaveIndex || job==RemoveIndex) {
@@ -310,12 +306,12 @@ class SpatialAnchors {
         unsigned visible=0;
         bool warming=false;
         for (auto& c:candidates) {
-            if (c.tracking.update(c.space,world,t)) next=0;
+            if (c.tracking.update(c.space,world,t)) reports.next=0;
             if (c.tracking.visible) ++visible;
             else if (c.tracking.validSince) warming=true;
         }
         const bool querying=candidates.size()<keys.size() && queries<2;
-        return AnchorTracking::aggregate(visible,warming || querying,lastState);
+        return AnchorTracking::aggregate(visible,warming || querying,reports.last);
     }
     void takeRequest(XrTime t,bool focused) {
         if (result==Processing) return;
@@ -334,7 +330,7 @@ class SpatialAnchors {
         require(requestId && (n==4 || !removal.matches({})),"Invalid anchor request");
         result=enabled && focused?Processing:Failed;
         createBy=t+12000000000LL;
-        next=0;
+        reports.next=0;
     }
 public:
     bool configure(JNIEnv* e,jobject a,const std::vector<XrExtensionProperties>& available,
@@ -350,7 +346,8 @@ public:
             removed=env->GetMethodID(cls,"anchorRemoved","([B)V");
             keyResult=env->GetMethodID(cls,"anchorKeyResult","()I");
             request=env->GetMethodID(cls,"anchorRequest","()[B");
-            report=env->GetMethodID(cls,"anchorReport","(IIII[B[F)V");
+            activeEpoch=env->GetMethodID(cls,"anchorEpoch","()I");
+            report=env->GetMethodID(cls,"anchorReport","(IIIII[B[F)V");
         }
         if (mode) allowed=env->GetMethodID(cls,"anchorAllowed","()Z");
         env->DeleteLocalRef(cls);
@@ -368,21 +365,33 @@ public:
         xr=instance; session=s; enabled=supported;
         if (report) INFO("PICO anchors enabled=%d",enabled);
     }
-    void invalidate(XrTime at=0) {
-        if (!allowed || !enabled) return;
-        if (lastState!=Tracked) advanceGeneration();
-        settle=std::max<XrTime>(settle,at+300000000LL);
+    void invalidate(const XrEventDataReferenceSpaceChangePending* change=nullptr) {
+        if (!allowed || !reports.invalidate(change)) return;
+        if (change) settle=std::max<XrTime>(settle,change->changeTime+300000000LL);
         for (auto& c:candidates) c.tracking={};
-        next=queryAt=queries=0;
-        send(Pending,0);
+        queryAt=queries=0;
+        send(enabled?Pending:Unavailable,0);
     }
     void tick(XrSpace world,XrSpace head,XrTime t,bool focused) {
         if (!allowed) return;
         try {
-            if (!preview) takeRequest(t,focused);
+            if (!preview) {
+                const jint current=env->CallIntMethod(activity,activeEpoch);
+                require(!env->ExceptionCheck(),"Anchor sync status");
+                if (epoch!=current) {
+                    epoch=current;
+                    reports.invalidate();
+                    for (auto& c:candidates) c.tracking={};
+                    queryAt=queries=0;
+                }
+                // No provider startup, new queries or localization while off.
+                // Complete any already dispatched XR futures and disk commits.
+                if (!epoch && job==None) return;
+                if (epoch) takeRequest(t,focused);
+            }
             if (!enabled) { send(Unavailable,t); return; }
             if (!focused) { send(Pending,t); return; }
-            if (t>=permissionAt || !next) {
+            if (t>=permissionAt || !reports.next) {
                 require(env->CallBooleanMethod(activity,allowed),"Spatial permission unavailable");
                 permissionAt=t+100000000LL;
             }
@@ -399,10 +408,10 @@ public:
                 } else {
                     release(temporary);
                     result=Failed;
-                    next=0;
+                    reports.next=0;
                 }
             }
-            send(observe(world,t),t);
+            if (preview || epoch) send(observe(world,t),t);
         } catch (const std::exception& ex) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             WARN("PICO anchor unavailable: %s",ex.what());
@@ -412,7 +421,7 @@ public:
         }
     }
     bool previewPose(XrPosef& pose) const {
-        if (!preview || !enabled || lastState!=Tracked || candidates.size()!=1 ||
+        if (!preview || !enabled || reports.last!=Tracked || candidates.size()!=1 ||
             !candidates.front().tracking.visible) return false;
         pose=candidates.front().tracking.reference;
         return true;
