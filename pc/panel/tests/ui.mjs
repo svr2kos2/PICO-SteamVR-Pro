@@ -1616,7 +1616,7 @@ async function checkHeadsetSetup(page, text) {
   const configure = page.getByRole("button", { name: "通过 ADB 开启" });
   const addPower = page.getByRole("button", { name: "通过 ADB 加入白名单" });
   const powerNote = page.locator("#dial-setup-note");
-  const powerReady = text("PSVRP 已加入电池优化白名单。");
+  const powerReady = text("「PSVRP 头显输入」已加入电池优化白名单。");
   const refresh = () => text("刷新状态").click();
   const report = async changes => {
     await page.evaluate(value => Object.assign(window.testState.stream.headset_input, value), changes);
@@ -1678,7 +1678,7 @@ async function checkHeadsetSetup(page, text) {
   await page.evaluate(() => { window.testState.headset_setup.can_configure = true; });
   await refresh();
   await configure.waitFor();
-  assert.match(await powerNote.innerText(), /无障碍服务.*开启时会同时将.*电池优化白名单.*待机耗电/s);
+  assert.match(await powerNote.innerText(), /安装「PSVRP 头显输入」.*无障碍服务.*开启时仅将输入组件加入电池优化白名单.*待机耗电/s);
   assert.equal(await addPower.count(), 0);
   await report({ power_allowlisted: true });
   await powerReady.waitFor();
@@ -1730,7 +1730,7 @@ async function checkHeadsetSetup(page, text) {
   await refresh();
   await addPower.waitFor();
   assert.equal(await configure.count(), 0);
-  assert.match(await powerNote.innerText(), /电池优化白名单.*待机耗电/);
+  assert.match(await powerNote.innerText(), /将「PSVRP 头显输入」加入电池优化白名单.*待机耗电/);
   await addPower.click();
   assert(await text("正在加入…").isDisabled());
   assert.deepEqual((await changes()).slice(3), [["configure_headset", {}]]);

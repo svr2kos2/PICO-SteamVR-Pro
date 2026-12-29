@@ -32,6 +32,7 @@ androidComponents.onVariants { variant ->
 val legendBuild = providers.gradleProperty("legendPlus").orNull == "true"
 android {
     namespace = "dev.svr2k.psvrp.headset"
+    sourceSets["main"].java.srcDir("shared/src/main/kotlin")
     compileSdk = 35
     ndkVersion = "28.2.13676358"
 

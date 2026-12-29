@@ -128,9 +128,9 @@
             {:else}
               <div class="adb-bar">
                 <p class="warning" id="dial-setup-note">
-                  {#if needsGrant}接管头显按键和主菜单需要无障碍服务。{/if}
+                  {#if needsGrant}接管按键和主菜单需在头显安装「PSVRP 头显输入」并开启无障碍服务。{/if}
                   {#if input.power_allowlisted !== true}
-                    {needsGrant ? "开启时会同时将" : "将"} PSVRP 主应用加入电池优化白名单，可减少休眠后接管失效的情况，但可能增加待机耗电。
+                    {needsGrant ? "开启时仅将输入组件" : "将「PSVRP 头显输入」"}加入电池优化白名单，可减少休眠后接管失效的情况，但可能增加待机耗电。
                   {/if}
                 </p>
                 <button id="dial-enable-accessibility" class="primary" aria-describedby="dial-setup-note"
@@ -143,7 +143,7 @@
             {/if}
           {/if}
           {#if input.power_allowlisted === true}
-            <p role="status">PSVRP 已加入电池优化白名单。</p>
+            <p role="status">「PSVRP 头显输入」已加入电池优化白名单。</p>
           {/if}
           {#if setup?.message && (needsGrant || input.power_allowlisted !== true)}
             <p role="status">{setup.message}</p>

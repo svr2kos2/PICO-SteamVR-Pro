@@ -40,7 +40,7 @@ Windows 开发预览。托管核心在驱动可用时自动开启串流服务，
 
 接管项目默认关闭，可离线设置，连接并获得无障碍授权后自动同步到头显。升级时，如果电脑还没有保存过接管设置，首次收到已授权头显的设置时会沿用原有选择。
 
-无障碍服务未开启时，请在串流时连接同一台头显的 ADB，在「输入 → 头显按键」中点击「通过 ADB 开启」。电脑同时将主应用加入电池优化白名单，减少休眠后接管失效的情况，可能增加待机耗电。已授权但未加入时可单独补加。若面板提示无法匹配头显，请重新连接串流后再试。头显分别回报授权、绑定和白名单状态，服务绑定后才能接管。
+先安装同一签名的主程序和「PSVRP 头显输入」。无障碍服务未开启时，请在串流时连接同一台头显的 ADB，在「输入 → 头显按键」中点击「通过 ADB 开启」。电脑同时仅将独立输入组件加入电池优化白名单，减少休眠后接管失效的情况，可能增加待机耗电。已授权但未加入时可单独补加。若面板提示无法匹配头显，请重新连接串流后再试。头显分别回报授权、绑定和白名单状态，服务绑定后才能接管。
 
 1. 在「输入 → 头显按键」勾选「旋转控制」后才能编辑「旋转」。正对旋钮时，逆时针增强透视，顺时针调高串流音量或亮度。
 2. 勾选「拦截旋钮按下」后才能编辑「短按」。默认不分配，也可设为切换透视。选了透视但功能关闭时，可点击提示前往「环境 → 透视」。
@@ -247,7 +247,7 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 `set_dial` 保存电脑上的 `dial`，包含固定为 `true` 的 `enabled`、`rotation`（`passthrough`、`volume` 或 `brightness`）和 `press`（`off` 或 `passthrough_toggle`）。`headset_control` 发送 `action`。0–31 是五个开关的完整掩码，低位到高位依次为 AI、旋钮按下、音量加、音量减、旋转。32 和 33 分别在线暂停和恢复本次接管。电脑保存的开关取自 `capture.settings` 和 `capture.home`，`stream.headset_input` 中的 `rotating`、`intercept` 和 `navigation` 分别表示实际旋转订阅、按键拦截与菜单拦截。等待确认时仍可编辑偏好。
 
-`configure_headset` 无参数，手动配置无障碍服务和电池优化白名单，只补缺项。进度和诊断见 `headset_setup` 的 `can_configure`、`busy`、`message`、`error`。当前例外状态见 `stream.headset_input.power_allowlisted`，未上报时为 `null`。`set_home_capture` 接受 `enabled`。
+`configure_headset` 无参数，手动配置独立输入 APK 的无障碍服务和电池优化白名单，只补缺项。进度和诊断见 `headset_setup` 的 `can_configure`、`busy`、`message`、`error`。当前例外状态见 `stream.headset_input.power_allowlisted`，未上报时为 `null`。`set_home_capture` 接受 `enabled`。
 
 `set_passthrough` 始终提交 `enabled`、`arms`、`protect_overlay` 和 `projection_correction`，已保存的选择从顶层 `passthrough` 读取。旧偏好缺少 `projection_correction` 时默认关闭。`stream.projection_mode` 来自 PC 驱动，`native` 表示头显原始投影，`calibrated` 表示标定投影，`unavailable` 表示标定投影不可用，驱动使用头显原始投影。值为 `null` 或缺失时等待驱动回报。
 

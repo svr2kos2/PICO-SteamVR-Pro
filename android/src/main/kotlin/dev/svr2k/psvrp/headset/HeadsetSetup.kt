@@ -1,7 +1,13 @@
 package dev.svr2k.psvrp.headset
 
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.PowerManager
+import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
+import dev.svr2k.psvrp.input.InputProtocol
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.SecureRandom
@@ -46,17 +52,44 @@ internal data class SetupSnapshot(
 internal object HeadsetSetup {
     private external fun maskStatus(): Int
 
-    fun read(context: Context, modern: Boolean): SetupSnapshot {
-        val service = CrownService.bound
-        val bound = if (service == null) false else service.connected()
-        val grant = CrownService.granted(context)
+    private fun granted(context: Context): Boolean? {
+        val component = ComponentName(InputProtocol.PACKAGE, InputProtocol.SERVICE)
+        // On wake, a granted service can be temporarily missing from the bound list.
+        // This is only the grant. Capturing events still requires an actual binding.
+        var inaccessible = false
+        val saved = try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        } catch (_: RuntimeException) {
+            inaccessible = true
+            null
+        }
+        if (saved != null) return saved.splitToSequence(':').any {
+            ComponentName.unflattenFromString(it) == component
+        }
+        return try {
+            val listed = context.getSystemService(AccessibilityManager::class.java)
+                .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
+                    val service = it.resolveInfo.serviceInfo
+                    service.packageName == component.packageName && service.name == component.className
+                }
+            if (!listed && inaccessible) null else listed
+        } catch (_: RuntimeException) { null }
+    }
+
+    fun trustedInput(context: Context): Boolean = try {
+        context.packageManager.checkSignatures(context.packageName, InputProtocol.PACKAGE) ==
+            PackageManager.SIGNATURE_MATCH
+    } catch (_: RuntimeException) { false }
+
+    fun read(context: Context, modern: Boolean, trusted: Boolean = trustedInput(context)): SetupSnapshot {
+        val grant = if (trusted) granted(context) else false
         val mask = if (modern) try {
             maskStatus()
         } catch (_: LinkageError) { 0 } else 0
-        val powerAllowlisted = if (modern) try {
-            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName)
+        val powerAllowlisted = if (modern && trusted) try {
+            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(InputProtocol.PACKAGE)
         } catch (_: RuntimeException) { null } else null
-        return SetupSnapshot(grant, bound, mask, powerAllowlisted)
+        return SetupSnapshot(grant, false, mask, powerAllowlisted)
     }
 }
 
@@ -64,11 +97,12 @@ internal object HeadsetSetup {
 internal class SessionMarker private constructor(private val file: File?, val nonce: ByteArray) : AutoCloseable {
     companion object {
         private const val NAME = "psvrp-session-id"
+        private const val INPUT = "psvrp-input-id"
         private fun hex(bytes: ByteArray) = bytes.joinToString("") {
             (it.toInt() and 255).toString(16).padStart(2, '0')
         }
 
-        @Synchronized fun create(directory: File?): SessionMarker {
+        @Synchronized fun create(directory: File?, trustedInput: Boolean = false): SessionMarker {
             if (directory != null) try {
                 val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
                 check(nonce.any { it != 0.toByte() })
@@ -76,6 +110,10 @@ internal class SessionMarker private constructor(private val file: File?, val no
                 val text = hex(nonce)
                 file.writeText(text, Charsets.US_ASCII)
                 check(file.length() == 32L && file.readText(Charsets.US_ASCII) == text)
+                // Input setup requires the signed companion. Keep arm setup independent.
+                if (trustedInput) runCatching {
+                    File(directory, INPUT).writeText(text, Charsets.US_ASCII)
+                }
                 return SessionMarker(file, nonce)
             } catch (_: Exception) {
                 // A configuration check must never prevent video playback.
@@ -88,8 +126,9 @@ internal class SessionMarker private constructor(private val file: File?, val no
         // A late close must not remove a subsequent connection's marker.
         val marker = file ?: return
         synchronized(Companion) {
-            runCatching {
-                if (marker.length() == 32L && marker.readText(Charsets.US_ASCII) == hex(nonce)) marker.delete()
+            for (candidate in listOf(marker, File(marker.parentFile, INPUT))) runCatching {
+                if (candidate.length() == 32L && candidate.readText(Charsets.US_ASCII) == hex(nonce))
+                    candidate.delete()
             }
         }
     }

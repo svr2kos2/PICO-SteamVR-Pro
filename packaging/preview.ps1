@@ -1,6 +1,6 @@
 #Requires -Version 7.3
 [CmdletBinding()]
-param([switch]$Preflight, [string]$ApkPath)
+param([switch]$Preflight, [string]$ApkPath, [string]$InputApkPath)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -24,7 +24,7 @@ try {
     foreach ($file in $files.GetEnumerator()) {
         Copy-Item -LiteralPath (Join-Path $root $file.Value) -Destination (Join-Path $stage $file.Key)
     }
-    & "$PSScriptRoot\check.ps1" -Directory $stage -ApkPath $ApkPath
+    & "$PSScriptRoot\check.ps1" -Directory $stage -ApkPath $ApkPath -InputApkPath $InputApkPath
     [IO.Directory]::CreateDirectory($dest) | Out-Null
     foreach ($directory in $previewDirs) { [IO.Directory]::CreateDirectory((Join-Path $dest $directory)) | Out-Null }
     $installed = @()

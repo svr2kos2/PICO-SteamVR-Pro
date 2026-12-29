@@ -10,6 +10,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Get-VariantApk([string]$Module, [string]$Variant, [string]$Package) {
+    $output = Join-Path $Module "build\outputs\apk\$Variant"
+    $meta = Get-Content -LiteralPath (Join-Path $output 'output-metadata.json') -Raw | ConvertFrom-Json
+    if ($meta.applicationId -cne $Package -or $meta.variantName -ne $Variant -or $meta.elements.Count -ne 1) {
+        throw "Expected one $Variant APK for $Package."
+    }
+    Join-Path $output $meta.elements[0].outputFile
+}
+
 # Use the caller's toolchain or a standard Studio installation. Keep all
 # environment overrides local, including when invoked via another .ps1 file.
 $oldJava = $env:JAVA_HOME
@@ -39,15 +48,12 @@ try {
     if ($Offline) { $options += '--offline' }
     if ($LegendPlus) { $options += '-PlegendPlus=true' }
     if (!$ProbeOnly) {
+        # Unqualified Gradle tasks cover the headset and :input modules.
         & $gradle @options "test$($variant)UnitTest" "assemble$variant"
         if ($LASTEXITCODE) { throw 'Headset tests or APK build failed.' }
-        $output = Join-Path $PSScriptRoot "build\outputs\apk\$variant"
-        $meta = Get-Content -LiteralPath (Join-Path $output 'output-metadata.json') -Raw | ConvertFrom-Json
         $appId = if ($LegendPlus) { 'dev.svr2k.psvrp.legend' } else { 'dev.svr2k.psvrp.headset' }
-        if ($meta.applicationId -ne $appId -or $meta.elements.Count -ne 1) {
-            throw 'Expected one PSVRP headset APK.'
-        }
-        $apk = Join-Path $output $meta.elements[0].outputFile
+        $apk = Get-VariantApk $PSScriptRoot $variant $appId
+        $inputApk = Get-VariantApk "$PSScriptRoot\input" $variant 'dev.svr2k.psvrp.input'
         $archive = [IO.Compression.ZipFile]::OpenRead($apk)
         try {
             foreach ($name in 'libopenxr_loader.so','libpsvrp_headset.so') {
@@ -55,7 +61,13 @@ try {
                 if (!$entry -or !$entry.Length) { throw "Missing arm64 OpenXR library $name" }
             }
         } finally { $archive.Dispose() }
-        Get-FileHash -LiteralPath $apk -Algorithm SHA256
+        $archive = [IO.Compression.ZipFile]::OpenRead($inputApk)
+        try {
+            if (!$archive.GetEntry('classes.dex').Length -or $archive.Entries.FullName -match '^(lib|assets)/') {
+                throw 'Expected an input APK with classes.dex and no native libraries or assets.'
+            }
+        } finally { $archive.Dispose() }
+        Get-FileHash -LiteralPath $apk,$inputApk -Algorithm SHA256
     }
     $probes = @()
     if ($PSBoundParameters.ContainsKey('ProbePort') -or ($ProbeOnly -and !$AudioProbePort)) {
@@ -63,7 +75,7 @@ try {
     }
     if ($AudioProbePort) { $probes += "-PaudioProbePort=$AudioProbePort" }
     if ($probes.Count -gt 0) {
-        & $gradle @options "test$($variant)UnitTest" @probes
+        & $gradle @options ":test$($variant)UnitTest" @probes
         if ($LASTEXITCODE) { throw 'Headset TCP probe failed.' }
     }
 } finally {

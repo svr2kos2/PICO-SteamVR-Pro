@@ -1,52 +1,24 @@
-package dev.svr2k.psvrp.headset
+package dev.svr2k.psvrp.input
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import android.provider.Settings
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityManager
 import kotlin.math.roundToInt
 
-/** Bound solely by Android. No window events, screen access, gesture injection or separate IPC. */
+/** Bound solely by Android. No window events, screen access, gesture injection or networking. */
 class CrownService : AccessibilityService() {
     companion object {
         @Volatile internal var bound: CrownService? = null
             private set
-
-        internal fun granted(context: Context): Boolean? {
-            val component = ComponentName(context, CrownService::class.java)
-            // On wake, a granted service can be temporarily missing from the bound list.
-            // This is only the grant. Capturing events still requires an actual binding.
-            var inaccessible = false
-            val saved = try {
-                Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            } catch (_: RuntimeException) {
-                inaccessible = true
-                null
-            }
-            if (saved != null) return saved.splitToSequence(':').any {
-                ComponentName.unflattenFromString(it) == component
-            }
-            return try {
-                val listed = context.getSystemService(AccessibilityManager::class.java)
-                    .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
-                        val service = it.resolveInfo.serviceInfo
-                        service.packageName == context.packageName && service.name == component.className
-                    }
-                if (!listed && inaccessible) null else listed
-            } catch (_: RuntimeException) { null }
-        }
     }
 
-    private var owner: CrownController? = null
+    private var owner: InputBridge? = null
     private var selection = 0
     private var since = 0L
 
@@ -59,10 +31,10 @@ class CrownService : AccessibilityService() {
     }
 
     /** A stale service after device sleep may have lost its connection without onUnbind. */
-    private fun configure(target: CrownController?, settings: Int): Boolean {
+    private fun configure(target: InputBridge?, settings: Int): Boolean {
         val filter = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-        val keys = settings and 15 != 0 || CrownState.navigation(settings)
-        val sources = if (settings and CrownState.ROTATE != 0) InputDevice.SOURCE_ROTARY_ENCODER else 0
+        val keys = settings and 15 != 0 || settings and InputProtocol.HOME != 0
+        val sources = if (settings and InputProtocol.ROTATE != 0) InputDevice.SOURCE_ROTARY_ENCODER else 0
         owner = null
         selection = 0
         return try {
@@ -86,12 +58,12 @@ class CrownService : AccessibilityService() {
                     serviceInfo = info
                 }
             }
-            Log.w(TAG, "Crown input unavailable, waiting for Android to reconnect", error)
+            Log.w("PSVRP-Input", "Crown input unavailable, waiting for Android to reconnect", error)
             false
         }
     }
 
-    internal fun capture(target: CrownController, settings: Int): Boolean {
+    internal fun capture(target: InputBridge, settings: Int): Boolean {
         if (owner != null && owner !== target) return false
         if (settings == 0) {
             if (owner === target) configure(null, 0)
@@ -102,7 +74,7 @@ class CrownService : AccessibilityService() {
 
     override fun onMotionEvent(event: MotionEvent) {
         val target = owner ?: return
-        if (selection and CrownState.ROTATE == 0 || event.actionMasked != MotionEvent.ACTION_SCROLL ||
+        if (selection and InputProtocol.ROTATE == 0 || event.actionMasked != MotionEvent.ACTION_SCROLL ||
             !event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER) || event.eventTime < since ||
             event.device?.name != "angle_sensor") return
         fun angle(value: Float) = if (value.isFinite()) value.roundToInt().toLong() else 0L
@@ -125,7 +97,7 @@ class CrownService : AccessibilityService() {
         if (bound === this) bound = null
         val target = owner
         owner = null
-        target?.refresh()
+        target?.unavailable()
         return super.onUnbind(intent)
     }
 

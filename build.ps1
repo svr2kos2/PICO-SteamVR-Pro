@@ -38,6 +38,7 @@ try {
         & "$PSScriptRoot\android\build.ps1" -Offline:$Offline
         & "$PSScriptRoot\protocol\test.ps1" -Offline:$Offline
         $preview.ApkPath = "$PSScriptRoot\android\build\outputs\apk\debug\psvrp-headset-debug.apk"
+        $preview.InputApkPath = "$PSScriptRoot\android\input\build\outputs\apk\debug\input-debug.apk"
     }
 
     Push-Location -LiteralPath "$PSScriptRoot\pc\panel"

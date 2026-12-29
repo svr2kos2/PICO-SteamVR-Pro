@@ -12,7 +12,7 @@
 
 保留 `dist` 内的 `PSVRP.exe`、`psvrp-core.exe` 和 `psvrp_pro\` 驱动目录。面板需要 Windows x64 和 WebView2。关闭面板窗口后托盘继续工作。再次打开主程序会显示已有实例的窗口。
 
-1. 电脑需要已初始化的 SteamVR 和支持 NVENC API 13 的 NVIDIA 显卡及驱动。所选格式需支持双路并发编码，头显需支持对应的双路解码。先关闭已有 SteamVR。头显安装[调试 APK](android/README.md)。
+1. 电脑需要已初始化的 SteamVR 和支持 NVENC API 13 的 NVIDIA 显卡及驱动。所选格式需支持双路并发编码，头显需支持对应的双路解码。先关闭已有 SteamVR。在头显安装[主程序和输入组件](android/README.md#从源码构建)。仅串流可只装主程序。
 2. 电脑和头显接入同一可信局域网。打开 `PSVRP.exe` 即自动开始监听。「概览」可随时关闭或开启服务。若 Windows 提示联网，仅在可信专用网络允许核心通信。
 3. 在头显打开 PICO SteamVR Pro，应用自动搜索局域网，点选可信电脑的 IP 即可连接。也可手动输入 IPv4 地址和端口 `9944`。拿到有效双眼视锥和头部位姿后，电脑自动启动 SteamVR，默认使用你的个人环境。
 4. 面板显示「正在串流」后可启动 VR 场景。断线后面板显示「头显待机」，PSVRP 保留本次 SteamVR 会话，等待重连没有时限。两端更新后，串流中休眠，唤醒并回到原串流界面时会自动尝试恢复。头显 IP 可以改变，电脑 IP 和端口需保持不变。
@@ -34,7 +34,7 @@
 
 **[透视](docs/streaming.md#头显透视与无障碍)** 在 PC「环境 → 透视」保存偏好，打开总开关后用旋钮或手势调节强度。普通透视和浮窗保护无需无障碍授权。手臂分割需要调整时，连接同一台头显的 ADB，电脑会按需临时配置，由头显应用确认。关闭总开关时电脑会通过 ADB 请求恢复原值，断开串流后头显也会自行恢复。
 
-**[头显按键](docs/streaming.md#头显按键)** 在 PC「输入 → 头显按键」勾选「旋转控制」或「拦截旋钮按下」后，即可编辑对应动作。「接管返回主菜单」在同一卡片中独立控制旋钮弹窗和掌心菜单图标。串流时连接同一台 B3110 的 ADB，点「通过 ADB 开启」授权无障碍服务，并将 PSVRP 主应用加入电池优化白名单，减少休眠后接管失效的情况。此设置可能增加待机耗电。接管旋钮按下或主菜单时，长按旋钮 3 秒可暂停本次接管。
+**[头显按键](docs/streaming.md#头显按键)** 在 PC「输入 → 头显按键」勾选「旋转控制」或「拦截旋钮按下」后，即可编辑对应动作。「接管返回主菜单」在同一卡片中独立控制旋钮弹窗和掌心菜单图标。串流时连接同一台 B3110 的 ADB，点「通过 ADB 开启」授权无障碍服务，并只将「PSVRP 头显输入」加入电池优化白名单，减少休眠后接管失效的情况。此设置可能增加待机耗电。接管旋钮按下或主菜单时，长按旋钮 3 秒可暂停本次接管。
 
 **[手柄自动融合](docs/streaming.md#手柄自动融合)** 默认关闭。首次打开「输入 → 手柄自动融合」即可选择「自动识别」或用户电脑上的 Lighthouse 手柄预设。列表从当前用户的 SteamVR 安装目录生成。已配对且能判断左右手时，预设在下次启动 SteamVR 时直接生效，缺少注册信息时再由原驱动学习。使用个人 SteamVR 环境，建议先对齐两个空间。Dashboard 中拿起手柄会接管激光，放下当前手柄后同侧恢复视线瞄准。扣扳机或用裸手捏合食指即可换手并点击。游戏沿用手柄原有绑定，无需给 SteamVR 或 OpenHouse 安装补丁。其他型号的接入方式见[手柄融合适配指南](docs/controller-fusion.md)。
 
@@ -80,7 +80,7 @@ rustup target add wasm32-unknown-unknown
 | `.\android\build.ps1` | 单独构建[头显客户端](android/README.md) |
 | `.\native\build-driver.ps1 -TestGpu` | 运行真实 D3D11 和 NVENC 编码测试，不启动 SteamVR |
 
-`-Full` 还需要 JDK 21、Gradle 8.13、Android SDK 35、Build Tools 35.0.0、NDK 28.2.13676358 和 Android SDK CMake 3.22.1。调试 APK 保留在 `android\build\outputs\apk\debug\`。这些命令不安装应用，不启动 SteamVR，不需要头显或 Python。
+`-Full` 还需要 JDK 21、Gradle 8.13、Android SDK 35、Build Tools 35.0.0、NDK 28.2.13676358 和 Android SDK CMake 3.22.1。主程序和输入组件的调试 APK 分别保留在 `android\build\outputs\apk\debug\` 和 `android\input\build\outputs\apk\debug\`。这些命令不安装应用，不启动 SteamVR，不需要头显或 Python。
 
 ## 组件
 
@@ -90,7 +90,7 @@ rustup target add wasm32-unknown-unknown
 | [pc/panel](pc/panel) | Windows 入口、系统托盘与控制面板，见[音频设置](docs/audio.png) |
 | [pc/channel](pc/channel) 与 [native](native) | PVR1 共享内存、OpenVR 头显驱动、D3D11 合成和 NVENC |
 | [pc/protocol](pc/protocol) 与 [protocol](protocol) | 视频、位姿、双向音频协议以及跨语言合成样本 |
-| [android](android) | 单 APK，局域网连接、头追、双路 AVC 或 HEVC 解码、OpenXR 投影与离线自检 |
+| [android](android) | 主程序负责连接、头追、双路解码和 OpenXR 投影，独立输入组件负责旋钮和按键 |
 | [modules](modules) | 内置功能边界、Wasm 手势与导入示例 |
 | [packaging](packaging) | 桌面文件清单、产物更新与只读校验 |
 

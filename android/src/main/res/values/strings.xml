@@ -19,8 +19,6 @@
     <string name="offline">离线预览</string>
     <string name="close_preview">收起预览</string>
     <string name="connect">连接</string>
-    <string name="crown_service">PSVRP 旋钮和按键</string>
-    <string name="crown_description">在头显上点选电脑连接后，电脑可接管旋转、旋钮按下、AI 键、音量键和返回主菜单。仅在前台串流时发送所选输入，失焦或断开后归还系统。不读取屏幕内容。接管旋钮按下或返回主菜单时，长按旋钮 3 秒可暂停本次接管。</string>
     <string name="expected">双眼测试帧　左眼蓝色 · 右眼橙色</string>
     <string name="offline_active">正在校验内置样例…</string>
     <string name="bad_address">请输入 1 至 65535 之间的端口。</string>

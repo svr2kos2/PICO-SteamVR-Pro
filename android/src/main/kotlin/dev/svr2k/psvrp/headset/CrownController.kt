@@ -27,7 +27,7 @@ internal class CrownController(
     @Volatile private var state = CrownState()
     private var link: VideoClient? = null
     private var setup = SetupSnapshot(null, null, 0)
-    private var service: CrownService? = null
+    private val input = CrownLink(activity, this)
     private var nextCheck = 0L
     private var nextReport = 0L
     private var lease = 0L
@@ -41,7 +41,7 @@ internal class CrownController(
     fun updateForeground() = heartbeat.update(foreground())
 
     private fun release(report: Boolean = false) {
-        service?.capture(this, 0)
+        input.close()
         navigation.update(false)
         lease = 0
         // Invalidate held keys and pending long presses on a temporary pause
@@ -51,7 +51,7 @@ internal class CrownController(
             val reset = state.configure(false, false)
             if (reset && video === current() && video.crownLive) publish(reset = true)
         }
-        service = null
+        setup = setup.copy(bound = false)
         nextCheck = 0
     }
 
@@ -66,8 +66,9 @@ internal class CrownController(
     /** Before streaming, on the XR worker. The marker is never written by a frame callback. */
     fun prepare(): CrownHandshake {
         val directory = try { activity.getExternalFilesDir(null) } catch (_: RuntimeException) { null }
-        val snapshot = HeadsetSetup.read(activity, true)
-        return CrownHandshake(newState(), SessionMarker.create(directory), snapshot)
+        val trusted = HeadsetSetup.trustedInput(activity)
+        val snapshot = HeadsetSetup.read(activity, true, trusted)
+        return CrownHandshake(newState(), SessionMarker.create(directory, trusted), snapshot)
     }
 
     private fun focused(video: VideoClient) =
@@ -121,20 +122,24 @@ internal class CrownController(
             nextReport = 0
         }
         val now = SystemClock.elapsedRealtime()
-        val candidate = CrownService.bound
-        if (now >= nextCheck || service !== candidate) {
-            val latest = HeadsetSetup.read(activity, video.handshake != null)
-            if (setup != latest || service !== candidate) nextReport = 0
+        if (now >= nextCheck) {
+            val latest = HeadsetSetup.read(activity, video.handshake != null).copy(bound = setup.bound)
+            if (setup != latest) nextReport = 0
             setup = latest
-            service = candidate
             nextCheck = now + 1_000
         }
-        if (state.escape(now)) nextReport = 0
+        if (input.armed(now) && state.escape(now)) nextReport = 0
         processCommand(video)
         val focused = !blur && !state.paused && (lease == 0L || now < lease) && focused(video)
-        val selected = state.requested(focused && setup.authorized && setup.bound == true,
+        val selected = state.requested(focused && setup.authorized,
             video.handshake != null && navigation.available)
-        val armed = service?.capture(this, selected) == true
+        if (setup.authorized) input.update(selected, now) else input.close()
+        val bound = input.bound(now)
+        if (bound != setup.bound) {
+            setup = setup.copy(bound = bound)
+            nextReport = 0
+        }
+        val armed = input.armed(now)
         navigation.update(armed && CrownState.navigation(selected))
         val reset = state.configure(focused, armed, navigation.active)
         lease = if (armed) now + CrownState.LEASE_MS else 0
@@ -143,10 +148,9 @@ internal class CrownController(
 
     private fun publish(reset: Boolean = false) {
         val video = link ?: return
-        val current = if (service === CrownService.bound) setup else setup.copy(bound = false)
         val shown = video.passthroughShown?.withFocus(video.crownFocused)
-        val packet = video.handshake?.packet(current, navigation.active, shown)
-            ?: state.packet(current.authorized, current.bound == true, false)
+        val packet = video.handshake?.packet(setup, navigation.active, shown)
+            ?: state.packet(setup.authorized, setup.bound == true, false)
         video.reportCrown(packet, reset)
         nextReport = SystemClock.elapsedRealtime() + if (state.active) 50 else 250
     }
@@ -159,7 +163,7 @@ internal class CrownController(
 
     private fun ready(now: Long): Boolean {
         val video = link ?: return false
-        if (now < lease && setup.authorized && service != null && service === CrownService.bound &&
+        if (now < lease && setup.authorized && input.armed(now) &&
             focused(video) && !state.escape(now)) return true
         refresh()
         return false

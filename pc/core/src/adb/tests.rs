@@ -63,6 +63,14 @@ fn power_setup_is_separate_guarded_and_can_run_after_accessibility() {
         t.apply(&shell).unwrap();
         let calls = shell.0.borrow();
         assert_eq!(calls.len(), if mask == POWER_ALLOWLIST { 1 } else { 2 });
+        for call in calls.iter() {
+            assert!(call.starts_with(&t.input_command("")));
+            assert!(call.contains("/Android/data/dev.svr2k.psvrp.headset/files/psvrp-session-id"));
+            assert!(call.contains("${session%/*}/psvrp-input-id"));
+            assert!(call.contains("pkg=dev.svr2k.psvrp.input\n"));
+            assert!(!call.contains("pkg=dev.svr2k.psvrp.headset"));
+            assert!(!call.contains("dev.svr2k.psvrpinput"));
+        }
         if mask & ACCESSIBILITY != 0 {
             assert!(calls[0].contains("enabled_accessibility_services"));
             assert!(!calls[0].contains("deviceidle"));
@@ -72,9 +80,25 @@ fn power_setup_is_separate_guarded_and_can_run_after_accessibility() {
         assert!(power.len() + "shell:".len() < 4096);
         assert!(!power.contains(['@', '\r']));
         assert!(!power.contains("settings ") && !power.contains("setprop "));
-        assert!(power.contains("pkg=dev.svr2k.psvrp.headset\n"));
         assert!(power.contains(r#"dumpsys deviceidle whitelist "+$pkg""#));
         assert!(!power.contains("whitelist -"));
+    }
+}
+
+#[test]
+fn missing_companion_explains_how_to_fix_both_actions() {
+    struct Missing;
+    impl Shell for Missing {
+        fn run(&self, _: &str) -> Result<String, String> {
+            Ok("PSVRP_NO_INPUT\r\n".into())
+        }
+    }
+    for flags in [
+        ACCESSIBILITY,
+        POWER_ALLOWLIST,
+        ACCESSIBILITY | POWER_ALLOWLIST,
+    ] {
+        assert_eq!(target(flags).apply(&Missing).unwrap_err(), NO_INPUT);
     }
 }
 
@@ -98,36 +122,114 @@ fn power_requires_its_own_confirmation_and_keeps_device_output_private() {
     }
 }
 
-#[test]
-#[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
-fn power_script_checks_exact_full_exemption_and_reads_back_after_add() {
-    // Run the actual Android shell logic offline. The only "dumpsys" here is
-    // a local function, with traces on stderr separated from the ADB reply.
-    let sh = std::env::var_os("PSVRP_TEST_SH").unwrap();
-    let mock = r#"
-cat() { echo "$SESSION"; }
+// Shell built-ins and mocks only. Keep traces on stderr separate from ADB replies.
+const MOCK_INPUT: &str = r#"
+exec 3>&2
+session=/fake/psvrp-session-id
+am() { echo 10; }
+cmd() {
+    [ "$*" = 'package query-services --components --user 10 -a android.accessibilityservice.AccessibilityService -p dev.svr2k.psvrp.input' ] || return 1
+    echo "$FOUND"
+}
+cat() {
+    case "$1" in
+        /fake/psvrp-session-id) echo "$SESSION" ;;
+        /fake/psvrp-input-id) echo "$INPUT_ID" ;;
+        *) return 1 ;;
+    esac
+}
+settings() {
+    if [ "$*" = '--user 10 get secure enabled_accessibility_services' ]; then
+        echo "$SERVICES"
+    else
+        echo "$*" >&3
+    fi
+}
 dumpsys() {
     echo "$*" >&3
     if [ "$#" = 2 ]; then
         printf '%s\n' "$ROWS"
     else
-        echo "Added: dev.svr2k.psvrp.headset"
+        echo "Added: dev.svr2k.psvrp.input"
         ROWS=$AFTER
     fi
 }
-exec 3>&2
-session=fake
 "#;
+
+fn mock_input_command(action: &str) -> std::process::Command {
+    let sh = std::env::var_os("PSVRP_TEST_SH").unwrap();
+    let cmd = (MOCK_INPUT.to_owned() + INPUT_SERVICE + action).replace("@nonce@", "current");
+    let mut process = std::process::Command::new(sh);
+    process
+        .args(["-c", &cmd])
+        .env("FOUND", "dev.svr2k.psvrp.input/.CrownService")
+        .env("INPUT_ID", "current")
+        .env("SESSION", "current");
+    process
+}
+
+#[test]
+#[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
+fn input_script_requires_the_companion_and_preserves_other_services() {
+    let short = "dev.svr2k.psvrp.input/.CrownService";
+    let full = "dev.svr2k.psvrp.input/dev.svr2k.psvrp.input.CrownService";
+    for (found, marker) in [
+        (short, ""),
+        (short, "stale"),
+        ("No services found", "current"),
+        ("dev.svr2k.psvrpinput/.HeadsetService", "current"),
+        ("dev.svr2k.psvrp.headset/.CrownService", "current"),
+        ("dev.svr2k.psvrp.input/.CrownServiceExtra", "current"),
+    ] {
+        for script in [ADD_SERVICE, ADD_POWER_ALLOWLIST] {
+            let out = mock_input_command(script)
+                .env("FOUND", found)
+                .env("INPUT_ID", marker)
+                .output()
+                .unwrap();
+            assert!(out.stderr.is_empty());
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().trim(),
+                "PSVRP_NO_INPUT"
+            );
+        }
+    }
+    let other = "dev.svr2k.psvrpinput/.HeadsetService:example/.Other";
+    let write = "--user 10 put secure enabled_accessibility_services";
+    for (services, session, trace) in [
+        ("null", "current", format!("{write} {full}\n")),
+        (other, "current", format!("{write} {other}:{full}\n")),
+        (short, "current", String::new()),
+        (full, "current", String::new()),
+        (other, "stale", String::new()),
+        ("Permission denied", "current", String::new()),
+    ] {
+        let out = mock_input_command(ADD_SERVICE)
+            .env("FOUND", full)
+            .env("SERVICES", services)
+            .env("SESSION", session)
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().replace('\r', ""),
+            trace
+        );
+    }
+}
+
+#[test]
+#[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
+fn power_script_checks_exact_full_exemption_and_reads_back_after_add() {
     let check = "deviceidle whitelist\n";
-    let write = "deviceidle whitelist +dev.svr2k.psvrp.headset\n";
+    let write = "deviceidle whitelist +dev.svr2k.psvrp.input\n";
     let add = format!("{check}{write}{check}");
-    let ready = "user,dev.svr2k.psvrp.headset,10117";
-    let other = "user,dev.svr2k.psvrpinput,10101\nuser,dev.svr2k.psvrp.headset.extra,10102\nsystem-excidle,dev.svr2k.psvrp.headset,10117";
-    let cmd = mock.to_owned() + &ADD_POWER_ALLOWLIST.replace("@nonce@", "current");
+    let ready = "user,dev.svr2k.psvrp.input,10118";
+    let other = "user,dev.svr2k.psvrpinput,10101\nuser,dev.svr2k.psvrp.headset,10117\nuser,dev.svr2k.psvrp.input.extra,10102\nsystem-excidle,dev.svr2k.psvrp.input,10118";
     for (rows, after, session, trace, success) in [
         (ready, "", "current", check, true),
         (
-            "system,dev.svr2k.psvrp.headset,10117",
+            "system,dev.svr2k.psvrp.input,10118",
             "",
             "current",
             check,
@@ -138,8 +240,7 @@ session=fake
         ("Permission denied", ready, "current", check, false),
         (other, ready, "stale", check, false),
     ] {
-        let out = std::process::Command::new(&sh)
-            .args(["-c", &cmd])
+        let out = mock_input_command(ADD_POWER_ALLOWLIST)
             .env("ROWS", rows)
             .env("AFTER", after)
             .env("SESSION", session)
@@ -193,6 +294,7 @@ fn only_missing_values_are_written_no_adb_readback() {
             s.contains("enabled_accessibility_services"),
             mask & ACCESSIBILITY != 0
         );
+        assert_eq!(s.contains("psvrp-input-id"), mask & ACCESSIBILITY != 0);
         assert_eq!(
             s.contains("setprop debug.pxr.seg.mask.canopenbyapp 0"),
             mask & CAN_OPEN != 0

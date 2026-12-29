@@ -6,6 +6,8 @@ mod usb;
 const NO_DEVICE: &str = "没有可用的头显调试连接。请开启 USB 调试，用数据线连接电脑并允许调试。";
 const REQUEST_AUTH: &str = "请在头显中允许这台电脑进行 USB 调试，然后重试。";
 const WRONG_DEVICE: &str = "无法匹配正在串流的头显。请连接同一台 B3110，确认已开启 USB 调试。";
+const NO_INPUT: &str =
+    "无法确认头显输入组件。请安装签名一致的 PSVRP 主程序和输入 APK，再从头显重新连接电脑。";
 pub(crate) const ACCESSIBILITY: u8 = 1;
 pub(crate) const CAN_OPEN: u8 = 2;
 pub(crate) const MASK_ON: u8 = 4;
@@ -18,12 +20,24 @@ const MATCH: &str = r#"session=/sdcard/Android/data/dev.svr2k.psvrp.headset/file
 [ "$(cat "$session" 2>/dev/null)" = '@nonce@' ] || exit 1
 "#;
 
+// The main APK publishes the second nonce only after checking the companion's
+// signature. Require it for both actions, including power-only repairs.
+const INPUT_SERVICE: &str = r#"[ "$(cat "${session%/*}/psvrp-input-id" 2>/dev/null)" = '@nonce@' ] || { echo PSVRP_NO_INPUT; exit 0; }
+user=$(am get-current-user) || exit 1
+case "$user" in ''|*[!0-9]*) exit 1;; esac
+pkg=dev.svr2k.psvrp.input
+component="$pkg/$pkg.CrownService"
+found=$(cmd package query-services --components --user "$user" -a android.accessibilityservice.AccessibilityService -p "$pkg" 2>/dev/null) || found=''
+case "$found" in
+    "$pkg/.CrownService"|"$component") ;;
+    *) echo PSVRP_NO_INPUT; exit 0 ;;
+esac
+"#;
+
 // The list is merged inside Android. Never send existing accessibility
 // selections to the PC, replace another service, or read back our changes.
 // Reject unexpected output from "settings" rather than writing it back.
-const ADD_SERVICE: &str = r#"user=$(am get-current-user) || exit 1
-case "$user" in ''|*[!0-9]*) exit 1;; esac
-services() { settings --user "$user" get secure enabled_accessibility_services; }
+const ADD_SERVICE: &str = r#"services() { settings --user "$user" get secure enabled_accessibility_services; }
 old=$(services) || exit 1
 case "$old" in
     null|'') previous='' ;;
@@ -31,12 +45,11 @@ case "$old" in
     */*) previous="$old:" ;;
     *) exit 1 ;;
 esac
-pkg=dev.svr2k.psvrp.headset
-component="$pkg/$pkg.CrownService"
 case ":$old:" in
     *":$component:"*|*":$pkg/.CrownService:"*) ;;
     *)
         [ "$(services)" = "$old" ] || exit 1
+        [ "$(cat "$session" 2>/dev/null)" = '@nonce@' ] || exit 1
         settings --user "$user" put secure enabled_accessibility_services "$previous$component" || exit 1 ;;
 esac
 "#;
@@ -44,8 +57,7 @@ esac
 // Keep package names on-device. Only full exemptions count, not system-excidle.
 // USB treats a nonzero exit as a session mismatch. A missing success marker
 // instead reports a power-specific configuration failure on both transports.
-const ADD_POWER_ALLOWLIST: &str = r#"pkg=dev.svr2k.psvrp.headset
-listed() {
+const ADD_POWER_ALLOWLIST: &str = r#"listed() {
     rows=$(dumpsys deviceidle whitelist 2>/dev/null) || exit 0
     valid=0
     while IFS=, read -r kind name id; do
@@ -104,6 +116,10 @@ impl Target {
         MATCH.replace("@nonce@", &hex(&self.nonce))
     }
 
+    fn input_command(&self, action: &str) -> String {
+        (MATCH.to_owned() + INPUT_SERVICE + action).replace("@nonce@", &hex(&self.nonce))
+    }
+
     /// Identify the ADB transport, not the settings. A fresh file is produced
     /// by the user-launched APK for precisely this connection. Do not select
     /// by IP, a stale USB serial, the first "device", or model name alone.
@@ -120,12 +136,14 @@ impl Target {
         if self.missing & POWER_ALLOWLIST != 0 {
             // Re-check the session on a separate request so the two deviceidle
             // reads do not share the accessibility command's read timeout.
-            let cmd = self.guard() + &ADD_POWER_ALLOWLIST.replace("@nonce@", &hex(&self.nonce));
+            let cmd = self.input_command(ADD_POWER_ALLOWLIST);
             let output = shell
                 .run(&cmd)
                 .map_err(|e| format!("无法确认电池优化例外。{e}"))?;
-            if output.trim() != "PSVRP_POWER_OK" {
-                return Err("未能确认电池优化例外，请保持头显连接并单独重试。".into());
+            match output.trim() {
+                "PSVRP_POWER_OK" => (),
+                "PSVRP_NO_INPUT" => return Err(NO_INPUT.into()),
+                _ => return Err("未能确认电池优化例外，请保持头显连接并单独重试。".into()),
             }
         }
         Ok(())
@@ -134,10 +152,11 @@ impl Target {
     fn apply_settings(&self, shell: &impl Shell) -> Result<(), String> {
         // Repeat the connection guard in the same process as the mutations.
         // Only the fixed byte array's lowercase hex ever enters the script.
-        let mut cmd = self.guard();
-        if self.missing & ACCESSIBILITY != 0 {
-            cmd.push_str(ADD_SERVICE);
-        }
+        let mut cmd = if self.missing & ACCESSIBILITY != 0 {
+            self.input_command(ADD_SERVICE)
+        } else {
+            self.guard()
+        };
         if self.missing & (CAN_OPEN | MASK_ON | MASK_OFF | RESTORE) != 0 {
             // Start the on-device rollback helper before the first write.
             // Leave restoration to the same helper if the transport goes away.
@@ -161,10 +180,11 @@ impl Target {
             cmd.push_str("setprop debug.pxr.seg.mask.enable 0 || exit 1\n");
         }
         cmd.push_str("echo PSVRP_SENT");
-        if shell.run(&cmd)?.trim() != "PSVRP_SENT" {
-            return Err("配置指令未完成，请保持头显连接并重试。实际状态以头显回报为准。".into());
+        match shell.run(&cmd)?.trim() {
+            "PSVRP_SENT" => Ok(()),
+            "PSVRP_NO_INPUT" => Err(NO_INPUT.into()),
+            _ => Err("配置指令未完成，请保持头显连接并重试。实际状态以头显回报为准。".into()),
         }
-        Ok(())
     }
 }
 

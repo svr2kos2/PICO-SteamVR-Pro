@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [string]$Directory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
-    [string]$ApkPath
+    [string]$ApkPath,
+    [string]$InputApkPath
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -59,14 +60,25 @@ foreach ($entry in $entries) {
     Write-Host "OK $($entry.Name)  SHA256 $hash"
 }
 
-if ($ApkPath) {
-    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ApkPath).Path)
+function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
     try {
         $items = @($archive.Entries.FullName)
-        $assets = @($items | Where-Object { $_ -like 'assets/*' })
-        $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
-        if (Compare-Object $samples $assets) { throw 'Unexpected APK assets.' }
-        if ($items -notcontains 'AndroidManifest.xml' -or $items -notcontains 'classes.dex') { throw 'Incomplete APK.' }
+        if ($InputComponent) {
+            # Just the accessibility XML and compiled resources. Release builds shorten XML paths.
+            $xml = @($items -match '^res/(xml/crown_service|[^/]+)\.xml$')
+            $extra = $items | Where-Object {
+                $_ -notin $xml -and $_ -notin 'AndroidManifest.xml','resources.arsc','kotlin-tooling-metadata.json' -and
+                $_ -notmatch '^classes\d*\.dex$|^kotlin/.+\.kotlin_builtins$|^META-INF/.+\.(properties|textproto|MF|SF|RSA|DSA|EC)$'
+            }
+            if ($extra) { throw "Unexpected input APK contents: $extra" }
+            if ($xml.Count -ne 1 -or !$archive.GetEntry('resources.arsc').Length) { throw 'Incomplete input APK resources.' }
+        } else {
+            $assets = @($items | Where-Object { $_ -like 'assets/*' })
+            $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
+            if (Compare-Object $samples $assets) { throw 'Unexpected APK assets.' }
+        }
+        if (!$archive.GetEntry('AndroidManifest.xml').Length -or !$archive.GetEntry('classes.dex').Length) { throw 'Incomplete APK.' }
         if ($items -match '\.(key|keystore|pfx|jks|py|pem|der)$') { throw 'Private or unrelated file in APK.' }
         foreach ($entry in $archive.Entries) {
             if ($entry.FullName -notlike '*.dex') { continue }
@@ -77,6 +89,9 @@ if ($ApkPath) {
                 Test-NoBuildPath $memory.ToArray() $entry.FullName
             } finally { $stream.Dispose(); $memory.Dispose() }
         }
-        Write-Host "OK $ApkPath"
+        Write-Host "OK $Path"
     } finally { $archive.Dispose() }
 }
+
+if ($ApkPath) { Test-AndroidApk $ApkPath }
+if ($InputApkPath) { Test-AndroidApk $InputApkPath -InputComponent }
