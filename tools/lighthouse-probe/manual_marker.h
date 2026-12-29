@@ -63,14 +63,13 @@ public:
     ManualMarker(const ManualMarker&)=delete;
     ManualMarker& operator=(const ManualMarker&)=delete;
 
-    // The session sees a normal read-only status poll. Hot updates keep the
-    // selection; all other commands end the manual preview before blocking.
-    void route(std::string& command) {
+    // Hot updates keep the selection. Pass the manual command intact so
+    // the session can verify the physical source before exposing readback.
+    void route(const std::string& command) {
         if (command.starts_with("apply ")) return;
         std::string next;
         if (command=="manual" || command.starts_with("manual ")) {
             if (command.size()>7) next=command.substr(7);
-            command="status";
         }
         if (selected!=next) close();
         selected=std::move(next);
@@ -79,6 +78,7 @@ public:
         if (!selected.empty() && reply.error.empty() && reply.applied && reply.effective && reply.head) {
             for (const auto& target:reply.targets) {
                 if (target.serial!=selected || !target.pose) continue;
+                if (target.fused && !target.display) break;
                 // Readback includes a possible external correction downstream
                 // of the proxy. Keep the current billboard during a lost read.
                 if (!target.display && handle) return api->IsOverlayVisible(handle);

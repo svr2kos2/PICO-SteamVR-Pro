@@ -45,17 +45,20 @@ struct StationState {
     std::optional<Matrix> standing; // Display only, never saved as a driver pose.
 };
 
-// Check runtime tracking, but sample the upstream slot before Standing and
-// our correction. A target losing tracking must not revoke an active lease.
-inline std::optional<Matrix> livePose(const std::optional<Sample>& sample,
-                                      const TrackedDevicePose_t& runtime,uint64_t now) {
+// The raw controller remains independently observable when SteamVR is
+// publishing the optical palm on the same persistent slot.
+inline std::optional<Matrix> upstreamPose(const std::optional<Sample>& sample,uint64_t now) {
     if (!sample || !sample->valid || !sample->sequence || now-sample->tick>48) return {};
     try {
-        tracked(runtime);
         auto pose=compose(fromPose(sample->world),compose(fromPose(sample->body),fromPose(sample->head)));
         requireRigid(pose);
         return pose;
     } catch (const std::runtime_error&) { return {}; }
+}
+inline std::optional<Matrix> livePose(const std::optional<Sample>& sample,
+                                      const TrackedDevicePose_t& runtime,uint64_t now) {
+    try { tracked(runtime); } catch (const std::runtime_error&) { return {}; }
+    return upstreamPose(sample,now);
 }
 
 struct CalibrationTarget {
@@ -65,6 +68,8 @@ struct CalibrationTarget {
     std::optional<Matrix> pose;
     uint32_t slot;
     std::optional<Matrix> display; // Runtime readback with Standing removed.
+    bool fused=false;
+    bool physicalDisplay=true;
 };
 
 struct Roster {
@@ -95,7 +100,8 @@ struct Roster {
         universe=id;
     }
     void addDevice(uint32_t id,const std::string& serial,ETrackedDeviceClass type,ETrackedControllerRole role,
-                   bool selected,const std::optional<Sample>& sample,const TrackedDevicePose_t& runtime,uint64_t now) {
+                   bool selected,const std::optional<Sample>& sample,const TrackedDevicePose_t& runtime,uint64_t now,
+                   bool fused=false) {
         const bool tracker=type==TrackedDeviceClass_GenericTracker;
         if (!id || id>=k_unMaxTrackedDeviceCount || (!tracker && type!=TrackedDeviceClass_Controller)) return;
         // Preserve the lease roster even if a device cannot be sampled.
@@ -109,9 +115,8 @@ struct Roster {
         }
         const char* side=role==TrackedControllerRole_LeftHand ? "left" :
                          role==TrackedControllerRole_RightHand ? "right" : "";
-        // A fused controller can be online while showing an optical palm.
-        targets.push_back({serial,tracker,tracker ? "" : side,{},id,{}});
-        if (head && selected) targets.back().pose=livePose(sample,runtime,now);
+        targets.push_back({serial,tracker,tracker ? "" : side,{},id,{},fused,selected});
+        if (head) targets.back().pose=fused ? upstreamPose(sample,now) : livePose(sample,runtime,now);
     }
     // A moving Standing reference or an unverified HMD invalidates only
     // the display readback. Neither affects the raw pose or the lease.
@@ -126,7 +131,7 @@ struct Roster {
             picoFromStanding=inverse(standing);
         } catch (const std::runtime_error&) { return; }
         for (auto& t:targets) {
-            if (!t.pose) continue;
+            if (!t.pose || !t.physicalDisplay) continue;
             try {
                 auto m=compose(picoFromStanding,tracked(runtime[t.slot]));
                 requireRigid(m);
@@ -301,7 +306,8 @@ public:
                 continue;
             }
             if (!connected) continue;
-            if (reader.fused(i) && !reader.physical(i)) continue;
+            const bool fused=reader.fused(i);
+            if (fused && !reader.physical(i)) continue;
             if (!published) {
                 if (property(system,i,Prop_TrackingSystemName_String)=="lighthouse") unresolved=true;
                 continue;
@@ -311,8 +317,8 @@ public:
             else unresolved=true;
             const auto serial=property(system,i,Prop_SerialNumber_String);
             const auto role=system.GetControllerRoleForTrackedDeviceIndex(i);
-            const bool selected=!optical[i] && (!reader.fused(i) || reader.selected(i));
-            result.addDevice(i,serial,type,role,selected,samples[i],effective[i],now);
+            const bool selected=!optical[i] && (!fused || reader.selected(i));
+            result.addDevice(i,serial,type,role,selected,samples[i],effective[i],now,fused);
         }
         result.readDisplays(effective,before,after,GetTickCount64()-start);
         // An origin can be read without a resolved physical room. A station

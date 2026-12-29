@@ -6,6 +6,7 @@
 
 namespace psvrp::alignment {
 constexpr uint64_t leaseMs=1800;
+constexpr uint64_t manualLeaseMs=700;
 static_assert(vr::k_unMaxTrackedDeviceCount<=64);
 
 // The effective raw pose of the physical room origin when the caller
@@ -46,7 +47,14 @@ struct Command {
     // The receiver owns a separate seqlock. Its output may change while the
     // same command is acknowledged, without renewing the sender's lease.
     uint64_t accepted,feedback,effective[3][4];
+    // A survey needs the physical model even before its first correction.
+    // The low six bits name one slot. New requests get a fresh generation
+    // so delayed callbacks cannot acknowledge a replacement selection.
+    uint64_t pin,pinTick,shown;
 };
+inline bool freshPin(uint64_t tick,uint64_t now) {
+    return now>=tick && now-tick<manualLeaseMs;
+}
 inline bool validTargets(uint64_t devices,uint64_t stations,uint64_t origin) {
     // A reference alone cannot authorize a takeover. Slot zero is the HMD.
     return devices && !((devices|stations)&1) && !(devices&stations) &&
@@ -81,7 +89,7 @@ protected:
     }
     bool map(uint32_t pid,bool create) {
         wchar_t name[80]{};
-        swprintf_s(name,L"Local\\PSVRP_Pro_AlignControl_3_%u",pid);
+        swprintf_s(name,L"Local\\PSVRP_Pro_AlignControl_4_%u",pid);
         if (create) {
             file=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Command),name);
             if (file && GetLastError()==ERROR_ALREADY_EXISTS) unmap(); // never adopt old commands
@@ -99,6 +107,7 @@ class Sender : private detail::ControlMap {
     HANDLE owner=nullptr;
     uint32_t server=0;
     uint64_t version=0;
+    uint64_t generation=GetTickCount64();
 public:
     ~Sender() {
         reset();
@@ -119,10 +128,35 @@ public:
     void reset() noexcept {
         version=0;
         if (cmd && server) {
+            detail::store(cmd->pin,0);
             detail::store(cmd->devices,0);
             detail::store(cmd->stations,0);
         }
         permit.close();
+    }
+    // This lease can select a source, never authorize an offset. Only
+    // manual polls extend it. An apply leaves the current selection alone.
+    void pinPhysical(uint32_t slot) {
+        using namespace detail;
+        if (!cmd || !server || load(cmd->server)!=server || slot>=vr::k_unMaxTrackedDeviceCount)
+            throw std::runtime_error("无效的手动校准设备");
+        if (!slot) return store(cmd->pin,0);
+        const auto token=load(cmd->pin);
+        const auto now=GetTickCount64();
+        if ((token&63)==slot && freshPin(load(cmd->pinTick),now)) {
+            store(cmd->pinTick,now);
+            return;
+        }
+        store(cmd->pin,0);
+        store(cmd->shown,0);
+        store(cmd->pinTick,now);
+        store(cmd->pin,(++generation<<6)|slot);
+    }
+    uint64_t confirmedPin() const {
+        using namespace detail;
+        const auto token=load(cmd->pin);
+        return token && token==load(cmd->shown) && freshPin(load(cmd->pinTick),GetTickCount64()) &&
+               load(cmd->server)==server && load(cmd->pin)==token ? token : 0;
     }
     void requirePermit() {
         if (!server || !permit.granted(server)) {
@@ -305,6 +339,21 @@ public:
         unmap();
     }
     bool enabled() const noexcept { return cmd!=nullptr; }
+    // Called by the fused device with its own current slot. Tracking loss
+    // cancels the request so the next valid callback needs a new poll.
+    uint64_t physicalPin(uint32_t id,bool tracked) noexcept {
+        if (!cmd || !id) return 0;
+        auto token=detail::load(cmd->pin);
+        if ((token&63)!=id) return 0;
+        const auto tick=detail::load(cmd->pinTick);
+        if (tracked && detail::freshPin(tick,GetTickCount64()))
+            return detail::load(cmd->pin)==token ? token : 0;
+        std::atomic_ref<uint64_t>(cmd->pin).compare_exchange_strong(token,0);
+        return 0;
+    }
+    void publishedPin(uint64_t token) noexcept {
+        if (cmd && token && detail::load(cmd->pin)==token) detail::store(cmd->shown,token);
+    }
 private:
     template<class Inspect>
     void update(uint64_t now,Inspect inspect) noexcept {

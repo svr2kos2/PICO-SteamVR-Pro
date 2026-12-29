@@ -16,6 +16,7 @@ struct Rig {
     LevelReference level{};
     uint64_t lastStations{};
     int writes{},renewals{};
+    uint64_t pin{},shown{},generation{};
     bool acknowledged=true,permitted=true,readable=true;
     std::function<void()> onApply;
     Roster roster() {
@@ -34,7 +35,12 @@ struct Rig {
         if (!readable) return {};
         return actor;
     }
-    void reset() { actor=identity; lastStations=0; level={}; }
+    void pinPhysical(uint32_t slot) {
+        if (!slot) pin=0;
+        else if ((pin&63)!=slot) pin=(++generation<<6)|slot;
+    }
+    uint64_t confirmedPin() const { return pin==shown ? pin : 0; }
+    void reset() { actor=identity; lastStations=pin=0; level={}; }
     void apply(uint64_t mask,Matrix m,uint64_t stations,LevelReference reference) {
         if (mask!=devices.mask || stations!=devices.stationMask) throw std::runtime_error("mask");
         if (reference.id && !(stations&(1ull<<reference.id))) throw std::runtime_error("invalid origin");
@@ -134,7 +140,7 @@ void testManualTargets() {
         room.universe=42;
         if (headset) room.head=livePose(sample,runtime,110);
         room.addDevice(3,"tracker",TrackedDeviceClass_GenericTracker,TrackedControllerRole_Invalid,true,sample,runtime,110);
-        room.addDevice(7,"index",TrackedDeviceClass_Controller,TrackedControllerRole_RightHand,selected,sample,runtime,110);
+        room.addDevice(7,"index",TrackedDeviceClass_Controller,TrackedControllerRole_RightHand,selected,sample,runtime,110,true);
         check(original==room,"sampling changed lease identity");
         return room;
     };
@@ -146,8 +152,8 @@ void testManualTargets() {
           "missing or corrected calibration target");
     rig.devices=roster(true,false);
     r=session.execute("status");
-    check(r.applied && r.targets.size()==2 && r.targets[0].pose && !r.targets[1].pose,
-          "fused optical hand sampled as a physical device");
+    check(r.applied && r.targets.size()==2 && r.targets[0].pose && r.targets[1].pose==raw &&
+          !r.targets[1].display && !rig.pin,"optical source hid a fresh raw pose or leaked a displayed hand");
     rig.devices=roster(false,true);
     r=session.execute("status");
     check(r.applied && !r.head && r.targets.size()==2 && !r.targets[0].pose && !r.targets[1].pose,
@@ -173,6 +179,7 @@ void testManualTargets() {
     poses[3]=poses[7]=trackedPose(compose(turn,display));
     rig.devices=roster(true,false);
     rig.devices.readDisplays(poses,standing,standing,32);
+    check(!rig.devices.targets[1].display,"optical palm entered display readback");
     r=session.execute("status");
     check(r.applied && r.targets[0].pose==raw && r.targets[0].display==display && !r.targets[1].display,
           "display mixed Standing, upstream pose or optical hand");
@@ -193,6 +200,10 @@ void testManualTargets() {
     rig.devices.readDisplays(poses,standing,standing,1);
     check(rig.devices.targets[0].display==display && !rig.devices.targets[1].display,
           "lost target invalidated another device or retained its display");
+    Roster stale{};
+    stale.head=raw;
+    stale.addDevice(7,"index",TrackedDeviceClass_Controller,TrackedControllerRole_RightHand,false,sample,runtime,199,true);
+    check(!stale.targets[0].pose,"stale raw sample offered for calibration");
 }
 
 struct Overlays {
@@ -263,6 +274,46 @@ void testManualMarker() {
         check(!send(apply) && send("manual tracker"),"final marker");
     }
     check(!overlays.open,"EOF retained marker");
+}
+
+void testPhysicalSurvey() {
+    Rig rig;
+    rig.devices.head=identity;
+    rig.devices.targets={{"tracker",true,"",identity,3,turn},{"index",false,"right",identity,7,turn,true}};
+    Session session(rig,rig,[&]{ return rig.external; });
+    Overlays overlays;
+    ManualMarker marker(&overlays);
+    auto send=[&](std::string line) {
+        marker.route(line);
+        auto r=session.execute(line);
+        marker.update(r);
+        return r;
+    };
+    check(!send("status").targets[1].display && !rig.pin,"automatic status began a survey");
+    auto r=send("manual index");
+    check(!r.targets[1].display && r.targets[1].pose && (rig.pin&63)==7 && !rig.writes,
+          "first poll must select only the physical source before coarse measurement");
+    const auto token=rig.pin;
+    check(send(apply).applied && !overlays.open && rig.pin==token,"apply cleared selection or showed a palm");
+    rig.shown=token;
+    check(!send("manual index").targets[1].display && !overlays.open,"switching frame exposed the old display");
+    check(send("manual index").targets[1].display==turn && overlays.open && overlays.slot==7,
+          "confirmed physical pose did not unlock the survey");
+    check(send(apply).targets[1].display==turn && rig.pin==token && overlays.open,"hot correction dropped source");
+    rig.devices.targets[1].pose.reset();
+    check(!send("manual index").targets[1].display && !rig.pin && !overlays.open,"occlusion retained a pin");
+    rig.devices.targets[1].pose=identity;
+    check(!send("manual index").targets[1].display && rig.pin!=token && !overlays.open,"stale pin ACK reused");
+    check(send("manual tracker").targets[0].display==turn && !rig.pin,"tracker pinned a controller");
+    send("manual index");
+    check(!send("status").targets[1].display && !rig.pin && !overlays.open,"status retained manual control");
+    send("manual index");
+    check(!send("reset").applied && !rig.pin,"reset retained manual control");
+    send("manual index");
+    check(!send("apply 42 bad").error.empty() && !rig.pin,"failure retained manual control");
+    send("manual index");
+    rig.devices.universe=1;
+    check(!send("manual index").error.empty() && !rig.pin,"lost roster retained manual control");
 }
 
 void testApplyStationChanges() {
@@ -551,6 +602,7 @@ int main() try {
     testSession();
     testManualTargets();
     testManualMarker();
+    testPhysicalSurvey();
     testApplyStationChanges();
     testLevelReference();
     testCancellation();

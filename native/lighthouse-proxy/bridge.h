@@ -114,7 +114,7 @@ public:
             correction.open();
             origin.configure(real);
         }
-        fusion.open(real,host,log,alignment,routeMapping);
+        fusion.open(real,host,log,alignment,correction,routeMapping);
         const auto result=backend->Init(this);
         if (result==VRInitError_None) provider=backend;
         else { fusion.close(); origin.close(); correction.close(); alignment.close(); }

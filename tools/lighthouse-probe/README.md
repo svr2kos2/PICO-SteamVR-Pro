@@ -2,9 +2,9 @@
 
 ## 启动代理
 
-代理默认关闭。设备透传已实测 Windows x64 上安装在 SteamVR `drivers/lighthouse` 的 OpenHouse 1.0.5。Valve 原版和独立注册的 OpenHouse 尚未实测。日常使用见[空间对齐](../../docs/alignment.md)和[Index 自动融合](../../docs/streaming.md#index-自动融合)。下列透明代理和只读实验需要在面板关闭「空间对齐」和「Index 自动融合」。它们沿用原有地图，不能用来验证正式会话中的独立房间或调平补偿。
+PSVRP 启动个人 SteamVR 环境时会自动加载 Lighthouse 代理，关闭「空间对齐」和「手柄自动融合」也会保留代理。私有 SteamVR 实例不加载。设备透传已实测 Windows x64 上安装在 SteamVR `drivers/lighthouse` 的 OpenHouse 1.0.5。Valve 原版和独立注册的 OpenHouse 尚未实测。日常使用见[空间对齐](../../docs/alignment.md)和[手柄自动融合](../../docs/streaming.md#手柄自动融合)。
 
-使用 PowerShell 7.3+。先从托盘退出已有的 PSVRP 和 SteamVR。在仓库根目录运行 `./build.ps1` 生成桌面版与单独的测试模块。直接启动桌面版可测直连。要测试代理，请保持「设置 → 使用私有 SteamVR 实例」关闭，执行以下命令，然后从头显连接。
+以下实验使用单独指定的诊断代理。请先关闭「空间对齐」「手柄自动融合」和「使用私有 SteamVR 实例」，从托盘退出已有的 PSVRP 和 SteamVR。在仓库根目录用 PowerShell 7.3+ 运行 `./build.ps1` 生成桌面版与测试模块。执行以下命令，然后从头显连接。只有关闭手柄融合时才会采用指定的诊断模块，诊断会话不启用正式对齐助手和偏移命令通道。
 
 ```powershell
 $module = (Resolve-Path .\target\native\psvrp_lighthouse).Path
@@ -14,7 +14,7 @@ $app.Environment['PSVRP_LIGHTHOUSE_PROXY'] = $module
 [void][Diagnostics.Process]::Start($app)
 ```
 
-测试完从托盘退出 PSVRP。下次直接运行 `dist\PSVRP.exe` 即恢复直连。勿将代理全局注册到 OpenVR。模块是本机原生代码，只使用自己构建并信任的目录。
+测试完从托盘退出 PSVRP。下次直接运行 `dist\PSVRP.exe` 即恢复正式代理。勿将代理全局注册到 OpenVR。模块是本机原生代码，只使用自己构建并信任的目录。
 
 ## 如何确认单次加载
 
@@ -26,7 +26,7 @@ $app.Environment['PSVRP_LIGHTHOUSE_PROXY'] = $module
 
 运行 `native\build-driver.ps1` 已缓存所需 OpenVR SDK。再运行 `tools\lighthouse-probe\build.ps1` 编译对照工具。下列两个程序都以 `VRApplication_Background` 接入已经启动的 SteamVR，无需安装应用清单。请先关闭 Dashboard 再观察应用输入，菜单占用输入时动作可能未激活。
 
-在直连、代理两次会话分别运行以下命令，保持手柄和 Tracker 的开关状态一致。输出为每行一个 JSON 对象，会包含设备序列号，公开日志前请脱敏。
+在需要对照的两次会话分别运行以下命令，保持手柄和 Tracker 的开关状态一致。输出为每行一个 JSON 对象，会包含设备序列号，公开日志前请脱敏。
 
 ```powershell
 & .\tools\lighthouse-probe\target\lighthouse-probe.exe --seconds 5
@@ -39,7 +39,7 @@ $app.Environment['PSVRP_LIGHTHOUSE_PROXY'] = $module
 
 ## OpenHouse 实测
 
-SteamVR 2.19.7，OpenHouse 1.0.5，静音回环模拟头显，接收器和定位设备为实物。直连和代理分别启动，单次会话都只有一个 USB 定位后端。
+下列结果来自旧版的直连与代理对照。SteamVR 2.19.7，OpenHouse 1.0.5，静音回环模拟头显，接收器和定位设备为实物。直连和代理分别启动，单次会话都只有一个 USB 定位后端。
 
 - 左手 Index 和胸部角色的 VIVE Tracker 3.0 均报告有效位姿。另一台设备为 Valve 2.0 基站。按序列号匹配后，设备类、角色、型号、渲染模型、注册类型及输入配置相同。基站与 Tracker 的枚举顺序发生过变化。基站自身的位姿在两次对照快照中均未标为有效。
 - 测试应用收到来自实体左手 Index 的扳机全行程、二维摇杆和两次 A 键按下与松开。使用者确认左手收到指定短震动。代理没有施加死区或回中修正。
@@ -48,7 +48,7 @@ SteamVR 2.19.7，OpenHouse 1.0.5，静音回环模拟头显，接收器和定位
 
 ## 虚拟原点与接管
 
-仅在正式空间对齐代理识别到 OpenHouse 时，[核心](../../pc/core/src/steamvr/lighthouse.rs)才为本次 SteamVR 进程树配置 [PSVRP 独立房间](../../docs/alignment.md#openhouse-独立房间)。原版 Lighthouse 和单独的诊断会话不设置这些覆盖项。
+在个人 SteamVR 环境识别到 OpenHouse 后，[核心](../../pc/core/src/steamvr/lighthouse.rs)会为本次 SteamVR 进程树配置 [PSVRP 独立房间](../../docs/alignment.md#openhouse-独立房间)。关闭对齐、使用诊断代理或因驱动冲突跳过代理时仍使用同一份独立地图。原版 Lighthouse 不设置这些覆盖项。
 
 | 会话变量 | 作用 |
 | --- | --- |
@@ -59,15 +59,17 @@ SteamVR 2.19.7，OpenHouse 1.0.5，静音回环模拟头显，接收器和定位
 
 OpenHouse 1.0.5 用窄字符接口读取地图路径。目录含非 ASCII 字符或过长时，核心尝试使用 Windows 短路径。无法取得可用路径时取消启动，避免误用其他地图。
 
-仅在用户添加、绑定或更新锚点时，核心才选取校准变换。PSVRP 正在接管时复用当前生效的对齐，否则先只读本机匹配的 Space Calibrator 静态档案，无需启动校准器。使用 OpenHouse 时，档案须在独立地图下校准。没有符合[匹配条件](../../docs/alignment.md#静态档案匹配条件)的档案才调用临时原点。此时保持外部工具运行，确保新接入的 Lighthouse 定位参考点也收到偏移。仅给现有手柄下发偏移的工具无法通过此方式读取。
+正式串流以[本次连接的当前变换](../../docs/alignment.md#校准来源)为准。初始为单位变换，已有可用锚点时按锚点恢复。手动应用或导入的结果优先于自动恢复，直到断线、关闭空间对齐或检测到定位参考重置。核心仅在用户点「导入 Space Calibrator」时读取本机[匹配静态档案](../../docs/alignment.md#静态档案匹配条件)。使用 OpenHouse 时请确认档案在独立地图下校准。
 
-原点探针独立测试下述回退路径，不读取已保存的静态档案。读取需要有效的头显追踪，无需手柄、Tracker 或已知房间编号。
+### 独立虚拟原点诊断
+
+**虚拟原点只用于独立诊断。** 连接、手动校准、导入静态档案和保存锚点都不会调用它。原点探针需要有效的头显追踪，无需手柄、Tracker 或已知房间编号。它不读取静态档案。测试外部偏移时，保持校准工具运行，确保新接入的 Lighthouse 定位参考点也能收到相同偏移。只向现有手柄下发偏移的工具无法通过此探针读取。
 
 `alignment-agent.exe` 的 `origin` 指令与 `origin-probe.exe` 复用[同一读取逻辑](origin_probe.h)。助手只在未接管时执行该指令。
 
 1. 代理按需注册一个 `TrackingReference`，序列号为 `PSVRP-LH-ORIGIN-1`，追踪系统为 `lighthouse`，在 Lighthouse 原点输出单位位姿。
 2. 令 `S` 为 OpenVR 的 Raw 到 Standing 变换，`B` 为虚拟点的 Standing 位姿。先用独立头显样本核对 `S × HMD上游 ≈ HMD站姿`，再等待校准工具对新设备施加稳定偏移。由 `P_from_L = S⁻¹ × B` 得到 Lighthouse 到 PICO 的变换，采用列向量、米和行优先的 3 × 4 矩阵。
-3. 将虚拟点沿局部 X 轴移出 0.5 米再移回。位移和复位的拒绝阈值为 0.5 毫米、0.03°。正式读取还会拒绝与单位变换无法区分的结果。
+3. 将虚拟点沿局部 X 轴移出 0.5 米再移回。位移和复位的拒绝阈值为 0.5 毫米、0.03°。默认探测还会拒绝与单位变换无法区分的结果，测量无偏移基线时使用 `--baseline`。
 4. 请求结束或工具退出后，代理发出断开且无效的位姿，停止更新。正常返回前助手会确认已断开。[OpenVR 驱动接口](https://github.com/ValveSoftware/openvr/blob/master/headers/openvr_driver.h)没有主动注销操作。同一会话再次请求时复用设备，保留驱动对象直到 SteamVR 清理。
 
 ### 基站记录与接管
@@ -81,7 +83,7 @@ OpenHouse 1.0.5 用窄字符接口读取地图路径。目录含非 ASCII 字符
 
 OpenHouse 在基站位置或状态改变时才发布新位姿。只要本次代理会话有效、基站仍连接且最后一次上报有效，就保留这条静态记录。基站断开或位姿无效时跳过。驱动未更新位姿时，基站的物理移动可能无法检出。
 
-正式添加、绑定或更新锚点至少需要一台有效的实体基站。核心将有效上游位姿转换到锚点空间，按序列号记录每台基站的位置和朝向，并保存校准中心。原点探针本身无需实体基站，但单靠探针返回的整体变换无法保存新版档案。旧档案中的有效驱动位姿由电脑在内存中转换，详见[档案版本](../../docs/alignment.md#档案版本)。
+添加、绑定或更新锚点至少需要一台实体基站上报有效的驱动位姿。核心用当前完整变换将有效上游位姿转换到锚点空间，按序列号记录每台基站的位置和朝向，并保存校准中心。旧档案中的有效驱动位姿由电脑在内存中转换，详见[档案版本](../../docs/alignment.md#档案版本)。
 
 首次恢复至少需要一台共同基站。核心按序列号匹配所有有效共同基站，[等权求解校准中心与完整三维旋转](../../docs/alignment.md#多基站联合求解)。运行期间，新上线的共同基站也能参与求解，暂时丢站时保留已有对齐。两台及以上共同基站才能两两核对[基站相对布局](../../docs/alignment.md#基站相对布局)。数据库坐标不参与恢复、比对或精度判断。
 
@@ -89,11 +91,13 @@ OpenHouse 在基站位置或状态改变时才发布新位姿。只要本次代�
 
 应用校准需要已确认的房间和至少一只已连接的实体 Lighthouse 手柄或 Tracker。单靠基站不能启动接管。基站或可见锚点之间的偏差只触发提醒，不会撤销对齐。[助手](session.h)核对房间、设备编号与序列号，确认对齐许可并续租。定位设备或房间身份改变、许可撤销或租约到期会撤销变换。
 
-自动接管不要求设备静止，不用设备运动轨迹验证变换。PSVRP 不监测其他工具是否应用了偏移。请自行决定启用哪些工具，避免两份校准叠加。只关闭 Space Calibrator 窗口仍可能保留已下发的偏移。
+从锚点自动恢复不要求设备静止，也不用设备运动轨迹验证变换。[手动多点校准](../../docs/alignment.md#手动多点校准)和导入 Space Calibrator 档案时，需要放稳至少一只已定位的实体手柄或 Tracker。没有锚点或未授予头显空间数据权限时仍可校准。导入时核心自动选择一台有效设备核对外部偏移。
 
-[手动多点校准](../../docs/alignment.md#手动多点校准)使用助手返回的 `targets` 和 `head`。设备的 `pose` 来自代理原始槽，`display` 为去除 Standing 的 SteamVR 实际位姿。只有头显与设备都在有效追踪且上游样本不超过 48 毫秒时才提供设备位姿。若无法核对 Standing 或头显参考，助手省略 `display`，核心暂停采样。融合手柄只有在实体手柄被选中时才能采样。核心对比同一设备经代理修正后的位姿与 `display`，在开始微调时估算仍在生效的外部粗校。
+助手返回的 `targets` 和 `head` 用于核对位姿。设备的 `pose` 来自代理原始槽，`display` 为去除 Standing 的 SteamVR 实际位姿。只有头显与设备都在有效追踪且上游样本不超过 48 毫秒时才提供设备位姿。若无法核对 Standing 或头显参考，助手省略 `display`，核心暂停采样。
 
-`manual <serial>` 按状态查询续租，同时让 [SteamVR 准星](manual_marker.h) 跟随所选设备原点。`apply` 更新偏移，普通 `status`、重置、失去追踪及退出会移除准星。准星不接收输入。
+手动校准和导入时，核心对比同一设备经代理修正后的位姿与 `display`，估算正在生效的外部粗校 `E`。当前完整变换为 `T` 时，驱动收到 `inverse(E) × T`，保存锚点时使用 `T`。应用后本次连接需保持外部偏移不变，下次按锚点恢复前请先撤销。仅关闭校准工具窗口可能仍会保留已下发的偏移。
+
+助手的 `manual <serial>` 指令按状态查询续租，同时让 [SteamVR 准星](manual_marker.h) 跟随所选设备原点。校准期间仅锁定所选实体手柄，另一侧的融合不受影响。助手的 `apply` 指令更新驱动偏移，普通 `status`、重置、失去追踪及退出会移除准星。准星不接收输入。手动应用拟合或取消后自动恢复融合。
 
 ### OpenHouse 调平补偿
 

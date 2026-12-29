@@ -709,6 +709,34 @@ void testExpiry() {
     check(!target.poll(),"repeated an expired station refresh");
     check(!target.corrected(7,input,sizeof(input),out),"expired version reactivated");
 }
+
+void testManualLease() {
+    using namespace psvrp::alignment;
+    Receiver target;
+    check(target.open(),"open manual control mapping");
+    {
+        Sender sender;
+        sender.connect(GetCurrentProcessId());
+        sender.pinPhysical(7);
+        const auto first=target.physicalPin(7,true);
+        check(first && !target.physicalPin(3,true) && !sender.confirmedPin(),"unconfirmed or wrong hand");
+        target.publishedPin(first);
+        check(sender.confirmedPin()==first && !sender.accepted(),"manual pin authorized a correction");
+        sender.pinPhysical(3);
+        target.publishedPin(first);
+        check(!sender.confirmedPin() && !target.physicalPin(7,true),"old publication acknowledged new hand");
+        target.publishedPin(target.physicalPin(3,true));
+        check(sender.confirmedPin()!=0,"second pin");
+        Sleep(static_cast<DWORD>(manualLeaseMs+20));
+        check(!sender.confirmedPin() && !target.physicalPin(3,true),"lost heartbeat left a hand pinned");
+        sender.pinPhysical(3);
+        check(!sender.confirmedPin() && target.physicalPin(3,true),"expired pin reused old acknowledgement");
+        sender.reset();
+        check(!target.physicalPin(3,true),"reset kept manual control");
+        sender.pinPhysical(3);
+    }
+    check(!target.physicalPin(3,true),"agent exit kept manual control");
+}
 } // namespace
 
 int main() try {
@@ -746,6 +774,7 @@ int main() try {
     testLevel(false);
     testLevel(true);
     testExpiry();
+    testManualLease();
     testOrigin(L"1",false,TrackedDeviceClass_Invalid);
     testOrigin(nullptr,true,TrackedDeviceClass_Invalid);
     testOrigin(L"1",true,TrackedDeviceClass_TrackingReference);

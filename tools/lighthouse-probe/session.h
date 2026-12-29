@@ -20,12 +20,13 @@ struct Reply {
     std::optional<Matrix> effective;
     std::string levelSerial;
     std::string error;
-    void describe(const Roster& r) {
+    void describe(const Roster& r,uint32_t confirmedSlot=0) {
         universe=r.universe;
         devices=r.serials.size();
         onlineStations=r.onlineStations;
         head=r.head;
         targets=r.targets;
+        for (auto& t:targets) if (t.fused && t.slot!=confirmedSlot) t.display.reset();
         stations=r.stations;
         stationStates=r.stationStates;
     }
@@ -44,9 +45,11 @@ class Session {
     LevelReference level{};
     std::string levelSerial;
     std::optional<Matrix> lastEffective;
+    uint64_t previousPin=0;
 
     void release() {
         output.reset();
+        previousPin=0;
         active.reset();
         appliedStations=0;
         level={};
@@ -131,6 +134,7 @@ public:
     Reply execute(const std::string& line) {
         Reply reply;
         bool hasRoster=false;
+        uint32_t confirmedSlot=0;
         try {
             if (line=="reset") {
                 // Releasing a correction must succeed even when tracking or
@@ -141,13 +145,23 @@ public:
                 reply.describe(room);
                 return reply;
             }
+            const bool manual=line.starts_with("manual ");
+            const bool applying=line.starts_with("apply ");
+            if (!manual && !applying) output.pinPhysical(0);
+            const auto before=output.confirmedPin();
             auto current=input.roster();
             const bool changed=active && room!=current;
             room=std::move(current);
             hasRoster=true;
             if (changed) throw std::runtime_error("定位设备或房间已改变，已停止接管");
             if (active) output.renew();
-            if (line=="origin" && active) {
+            if (manual) {
+                const auto serial=std::string_view(line).substr(7);
+                uint32_t slot=0;
+                if (room.head && room.universe>1) for (const auto& t:room.targets)
+                    if (t.fused && !t.tracker && t.pose && t.serial==serial) slot=t.slot;
+                output.pinPhysical(slot);
+            } else if (line=="origin" && active) {
                 reply.error="添加锚点前请先停用当前对齐";
             } else if (line=="origin") {
                 // No controller samples or known universe are required. The
@@ -159,7 +173,7 @@ public:
                     throw std::runtime_error("添加锚点期间 Lighthouse 房间已改变，请重试");
                 room=std::move(after);
                 reply.delta=offset;
-            } else if (line.starts_with("apply ")) {
+            } else if (applying) {
                 std::istringstream args(line.substr(6));
                 apply(args);
             } else if (line!="status")
@@ -170,11 +184,18 @@ public:
                 reply.levelSerial=levelSerial;
                 if (level.id && reply.effective) lastEffective=reply.effective;
             }
+            // An acknowledgement follows publication to SteamVR. Allow a
+            // complete poll for the runtime to replace its old optical pose,
+            // then bracket the read with the same uninterrupted lease.
+            const auto after=output.confirmedPin();
+            if (after && after==before && after==previousPin)
+                confirmedSlot=static_cast<uint32_t>(after&63);
+            previousPin=after;
         } catch (const std::exception& e) {
             release();
             reply.error=e.what();
         }
-        if (hasRoster) reply.describe(room);
+        if (hasRoster) reply.describe(room,confirmedSlot);
         reply.applied=active.has_value();
         return reply;
     }

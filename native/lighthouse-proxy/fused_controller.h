@@ -3,6 +3,7 @@
 #include "fusion_input.h"
 #include "controllers/profile.h"
 #include "fusion_selection.h"
+#include "correction.h"
 #include "laser_focus.h"
 #include "hand_input.h"
 #include "psvrp_alignment.h"
@@ -50,6 +51,7 @@ class FusedController final : public ITrackedDeviceServerDriver {
     IVRProperties* props=nullptr;
     IVRDriverLog* log=nullptr;
     alignment::Writer* observations=nullptr;
+    alignment::Receiver* correction=nullptr;
     FusionInput* input=nullptr;
     controllers::Device selected;
     bool custom=false;
@@ -73,6 +75,7 @@ class FusedController final : public ITrackedDeviceServerDriver {
     DriverPose_t real{},palm=FusionSelection::palm(nullptr),current=palm;
     pvr::HandBones bones{};
     uint64_t realAt=0,palmAt=0,lastSample=0,openAt=0;
+    uint64_t pin=0;
     bool openWithGaze=false;
     bool usingPhysical=false,publishing=false,pending=false;
     bool seenPose=false;
@@ -94,9 +97,11 @@ class FusedController final : public ITrackedDeviceServerDriver {
             pending=false;
             auto slot=id.load();
             const auto pose=current;
+            const auto publishingPin=pin;
             lock.unlock();
             host->TrackedDevicePoseUpdated(slot,pose,sizeof(pose));
             lock.lock();
+            if (publishingPin && pin==publishingPin) correction->publishedPin(publishingPin);
         }
         publishing=false;
     }
@@ -117,7 +122,12 @@ class FusedController final : public ITrackedDeviceServerDriver {
         }
         if (now>palmAt+150) palm=FusionSelection::palm(nullptr);
         const auto& hand=selected.profile->sides[side];
-        const bool next=selection.update(hand.grip,physical,palm,force || input->pressed(side),now,pinchEdge);
+        // Keep normal pickup/release detection running underneath the
+        // temporary source choice. Calibration is not a button or a grip.
+        const bool tracked=physical.deviceIsConnected && physical.poseIsValid &&
+                           physical.result==TrackingResult_Running_OK && now<=realAt+48;
+        pin=correction->physicalPin(id,tracked);
+        const bool next=selection.update(hand.grip,physical,palm,force || input->pressed(side),now,pinchEdge) || pin;
         if (next && !selection.separating()) openAt=0;
         const bool change=next!=usingPhysical;
         if (change) {
@@ -164,7 +174,7 @@ public:
     bool matches(const char* serial) const { return !_stricmp(serial,selected.serial); }
     bool configure(int which,const controllers::Device& device,IVRServerDriverHost* server,
                    IVRProperties* properties,IVRDriverLog* logger,alignment::Writer& raw,
-                   FusionInput& controls,bool gestures,const routes::Snapshot* layout) {
+                   alignment::Receiver& alignmentControl,FusionInput& controls,bool gestures,const routes::Snapshot* layout) {
         selected=device;
         side=which;
         rejected=false;
@@ -172,6 +182,7 @@ public:
         props=properties;
         log=logger;
         observations=&raw;
+        correction=&alignmentControl;
         input=&controls;
         custom=gestures;
         routesOut.configure(layout);
@@ -247,6 +258,8 @@ public:
         std::lock_guard lock(state);
         const auto slot=id.exchange(k_unTrackedDeviceIndexInvalid);
         if (slot==k_unTrackedDeviceIndexInvalid) return;
+        correction->physicalPin(slot,false);
+        pin=0;
         observations->fusion(slot,false,false,false);
         if (custom) {
             routesOut.deactivate();

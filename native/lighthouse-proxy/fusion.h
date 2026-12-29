@@ -20,7 +20,7 @@ class Fusion final : public IVRProperties {
 public:
     unsigned active() const { return mask; }
     void open(IVRDriverContext* context,IVRServerDriverHost* host,IVRDriverLog* log,alignment::Writer& raw,
-              const wchar_t* routeMapping) {
+              alignment::Receiver& correction,const wchar_t* routeMapping) {
         const auto session=psvrp::controllers::requested();
         const bool learn=observation.open();
         wchar_t filter[2]{};
@@ -49,7 +49,7 @@ public:
             } else CleanupDriverContext();
         }
         for (int side=0;side<2;++side) if (session.mask&(1u<<side)) {
-            if (controllers[side].configure(side,session.devices[side],host,props,log,raw,controls,
+            if (controllers[side].configure(side,session.devices[side],host,props,log,raw,correction,controls,
                                             contextOpen,layout?&*layout:nullptr)) {
                 selected[side]=session.devices[side];
                 mask|=1u<<side;

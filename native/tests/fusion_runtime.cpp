@@ -565,11 +565,39 @@ void exercise() {
     require(permit && GetLastError()!=ERROR_ALREADY_EXISTS,"permit");
     alignment::Sender sender;
     sender.connect(GetCurrentProcessId());
+    // A visual survey begins while optical tracking still owns both slots.
+    // There is no room correction, button press or simulated pickup yet.
+    sender.pinPhysical(2);
+    require(!sender.confirmedPin(),"pin confirmed before publication");
+    backend.server->TrackedDevicePoseUpdated(2,hand,sizeof(hand));
+    const auto token=sender.confirmedPin();
+    require(token && (token&63)==2 && reader.selected(2) && !reader.selected(1) &&
+            host.poses[2].vecPosition[0]==2 && host.poses[1].vecPosition[0]==.5 &&
+            !host.values[r.button] && host.values[swipe]==1,"manual selection changed the wrong hand or input");
+    sender.pinPhysical(2);
+    require(sender.confirmedPin()==token && proxy.pulse(&frame,route,now,0)==0x0201,
+            "manual poll renewed as a different source or yielded to optical tracking");
+    auto lost=hand;
+    lost.poseIsValid=false;
+    backend.server->TrackedDevicePoseUpdated(2,lost,sizeof(lost));
+    require(!sender.confirmedPin() && !reader.selected(2) && host.poses[2].vecPosition[0]==.5,
+            "invalid controller pose retained manual selection");
+    backend.server->TrackedDevicePoseUpdated(2,hand,sizeof(hand));
+    require(!reader.selected(2),"stale request pinned a reacquired pose");
+    sender.pinPhysical(2);
+    backend.server->TrackedDevicePoseUpdated(2,hand,sizeof(hand));
+    require(sender.confirmedPin() && sender.confirmedPin()!=token,"reacquisition reused an old confirmation");
     auto offset=alignment::identity;
     offset[0][3]=.25;
     sender.submit((1ull<<1)|(1ull<<2),offset);
     proxy.RunFrame();
     for (auto slot:{1u,2u}) backend.server->TrackedDevicePoseUpdated(slot,hand,sizeof(hand));
+    require(sender.confirmedPin() && host.poses[2].vecWorldFromDriverTranslation[0]==.25 &&
+            reader.read(2)->world[0]==0,"apply dropped pin or modified upstream pose");
+    sender.pinPhysical(0);
+    backend.server->TrackedDevicePoseUpdated(2,hand,sizeof(hand));
+    require(!sender.confirmedPin() && !reader.selected(2) && host.poses[2].vecPosition[0]==.5 &&
+            sender.accepted(),"manual exit interrupted alignment or left the hand pinned");
     r.input->UpdateBooleanComponent(r.button,true,0);
     require(reader.selected(2) && host.values[r.button]==1 && host.poses[2].vecPosition[0]==2 &&
             host.poses[1].vecPosition[0]==.5 && host.values[swipe]==1,"pickup");
