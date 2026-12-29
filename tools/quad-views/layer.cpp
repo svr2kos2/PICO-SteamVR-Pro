@@ -102,6 +102,7 @@ struct Next {
 
 struct Session {
     Api api{};
+    ID3D11Device* dx11{};
     XrGraphicsBindingD3D12KHR dx{};
     XrGraphicsBindingVulkanKHR vk{};
     bool timeline{},attempted{};
@@ -130,7 +131,7 @@ struct Chain {
     // releases advance in acquire order, not in swapchain index order.
     DXGI_FORMAT format{};
     Api api{};
-    bool candidate{};
+    bool candidate{},publishedDirect{};
     psvrp_quad::Picture picture;
     std::vector<uint64_t> images;
     std::deque<uint32_t> acquired;
@@ -157,6 +158,16 @@ struct Layer {
     bool active(XrSession session) const {
         auto it=sessions.find(session);
         return it!=sessions.end() && it->second.active;
+    }
+    // A session may end without acquiring its last images again, or the
+    // game may rebuild a swapchain and receive the same DXGI handles.
+    void retire(Chain& c) {
+        if(!c.publishedDirect)return;
+        for(auto src:c.images)if(src)bridge.reclaim(reinterpret_cast<ID3D11Texture2D*>(src));
+        c.publishedDirect=false;
+    }
+    void retire(XrSession session) {
+        for(auto& [_,c]:chains)if(c.session==session)retire(c);
     }
     bool submit(XrSession session,XrTime time,const XrCompositionLayerProjectionView* views,
                 psvrp_quad::CopyFrame& f,psvrp_quad::Picture (&pins)[2]) {
@@ -188,7 +199,11 @@ struct Layer {
                 f.image[i-2]=*pins[i-2];
             }
         }
-        if(app.api==Api::dx11)return bridge.publish(time,views,images);
+        if(app.api==Api::dx11) {
+            if(!bridge.publish(time,views,images))return false;
+            for(unsigned i=0;i<4;++i)chains.at(views[i].subImage.swapchain).publishedDirect=true;
+            return true;
+        }
         if(!app.source)return false;
         f.api=app.api;
         f.packed=packed;
@@ -212,6 +227,7 @@ const T* findIn(const void* next,XrStructureType type) {
 XrResult XRAPI_CALL xrDestroyInstance(XrInstance instance) {
     state->trace.log("xrDestroyInstance projections=%u last_views=%u",
                      state->trace.frames.load(),state->trace.lastViews.load());
+    for(auto& [_,c]:state->chains)state->retire(c);
     for(auto& [_,s]:state->sessions)if(s.source)s.source->drain();
     auto result=state->next.xrDestroyInstance(instance);
     if (XR_SUCCEEDED(result)) state.reset();
@@ -318,7 +334,9 @@ XrResult XRAPI_CALL xrCreateSession(XrInstance instance,const XrSessionCreateInf
     try {
         std::lock_guard guard(state->mutex);
         auto& entry=state->sessions[*session];
-        if(binding->type==XR_TYPE_GRAPHICS_BINDING_D3D12_KHR){
+        if(binding->type==XR_TYPE_GRAPHICS_BINDING_D3D11_KHR){
+            entry.dx11=reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(binding)->device;
+        }else if(binding->type==XR_TYPE_GRAPHICS_BINDING_D3D12_KHR){
             entry.api=Api::dx12;
             entry.dx=*reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(binding);
             entry.dx.next=nullptr;
@@ -343,6 +361,7 @@ XrResult XRAPI_CALL xrDestroySession(XrSession session) {
         if(it!=state->sessions.end()){
             const auto& s=it->second;
             source=s.source;
+            state->retire(session);
             if(state->trace && (s.published || s.fallback))
                 state->trace.log("session published=%llu changes_left=%llu changes_right=%llu fallback=%llu",
                                  s.published,s.changes[0],s.changes[1],s.fallback);
@@ -481,6 +500,7 @@ XrResult XRAPI_CALL xrBeginSession(XrSession session,const XrSessionBeginInfo* i
         std::lock_guard guard(state->mutex);
         auto& s=state->sessions.at(session);
         s.active=true;
+        if(s.dx11)state->bridge.prepareRead(s.dx11);
         s.prepare(state->bridge.owner());
         state->trace.log("graphics=%s copy=%d",s.api==Api::dx12?"D3D12":s.api==Api::vulkan?"Vulkan":"D3D11",int(bool(s.source)));
         s.published=s.fallback=0;
@@ -497,7 +517,10 @@ XrResult XRAPI_CALL xrEndSession(XrSession session) {
     auto result=state->next.xrEndSession(session);
     if (XR_SUCCEEDED(result)) {
         std::lock_guard guard(state->mutex);
-        if (state->active(session)) state->sessions.at(session).active=false;
+        if (state->active(session)) {
+            state->retire(session);
+            state->sessions.at(session).active=false;
+        }
     }
     return result;
 }
@@ -591,9 +614,12 @@ XrResult XRAPI_CALL xrDestroySwapchain(XrSwapchain chain) {
     XrSession session{};
     {
         std::lock_guard guard(state->mutex);
-        if(auto it=state->chains.find(chain);it!=state->chains.end() && it->second.candidate){
-            session=it->second.session;
-            source=state->sessions.at(session).source;
+        if(auto it=state->chains.find(chain);it!=state->chains.end()){
+            state->retire(it->second);
+            if(it->second.candidate){
+                session=it->second.session;
+                source=state->sessions.at(session).source;
+            }
         }
     }
     if(source)source->drain();
@@ -654,8 +680,8 @@ XrResult XRAPI_CALL xrWaitSwapchainImage(XrSwapchain chain,const XrSwapchainImag
             if (sc.waited<sc.acquired.size()) {
                 auto index=sc.acquired[sc.waited++];
                 if (sc.released==index) {sc.released=UINT32_MAX;sc.picture.reset();}
-                if(auto image=sc.image(index);sc.api==Api::dx11 && image && state->active(sc.session))
-                    state->bridge.reclaim(reinterpret_cast<ID3D11Texture2D*>(image));
+                if(auto image=sc.image(index);sc.publishedDirect && image &&
+                   !state->bridge.reclaim(reinterpret_cast<ID3D11Texture2D*>(image)))return XR_ERROR_RUNTIME_FAILURE;
             }
         }
     }

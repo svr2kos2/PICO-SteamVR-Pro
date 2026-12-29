@@ -233,6 +233,8 @@ impl Video {
         let expected = Self {
             render_size: self.render_size,
             outer: layout.outer / 10,
+            // Quad Views changes the OpenXR source, never the VID4 layout.
+            quad_views: self.quad_views,
             mbps: self.mbps,
             codec: self.codec,
             preset: self.preset,
@@ -244,7 +246,7 @@ impl Video {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "VID4 需要匹配画质档位的 AADT 参数、普通双眼、P1/P3/P5 和 20–1000 Mbps。",
+                "VID4 需要匹配画质档位的 AADT 参数、P1/P3/P5 和 20–1000 Mbps。",
             ));
         }
         Ok(layout)
@@ -423,6 +425,12 @@ mod tests {
             };
             assert_eq!(Video::decode(&serde_json::to_vec(&video)?)?, video);
             let layout = video.layout()?;
+            let quad = Video {
+                quad_views: true,
+                ..video
+            };
+            assert_eq!(Video::decode(&serde_json::to_vec(&quad)?)?, quad);
+            assert_eq!(quad.layout()?, layout);
             assert_eq!(
                 (layout.render_width, layout.render_height),
                 (render_size, render_size)
@@ -480,10 +488,6 @@ mod tests {
         for invalid in [
             Video {
                 foveated: false,
-                ..v
-            },
-            Video {
-                quad_views: true,
                 ..v
             },
             Video { scale: 100, ..v },

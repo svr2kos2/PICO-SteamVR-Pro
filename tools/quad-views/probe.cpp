@@ -162,14 +162,15 @@ struct Device {
 } // namespace
 
 int wmain(int argc,wchar_t** argv) try {
-    bool headset=false,packed=false,validArgs=argc>=2;
+    bool headset=false,packed=false,toggle=false,validArgs=argc>=2;
     for (int i=2;i<argc;++i) {
         if (!headset && !std::wcscmp(argv[i],L"--headset")) headset=true;
         else if (!packed && !std::wcscmp(argv[i],L"--packed")) packed=true;
+        else if (!toggle && !std::wcscmp(argv[i],L"--toggle")) toggle=true;
         else validArgs=false;
     }
     if (!validArgs) {
-        std::fprintf(stderr,"Usage: probe.exe <absolute-path-to-openxr_loader.dll> [--headset] [--packed]\n");
+        std::fprintf(stderr,"Usage: probe.exe <absolute-path-to-openxr_loader.dll> [--headset] [--packed] [--toggle]\n");
         return 2;
     }
     HMODULE loader=LoadLibraryExW(argv[1],nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -190,6 +191,7 @@ int wmain(int argc,wchar_t** argv) try {
                               XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME};
     bool found[3]{};
     for (const char* provider:{static_cast<const char*>(nullptr),layer}) {
+        if (provider && found[0] && found[1] && found[2]) break;
         uint32_t count{};
         auto result=xrEnumerateInstanceExtensionProperties(provider,0,&count,nullptr);
         if (provider && XR_FAILED(result)) break;
@@ -367,8 +369,11 @@ int wmain(int argc,wchar_t** argv) try {
                 require(gaze.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT,"invalid tracked eye");
                 ++tracked;
             }
+            // Keep EYE1 and the combined eye active while the application
+            // deliberately requests a fixed frustum for part of the run.
+            const bool fixed=toggle && submitted>=130 && submitted<190;
             XrViewLocateFoveatedRenderingVARJO dynamic{XR_TYPE_VIEW_LOCATE_FOVEATED_RENDERING_VARJO,nullptr,
-                                                       XrBool32(available)};
+                                                       XrBool32(available && !fixed)};
             XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO,&dynamic,quad,state.predictedDisplayTime,space};
             XrViewState valid{XR_TYPE_VIEW_STATE};
             XrView poses[4]{};

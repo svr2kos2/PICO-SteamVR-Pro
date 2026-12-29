@@ -7,8 +7,10 @@ namespace psvrp_quad {
 // Both peers are Windows x64. Only the D3D11 path matches raw DXGI handles.
 struct Frame {
     uint64_t serial{}, tick{}, gazeNs{}, handle[4]{};
+    uint64_t fence{},read{}; // D3D11 reader fence key and driver-signaled value.
     pvr1::Crop crop[2]{};
-    uint32_t pid{};
+    Region region[2]{};
+    uint32_t pid{},render{};
 };
 enum class Api : uint32_t { dx11,dx12,vulkan };
 struct Inset {
@@ -23,11 +25,18 @@ struct CopyFrame {
     Api api{};
     Inset image[2]{};
     pvr1::Crop crop[2]{};
-    uint32_t packed{}, consumed{};
+    Region region[2]{};
+    uint32_t packed{}, consumed{}, render{};
 };
+template<class T>
+inline bool validProjection(const T& frame,uint32_t render) noexcept {
+    if(frame.render!=render || frame.gazeNs>INT64_MAX)return false;
+    return render ? validRegion(frame.region[0],render) && validRegion(frame.region[1],render)
+                  : frame.crop[0].valid() && frame.crop[1].valid();
+}
 constexpr unsigned slotCount=12, producerFence=slotCount, consumerFence=slotCount+1;
 inline void resourceName(wchar_t (&s)[112],DWORD owner,DWORD pid,uint64_t session,unsigned index){
-    swprintf_s(s,L"Local\\PSVRP_Q3_%lu_%lu_%llu_%u",owner,pid,session,index);
+    swprintf_s(s,L"Local\\PSVRP_Q5_%lu_%lu_%llu_%u",owner,pid,session,index);
 }
 
 // One driver writer, multiple layer readers. Only the HMD-local ray is
@@ -70,16 +79,18 @@ struct GazeSlot {
 };
 struct Queue {
     uint32_t signature, owner;
-    pvr1::VideoConfig video;
+    pvr1::VideoConfig video; // Immutable startup configuration.
+    uint32_t activeRender; // Atomic VID4 recommendation for the next OpenXR instance.
     float rotation[2][4];
     uint32_t locked;
     uint32_t aborted;
+    uint64_t fence; // Direct D3D11 reads. Zero means synchronous fallback.
     Frame frames[8];
     GazeSlot gaze;
     CopyFrame copy;
 };
-static constexpr uint32_t signature=0x33515650; // PVQ3
-static_assert(offsetof(Queue,copy)==752 && sizeof(Queue)==848);
+static constexpr uint32_t signature=0x35515650; // PVQ5
+static_assert(offsetof(Queue,copy)==1280 && sizeof(Queue)==1432);
 static_assert(std::atomic_ref<uint32_t>::is_always_lock_free);
 
 class Mapping {
@@ -99,7 +110,7 @@ public:
     bool connect(DWORD pid, bool create){
         close();
         wchar_t name[80];
-        swprintf_s(name,L"Local\\PSVRP_Pro_Quad3_%lu",pid);
+        swprintf_s(name,L"Local\\PSVRP_Pro_Quad5_%lu",pid);
         if (create) {
             file=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Queue),name);
             if(file && GetLastError()==ERROR_ALREADY_EXISTS){ close(); return false; }
@@ -110,13 +121,13 @@ public:
         return true;
     }
 };
-// A short leave-before-reuse handshake. Present skips a frame on contention.
-// The test layer waits for the encoder's source draw, never for HEVC delivery.
+// Present skips a frame on contention. A reclaim must still honour already
+// issued GPU reads even after an unrelated fault disabled new attachments.
 class Access {
     Queue* q{};
 public:
-    explicit Access(Queue* data, bool wait=false) {
-        if(!data || pvr1::Atomic(data->aborted).load())return;
+    explicit Access(Queue* data, bool wait=false,bool reclaim=false) {
+        if(!data || (!reclaim && pvr1::Atomic(data->aborted).load()))return;
         auto start=GetTickCount64();
         do {
             uint32_t free=0;

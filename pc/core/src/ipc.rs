@@ -648,8 +648,11 @@ mod tests {
         );
         assert_eq!(saved().video().render_size, 5184);
         tier["outer"] = 60.into();
+        tier["quad_views"] = true.into();
         let applied = exchange(&name, command(&tier).as_bytes()).await?;
         assert_eq!(applied["status"]["video"]["render_size"], 2592);
+        assert_eq!(applied["status"]["video"]["quad_views"], true);
+        assert!(saved().video().quad_views);
         assert_eq!(applied["status"]["video"]["mbps"], 250);
         assert_eq!(saved().video().render_size, 2592);
         // Live encoder choices are independent of the tier and total rate.

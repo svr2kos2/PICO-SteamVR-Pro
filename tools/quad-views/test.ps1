@@ -3,7 +3,10 @@
 [CmdletBinding()]
 param([switch]$Headset,[switch]$Verify,[switch]$Packed,[string]$ProjectWingman,[switch]$FollowGaze,
       [ValidateSet('d3d11','d3d12','vulkan')][string]$TextureApi,[switch]$FullRect,[switch]$Timing,[switch]$GpuQueue,
-      [switch]$Integration,[switch]$Float16)
+      [switch]$Integration,[switch]$Float16,
+      [ValidateSet(1728,1920,2208,2592,3120,3480,4320,5184)][int]$RenderSize=2592,
+      [ValidateSet(1728,1920,2208,2592,3120,3480,4320,5184)][int]$SwitchTo,
+      [ValidateSet('avc','hevc')][string]$Codec='avc')
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path "$PSScriptRoot/../..").Path
 $root="$repo/target/quad-lab"
@@ -11,16 +14,20 @@ if($GpuQueue){$Timing=$true}
 if($Float16 -and !$Integration){
     throw 'Use -Float16 with -Integration -TextureApi d3d12 or vulkan and optionally -Packed.'
 }
-if($Integration -and ($TextureApi -notin 'd3d12','vulkan' -or $Timing -or $FullRect)){
-    throw 'Use -Integration with -TextureApi d3d12 or vulkan and optionally -Packed.'
+if($Integration -and (!$TextureApi -or $Timing -or $FullRect -or ($TextureApi -eq 'd3d11' -and $Float16))){
+    throw 'Use -Integration with -TextureApi d3d11, d3d12 or vulkan. Float16 requires d3d12 or vulkan.'
+}
+if($SwitchTo -and (!$Integration -or $SwitchTo -eq $RenderSize)){
+    throw 'Use -SwitchTo with -Integration and a different initial -RenderSize.'
 }
 if($Timing -and ($TextureApi -notin 'd3d12','vulkan' -or $FullRect)){throw 'Use -Timing with -TextureApi d3d12 or vulkan.'}
 if($FullRect -and (!$TextureApi -or !$Packed)){throw 'Use -FullRect with -TextureApi and -Packed.'}
+$production11=$Integration -and $TextureApi -eq 'd3d11'
 if($TextureApi){
     if($Headset -or $Verify -or $ProjectWingman -or $FollowGaze){
         throw 'Texture verification requires a dedicated loopback session.'
     }
-    $root="$repo/target/texture-lab"
+    if(!$production11){$root="$repo/target/texture-lab"}
     if($Integration){$root="$root/production"}
     $TextureApi=$TextureApi.ToLowerInvariant()
 }
@@ -42,17 +49,25 @@ if($ProjectWingman){
     }
 }
 if($Verify){$null=Get-Command ffmpeg -CommandType Application}
-$files=if($TextureApi){'texture_probe.exe'}else{'layer/quad.json','layer/psvrp_quad.dll','probe.exe','verify.exe'}
+$files=if($production11){'probe.exe'}elseif($TextureApi){'texture_probe.exe'}else{'layer/quad.json','layer/psvrp_quad.dll','probe.exe','verify.exe'}
 if($Integration){$files=@($files)+@('verify.exe','psvrp_pro/openxr/psvrp_quad.dll','psvrp_pro/openxr/psvrp_quad.json')}
 foreach($file in @('psvrp-core.exe','psvrp_pro/bin/win64/driver_psvrp_pro.dll')+$files){
     if(!(Test-Path "$root/$file")){throw "Missing $root/$file. Build the corresponding probe first."}
 }
-function Invoke-QuadControl([Diagnostics.Process]$Process,[string]$Operation='status') {
+function Test-QuadVideo {
+    $side=if($SwitchTo){$SwitchTo}else{$RenderSize}
+    ffmpeg -nostdin -loglevel error -xerror -i "$log/video.$ext" -i "$log/video.right.$ext" -filter_complex 'hstack=inputs=2,scale=1024:512:flags=area' -fps_mode passthrough -f rawvideo -pix_fmt rgb24 - |
+        & "$root/verify.exe" "$log/metadata.csv" $side | Tee-Object "$log/verified.log"
+    if($LASTEXITCODE){throw 'VID4 synchronization check failed.'}
+}
+function Invoke-QuadControl([Diagnostics.Process]$Process,[string]$Operation='status',$Video=$null) {
     if($Process.HasExited){throw 'Core exited.'}
     $pipe=[IO.Pipes.NamedPipeClientStream]::new('.', "PSVRP.Pro.Core.v1.$($Process.Id)",[IO.Pipes.PipeDirection]::InOut)
     try {
         $pipe.Connect(3000)
-        $bytes=[Text.Encoding]::UTF8.GetBytes((@{op=$Operation}|ConvertTo-Json -Compress)+[char]10)
+        $request=@{op=$Operation}
+        if($Video){foreach($field in $Video.PSObject.Properties){$request[$field.Name]=$field.Value}}
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($request|ConvertTo-Json -Compress)+[char]10)
         $pipe.Write($bytes,0,$bytes.Length)
         $pipe.Flush()
         $reader=[IO.StreamReader]::new($pipe)
@@ -93,16 +108,100 @@ function Start-QuadTestProcess([Diagnostics.ProcessStartInfo]$Info){
     $p=Start-QuadProgram $Info
     @{process=$p;stdout=$p.StandardOutput.ReadToEndAsync();stderr=$p.StandardError.ReadToEndAsync()}
 }
-$saved=Invoke-QuadControl $panelCore
-if($saved.video.legend_plus){
-    throw 'The Quad Views streaming fixture requires the legacy HEVC host. This listener uses VID4 AADT. Use native/build-driver.ps1 -TestGpu for offline Quad Views checks.'
+function Wait-QuadTracking($Process,$Run){
+    # The D3D11 probe also requests a fixed frustum with a live gaze source.
+    $modes=if($production11){@('gaze','fixed','gaze')}else{,'gaze'}
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    foreach($mode in $modes){
+        while($true){
+            if($Run.process.WaitForExit(50)){
+                if($Run.process.ExitCode){return} # Print diagnostic output in Complete-QuadProgram.
+                throw "Missing Quad Views mode: $mode"
+            }
+            if($timer.Elapsed.TotalSeconds -ge 20){throw "Timeout waiting for Quad Views mode: $mode"}
+            if((Invoke-QuadControl $Process).stream.quad_mode -eq $mode){
+                Write-Host "PC reported Quad Views mode: $mode"
+                break
+            }
+        }
+    }
 }
+# The first application keeps its original swapchains through CFG1/RDY1.
+# Require more than a single, possibly stale, frame in each confirmed tier.
+function Wait-QuadTier($Probe,[int]$Side){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $first=$null
+    while($timer.Elapsed.TotalSeconds -lt 10 -and !$Probe.process.WaitForExit(40)){
+        $s=(Invoke-QuadControl $core).stream
+        if($s.phase -ne 'streaming' -or $s.server_pid -ne $stream.server_pid){throw 'SteamVR or stream changed during switch.'}
+        if($s.video_error){throw $s.video_error}
+        if($s.active_video.render_size -eq $Side -and $s.quad_mode -eq 'gaze'){
+            $first ??= $s.frames
+            if($s.frames -ge $first+24){
+                Write-Host "SteamVR $($s.server_pid), app $($Probe.process.Id), active R=$Side, gaze frames $first..$($s.frames)"
+                return
+            }
+        }else{$first=$null}
+    }
+    throw "Missing live gaze frames at R=$Side while the original app was running."
+}
+function Test-QuadTier($Probe,[string]$Label,[int]$Side){
+    $s=(Invoke-QuadControl $core).stream
+    if($s.phase -ne 'streaming' -or $s.server_pid -ne $stream.server_pid -or $s.active_video.render_size -ne $SwitchTo){
+        throw 'Expected the same SteamVR session with the new video tier.'
+    }
+    $density=if($Side -lt 3000){0.6}else{0.4}
+    $wide=[int](8*[Math]::Round($Side*$density/8))
+    $detail=[int]($Side/3)
+    $views=Get-Content -LiteralPath "$log/$Label.out"
+    $offset=0
+    foreach($i in 0..3){
+        $size=if($i -lt 2){$wide}else{$detail}
+        if(!($views -contains "view=$i size=$($size)x$size offset=$offset,0")){
+            throw "Unexpected OpenXR recommendation at R=$Side for view $i."
+        }
+        if($Packed){$offset+=$size}
+    }
+    $matchesForApp=Select-String -LiteralPath $logPath -Pattern "attached=\d+ api=$TextureApi .*pid=$($Probe.process.Id)\b"
+    if(!$matchesForApp -or ($matchesForApp -notmatch "\brender=$Side\b")){
+        throw "Expected all driver matches at R=$Side for $Label (pid $($Probe.process.Id))."
+    }
+    Write-Host "SteamVR $($s.server_pid), app $($Probe.process.Id), verified R=$Side, wide=$wide detail=$detail"
+}
+function Invoke-QuadProbe($Info,[string]$Label,[int]$Timeout){
+    if($SwitchTo){
+        if(!$stream.dynamic_supported){throw 'Loopback did not negotiate dynamic video.'}
+        $before=Start-QuadTestProcess $Info
+        try{
+            Wait-QuadTier $before $RenderSize
+            $next=$saved.video.PSObject.Copy()
+            $next.render_size=$SwitchTo
+            $next.outer=if($SwitchTo -lt 3000){60}else{40}
+            $null=Invoke-QuadControl $core set_video $next
+            Wait-QuadTier $before $SwitchTo
+            Complete-QuadProgram $before 'before' $Timeout
+            Test-QuadTier $before 'before' $RenderSize
+        }finally{
+            if(!$before.process.HasExited){$before.process.Kill()}
+        }
+    }
+    if($production11){$Info.ArgumentList.Add('--toggle')}
+    $probe=Start-QuadTestProcess $Info
+    try{
+        if($Integration){Wait-QuadTracking $core $probe}
+        Complete-QuadProgram $probe $Label $Timeout
+        if($SwitchTo){Test-QuadTier $probe $Label $SwitchTo}
+    }finally{
+        if(!$probe.process.HasExited){$probe.process.Kill()}
+    }
+}
+$saved=Invoke-QuadControl $panelCore
 if(!$Headset){
     cargo build --manifest-path "$repo/Cargo.toml" --locked --offline --release --example check_video
     if($LASTEXITCODE){throw 'Build check_video failed.'}
 }
-if ($saved.stream.phase -ne 'listening' -or ($saved.uplink -and !$TextureApi) -or (Get-Process vrserver,vrmonitor,vrcompositor -ErrorAction SilentlyContinue)){
-    throw 'Requires idle PSVRP listener, microphone off and SteamVR stopped.'
+if ($saved.stream.phase -ne 'listening' -or (Get-Process vrserver,vrmonitor,vrcompositor -ErrorAction SilentlyContinue)){
+    throw 'Requires idle PSVRP listener and SteamVR stopped.'
 }
 if(!$TextureApi -and !$saved.video.foveated){throw 'Enable and save foveated encoding before testing.'}
 $log="$root/session-$(Get-Date -Format yyyyMMdd-HHmmssff)"
@@ -114,15 +213,16 @@ $paths=Get-Content "$env:LOCALAPPDATA/openvr/openvrpaths.vrpath" -Raw |ConvertFr
 @{runtime=$paths.runtime}|ConvertTo-Json|Set-Content "$private/openvr/openvrpaths.vrpath" -Encoding utf8
 # Only the production integration test exercises automatic registration.
 $saved.video.quad_views=[bool]$Integration
-if($TextureApi){
-    # Ignore the desktop's saved profile. The loopback client uses PSP2 and
-    # the private host must also decline audio for any other connection.
-    $saved.video.foveated=$true
-    $saved.video.scale=if($Integration){100}else{50}
-    $saved.video.outer=33
-    $saved.video.inner=100
-    @{downlink=$false;uplink=$false;device_id=$null}|ConvertTo-Json|Set-Content "$private/PSVRP-Pro/audio-v1.json" -Encoding utf8
+if(!$Headset){
+    $saved.video.render_size=$RenderSize
+    $saved.video.outer=if($RenderSize -lt 3000){60}else{40}
+    $saved.video.codec=$Codec
+    $saved.video.mbps=180
+    $saved.video.preset=1
 }
+$ext=if($Codec -eq 'avc'){'h264'}else{'h265'}
+@{share_inputs=$false;private_steamvr=$true}|ConvertTo-Json|Set-Content "$private/PSVRP-Pro/settings-v1.json" -Encoding utf8
+@{downlink=$false;uplink=$false;device_id=$null;output_id=$null}|ConvertTo-Json|Set-Content "$private/PSVRP-Pro/audio-v1.json" -Encoding utf8
 $saved.video|ConvertTo-Json -Depth 5|Set-Content "$private/PSVRP-Pro/video-v1.json" -Encoding utf8
 $info=[Diagnostics.ProcessStartInfo]::new("$root/psvrp-core.exe",'serve --managed')
 $info.Environment['LOCALAPPDATA']=(Resolve-Path $private).Path
@@ -144,7 +244,11 @@ try{
             $check=[Diagnostics.ProcessStartInfo]::new("$repo/target/release/examples/check_video.exe")
             if($Timing){$check.ArgumentList.Add('--timing')}
             else {
-                $check.ArgumentList.Add("$log/video.h265")
+                if($SwitchTo){
+                    $check.ArgumentList.Add('--switch')
+                    $check.ArgumentList.Add($SwitchTo.ToString())
+                }
+                $check.ArgumentList.Add("$log/video.$ext")
                 $check.ArgumentList.Add("$log/metadata.csv")
             }
             $capture=Start-QuadTestProcess $check
@@ -163,7 +267,7 @@ try{
         $app.Environment['VR_CONFIG_PATH']=(Get-Content $registry -Raw|ConvertFrom-Json).config[0]
         $app.Environment['VR_LOG_PATH']="$run/logs"
         $app.Environment['VR_OVERRIDE']=$runtime
-        if($TextureApi){
+        if($TextureApi -and !$production11){
             # Only integration uses the automatic layer. All texture tests use loopback.
             $app.FileName="$root/texture_probe.exe"
             if($Integration){$app.Environment['PSVRP_QUAD_INTEGRATION']='1'}
@@ -175,16 +279,14 @@ try{
             if($FullRect){$app.ArgumentList.Add('--full-rect')}
             elseif($Packed){$app.ArgumentList.Add('--packed')}
             if($Float16){$app.ArgumentList.Add('--float16')}
-            $probe=Start-QuadTestProcess $app
             try {
-                Complete-QuadProgram $probe $TextureApi $(if($Timing -or $Integration){25000}else{13000})
+                Invoke-QuadProbe $app $TextureApi $(if($Timing -or $Integration){25000}else{13000})
                 Complete-QuadProgram $capture 'client' $(if($Timing){28000}else{15000})
                 if($Timing){
                     node "$PSScriptRoot/texture_probe/analyze.mjs" "$log/$TextureApi.out"
                     if($LASTEXITCODE){throw 'Timing analysis failed.'}
                 }
             } finally {
-                if(!$probe.process.HasExited){$probe.process.Kill()}
                 Get-Content $logPath|Select-String 'PSVRP quad:|psvrp_pro:.*(swap |failed|HMD activated)'|
                     ForEach-Object Line|Set-Content "$log/driver.log"
             }
@@ -192,18 +294,18 @@ try{
                 if(!(Select-String -LiteralPath "$log/driver.log" -Pattern "attached=\d+ api=$TextureApi ")){
                     throw "No $TextureApi inset reached the production driver."
                 }
-                ffmpeg -loglevel error -i "$log/video.h265" -f rawvideo -pix_fmt rgb24 - |
-                    & "$root/verify.exe" "$log/metadata.csv" | Tee-Object "$log/verified.log"
-                if($LASTEXITCODE){throw 'HEVC synchronization check failed.'}
+                Test-QuadVideo
             }
             return
         }
         # Only the four-view test or game receives the explicit OpenXR layer.
-        $app.Environment['XR_API_LAYER_PATH']=(Resolve-Path "$root/layer").Path
-        $app.Environment['XR_ENABLE_API_LAYERS']='XR_APILAYER_PSVRP_quad_views'
-        $app.Environment['PSVRP_QUAD_SERVER']=$stream.server_pid.ToString()
-        $app.Environment['PSVRP_QUAD_TRACE']="$log/views.log"
-        $app.Environment['PSVRP_QUAD_FOLLOW_GAZE']=if($FollowGaze){'1'}else{'0'}
+        if(!$production11){
+            $app.Environment['XR_API_LAYER_PATH']=(Resolve-Path "$root/layer").Path
+            $app.Environment['XR_ENABLE_API_LAYERS']='XR_APILAYER_PSVRP_quad_views'
+            $app.Environment['PSVRP_QUAD_SERVER']=$stream.server_pid.ToString()
+            $app.Environment['PSVRP_QUAD_TRACE']="$log/views.log"
+            $app.Environment['PSVRP_QUAD_FOLLOW_GAZE']=if($FollowGaze){'1'}else{'0'}
+        }
         if($ProjectWingman){
             $app.FileName=$launcher.FullName
             $app.WorkingDirectory=$launcher.DirectoryName
@@ -233,8 +335,7 @@ try{
             $app.ArgumentList.Add("$runtime/bin/win64/openxr_loader.dll")
             if($Headset){$app.ArgumentList.Add('--headset')}
             if($Packed){$app.ArgumentList.Add('--packed')}
-            $probe=Start-QuadTestProcess $app
-            Complete-QuadProgram $probe 'xr' 41000
+            Invoke-QuadProbe $app 'xr' 41000
         }
         if(!$Headset){Complete-QuadProgram $capture 'client' 15000}
         $lines=Get-Content $logPath|Select-String 'PSVRP quad:|psvrp_pro:.*(swap |failed|HMD activated)'|ForEach-Object Line
@@ -259,8 +360,4 @@ try{
         Write-Host 'Preview listener restored.'
     }
 }
-if($Verify){
-    ffmpeg -loglevel error -i "$log/video.h265" -f rawvideo -pix_fmt rgb24 - |
-        & "$root/verify.exe" "$log/metadata.csv" | Tee-Object "$log/verified.log"
-    if($LASTEXITCODE){throw 'HEVC synchronization check failed.'}
-}
+if($Verify -or $production11){Test-QuadVideo}

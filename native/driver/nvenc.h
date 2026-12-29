@@ -268,6 +268,9 @@ class DirectVideo {
     pvr1::VideoConfig config{};
     uint32_t mbps=0,configId=0;
     std::atomic<uint32_t> renderSide{0};
+    // Optional mirror in the OpenXR mapping. The device mutex serializes
+    // binding with reconfiguration. The mapping outlives the worker.
+    uint32_t* sharedRenderSide{};
 
     HRESULT createDevice() {
         ComPtr<IDXGIFactory1> factory;
@@ -380,6 +383,8 @@ class DirectVideo {
             if (!next) throw E_INVALIDARG;
             reconfigure(guard,*next,ctl.mbps);
             configId=id;
+            if (sharedRenderSide)
+                pvr1::Atomic(*sharedRenderSide).store(config.render_width,std::memory_order_release);
         } catch (HRESULT error) { hr=error; }
         catch (...) { hr=E_FAIL; }
         ctl.error=uint32_t(hr);
@@ -520,6 +525,7 @@ public:
         }
         encoder.reset();
         for (auto &s:slots) s={};
+        sharedRenderSide=nullptr;
         renderSide.store(0);
         active=pending=-1;
         failure=S_OK;
@@ -531,6 +537,11 @@ public:
 
     ID3D11Device *graphicsDevice() const { return dev.Get(); }
     uint32_t currentRenderSide() const noexcept { return renderSide.load(); }
+    void shareRenderSide(uint32_t& target) {
+        std::lock_guard guard(device);
+        sharedRenderSide=&target;
+        pvr1::Atomic(target).store(currentRenderSide(),std::memory_order_release);
+    }
     std::unique_lock<std::mutex> lockContext() { return std::unique_lock(device); }
 
     HRESULT enqueueLocked(const std::unique_lock<std::mutex>& guard, const PublishedPose& source,
@@ -543,9 +554,10 @@ public:
         Slot &slot=slots[index];
         // Capture once while this backbuffer is exclusively owned. Only
         // this snapshot crosses the NVENC wait, even if a newer gaze arrives.
-        // Four-view frames already own the crop used by the application.
+        // A game may keep its swapchains across live VID4 switches. Snap
+        // its render-time gaze only after selecting this slot's active tier.
         const bool quad=!layers.empty() && layers.front().quad;
-        const Focus focus=quad ? layers.front().frameFocus : composite.snapshot(channel->header,source);
+        const Focus focus=quad ? layers.front().renderedFocus(config.tier()) : composite.snapshot(channel->header,source);
         slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad};
         // The band is part of each encoder surface. Clear each reused slot
         // once when overlays disappear, the setting changes or a peer leaves.

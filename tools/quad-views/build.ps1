@@ -27,4 +27,10 @@ Copy-Item -LiteralPath "$repo/dist/psvrp_pro" -Destination $out -Recurse -Force
 Copy-Item -LiteralPath "$build/Release/driver_psvrp_pro.dll" -Destination "$out/psvrp_pro/bin/win64/" -Force
 Copy-Item -LiteralPath "$build/Release/psvrp_quad.dll","$PSScriptRoot/quad.json" -Destination "$out/layer/" -Force
 Copy-Item -LiteralPath "$build/Release/probe.exe","$build/Release/verify.exe" -Destination $out -Force
+# Exercise the shipped D3D11 DLL and automatic registry lifecycle separately
+# from the explicit development layer and always-on lab driver.
+$prod="$out/production"
+$null=New-Item -ItemType Directory -Path $prod -Force
+Copy-Item -LiteralPath "$repo/dist/psvrp-core.exe","$out/probe.exe","$out/verify.exe" -Destination $prod -Force
+Copy-Item -LiteralPath "$repo/dist/psvrp_pro" -Destination $prod -Recurse -Force
 Write-Host "Ready: $out"

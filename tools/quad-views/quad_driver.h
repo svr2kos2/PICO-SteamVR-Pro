@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include "copy_receiver.h"
+#include "read_fence.h"
 
 namespace psvrp_quad {
 // The lab binary predates the session switch and retains its explicit opt-in
@@ -23,15 +24,19 @@ class Receiver {
     Microsoft::WRL::ComPtr<ID3D11Query> completed;
     unsigned hits{},misses{};
     bool xrSets{};
-    Geometry sizes{};
+    Geometry startup{};
     CopyReceiver copies;
+    ReadSignal reads;
+    Frame* directFrame{};
+    DWORD readPid{};
+    bool lastAsync{};
     bool copied{};
 public:
     Queue* queue() const {return xrSets?link.data:nullptr;}
     void start(ID3D11Device* device,const pvr1::VideoConfig& cfg,const pvr::StereoProjection& optics,
                vr::PropertyContainerHandle_t props) {
-        sizes=geometry(cfg);
-        if (!sizes.wide.width) return;
+        startup=geometry(cfg);
+        if (!startup.wide.width) return;
         D3D11_QUERY_DESC info{D3D11_QUERY_EVENT,0};
         if(FAILED(device->CreateQuery(&info,&completed))){
             vr::VRDriverLog()->Log("PSVRP quad: no GPU completion query, retaining stereo");
@@ -45,6 +50,8 @@ public:
         auto& q=*link.data;
         q.owner=pid;
         q.video=cfg;
+        q.activeRender=startup.render;
+        q.fence=reads.start(device);
         for(int e=0;e<2;e++){
             auto& r=optics.eyes[e];
             q.rotation[e][0]=r.x;q.rotation[e][1]=r.y;
@@ -71,6 +78,9 @@ public:
         if(link.data)pvr1::Atomic(link.data->signature).store(0);
         link.close();
         xrSets=false;
+        reads.close();
+        directFrame=nullptr;
+        readPid=0;
         completed.Reset();
         copies={};
     }
@@ -107,29 +117,31 @@ public:
     }
     template<class Sets>
     bool attach(const Sets& sets,pvr::DirectLayer& base) {
+        directFrame=nullptr;
+        reads.retire(*link.data);
         auto& fwd=link.data->copy;
-        copied=copies.attach(sets,base,sizes,fwd);
+        copied=copies.attach(sets,base,startup,fwd);
         if(copied){
             if(++hits==1 || hits%120==0){
                 char text[176];
-                sprintf_s(text,"PSVRP quad: attached=%u api=%s serial=%llu packed=%u origin=%u,%u pid=%u",
+                sprintf_s(text,"PSVRP quad: attached=%u api=%s serial=%llu packed=%u uv=%.4f,%.4f pid=%u render=%u",
                           hits,fwd.api==Api::dx12?"D3D12":"Vulkan",fwd.serial,fwd.packed,
-                          fwd.crop[0].x,fwd.crop[0].y,fwd.pid);
+                          fwd.region[0].x,fwd.region[0].y,fwd.pid,fwd.render);
                 vr::VRDriverLog()->Log(text);
             }
             return true;
         }
         const auto h0=base.eye[0].hTexture,h1=base.eye[1].hTexture;
-        const Frame* match=nullptr;
+        Frame* match=nullptr;
         const auto now=GetTickCount64();
-        for(const auto& f:link.data->frames){
+        for(auto& f:link.data->frames){
             if(!f.serial || now-f.tick>90 || f.handle[0]!=h0 || f.handle[1]!=h1)continue;
             if(!match || f.serial>match->serial)match=&f;
         }
         if(!match)return false;
-        const auto& f=*match;
-        if(!f.pid || !f.crop[0].valid() || !f.crop[1].valid() || f.gazeNs>INT64_MAX)return false;
-        const auto& geometryNow=sizes;
+        const auto f=*match;
+        const auto geometryNow=applicationGeometry(startup,f.render);
+        if(!f.pid || !geometryNow.wide.width || !validProjection(f,geometryNow.render))return false;
         const bool strip=f.handle[0]==f.handle[1];
         if(strip && (f.handle[2]!=h0 || f.handle[3]!=h0))return false;
         for(int i=0;i<4;i++){
@@ -153,12 +165,12 @@ public:
         base.detailWidth=geometryNow.detail.width;
         base.detailHeight=geometryNow.detail.height;
         if(strip)for(int e=0;e<2;++e)base.detailX[e]=geometryNow.left(2+e);
-        base.frameFocus={{f.crop[0],f.crop[1]},f.gazeNs};
-        base.quad=true;
+        applyProjection(f,base);
+        directFrame=match;
         if(++hits==1 || hits%60==0){
             char text[160];
-            sprintf_s(text,"PSVRP quad: attached=%u serial=%llu age=%llums origin=%u,%u pid=%u",hits,
-                      static_cast<unsigned long long>(f.serial),now-f.tick,f.crop[0].x,f.crop[0].y,f.pid);
+            sprintf_s(text,"PSVRP quad: attached=%u api=D3D11 serial=%llu age=%llums uv=%.4f,%.4f pid=%u render=%u",hits,
+                      static_cast<unsigned long long>(f.serial),now-f.tick,f.region[0].x,f.region[0].y,f.pid,f.render);
             vr::VRDriverLog()->Log(text);
         }
         return true;
@@ -168,8 +180,19 @@ public:
             if(!copies.finish())pvr1::Atomic(link.data->aborted).store(1);
             return;
         }
-        // The runtime only sees the two wide views. Hold the image reuse
-        // gate until the GPU has sampled the insets as well.
+        // Still inside Access. Publish the GPU marker before any texture can
+        // be reacquired. A peer without shared fence support needs the original
+        // blocking completion check before we release the queue.
+        if(!directFrame)return;
+        const bool async=reads.mark(*directFrame);
+        if(readPid!=directFrame->pid || lastAsync!=async) {
+            char text[128];
+            readPid=directFrame->pid;
+            lastAsync=async;
+            sprintf_s(text,"PSVRP quad: D3D11 readFence=%s pid=%u",async?"shared":"synchronous",readPid);
+            vr::VRDriverLog()->Log(text);
+        }
+        if(async)return;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
         device->GetImmediateContext(&ctx);
         ctx->End(completed.Get());
@@ -179,6 +202,7 @@ public:
         while((hr=ctx->GetData(completed.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH))==S_FALSE &&
               GetTickCount64()-start<30)SwitchToThread();
         if(hr!=S_OK){
+            directFrame->read=UINT64_MAX;
             pvr1::Atomic(link.data->aborted).store(1);
             vr::VRDriverLog()->Log("PSVRP quad: disabled after GPU completion failure");
         }

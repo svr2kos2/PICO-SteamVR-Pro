@@ -11,10 +11,10 @@ Copy-Item -LiteralPath "$repo/dist/psvrp-core.exe","$build/Release/texture_probe
 Copy-Item -LiteralPath "$repo/dist/psvrp_pro" -Destination $out -Recurse -Force
 Copy-Item -LiteralPath "$build/Release/driver_psvrp_pro.dll" -Destination "$out/psvrp_pro/bin/win64/" -Force
 # Separate tree for end-to-end testing of the actual automatic layer and driver.
-if((Test-Path "$repo/target/native/psvrp_pro/openxr/psvrp_quad.dll") -and
+if((Test-Path "$repo/dist/psvrp_pro/openxr/psvrp_quad.dll") -and
    (Test-Path "$repo/target/quad-lab/verify.exe")){
     $prod="$out/production"
     $null=New-Item -ItemType Directory -Force -Path $prod
     Copy-Item -LiteralPath "$repo/dist/psvrp-core.exe","$build/Release/texture_probe.exe","$repo/target/quad-lab/verify.exe" -Destination $prod -Force
-    Copy-Item -LiteralPath "$repo/target/native/psvrp_pro" -Destination $prod -Recurse -Force
+    Copy-Item -LiteralPath "$repo/dist/psvrp_pro" -Destination $prod -Recurse -Force
 }

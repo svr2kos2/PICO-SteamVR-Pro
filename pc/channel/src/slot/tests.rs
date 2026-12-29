@@ -310,6 +310,7 @@ fn quad_mode_tracks_the_current_picture_and_stereo_fallback() {
     fixture(|mem, mut reader| {
         for (seq, mode) in [(2, 0), (4, 2), (6, 1), (8, 0)] {
             mem.word(200).store(mode, Relaxed);
+            mem.word(176).store(u32::from(mode == 2), Relaxed);
             frame(mem, seq, 100, IDR);
             let picture = reader.poll(mem, || 100).unwrap().unwrap();
             assert_eq!(picture.quad_mode, mode);
@@ -420,17 +421,33 @@ fn aadt_configuration_and_frame_focus_use_the_same_tier() {
                 let mut reader = Reader::new(mem, cfg, 100).unwrap();
                 assert_eq!(mem.get(VIDEO), u32::from(render));
                 assert_eq!(mem.get(VIDEO + 20), u32::from(layout.outer));
-                for seq in [2, 4] {
-                    frame(mem, seq, 101, &pair);
+                for (i, (mode, ns, y, valid)) in [
+                    (0, 0, center, true),
+                    (2, 1, center, true),
+                    (1, 0, center, true),
+                    (0, 1, center, true),
+                    (1, 1, center, false),
+                    (2, 0, center, false),
+                    (3, 1, center, false),
+                    (2, 1, center + 1, false),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    frame(mem, 2 * (i as u32 + 1), 101, &pair);
+                    mem.word(200).store(mode, Relaxed);
+                    mem.word(176).store(ns, Relaxed);
                     mem.word(68).store(width, Relaxed);
                     mem.word(72).store(height, Relaxed);
-                    for offset in [184, 188, RIGHT, RIGHT + 4] {
+                    for offset in [184, 188, RIGHT] {
                         mem.word(offset).store(center, Relaxed);
                     }
-                    if seq == 2 {
-                        assert!(reader.poll(mem, || 102).unwrap().unwrap().keyframe);
+                    mem.word(RIGHT + 4).store(y, Relaxed);
+                    if valid {
+                        let picture = reader.poll(mem, || 102).unwrap().unwrap();
+                        assert!(picture.keyframe);
+                        assert_eq!(picture.quad_mode, mode);
                     } else {
-                        mem.word(RIGHT + 4).store(center + 1, Relaxed);
                         assert!(matches!(reader.poll(mem, || 102), Err(Error::InvalidFrame)));
                     }
                 }

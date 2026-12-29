@@ -156,9 +156,7 @@ int main(int argc,char** argv) try {
         stripWidth=stripHeight=0;
         for (unsigned i=0;i<4;++i) {
             const auto w=desc[i].recommendedImageRectWidth, h=desc[i].recommendedImageRectHeight;
-            const auto expectedW=i<2?640u:480u, expectedH=i<2?592u:448u;
-            std::printf("view=%u size=%ux%u offset=%u,0 expected=%ux%u%s\n",i,w,h,packed?stripWidth:0,
-                        expectedW,expectedH,w==expectedW && h==expectedH?"":" using runtime recommendation");
+            std::printf("view=%u size=%ux%u offset=%u,0\n",i,w,h,packed?stripWidth:0);
             if (w<32 || h<32 || w>desc[i].maxImageRectWidth || h>desc[i].maxImageRectHeight ||
                 w>16384-stripWidth || h>16384)
                 throw std::runtime_error("invalid quad recommendations");

@@ -2,7 +2,7 @@
 
 为 PICO 头显开发的 Windows 串流主机与 Android 客户端。目标是在原版 SteamVR 上提供视频、头手追踪和双向音频。PC 使用 Rust 与 C++，桌面面板使用 Tauri 2、Svelte 和 TypeScript，头显客户端使用 Kotlin。
 
-**当前为串流开发预览。** 桌面版支持普通双眼渲染、眼动 AADT 和双路 H.264 或 H.265 编码。头显按同一时间戳配对两眼视频，经 Vulkan 逆映射后提交一个 OpenXR 双眼投影层。旋转重投影交给运行时。支持头追、经授权的眼动与双手骨骼、可自定义的手势模块、SteamVR Input 与双向音频。Lighthouse 手柄自动融合为实验功能，AMD 编码仍待接入。
+**当前为串流开发预览。** 桌面版支持普通双眼渲染、[OpenXR 四视图](docs/streaming.md#openxr-四视图)、眼动 AADT 和双路 H.264 或 H.265 编码。头显按同一时间戳配对两眼视频，经 Vulkan 逆映射后提交一个 OpenXR 双眼投影层。旋转重投影交给运行时。支持头追、经授权的眼动与双手骨骼、可自定义的手势模块、SteamVR Input 与双向音频。Lighthouse 手柄自动融合为实验功能，AMD 编码仍待接入。
 
 ![桌面控制面板](docs/overview.png)
 

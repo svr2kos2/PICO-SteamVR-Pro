@@ -5,6 +5,7 @@
 #include "eye_space.h"
 #include <cassert>
 #include <cstdio>
+#include <limits>
 
 using psvrp_quad::geometry;
 using psvrp_quad::Size;
@@ -38,6 +39,10 @@ static_assert(matches({7680,7104,7680,3552,1000,670,1,3}, {5144,4760}, {1920,177
 static_assert(matches(pvr1::default_video, {}, {}));
 static_assert(matches({3840,3552,7680,3552,1000,1000,1,1}, {}, {}));
 static_assert(matches({3840,3552,3840,1784,1000,333,1,1}, {}, {}));
+constexpr pvr1::VideoConfig legend{5184,5184,2176,3136,1000,400,1,11};
+static_assert(matches(legend,{2072,2072},{1728,1728}));
+static_assert(matches({1728,1728,896,1408,1000,600,1,27},{1040,1040},{576,576}));
+static_assert(matches({7680,7104,4448,2056,1000,250,1,7},{},{}));
 
 static void gazeSnapshots() {
     psvrp_quad::GazeSlot slot{};
@@ -157,9 +162,241 @@ static void quadProjections() {
     assert(!layer.renderingGaze(7).ns);
 }
 
-int main() {
+static void aadtProjections() {
+    using namespace psvrp_quad;
+    for(const auto render:aadt_profile::sizes) {
+        const auto p=aadt_profile::profile(render);
+        for(const auto flags:{11u,27u}) {
+            const auto g=geometry({render,render,p.width,p.height,1000,p.outer,1,flags});
+            assert(g.render==render);
+            assert(g.wide.width%8==0 && g.wide.width==g.wide.height);
+            assert(std::abs(float(g.wide.width)-render*p.outer/1000.f)<=4);
+            assert(g.detail.width==render/3 && g.detail.height==render/3);
+            assert(g.strip().width==g.left(3)+g.detail.width && g.strip().height==g.wide.height);
+            for(const auto uv:{.01f,.188f,.48394f,.87f,.99f}){
+                const auto r=regionAt(uv,1-uv,render);
+                assert(r.u==uv && r.v==1-uv && validRegion(r,render));
+                assert(std::abs(r.x*render-std::round(r.x*render))<.001f);
+                assert(std::abs(r.y*render-std::round(r.y*render))<.001f);
+                assert(r.x>=0 && r.x+r.width<=1 && r.y>=0 && r.y+r.height<=1);
+            }
+        }
+    }
+    Mapping writer;
+    const DWORD pid=GetCurrentProcessId();
+    assert(writer.connect(pid,true));
+    auto& q=*writer.data;
+    q.owner=pid;
+    q.video=legend;
+    q.activeRender=legend.render_width;
+    q.rotation[0][3]=q.rotation[1][3]=1;
+    Bridge layer;
+    q.signature=0x34515650; // PVQ4 lacks the per-application render size.
+    assert(!layer.open(pid));
+    q.signature=signature;
+    assert(layer.open(pid));
+    XrView views[4]{};
+    XrCompositionLayerProjectionView submitted[4]{};
+    for(int e=0;e<2;++e) {
+        const float left=e?-1.2f:-.8f;
+        views[e].fov={std::atan(left),std::atan(left+2),std::atan(1.1f),std::atan(-.9f)};
+    }
+    auto close=[](float a,float b){return std::abs(a-b)<.00001f;};
+    auto submit=[&](XrTime time,Api api) {
+        for(unsigned i=0;i<4;++i){
+            submitted[i].pose=views[i].pose;
+            submitted[i].fov=views[i].fov;
+        }
+        CopyFrame copy{};
+        copy.api=api;
+        copy.session=42;
+        assert(layer.beginCopy(time,submitted,copy));
+        assert(validProjection(q.copy,legend.render_width));
+        for(int i=0;i<2;++i){
+            const auto& wide=views[i].fov;
+            const auto& detail=views[i+2].fov;
+            const auto& rect=q.copy.region[i];
+            const float l=std::tan(wide.angleLeft),r=std::tan(wide.angleRight);
+            const float t=std::tan(wide.angleUp),b=std::tan(wide.angleDown);
+            assert(close((std::tan(detail.angleLeft)-l)/(r-l),rect.x));
+            assert(close((std::tan(detail.angleRight)-l)/(r-l),rect.x+rect.width));
+            assert(close((std::tan(detail.angleUp)-t)/(b-t),rect.y));
+            assert(close((std::tan(detail.angleDown)-t)/(b-t),rect.y+rect.height));
+        }
+        assert(layer.endCopy(copy));
+        return copy;
+    };
+    auto sample=[&](uint64_t ns,float x){q.gaze.store({ns,GetTickCount(),{x,0,-.8f}});};
+    sample(1,.6f);
+    assert(layer.renderingGaze(1).ns==1);
+    sample(2,-.6f);
+    layer.locate(1,true,views);
+    views[0].pose.position.x=.01f;
+    layer.locate(1,true,views);
+    assert(views[2].pose.position.x==.01f);
+    auto right=submit(1,Api::vulkan);
+    assert(right.gazeNs==1 && close(right.region[0].u,.775f) && close(right.region[1].u,.975f));
+    assert(close(right.region[0].x,(std::round(.775f*5184)-864)/5184) && close(right.region[1].x,2.f/3));
+    assert(!validProjection(right,1728)); // Still validate against the game's original grid.
+    assert(close(right.region[0].v,.55f));
+    for(const auto r:aadt_profile::sizes){
+        const auto p=aadt_profile::profile(r);
+        assert(p.snap(right.region[1].u)==p.last);
+    }
+    submitted[2].fov.angleLeft+=.01f;
+    assert(!layer.beginCopy(1,submitted,right));
+    right.region[1].x=0;
+    assert(!validProjection(right,legend.render_width));
+    right.region[1]=regionAt(.975f,.55f,legend.render_width);
+    right.region[0].v=std::numeric_limits<float>::quiet_NaN();
+    assert(!validProjection(right,legend.render_width));
+    layer.locate(2,true,views);
+    const auto left=submit(2,Api::dx12);
+    assert(left.gazeNs==2 && left.region[0].x==0 && close(left.region[0].u,.025f));
+    layer.locate(3,false,views);
+    const auto fixed=submit(3,Api::dx12);
+    assert(!fixed.gazeNs && close(fixed.region[0].u,.4f) && close(fixed.region[1].u,.6f));
+    q.gaze.store({});
+    q.rotation[0][1]=std::sin(.05f);
+    q.rotation[0][3]=std::cos(.05f);
+    layer.locate(4,true,views);
+    const auto fallback=submit(4,Api::vulkan);
+    assert(!fallback.gazeNs && close(fallback.region[0].u,(.8f+std::tan(.1f))/2));
+}
+
+// Optional, runs on two real D3D11 devices without SteamVR, a network or a headset.
+static void liveRecommendations() {
+    using namespace psvrp_quad;
+    Mapping writer;
+    const DWORD pid=GetCurrentProcessId();
+    assert(writer.connect(pid,true));
+    auto& q=*writer.data;
+    q.owner=pid;
+    q.video={3120,3120,1344,2048,1000,400,1,11};
+    q.activeRender=3120;
+    q.rotation[0][3]=q.rotation[1][3]=1;
+    q.signature=signature;
+    Bridge original;
+    assert(original.open(pid));
+    assert(original.dimensions().strip().width==4576);
+    auto publish=[&](uint32_t side){pvr1::Atomic(q.activeRender).store(side,std::memory_order_release);};
+    auto checkFrame=[&](Bridge& app,uint32_t side,Api api,XrTime time) {
+        XrView views[4]{};
+        views[0].fov=views[1].fov={-.7f,.9f,.8f,-.9f};
+        app.locate(time,false,views);
+        XrCompositionLayerProjectionView submitted[4]{};
+        for(unsigned i=0;i<4;++i)submitted[i].fov=views[i].fov;
+        CopyFrame copy{};
+        copy.api=api;
+        copy.session=side;
+        assert(app.beginCopy(time,submitted,copy));
+        assert(q.copy.render==side && validProjection(q.copy,side));
+        assert(app.endCopy(copy));
+    };
+    publish(5184);
+    Bridge next;
+    assert(next.open(pid) && next.dimensions().strip().width==7600);
+    assert(next.dimensions().wide.width==2072 && next.dimensions().detail.width==1728);
+    assert(original.open(pid) && original.dimensions().render==3120);
+    for(const auto side:aadt_profile::sizes) {
+        publish(side);
+        Bridge reopened;
+        assert(reopened.open(pid) && reopened.dimensions().render==side);
+        assert(reopened.dimensions().detail.width==side/3);
+        checkFrame(reopened,side,Api::dx12,side);
+        checkFrame(original,3120,Api::vulkan,side);
+        checkFrame(next,5184,Api::dx12,side);
+    }
+    for(const auto invalid:{0u,3136u,UINT32_MAX}) {
+        publish(invalid);
+        Bridge bad;
+        assert(!bad.open(pid));
+        assert(!applicationGeometry(geometry(q.video),invalid).wide.width);
+    }
+    assert(!applicationGeometry(packed,5184).wide.width);
+    std::puts("Live recommendations 3120 -> 5184, all tiers, concurrent old/new applications passed");
+}
+
+static void readFences() {
+    using namespace psvrp_quad;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> driver,app;
+    for(auto* device:{driver.GetAddressOf(),app.GetAddressOf()})
+        assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,
+                         D3D11_SDK_VERSION,device,nullptr,nullptr)));
+    Mapping writer;
+    const DWORD pid=GetCurrentProcessId();
+    assert(writer.connect(pid,true));
+    auto& q=*writer.data;
+    q.owner=pid;
+    q.video={1728,1728,896,1408,1000,600,1,11};
+    q.activeRender=1728;
+    q.rotation[0][3]=q.rotation[1][3]=1;
+    ReadSignal reads;
+    q.fence=reads.start(driver.Get());
+    assert(q.fence);
+    q.signature=signature;
+    Bridge layer;
+    assert(layer.open(pid));
+    layer.prepareRead(app.Get());
+    const auto g=layer.dimensions();
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width=g.strip().width; d.Height=g.strip().height;
+    d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+    d.Format=DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+    d.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
+    ComPtr<ID3D11Texture2D> original,shared;
+    ComPtr<IDXGIResource> dxgi;
+    HANDLE handle{};
+    assert(SUCCEEDED(driver->CreateTexture2D(&d,nullptr,&original)) && SUCCEEDED(original.As(&dxgi)));
+    assert(SUCCEEDED(dxgi->GetSharedHandle(&handle)) &&
+           SUCCEEDED(app->OpenSharedResource(handle,IID_PPV_ARGS(&shared))));
+    XrView views[4]{};
+    views[0].fov=views[1].fov={-.785398f,.785398f,.785398f,-.785398f};
+    layer.locate(1,false,views);
+    XrCompositionLayerProjectionView submitted[4]{};
+    ID3D11Texture2D* images[4]{};
+    for(unsigned i=0;i<4;++i){
+        submitted[i].fov=views[i].fov;
+        const auto s=i<2?g.wide:g.detail;
+        submitted[i].subImage.imageRect={{int(g.left(i)),0},{int(s.width),int(s.height)}};
+        images[i]=shared.Get();
+    }
+    pvr1::Atomic(q.activeRender).store(5184);
+    assert(layer.publish(1,submitted,images));
+    auto& frame=q.frames[0];
+    assert(frame.fence==q.fence && !frame.read && validProjection(frame,g.render));
+    assert(reads.mark(frame) && frame.read==1);
+    assert(reads.mark(frame) && frame.read==2);
+    const auto last=frame;
+    assert(layer.reclaim(shared.Get()) && !frame.serial);
+    // A crashed client can leave the ring full. An app without shared
+    // fence support cannot evict even one such frame until the driver
+    // retires its read, and must never replace an unfinished marker.
+    pvr1::Atomic(q.activeRender).store(1728);
+    Bridge next;
+    assert(next.open(pid));
+    next.locate(1,false,views);
+    for(auto& pending:q.frames)pending=last;
+    q.frames[0].read=3;
+    assert(!next.publish(1,submitted,images));
+    reads.retire(q);
+    assert(q.frames[0].read==3 && !q.frames[1].read);
+    assert(next.publish(1,submitted,images));
+    assert(q.frames[0].read==3 && !q.frames[1].fence);
+    assert(reads.mark(q.frames[0]) && q.frames[0].read==3);
+    assert(layer.reclaim(shared.Get()));
+    for(const auto& pending:q.frames)assert(!pending.serial);
+    std::puts("D3D11 shared GPU read fence and texture reuse passed");
+}
+
+int main(int argc,char** argv) {
     gazeSnapshots();
     combinedEye();
     quadProjections();
+    aadtProjections();
+    liveRecommendations();
+    if(argc==2 && !std::strcmp(argv[1],"--gpu"))readFences();
     std::puts("Quad view resolution, gaze and projection tests passed");
 }

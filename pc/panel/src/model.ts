@@ -541,6 +541,7 @@ export type Snapshot = Audio & {
     passthrough_supported?: boolean;
     projection_mode?: "native" | "calibrated" | "unavailable" | null;
     active_video: Video | null;
+    quad_mode: "stereo" | "fixed" | "gaze";
     hfov_deg: number | null;
     gaze_active: boolean;
     hands_enabled: boolean;
@@ -647,7 +648,7 @@ export function validBitrate(mbps: number): boolean {
 }
 
 export function validVideo(v: Video): boolean {
-  return v.legend_plus && v.foveated && !v.quad_views
+  return v.legend_plus && v.foveated && typeof v.quad_views === "boolean"
     && v.scale === 200 && v.inner === 100
     && codecs.some(codec => codec.value === v.codec)
     && encoderPresets.some(preset => preset.value === v.preset)
@@ -657,7 +658,7 @@ export function validVideo(v: Video): boolean {
 
 export function videoChanged(a: Video, b: Video): boolean {
   return a.render_size !== b.render_size || a.mbps !== b.mbps ||
-    a.codec !== b.codec || a.preset !== b.preset;
+    a.codec !== b.codec || a.preset !== b.preset || a.quad_views !== b.quad_views;
 }
 
 export function applyingVideo(core: Snapshot): boolean {
@@ -687,6 +688,8 @@ export function picture({ size, color }: typeof qualityLevels[number], hfov?: nu
 
 export function gazeStatus(stream: Snapshot["stream"]): string {
   if (!stream?.active_video) return "未连接头显";
+  // The game's per-frame foveation request can differ from sensor availability.
+  if (stream.active_video.quad_views) return stream.gaze_active ? "眼动已就绪" : "暂无眼动数据";
   return stream.gaze_active ? "眼动跟随" : "暂无眼动数据 · 固定中心";
 }
 

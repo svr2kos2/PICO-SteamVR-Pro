@@ -16,9 +16,19 @@ struct DirectLayer {
     ComPtr<ID3D11Texture2D> color[2];
     ComPtr<ID3D11Texture2D> detail[2];
     uint32_t detailX[2]{},detailWidth{},detailHeight{};
+    // Projection in the wide view and the unsnapped target from the same
+    // xrLocateViews. Neither is in the encoder's quantized coordinate system.
+    float detailUV[2][4]{},focusUV[2][2]{};
     Focus frameFocus{};
     bool quad{};
     bool systemOnly{}; // A standalone SteamVR layer, with no game underneath.
+
+    Focus renderedFocus(const aadt_profile::Profile& tier) const noexcept {
+        auto result=frameFocus;
+        if (tier.valid()) for (int e=0;e<2;++e)
+            result.eye[e]={tier.snap(focusUV[e][0]),tier.snap(focusUV[e][1])};
+        return result;
+    }
 
     const vr::HmdMatrix34_t &head(int side) const {
         // Some producers supply the shared HMD transform only on the left.
@@ -42,9 +52,9 @@ class DirectComposite {
         unsigned systemOnly;
         float origin[2], encodedTexel[2];
         float sourceExtent[2], reserved[2];
-        float detailRect[4];
+        float detailRect[4],detailUV[4];
     };
-    static_assert(sizeof(Parameters)==80*maxLayers+64);
+    static_assert(sizeof(Parameters)==80*maxLayers+80);
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps[3], quadPs[3], bandPs[3];
@@ -63,6 +73,26 @@ class DirectComposite {
     };
     Scratch scratch[2][maxLayers];
 
+    // Generate mips separately for each wide view. Filtering the whole
+    // four-view strip would also read the other eye and both insets.
+    static bool wideBox(DirectUV& map,UINT width,UINT height,D3D11_BOX& box) {
+        UINT start[2],end[2];
+        for (int axis=0;axis<2;++axis) {
+            const auto a=map.bounds[axis],b=a+map.bounds[axis+2];
+            const auto length=axis?height:width;
+            if (!(a>=0 && a<=1 && b>=0 && b<=1)) return false;
+            start[axis]=UINT(std::round(std::min(a,b)*length));
+            end[axis]=UINT(std::round(std::max(a,b)*length));
+            if (end[axis]<=start[axis]) return false;
+            map.bounds[axis]=b<a?1.f:0.f;
+            map.bounds[axis+2]=b<a?-1.f:1.f;
+            map.limit[axis]=.5f/(end[axis]-start[axis]);
+            map.limit[axis+2]=1-map.limit[axis];
+        }
+        box={start[0],start[1],0,end[0],end[1],1};
+        return true;
+    }
+
     static DXGI_FORMAT viewFormat(DXGI_FORMAT f) {
         switch(f) {
         case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -77,8 +107,13 @@ class DirectComposite {
 
     HRESULT input(ID3D11DeviceContext *ctx, ID3D11Texture2D *source,
                   D3D11_TEXTURE2D_DESC d, Scratch &temp, ComPtr<ID3D11ShaderResourceView> &srv,
-                  bool mip=false) {
+                  bool mip=false,const D3D11_BOX* box=nullptr) {
         if (d.ArraySize!=1) return E_INVALIDARG;
+        if (box) {
+            if (!mip || d.SampleDesc.Count!=1) return E_INVALIDARG;
+            d.Width=box->right-box->left;
+            d.Height=box->bottom-box->top;
+        }
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format=viewFormat(d.Format);
         view.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -89,7 +124,8 @@ class DirectComposite {
         }
         D3D11_TEXTURE2D_DESC old{};
         if (temp.texture) temp.texture->GetDesc(&old);
-        if (!temp.srv || old.Width!=d.Width || old.Height!=d.Height || old.Format!=view.Format) {
+        if (!temp.srv || old.Width!=d.Width || old.Height!=d.Height || old.Format!=view.Format ||
+            bool(old.MiscFlags&D3D11_RESOURCE_MISC_GENERATE_MIPS)!=mip) {
             temp={};
             if (d.SampleDesc.Count>1) {
                 UINT support=0;
@@ -115,7 +151,7 @@ class DirectComposite {
         if (d.SampleDesc.Count>1)
             ctx->ResolveSubresource(temp.texture.Get(),0,source,0,view.Format);
         else
-            ctx->CopySubresourceRegion(temp.texture.Get(),0,0,0,0,source,0,nullptr);
+            ctx->CopySubresourceRegion(temp.texture.Get(),0,0,0,0,source,0,box);
         if (mip) ctx->GenerateMips(temp.srv.Get());
         srv=temp.srv;
         return S_OK;
@@ -176,7 +212,7 @@ public:
 
     HRESULT init(ID3D11Device *dev,const StereoProjection &optics,float tanHalf,
                  const pvr1::VideoConfig& config=pvr1::default_video,bool enableQuad=false) {
-        if (!config.valid() || ((config.narrow() || config.aadt()) && enableQuad)) return E_INVALIDARG;
+        if (!config.valid() || (config.narrow() && enableQuad)) return E_INVALIDARG;
         if (!dev || (!optics.measured() && !(tanHalf>0 && std::isfinite(tanHalf)))) return E_INVALIDARG;
         *this=DirectComposite{};
         device=dev;
@@ -201,7 +237,7 @@ public:
                 float2 origin, encodedTexel;
                 float2 sourceExtent, reserved;
                 #ifdef QUAD_DETAIL
-                float4 detailRect;
+                float4 detailRect, detailUV;
                 #endif
             };
             Texture2D<float4> image[LAYERS]:register(t0);
@@ -318,17 +354,29 @@ public:
                 color=image[0].SampleLevel(linearClamp,texcoord(map[0],uv),0);
                 #endif
                 #if defined(QUAD_DETAIL) && PACKED
+                #if AADT
+                // p.t and origin are curved AADT coordinates. The inset
+                // belongs to the actual eye frustum, before that curve.
+                float2 offset=uv-detailUV.xy;
+                float2 extent=detailUV.zw;
+                float2 footprint=abs(du);
+                #else
                 float2 offset=uv-origin;
-                float2 border=min(offset,.25-offset);
+                float2 extent=.25;
+                #endif
+                float2 border=min(offset,extent-offset);
                 [branch] if (reserved.x>0 && all(border>=0)) {
                     // The narrow view covers the exact crop in tangent space.
                     // Feather inward. Composite SteamVR overlays afterwards.
-                    float2 q=offset*4;
-                    float2 width=footprint*4;
+                    float2 q=offset/extent;
+                    float2 width=footprint/extent;
                     float2 stepSize=min(width/3,.5*max(width-1/reserved,0));
                     float2 opposite=stepSize*float2(1,-1);
-                    float3 detail=.25*(detailAt(q+stepSize)+detailAt(q-stepSize)
-                                      +detailAt(q+opposite)+detailAt(q-opposite));
+                    float3 detail;
+                    [branch] if (any(stepSize*reserved>.001))
+                        detail=.25*(detailAt(q+stepSize)+detailAt(q-stepSize)
+                                   +detailAt(q+opposite)+detailAt(q-opposite));
+                    else detail=detailAt(q);
                     color.rgb=lerp(color.rgb,detail,smoothstep(0,.035,min(border.x,border.y)));
                 }
                 #endif
@@ -370,18 +418,20 @@ public:
         // with respect to layer count, even on a 7680x3552 output surface.
         const char *variants[]={"1","2","16"};
         const bool downsample=video.render_width>video.video_width/2 || video.render_height>video.video_height;
-        // Tall AADT surfaces need the coverage pass. Other layouts can
-        // opt into the detail variants for a four-view match.
+        // Coverage only tracks system layers. It is independent of which
+        // colour shader supplied the opaque game underneath.
         const bool band=video.aadt() && video.video_height>video.video_width;
-        for (int pass=0;pass<(band || (enableQuad && video.dynamic())?2:1);++pass) {
-            auto& target=pass?(band?bandPs:quadPs):ps;
+        for (int pass=0;pass<3;++pass) {
+            if (pass==1 && (!enableQuad || !video.dynamic())) continue;
+            if (pass==2 && !band) continue;
+            auto& target=pass==2?bandPs:pass==1?quadPs:ps;
             for (int i=0;i<3;++i) {
                 const D3D_SHADER_MACRO defs[]={
                     {"LAYERS",variants[i]},{"PACKED",video.dynamic()?"1":"0"},
                     {"NARROW",video.narrow()?"1":"0"},
                     {"AADT",video.aadt()?"1":"0"},
                     {"FILTER_SOURCE",(video.dynamic() || downsample)?"1":"0"},
-                    {pass?(band?"COVERAGE":"QUAD_DETAIL"):nullptr,pass?"1":nullptr},{nullptr,nullptr}};
+                    {pass?(pass==2?"COVERAGE":"QUAD_DETAIL"):nullptr,pass?"1":nullptr},{nullptr,nullptr}};
                 ComPtr<ID3DBlob> f;
                 hr=D3DCompile(shader,sizeof(shader)-1,nullptr,defs,nullptr,"pixel","ps_5_0",0,0,&f,nullptr);
                 if (FAILED(hr)) return hr;
@@ -482,7 +532,13 @@ public:
                     p.sourceExtent[1]=d.Height*std::abs(m.bounds[3]);
                 }
                 if (!(m.limit[0]<=m.limit[2] && m.limit[1]<=m.limit[3])) return E_INVALIDARG;
-                if (e && src==layer.color[0].Get()) {
+                const bool strip=video.aadt() && i==0 && quad && layer.color[0]==layer.color[1];
+                if (strip) {
+                    D3D11_BOX box{};
+                    if (!wideBox(m,d.Width,d.Height,box)) return E_INVALIDARG;
+                    hr=input(ctx,src,d,scratch[e][i],views[e][i],true,&box);
+                    if (FAILED(hr)) return hr;
+                } else if (e && src==layer.color[0].Get()) {
                     views[e][i]=views[0][i];
                     scratch[e][i]={};
                 } else {
@@ -493,7 +549,7 @@ public:
             for (unsigned i=count;i<maxLayers;++i) scratch[e][i]={};
             if(quad){
                 auto* inset=layers.front().detail[e].Get();
-                if(!inset || inset==target)return E_INVALIDARG;
+                if(!inset || inset==target || inset==right)return E_INVALIDARG;
                 D3D11_TEXTURE2D_DESC d{};
                 inset->GetDesc(&d);
                 Scratch spare;
@@ -506,6 +562,12 @@ public:
                 p.detailRect[0]=float(frame.detailX[e]);
                 p.detailRect[2]=1.f/d.Width;
                 p.detailRect[3]=1.f/d.Height;
+                if (video.aadt()) {
+                    const auto& rect=frame.detailUV[e];
+                    for (int j=0;j<2;++j)
+                        if (!(rect[j]>=0 && rect[j+2]>0 && rect[j]+rect[j+2]<=1.000001f)) return E_INVALIDARG;
+                    std::copy_n(rect,4,p.detailUV);
+                }
             }
         }
         // The encoder owns this context. Unbind the swap textures and target

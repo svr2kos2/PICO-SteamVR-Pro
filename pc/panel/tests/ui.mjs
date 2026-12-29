@@ -58,7 +58,7 @@ try {
           if (stream?.active_video && !window.holdVideo) {
             stream.video_error = null;
             if (stream.dynamic_supported) {
-              stream.active_video = structuredClone(args.settings);
+              stream.active_video = { ...structuredClone(args.settings), quad_views: stream.active_video.quad_views };
               if (!stream.hevc_supported) stream.active_video.codec = "avc";
             } else {
               stream.active_video.mbps = args.settings.mbps;
@@ -440,12 +440,13 @@ try {
   await text("5184 × 5184").waitFor();
   await text("2160 × 2160").waitFor();
   await text("参考视场 105°").waitFor();
-  assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|OpenXR|AADT/).count(), 0);
+  assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|AADT/).count(), 0);
   await text("自动保存，下次串流生效").waitFor();
   await checkHelp(page, "画面指标", /当前会话的实际参数.*PPD/);
   await checkHelp(page, "画质档位", /部分游戏会沿用原渲染尺寸/);
   await checkHelp(page, "目标码率", /左右眼平分总码率/);
   await checkHelp(page, "编码质量", /串流中可实时调整/);
+  await checkHelp(page, "OpenXR 四视图", /SteamVR.*默认 OpenXR 运行时.*临时注册/);
   const format = page.getByRole("group", { name: "编码格式" });
   const preset = page.getByRole("group", { name: "编码质量" });
   const avc = format.getByRole("radio", { name: /AVC.*H\.264/ });
@@ -457,7 +458,9 @@ try {
   assert.equal(await preset.getByRole("radio").count(), 3);
   assert(await avc.isChecked());
   assert(await p1.isChecked());
-  assert.equal(await page.getByRole("switch").count(), 0);
+  const quad = page.getByRole("switch", { name: "OpenXR 四视图" });
+  assert.equal(await page.getByRole("switch").count(), 1);
+  assert(!(await quad.isChecked()));
   await text("自动").waitFor();
   assert.equal(await page.getByRole("slider").count(), 2);
   assert.equal(await page.getByRole("spinbutton").count(), 0);
@@ -526,6 +529,32 @@ try {
   await text("51.8").waitFor();
   await text("当前会话 · 传奇+ · 550 Mbps · AVC P1").waitFor();
   await page.getByText(/切换画质或编码格式可能短暂黑屏/).waitFor();
+  await text("普通双眼").waitFor();
+  await quad.click();
+  await page.waitForFunction(() => window.testState.video.quad_views);
+  await text("下次启动 SteamVR 时开启").waitFor();
+  assert.equal(await text("正在应用…").count(), 0);
+  assert.equal(await page.evaluate(() => window.testState.stream.active_video.quad_views), false);
+  await page.evaluate(() => {
+    window.testState.stream.active_video.quad_views = true;
+    window.testState.stream.quad_mode = "fixed";
+  });
+  await refreshStatus.click();
+  await text("四视图 · 固定中心").waitFor();
+  await text("眼动已就绪").waitFor();
+  await page.evaluate(() => { window.testState.stream.quad_mode = "gaze"; });
+  await refreshStatus.click();
+  await text("四视图 · 眼动跟随").waitFor();
+  await quad.click();
+  await page.waitForFunction(() => !window.testState.video.quad_views);
+  await text("下次启动 SteamVR 时关闭").waitFor();
+  await text("四视图 · 眼动跟随").waitFor();
+  await page.evaluate(() => {
+    window.testState.stream.active_video.quad_views = false;
+    window.testState.stream.quad_mode = "stereo";
+  });
+  await refreshStatus.click();
+  await text("普通双眼").waitFor();
 
   // The active snapshot stays authoritative until the encoder confirms a change.
   await page.evaluate(() => { window.holdVideo = true; });
@@ -633,11 +662,11 @@ try {
   const beforeVrs = await page.evaluate(() => structuredClone(window.testState));
   const startVrs = await page.evaluate(() => window.calls.length);
   await text("VRS 2 × 2").waitFor();
-  assert.equal(await page.getByRole("switch").count(), 0);
+  assert.equal(await page.getByRole("switch", { name: /VRS|外围/ }).count(), 0);
   await page.evaluate(() => { window.testState.stream.vrs_supported = false; });
   await text("刷新状态").click();
   await text("逐像素").waitFor();
-  assert.equal(await page.getByRole("switch").count(), 0);
+  assert.equal(await page.getByRole("switch", { name: /VRS|外围/ }).count(), 0);
   await page.evaluate(() => { window.testState.stream.vrs_supported = true; });
   await text("刷新状态").click();
   await text("VRS 2 × 2").waitFor();
@@ -742,6 +771,7 @@ try {
   assert(await hevc.isChecked());
   assert(await p5.isChecked());
   assert(await p5.evaluate(input => input.getBoundingClientRect().bottom <= innerHeight));
+  assert(await quad.evaluate(input => input.getBoundingClientRect().right <= innerWidth));
   assert(await text("VRS 2 × 2").evaluate(label => label.getBoundingClientRect().bottom <= innerHeight));
   assert.equal(await quality.inputValue(), "5");
   assert.equal(await page.evaluate(() => window.testState.video.mbps), 625);

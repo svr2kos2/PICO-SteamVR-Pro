@@ -2,6 +2,8 @@
 //! an optional new .h264 or .h265 path for the left eye. The right eye is
 //! written to a sibling file with .right before the extension. A second path logs
 //! AADT centers per frame. A second run within 30s exercises reconnect.
+//! Prefix the paths with --switch <new render side> to negotiate XRD0, verify
+//! the old frames and capture only the new layout after the PC changes tiers.
 use psvrp_protocol::{AadtProfile, Codec, Frame, Gaze, Optics, Pose, VideoLayout, legend};
 use std::{
     env,
@@ -108,8 +110,53 @@ fn verify(
     Ok(())
 }
 
+// One connection, one continuous FRM9 sequence. Keep both raw elementary
+// streams single-resolution so the regular decoder check can consume them.
+fn wait_for_switch(
+    mut input: impl Read + Write,
+    samples: &Mutex<Vec<u64>>,
+    initial: AadtProfile,
+    target: VideoLayout,
+) -> io::Result<(u64, u64)> {
+    let mut previous = 0;
+    for number in 1..=RATE * 20 {
+        let mut magic = [0; 4];
+        input.read_exact(&mut magic)?;
+        if &magic == b"CFG1" {
+            if number == 1 || VideoLayout::read(&mut input)? != target {
+                return Err(invalid("unexpected CFG1 layout or missing initial frames"));
+            }
+            // The sender holds this lock for each complete POS1+EYE1 write.
+            let _packet = samples.lock().unwrap();
+            input.write_all(b"RDY1")?;
+            input.write_all(&u32::from(target.render_width).to_be_bytes())?;
+            return Ok((number - 1, previous));
+        }
+        let mut packet = magic.as_slice().chain(&mut input);
+        let (frame, _) = Frame::read_aadt(&mut packet, initial, false)?;
+        verify(
+            &frame,
+            initial.codec,
+            number,
+            &samples.lock().unwrap(),
+            previous,
+        )?;
+        previous = frame.pose.sample_ns;
+    }
+    Err(invalid("no CFG1 tier change within 20 seconds of video"))
+}
+
 fn main() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    let switch = if args.next_if(|s| s == "--switch").is_some() {
+        let size = args
+            .next()
+            .and_then(|s| s.to_str()?.parse().ok())
+            .ok_or_else(|| invalid("missing --switch render side"))?;
+        Some(AadtProfile::new(size)?)
+    } else {
+        None
+    };
     let first = args.next();
     let timing = first.as_deref() == Some(std::ffi::OsStr::new("--timing"));
     let output = first.filter(|_| !timing).map(PathBuf::from);
@@ -118,7 +165,9 @@ fn main() -> io::Result<()> {
         .map(File::create_new)
         .transpose()?
         .map(BufWriter::new);
-    let frames = if timing {
+    let frames = if switch.is_some() {
+        720 // Old swapchains, app restart and new swapchains, all after CFG1.
+    } else if timing {
         1620 // 18 seconds at 90 Hz for the timing probe, no video dump.
     } else if metadata.is_some() {
         480
@@ -137,7 +186,11 @@ fn main() -> io::Result<()> {
     if !layout.legend_plus {
         return Err(invalid("expected a VID4 stereo stream"));
     }
-    let profile = AadtProfile::new(layout.render_width)?.with_codec(layout.codec);
+    let initial = AadtProfile::new(layout.render_width)?.with_codec(layout.codec);
+    let profile = switch.unwrap_or(initial).with_codec(layout.codec);
+    if switch.is_some() && profile == initial {
+        return Err(invalid("--switch requires a different VID4 render size"));
+    }
     let mut dump = if let Some(path) = output {
         let ext = match layout.codec {
             Codec::Avc => "h264",
@@ -167,7 +220,12 @@ fn main() -> io::Result<()> {
         [-1.14, 1.02, 1.08, -1.08, -offset, 0., 0., 0., 0., 0., 1.],
         [-1.02, 1.14, 1.08, -1.08, offset, 0., 0., 0., 0., 0., 1.],
     ]);
-    optics.write(&mut stream)?;
+    let mut request = Vec::new();
+    optics.write(&mut request)?;
+    if switch.is_some() {
+        request[..4].copy_from_slice(b"XRD0");
+    }
+    stream.write_all(&request)?;
     if Optics::read(&mut stream)? != optics {
         return Err(invalid("XRF2 mismatch"));
     }
@@ -189,7 +247,15 @@ fn main() -> io::Result<()> {
         });
         let result = (|| -> io::Result<()> {
             let mut input = &stream;
-            let mut previous = 0;
+            let layout = profile.layout(layout.square_aadt);
+            let hello = layout.hello()?;
+            let (offset, mut previous) = if switch.is_some() {
+                let result = wait_for_switch(&stream, &samples, initial, layout)?;
+                println!("{} initial frames verified, CFG1/RDY1 {layout:?}", result.0);
+                result
+            } else {
+                (0, 0)
+            };
             let mut bytes = 0;
             let mut first = None;
             let mut min = u32::MAX;
@@ -200,10 +266,13 @@ fn main() -> io::Result<()> {
                 verify(
                     &frame,
                     profile.codec,
-                    number,
+                    offset + number,
                     &samples.lock().unwrap(),
                     previous,
                 )?;
+                if offset != 0 && number == 1 && !legend::pair_is_idr(&frame.hevc, profile.codec)? {
+                    return Err(invalid("first stereo pair after CFG1 is not IDR"));
+                }
                 if (frame.flags & 2 == 0) != layout.foveated() {
                     return Err(invalid("wrong FRM9 sampling mode"));
                 }
@@ -284,12 +353,10 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn binds_picture_to_this_connection_and_requires_first_random_access() {
-        let times = [100, 200];
-        let key: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
-        let pred: &[u8] = &[0, 0, 1, 65, 1];
-        let mut frame = Frame {
+    const KEY: &[u8] = &[0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1];
+
+    fn first_idr() -> Frame {
+        Frame {
             id: 1,
             pose: Pose {
                 id: 1,
@@ -304,13 +371,43 @@ mod tests {
             flags: 0,
             aux: vec![],
             // Minimal synthetic NAL headers, not a decodable bitstream.
-            hevc: [key, key, &(key.len() as u32).to_le_bytes()].concat(),
-        };
+            hevc: [KEY, KEY, &(KEY.len() as u32).to_le_bytes()].concat(),
+        }
+    }
+
+    #[test]
+    fn acknowledges_only_the_requested_tier_after_a_complete_frame() -> io::Result<()> {
+        let samples = Mutex::new(vec![100]);
+        let mut frame = first_idr();
+        frame.aux.resize(psvrp_protocol::AUX_BYTES, 0);
+        let mut bytes = vec![];
+        frame.write_legend(&mut bytes)?;
+        let initial = AadtProfile::LEGEND_PLUS;
+        let target = AadtProfile::new(3120)?.layout(false);
+        target.write_change(&mut bytes)?;
+        let length = bytes.len();
+        let mut wire = io::Cursor::new(bytes);
+        assert!(wait_for_switch(&mut wire, &samples, initial, initial.layout(false)).is_err());
+        assert_eq!(wire.get_ref().len(), length);
+        wire.set_position(0);
+        assert_eq!(
+            wait_for_switch(&mut wire, &samples, initial, target)?,
+            (1, 100)
+        );
+        assert_eq!(&wire.get_ref()[length..], b"RDY1\x00\x00\x0c\x30");
+        Ok(())
+    }
+
+    #[test]
+    fn binds_picture_to_this_connection_and_requires_first_random_access() {
+        let times = [100, 200];
+        let pred: &[u8] = &[0, 0, 1, 65, 1];
+        let mut frame = first_idr();
         verify(&frame, Codec::Avc, 1, &times, 0).unwrap();
         assert!(verify(&frame, Codec::Avc, 1, &[300, 400], 0).is_err());
         assert!(verify(&frame, Codec::Avc, 1, &times, 200).is_err());
         assert!(verify(&frame, Codec::Avc, 2, &times, 0).is_err());
-        frame.hevc = [key, pred, &(key.len() as u32).to_le_bytes()].concat();
+        frame.hevc = [KEY, pred, &(KEY.len() as u32).to_le_bytes()].concat();
         assert!(verify(&frame, Codec::Avc, 1, &times, 0).is_err());
         frame.id = 2;
         verify(&frame, Codec::Avc, 2, &times, 100).unwrap();

@@ -223,12 +223,17 @@ impl<'a> Shared<'a> {
         let right = [self.get(RIGHT), self.get(RIGHT + 4)];
         let focus_flags = self.get(FLAGS);
         let focus_ns = self.wide(176);
+        let quad_mode = self.get(200);
         let depth = self.get(TRAILER + 224) & 0xff;
         if [self.get(68), self.get(72)] != coded
             || !(1..=MAX_HEVC).contains(&len)
             || !check_focus(left)
             || !check_focus(right)
-            || (aadt.is_some() && (focus_flags != 0 || depth != 0 || self.get(200) != 0))
+            || (aadt.is_some() && (focus_flags != 0 || depth != 0))
+            // A matched inset is fixed (1) or gaze-driven (2). Stereo (0)
+            // can still use eye-tracked AADT without a Quad Views source.
+            || (quad_mode != 0
+                && (focus_flags & 1 != 0 || quad_mode != 1 + u32::from(focus_ns != 0)))
             || focus_flags & !3 != 0
             || focus_ns > i64::MAX as u64
             || (focus_flags & 1 != 0 && focus_ns != 0)
@@ -246,7 +251,7 @@ impl<'a> Shared<'a> {
             pose,
             tick_ms,
             encode_us: self.get(132),
-            quad_mode: self.get(200),
+            quad_mode,
             published_qpc: self.wide(232),
             copy_qpc: self.wide(240),
             submit_qpc: self.wide(248),

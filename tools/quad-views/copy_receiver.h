@@ -5,6 +5,18 @@
 #include <wrl/client.h>
 
 namespace psvrp_quad {
+template<class T>
+inline void applyProjection(const T& f,pvr::DirectLayer& base) noexcept {
+    for(unsigned i=0;i<2;i++){
+        const auto& r=f.region[i];
+        auto& rect=base.detailUV[i];
+        rect[0]=r.x; rect[1]=r.y; rect[2]=r.width; rect[3]=r.height;
+        base.focusUV[i][0]=r.u; base.focusUV[i][1]=r.v;
+    }
+    base.frameFocus={{f.crop[0],f.crop[1]},f.gazeNs};
+    base.quad=true;
+}
+
 class CopyReceiver {
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D12Device> opener;
@@ -52,14 +64,15 @@ class CopyReceiver {
     }
 public:
     template<class Sets>
-    bool attach(const Sets& sets,pvr::DirectLayer& base,const Geometry& g,CopyFrame& live){
+    bool attach(const Sets& sets,pvr::DirectLayer& base,const Geometry& startup,CopyFrame& live){
         // Snapshot all external indices before validating them. No arbitrary
         // handles, pointers, dimensions or resource names supplied by clients.
         const CopyFrame f=live;
         if(!f.serial || !f.session || !f.pid || f.consumed ||
            (f.api!=Api::dx12 && f.api!=Api::vulkan) || f.packed>1 ||
-           GetTickCount64()-f.tick>90 || f.gazeNs>INT64_MAX ||
-           !f.crop[0].valid() || !f.crop[1].valid())return false;
+           GetTickCount64()-f.tick>90)return false;
+        const auto g=applicationGeometry(startup,f.render);
+        if(!g.wide.width || !validProjection(f,g.render))return false;
         for(unsigned i=0;i<2;i++){
             if(f.image[i].slot>=slotCount || !f.image[i].ready)return false;
             bool found=false;
@@ -98,8 +111,7 @@ public:
         }
         base.detailWidth=g.detail.width;
         base.detailHeight=g.detail.height;
-        base.frameFocus={{f.crop[0],f.crop[1]},f.gazeNs};
-        base.quad=true;
+        applyProjection(f,base);
         last=f.serial;
         live.consumed=1;
         return true;

@@ -193,7 +193,7 @@ public:
         v->SetBoolProperty(props,vr::Prop_ForceSystemLayerUseAppPoses_Bool,true);
         composite=std::make_unique<DirectComposite>();
         const auto& config=pvr1::video_config(c);
-        bool enableQuad=!config.narrow() && !config.aadt() && psvrp_quad::requested(config);
+        bool enableQuad=psvrp_quad::requested(config);
         hr=composite->init(dev,optics,tanHalf,config,enableQuad);
         if (FAILED(hr) && enableQuad) {
             report("quad shader init failed, retrying stereo",hr);
@@ -204,7 +204,10 @@ public:
             report("shader init failed",hr);
             return hr;
         }
-        if (enableQuad) quad.start(dev,config,optics,props);
+        if (enableQuad) {
+            quad.start(dev,config,optics,props);
+            if (auto* q=quad.queue(); q && config.aadt()) video.shareRenderSide(q->activeRender);
+        }
         poseOrder={};
         regressed=0;
         channel=&c;
@@ -217,12 +220,12 @@ public:
         sampleOnPresent.store(false);
         resetLayers();
         sets.clear();
-        quad.stop();
         channel=nullptr;
         syncKey.Reset();
         syncHandle=nextTick=0;
         composite.reset();
         video.stop();
+        quad.stop(); // Release the shared render size only after the worker has joined.
         history.clear();
         poseOrder={};
         count=matches=raw=invalid=dropped=stacked=regressed=0;

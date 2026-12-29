@@ -327,6 +327,8 @@ struct Stream {
     hfov_deg: Option<f32>,
     gaze_active: bool,
     #[serde(default)]
+    quad_mode: QuadMode,
+    #[serde(default)]
     hands_enabled: bool,
     #[serde(default)]
     hands_active: [bool; 2],
@@ -340,6 +342,15 @@ struct Stream {
     fps: f32,
     encode_us: u32,
     server_pid: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum QuadMode {
+    #[default]
+    Stereo,
+    Fixed,
+    Gaze,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -369,7 +380,6 @@ impl Video {
     fn valid(&self) -> bool {
         self.legend_plus
             && self.foveated
-            && !self.quad_views
             && self.scale == 200
             && self.inner == 100
             && matches!(
@@ -486,6 +496,9 @@ impl Payload for Status {
         let active = self.stream.as_ref().and_then(|s| s.active_video.as_ref());
         self.video.valid()
             && active.is_none_or(Video::valid)
+            && self.stream.as_ref().is_none_or(|s| {
+                s.quad_mode == QuadMode::Stereo || active.is_some_and(|v| v.quad_views)
+            })
             && self.face.as_ref().is_none_or(|face| face.settings.valid())
     }
 }
@@ -1416,10 +1429,11 @@ mod tests {
             assert!(!video.valid());
         }
         video.mbps = 600;
+        video.quad_views = true;
+        assert!(video.valid());
         let valid = serde_json::to_value(video).unwrap();
         for (field, value) in [
             ("legend_plus", false.into()),
-            ("quad_views", true.into()),
             ("foveated", false.into()),
             ("scale", 100.into()),
             ("outer", 39.into()),
@@ -1469,11 +1483,12 @@ mod tests {
         video.preset = 5;
         video.render_size = 2592;
         video.outer = 60;
+        video.quad_views = true;
         let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
         assert_eq!(
             request,
             serde_json::json!({
-                "op":"set_video", "scale":200, "foveated":true, "quad_views":false,
+                "op":"set_video", "scale":200, "foveated":true, "quad_views":true,
                 "legend_plus":true, "outer":60, "inner":100, "codec":"hevc", "preset":5, "render_size":2592, "mbps":750
             })
         );
@@ -1499,6 +1514,7 @@ mod tests {
             let line = format!("{raw}\n");
             let saved = response::<Status>(line.as_bytes()).await.unwrap();
             let stream = saved.stream.unwrap();
+            assert_eq!(stream.quad_mode, QuadMode::Stereo);
             assert_eq!(stream.hfov_deg, Some(99.5));
             assert!(stream.gaze_active);
             assert!(stream.hands_enabled);
@@ -1529,7 +1545,26 @@ mod tests {
                 INVALID
             );
             raw["status"]["stream"]["active_video"]["outer"] = 40.into();
+            raw["status"]["stream"]["quad_mode"] = "gaze".into();
+            assert!(
+                response::<Status>(format!("{raw}\n").as_bytes())
+                    .await
+                    .is_err()
+            );
             raw["status"]["stream"]["active_video"]["quad_views"] = true.into();
+            for (mode, expected) in [
+                ("gaze", QuadMode::Gaze),
+                ("fixed", QuadMode::Fixed),
+                ("stereo", QuadMode::Stereo),
+            ] {
+                raw["status"]["stream"]["quad_mode"] = mode.into();
+                let snapshot = response::<Status>(format!("{raw}\n").as_bytes())
+                    .await
+                    .unwrap();
+                assert!(!snapshot.video.quad_views);
+                assert_eq!(snapshot.stream.unwrap().quad_mode, expected);
+            }
+            raw["status"]["stream"]["quad_mode"] = "other".into();
             let line = format!("{raw}\n");
             assert_eq!(
                 response::<Status>(line.as_bytes()).await.unwrap_err(),

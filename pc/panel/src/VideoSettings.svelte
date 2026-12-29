@@ -25,6 +25,7 @@
   const live = $derived(current ? picture(current, stream?.hfov_deg) : preview);
   const error = $derived(videoError || stream?.video_error);
   const applying = $derived(applyingVideo(core));
+  const quadPending = $derived(active && active.quad_views !== video.quad_views);
   const fallback = $derived(core.phase === "streaming" && active?.codec === "avc" &&
     !stream?.hevc_supported && video.codec === "hevc");
 
@@ -37,7 +38,7 @@
     edit({ ...video, mbps });
   }
 
-  function selectEncoder(choice: Pick<Video, "codec"> | Pick<Video, "preset">) {
+  function selectOption(choice: Pick<Video, "codec"> | Pick<Video, "preset"> | Pick<Video, "quad_views">) {
     edit({ ...video, ...choice });
     commit();
   }
@@ -52,7 +53,7 @@
       {:else}
         <span>参数预览</span>
       {/if}
-      <Help label="画面指标" text="连接前显示所选参数，连接后显示当前会话的实际参数。单眼分辨率是 SteamVR 推荐值，游戏可自行调整。PPD 按推荐宽度和水平视场估算。"/>
+      <Help label="画面指标" text="连接前显示所选参数，连接后显示当前会话的实际参数。单眼分辨率是 SteamVR 推荐值，游戏可自行调整。PPD 按推荐宽度和水平视场估算。四视图游戏单独渲染底图和高清区，尺寸与此处的参考值不同。"/>
     </div>
     {#if active && core.phase === "streaming"}
       <span class="gaze"><Eye size={16}/>{gazeStatus(stream)}</span>
@@ -132,7 +133,7 @@
         {#each codecs as codec}
           <label>
             <input type="radio" name="codec" value={codec.value} checked={video.codec === codec.value}
-              onchange={() => selectEncoder({ codec: codec.value })}/>
+              onchange={() => selectOption({ codec: codec.value })}/>
             <span>{codec.name} <small>{codec.detail}</small></span>
           </label>
         {/each}
@@ -147,7 +148,7 @@
         {#each encoderPresets as preset}
           <label>
             <input type="radio" name="preset" value={preset.value} checked={video.preset === preset.value}
-              onchange={() => selectEncoder({ preset: preset.value })}/>
+              onchange={() => selectOption({ preset: preset.value })}/>
             <span>{preset.name} <small>{preset.detail}</small></span>
           </label>
         {/each}
@@ -156,13 +157,30 @@
   </section>
 </div>
 
+<section class="settings-card quad">
+  <div class="title-line">
+    <h3 id="quad-label">OpenXR 四视图</h3>
+    <Help label="OpenXR 四视图" text="在支持的游戏中单独渲染注视区域，降低外围渲染负载。请将 SteamVR 设为默认 OpenXR 运行时，串流开始后再启动游戏。会话期间会临时注册四视图层，请避免同时启用其他四视图层。"/>
+  </div>
+  {#if active && core.phase === "streaming"}
+    <span class={["mode", { matched: stream?.quad_mode === "fixed" || stream?.quad_mode === "gaze" }]}>
+      {stream?.quad_mode === "gaze" ? "四视图 · 眼动跟随" : stream?.quad_mode === "fixed" ? "四视图 · 固定中心" : "普通双眼"}
+    </span>
+  {/if}
+  <span id="quad-note" class={{ pending: quadPending }}>
+    下次启动 SteamVR 时{quadPending ? (video.quad_views ? "开启" : "关闭") : "生效"}
+  </span>
+  <button class="switch" role="switch" aria-labelledby="quad-label" aria-describedby="quad-note"
+    aria-checked={video.quad_views} onclick={() => selectOption({ quad_views: !video.quad_views })}></button>
+</section>
+
 <div class="next" role="status">
   {#if core.phase === "reconnecting"}
     自动保存，等待头显重新连接
   {:else if !active}
     自动保存，下次串流生效
   {:else if stream?.dynamic_supported}
-    实时应用，切换画质或编码格式可能短暂黑屏
+    切换画质或编码格式可能短暂黑屏
   {:else}
     {fallback ? "画质档位" : "画质档位与编码格式"}下次新会话生效
   {/if}
@@ -194,6 +212,15 @@
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px;
   }
   .controls .settings-card { padding-block: 16px 20px; margin: 0 }
+  .quad {
+    display: flex; align-items: center; gap: 10px; padding-block: 12px; margin-top: 14px;
+    font-size: 13px;
+  }
+  .quad h3 { font-size: 14px }
+  .quad .switch { margin-left: 0 }
+  .quad .mode, #quad-note { color: var(--secondary) }
+  #quad-note { margin-left: auto }
+  .quad .mode.matched, #quad-note.pending { color: var(--blue) }
   .heading { justify-content: space-between; margin-bottom: var(--row-gap); flex-wrap: wrap }
   .heading .tile { width: 30px; height: 30px }
   .shading { font-size: 12px; color: var(--secondary) }
@@ -253,16 +280,21 @@
     .stats small { margin-left: 0; display: block; margin-top: 3px }
   }
   @media (max-width: 700px) {
+    .quad { font-size: 12px; padding-inline: 14px }
     .line { font-size: 13px; gap: 5px }
     .shading span { margin-left: 0 }
   }
   @media (max-width: 600px) {
+    .quad { flex-wrap: wrap }
+    .quad .switch { margin-left: auto }
+    #quad-note { order: 1; width: 100% }
     .controls { grid-template-columns: 1fr }
     .stats { grid-template-columns: 1fr 1fr; gap: 14px }
     .stats > div:last-child { border: none; padding: 0; grid-column: 1 / -1 }
     .stats small { display: inline-block; margin-left: 10px }
   }
   @media (max-height: 640px) {
+    .quad { padding-block: 7px; margin-top: 10px }
     .metrics { padding-block: 10px }
     .headline { margin-bottom: 8px }
     .controls { --row-gap: 9px; margin-top: 12px }
@@ -284,6 +316,7 @@
     .choices span { gap: 0 }
   }
   @media (max-height: 540px) {
+    .quad { padding-block: 4px; margin-top: 6px }
     .metrics { padding-block: 6px }
     .headline { margin-bottom: 5px }
     .controls { --row-gap: 5px }

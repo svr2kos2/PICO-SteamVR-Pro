@@ -469,7 +469,7 @@ test("AADT accepts exactly AVC and HEVC at P1, P3 or P5", () => {
     }
   }
   for (const changes of [
-    { scale: 100 }, { outer: 41 }, { inner: 99 }, { quad_views: true },
+    { scale: 100 }, { outer: 41 }, { inner: 99 }, { quad_views: "true" }, { quad_views: undefined },
     { codec: undefined }, { codec: "HEVC" }, { codec: "av1" },
     { preset: 2 }, { preset: 4 }, { preset: 7 }, { preset: "1" },
     { foveated: false }, { legend_plus: false }, { legend_plus: undefined },
@@ -483,6 +483,12 @@ test("only pending live changes request fast status updates", () => {
     phase: "streaming", video: { ...video, ...changes }, stream: { ...stream, ...capabilities },
   });
   assert(!pending({}));
+  const quad = { ...video, quad_views: true };
+  assert(validVideo(quad));
+  assert(videoChanged(quad, video));
+  assert(!pending({ quad_views: true }));
+  assert(!pending({}, { active_video: quad }));
+  assert(pending({ quad_views: true, mbps: 400 }));
   assert(pending({ codec: "hevc" }));
   assert(!pending({ codec: "hevc" }, { hevc_supported: false }));
   assert(pending({ codec: "hevc", preset: 3 }, { hevc_supported: false }));
@@ -506,4 +512,7 @@ test("gaze tracking and centre fallback reflect the live session", () => {
   assert.equal(gazeStatus({ active_video: null, gaze_active: true }), "未连接头显");
   assert.equal(gazeStatus({ active_video: video, gaze_active: true }), "眼动跟随");
   assert.equal(gazeStatus({ active_video: video, gaze_active: false }), "暂无眼动数据 · 固定中心");
+  const quad = { ...video, quad_views: true };
+  assert.equal(gazeStatus({ active_video: quad, quad_mode: "fixed", gaze_active: true }), "眼动已就绪");
+  assert.equal(gazeStatus({ active_video: quad, quad_mode: "fixed", gaze_active: false }), "暂无眼动数据");
 });

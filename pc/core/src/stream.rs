@@ -901,7 +901,12 @@ impl Capabilities {
 
     fn live_target(self, active: Video, desired: Video) -> Video {
         if self.dynamic {
-            self.compatible_video(desired)
+            // The driver's texture sets and the implicit layer belong to
+            // vrserver. Keep them unchanged across live edits and standby.
+            self.compatible_video(Video {
+                quad_views: active.quad_views,
+                ..desired
+            })
         } else {
             // Changing the NVENC preset and bitrate never needs a new decoder.
             Video {
@@ -2264,6 +2269,46 @@ mod tests {
         assert_eq!(&buf[..n], b"PSVRP_HOST_1");
         Ok(())
     }
+    #[test]
+    fn quad_views_is_latched_to_vrserver_while_encoder_changes_are_live() {
+        for quad_views in [true, false] {
+            let active = Video {
+                quad_views,
+                ..Video::default()
+            };
+            let requested = Video {
+                quad_views: !quad_views,
+                render_size: 1920,
+                outer: 60,
+                mbps: 210,
+                codec: Codec::Hevc,
+                preset: 3,
+                ..active
+            };
+            let dynamic = Capabilities {
+                dynamic: true,
+                hevc: true,
+                ..Capabilities::default()
+            };
+            assert_eq!(dynamic.compatible_video(requested), requested);
+            assert_eq!(
+                dynamic.live_target(active, requested),
+                Video {
+                    quad_views,
+                    ..requested
+                }
+            );
+            assert_eq!(
+                Capabilities::default().live_target(active, requested),
+                Video {
+                    mbps: 210,
+                    preset: 3,
+                    ..active
+                }
+            );
+        }
+    }
+
     #[test]
     fn unsupported_codecs_do_not_block_preset_bitrate_or_supported_resizes() {
         let old = Video::default();

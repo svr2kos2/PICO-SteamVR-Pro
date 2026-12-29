@@ -342,7 +342,7 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
     if (video.aadt()) {
         const auto tier=video.tier();
         if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !annex_pair(frame.hevc)
-            || frame.quad_mode || frame.focus_flags || frame.live_depth) return Result::invalid;
+            || frame.focus_flags || frame.live_depth) return Result::invalid;
     } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
     if (frame.hevc.empty() || frame.hevc.size() > max_hevc || frame.aux.size() != aux_bytes
         || !valid_pose(frame.pose.values)

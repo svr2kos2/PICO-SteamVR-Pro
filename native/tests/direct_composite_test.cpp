@@ -318,8 +318,7 @@ int main() {
     for (const auto r:aadt_profile::sizes) {
         const auto tier=aadt_profile::profile(r);
         config={r,r,tier.width,tier.height,1000,tier.outer,1,11};
-        assert(composite.init(dev.Get(),optics,1,config,true)==E_INVALIDARG);
-        check(composite.init(dev.Get(),optics,1,config));
+        check(composite.init(dev.Get(),optics,1,config,r==aadt_profile::sizes[0]));
         auto left=texture(tier.width,tier.height,unorm,draw),right=texture(tier.width,tier.height,unorm,draw);
         auto cpu=texture(tier.width,tier.height,unorm,0);
         base=layer();
@@ -412,6 +411,80 @@ int main() {
             check(composite.draw(ctx.Get(),{base,panel},left.Get(),focus,right.Get(),Band::White));
             bandSample(0,255);
             bandSample(1,255);
+
+            // The two submitted insets lie further out than the legal AADT
+            // centres. Sampling them around the snapped centres would paint
+            // over the wide-view checks at 19/32 and 13/32 respectively.
+            const Focus edge{{{tier.last,mid},{tier.first,mid}},2};
+            auto quad=game;
+            quad.quad=true;
+            quad.detail[0]=quad.detail[1]=texture(64,32,srgb,read,insets.data());
+            quad.detailWidth=quad.detailHeight=32;
+            quad.detailX[1]=32;
+            for (int e=0;e<2;++e) {
+                auto& rect=quad.detailUV[e];
+                rect[0]=(e?6.f:26.f)/32-1.f/6;
+                rect[1]=rect[2]=rect[3]=1.f/3;
+            }
+            auto sample=[&](int e,int knot,int red,int green,int blue) {
+                ctx->CopyResource(cpu.Get(),e?right.Get():left.Get());
+                D3D11_MAPPED_SUBRESOURCE data{};
+                check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
+                const auto x=unsigned(aadt::pixel(tier,knot-1,edge.eye[e].x));
+                const auto y=unsigned(aadt::pixel(tier,15,mid));
+                auto* p=static_cast<uint8_t*>(data.pData)+data.RowPitch*y+4*x;
+                assert(abs(p[0]-red)<=1 && abs(p[1]-green)<=1 && abs(p[2]-blue)<=1 && p[3]==255);
+                ctx->Unmap(cpu.Get(),0);
+            };
+            check(composite.draw(ctx.Get(),{quad},left.Get(),edge,right.Get()));
+            sample(0,26,0,0,255);
+            sample(1,6,255,255,255);
+            sample(0,19,255,0,0);
+            sample(1,13,0,255,0);
+            // Alpha in the detail texture belongs to the game. Only the
+            // overlaid system layer contributes to inverse UI coverage.
+            check(composite.draw(ctx.Get(),{quad,overlay},left.Get(),edge,right.Get(),Band::Coverage));
+            sample(0,26,188,0,187);
+            sample(1,6,255,187,187);
+            bandSample(0,127);
+            bandSample(1,127);
+            check(composite.draw(ctx.Get(),{quad,overlay,panel},left.Get(),edge,right.Get(),Band::Coverage));
+            sample(0,26,137,0,225);
+            sample(1,6,255,187,187);
+            bandSample(0,63);
+            bandSample(1,127);
+            check(composite.draw(ctx.Get(),{game},left.Get(),edge,right.Get(),Band::White));
+            sample(0,26,255,0,0);
+            sample(1,6,0,255,0);
+            bandSample(0,255);
+            bandSample(1,255);
+
+            // Alternating one-pixel lines in an off-centre inset must stay
+            // sharp even though its centre differs from the VID4 lattice.
+            const auto size=r/3;
+            const auto start=unsigned(std::round(.47f*r))-size/2;
+            std::vector<uint32_t> lines(size*size);
+            for (unsigned i=0;i<lines.size();++i) lines[i]=(i&1)?0xffffffff:0xff000000;
+            quad.detail[0]=quad.detail[1]=texture(size,size,srgb,read,lines.data());
+            quad.detailWidth=quad.detailHeight=size;
+            quad.detailX[1]=0;
+            for (int e=0;e<2;++e) {
+                quad.detailUV[e][0]=float(start)/r;
+                quad.focusUV[e][0]=.47f;
+                quad.focusUV[e][1]=.5f;
+            }
+            const auto aligned=quad.renderedFocus(tier);
+            check(composite.draw(ctx.Get(),{quad},left.Get(),aligned,right.Get()));
+            ctx->CopyResource(cpu.Get(),left.Get());
+            D3D11_MAPPED_SUBRESOURCE data{};
+            check(ctx->Map(cpu.Get(),0,D3D11_MAP_READ,0,&data));
+            const auto shift=(r+8*aligned.eye[0].x)/20;
+            const auto* row=static_cast<uint8_t*>(data.pData)+data.RowPitch*(tier.color/2);
+            for (unsigned i=size/2-64;i<size/2+64;++i) {
+                const auto value=row[4*(start+i-shift)];
+                assert((i&1)?value>245:value<24);
+            }
+            ctx->Unmap(cpu.Get(),0);
         }
     }
     std::puts("DirectComposite WARP PASS (uniform, supersampling, gaze warp, narrow and all AADT tiers, quad insets, FP16, overlay, stereo fallback)");
