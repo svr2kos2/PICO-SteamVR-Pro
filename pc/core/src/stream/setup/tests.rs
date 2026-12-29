@@ -15,6 +15,7 @@ fn wait_idle(control: &Control, target: Target) -> Status {
 const TARGET: Target = Target {
     nonce: [7; 16],
     missing: 7,
+    power_allowlisted: Some(false),
     arms: Some(true),
     mask_enabled: Some(false),
     can_open_by_app: Some(true),
@@ -64,15 +65,28 @@ fn accessibility_enable_strips_arm_flags_confirms_and_scopes_to_nonce() {
     release_tx.send(()).unwrap();
 
     let sent = wait_idle(&control, TARGET);
-    assert_eq!(*calls.lock().unwrap(), vec![crate::adb::ACCESSIBILITY]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![adb::ACCESSIBILITY | adb::POWER_ALLOWLIST]
+    );
     assert!(sent.can_configure && !sent.busy && sent.error.is_none());
     assert!(sent.message.unwrap().contains("等待"));
 
-    // Confirm when bit 0 (ACCESSIBILITY) clears even if arm bits are still missing.
-    let confirmed = control.status(Some(Target {
-        nonce: TARGET.nonce,
+    // The grant alone does not confirm the power exception. Arm bits are unrelated.
+    let granted = Target {
         missing: 6,
         ..TARGET
+    };
+    assert!(
+        control
+            .status(Some(granted))
+            .message
+            .unwrap()
+            .contains("等待")
+    );
+    let confirmed = control.status(Some(Target {
+        power_allowlisted: Some(true),
+        ..granted
     }));
     assert!(confirmed.error.is_none() && confirmed.message.unwrap().contains("确认"));
 
@@ -88,6 +102,8 @@ fn accessibility_enable_strips_arm_flags_confirms_and_scopes_to_nonce() {
     control.state.lock().unwrap().last_manual = Some(Ok(Instant::now() - CONFIRMATION));
     let expired = control.status(Some(TARGET));
     assert!(expired.error.unwrap().contains("尚未确认") && expired.can_configure);
+    let partial = control.status(Some(granted));
+    assert!(partial.error.unwrap().contains("电池优化白名单") && partial.can_configure);
 
     // Failures surface message.
     control
@@ -98,6 +114,47 @@ fn accessibility_enable_strips_arm_flags_confirms_and_scopes_to_nonce() {
     let failed = wait_idle(&control, TARGET);
     assert_eq!(failed.error.as_deref(), Some("没有调试连接。"));
     assert!(failed.can_configure);
+}
+
+#[test]
+fn input_setup_repairs_only_the_missing_setting_and_tolerates_legacy_reports() {
+    for (accessibility, power_allowlisted, expected) in [
+        (false, None, adb::ACCESSIBILITY | adb::POWER_ALLOWLIST),
+        (false, Some(true), adb::ACCESSIBILITY),
+        (true, Some(false), adb::POWER_ALLOWLIST),
+        (true, Some(true), 0),
+        (true, None, 0),
+    ] {
+        let target = Target {
+            missing: if accessibility { 6 } else { 7 },
+            power_allowlisted,
+            ..TARGET
+        };
+        assert_eq!(target.input_flags(), expected);
+    }
+    let control = Arc::new(Control::default());
+    let granted = Target {
+        missing: 6,
+        ..TARGET
+    };
+    control
+        .start_accessibility_with(granted, |_, flags| {
+            assert_eq!(flags, adb::POWER_ALLOWLIST);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        wait_idle(&control, granted)
+            .message
+            .unwrap()
+            .contains("等待")
+    );
+    let legacy = control.status(Some(Target {
+        power_allowlisted: None,
+        ..granted
+    }));
+    assert!(legacy.message.unwrap().contains("未回报"));
+    assert!(legacy.error.is_none());
 }
 
 #[test]
@@ -135,12 +192,15 @@ fn manual_accessibility_queues_behind_active_probe_without_busy_error() {
     control
         .start_accessibility_with(TARGET, move |_, _| unreachable!())
         .unwrap();
-    // Wait: the already-spawned worker runs its own runner closure, which pushes missing=1!
+    // The active worker will run the input setup after the arm-only probe.
     assert!(control.status(Some(TARGET)).busy);
     release_tx.send(()).unwrap();
     let finished = wait_idle(&control, TARGET);
     assert!(!finished.busy && finished.error.is_none());
-    assert_eq!(*log.lock().unwrap(), vec![6, 1]);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![6, adb::ACCESSIBILITY | adb::POWER_ALLOWLIST]
+    );
 }
 
 const ON: Target = Target {
@@ -401,7 +461,7 @@ fn reconnect_discards_old_queue_and_prioritizes_new_accessibility() {
         rx.try_iter().collect::<Vec<_>>(),
         [
             (TARGET.nonce, 6),
-            (next.nonce, adb::ACCESSIBILITY),
+            (next.nonce, adb::ACCESSIBILITY | adb::POWER_ALLOWLIST),
             (next.nonce, 6)
         ]
     );

@@ -1,4 +1,4 @@
-//! ADB is a write-only setup path. Device state always comes from the live APK.
+//! ADB applies settings on the session-matched headset. Live state comes from the APK.
 use crate::adb::{self, Failure};
 use serde::Serialize;
 use std::{
@@ -20,12 +20,24 @@ const UNREADABLE: &str = "头显未能读取手臂透视状态，暂时无法确
 pub(super) struct Target {
     pub nonce: [u8; 16],
     pub missing: u8,
+    pub power_allowlisted: Option<bool>,
     pub arms: Option<bool>,
     pub mask_enabled: Option<bool>,
     pub can_open_by_app: Option<bool>,
 }
 
 impl Target {
+    // Only the user's input setup action can request a persistent power
+    // exception. Older APKs cannot report it, so check it during a new grant.
+    fn input_flags(self) -> u8 {
+        let mut flags = self.missing & adb::ACCESSIBILITY;
+        if self.power_allowlisted == Some(false) || (self.power_allowlisted.is_none() && flags != 0)
+        {
+            flags |= adb::POWER_ALLOWLIST;
+        }
+        flags
+    }
+
     fn confirmed(self) -> bool {
         match self.arms {
             Some(true) => self.mask_enabled == Some(true) && self.can_open_by_app == Some(false),
@@ -276,18 +288,31 @@ impl Control {
     pub(super) fn status(&self, target: Option<Target>) -> Status {
         let state = self.state.lock().unwrap();
         let same = target.is_some_and(|t| t.nonce == state.nonce);
-        let last = state.last_manual.as_ref().filter(|_| same);
-        let (error, message) = match last {
-            Some(Err(e)) => (Some(e.clone()), None),
-            Some(Ok(_)) if target.is_some_and(|t| t.missing & adb::ACCESSIBILITY == 0) => {
-                (None, Some("头显已确认无障碍服务。"))
+        let (error, message) = match (state.last_manual.as_ref(), target.filter(|_| same)) {
+            (Some(Err(e)), Some(_)) => (Some(e.clone()), None),
+            (Some(Ok(sent)), Some(t)) => {
+                if t.input_flags() == 0 {
+                    let message = if t.power_allowlisted.is_some() {
+                        "头显已确认配置。"
+                    } else {
+                        "无障碍已授权，头显未回报电池优化状态。"
+                    };
+                    (None, Some(message))
+                } else if sent.elapsed() >= CONFIRMATION {
+                    let item = if t.missing & adb::ACCESSIBILITY != 0 {
+                        "无障碍授权"
+                    } else {
+                        "电池优化白名单"
+                    };
+                    (
+                        Some(format!("头显尚未确认{item}，请保持连接后重试。")),
+                        None,
+                    )
+                } else {
+                    (None, Some("已发送配置，等待头显确认。"))
+                }
             }
-            Some(Ok(sent)) if sent.elapsed() >= CONFIRMATION => (
-                Some("头显尚未确认无障碍服务，请保持连接后重试。".into()),
-                None,
-            ),
-            Some(Ok(_)) => (None, Some("已发送无障碍配置，等待头显确认。")),
-            None => (None, None),
+            _ => (None, None),
         };
         let arms = &state.arms;
         let current = target.is_none_or(|t| t.nonce == state.nonce && t.arms == arms.desired);
@@ -402,11 +427,11 @@ impl Control {
         let mut state = self.state.lock().unwrap();
         state.admit(target.nonce)?;
         if state.manual_busy {
-            return Err("正在开启无障碍服务，请稍候。".into());
+            return Err("正在配置头显输入，请稍候。".into());
         }
         state.manual_busy = true;
         state.last_manual = None;
-        state.pending_manual = Some(target.missing & adb::ACCESSIBILITY);
+        state.pending_manual = Some(target.input_flags());
         self.schedule(&mut state, runner)
     }
 

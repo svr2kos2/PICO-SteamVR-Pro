@@ -13,6 +13,8 @@ impl Shell for Fake {
         self.0.borrow_mut().push(command.into());
         if command.ends_with("echo PSVRP_MATCH") {
             Ok("PSVRP_MATCH\r\n".into())
+        } else if command.ends_with("echo PSVRP_POWER_OK") {
+            Ok("PSVRP_POWER_OK\r\n".into())
         } else {
             Ok("PSVRP_SENT\r\n".into())
         }
@@ -29,7 +31,19 @@ fn target(missing: u8) -> Target {
 #[test]
 fn never_write_without_matching_connection_and_valid_mask() {
     assert!(matches!(configure([0; 16], 7), Err(Failure::Other(_))));
-    for invalid in [32, RESTORE | MASK_ON, RESTORE | ACCESSIBILITY] {
+    assert!(matches!(
+        configure([0; 16], POWER_ALLOWLIST),
+        Err(Failure::Other(_))
+    ));
+    for invalid in [
+        64,
+        RESTORE | MASK_ON,
+        RESTORE | ACCESSIBILITY,
+        RESTORE | POWER_ALLOWLIST,
+        POWER_ALLOWLIST | CAN_OPEN,
+        POWER_ALLOWLIST | MASK_ON,
+        POWER_ALLOWLIST | ACCESSIBILITY | MASK_OFF,
+    ] {
         assert!(matches!(
             configure([1; 16], invalid),
             Err(Failure::Other(_))
@@ -39,6 +53,107 @@ fn never_write_without_matching_connection_and_valid_mask() {
         configure([1; 16], MASK_ON | MASK_OFF),
         Err(Failure::Other(_))
     ));
+}
+
+#[test]
+fn power_setup_is_separate_guarded_and_can_run_after_accessibility() {
+    for mask in [POWER_ALLOWLIST, ACCESSIBILITY | POWER_ALLOWLIST] {
+        let shell = Fake(RefCell::default());
+        let t = target(mask);
+        t.apply(&shell).unwrap();
+        let calls = shell.0.borrow();
+        assert_eq!(calls.len(), if mask == POWER_ALLOWLIST { 1 } else { 2 });
+        if mask & ACCESSIBILITY != 0 {
+            assert!(calls[0].contains("enabled_accessibility_services"));
+            assert!(!calls[0].contains("deviceidle"));
+        }
+        let power = calls.last().unwrap();
+        assert!(power.starts_with(&t.guard()));
+        assert!(power.len() + "shell:".len() < 4096);
+        assert!(!power.contains(['@', '\r']));
+        assert!(!power.contains("settings ") && !power.contains("setprop "));
+        assert!(power.contains("pkg=dev.svr2k.psvrp.headset\n"));
+        assert!(power.contains(r#"dumpsys deviceidle whitelist "+$pkg""#));
+        assert!(!power.contains("whitelist -"));
+    }
+}
+
+#[test]
+fn power_requires_its_own_confirmation_and_keeps_device_output_private() {
+    struct Reply(Result<String, String>);
+    impl Shell for Reply {
+        fn run(&self, _: &str) -> Result<String, String> {
+            self.0.clone()
+        }
+    }
+    for reply in [
+        Ok(String::new()),
+        Ok("PSVRP_SENT".into()),
+        Ok("user,some.other.app,1234\nPSVRP_POWER_OK".into()),
+        Err("timeout".into()),
+    ] {
+        let error = target(POWER_ALLOWLIST).apply(&Reply(reply)).unwrap_err();
+        assert!(error.contains("电池优化"));
+        assert!(!error.contains("some.other.app"));
+    }
+}
+
+#[test]
+#[ignore = "set PSVRP_TEST_SH to a POSIX sh executable, e.g. Git for Windows"]
+fn power_script_checks_exact_full_exemption_and_reads_back_after_add() {
+    // Run the actual Android shell logic offline. The only "dumpsys" here is
+    // a local function, with traces on stderr separated from the ADB reply.
+    let sh = std::env::var_os("PSVRP_TEST_SH").unwrap();
+    let mock = r#"
+cat() { echo "$SESSION"; }
+dumpsys() {
+    echo "$*" >&3
+    if [ "$#" = 2 ]; then
+        printf '%s\n' "$ROWS"
+    else
+        echo "Added: dev.svr2k.psvrp.headset"
+        ROWS=$AFTER
+    fi
+}
+exec 3>&2
+session=fake
+"#;
+    let check = "deviceidle whitelist\n";
+    let write = "deviceidle whitelist +dev.svr2k.psvrp.headset\n";
+    let add = format!("{check}{write}{check}");
+    let ready = "user,dev.svr2k.psvrp.headset,10117";
+    let other = "user,dev.svr2k.psvrpinput,10101\nuser,dev.svr2k.psvrp.headset.extra,10102\nsystem-excidle,dev.svr2k.psvrp.headset,10117";
+    let cmd = mock.to_owned() + &ADD_POWER_ALLOWLIST.replace("@nonce@", "current");
+    for (rows, after, session, trace, success) in [
+        (ready, "", "current", check, true),
+        (
+            "system,dev.svr2k.psvrp.headset,10117",
+            "",
+            "current",
+            check,
+            true,
+        ),
+        (other, ready, "current", add.as_str(), true),
+        (other, other, "current", add.as_str(), false),
+        ("Permission denied", ready, "current", check, false),
+        (other, ready, "stale", check, false),
+    ] {
+        let out = std::process::Command::new(&sh)
+            .args(["-c", &cmd])
+            .env("ROWS", rows)
+            .env("AFTER", after)
+            .env("SESSION", session)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().replace('\r', ""),
+            trace
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            if success { "PSVRP_POWER_OK" } else { "" }
+        );
+    }
 }
 
 #[test]

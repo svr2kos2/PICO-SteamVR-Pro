@@ -31,28 +31,32 @@ internal class CrownController(
     private var nextCheck = 0L
     private var nextReport = 0L
     private var lease = 0L
-    private var closed = false
-    private val heartbeat = object : Runnable {
-        override fun run() {
-            if (closed) return
-            refresh()
-            main.postDelayed(this, 50)
-        }
-    }
+    private val heartbeat: CrownHeartbeat = CrownHeartbeat(
+        post = { task, delay -> main.postDelayed(task, delay) },
+        remove = { main.removeCallbacks(it) },
+        refresh = { refresh() },
+        release = { release(report = true) },
+    )
 
-    fun start() { main.post(heartbeat) }
+    fun updateForeground() = heartbeat.update(foreground())
 
-    private fun release() {
+    private fun release(report: Boolean = false) {
         service?.capture(this, 0)
         navigation.update(false)
-        service = null
         lease = 0
+        // Invalidate held keys and pending long presses on a temporary pause
+        // without losing the pause latch, saved selection or this stream's ACK.
+        val video = link
+        if (report && video != null) {
+            val reset = state.configure(false, false)
+            if (reset && video === current() && video.crownLive) publish(reset = true)
+        }
+        service = null
+        nextCheck = 0
     }
 
     fun stop() {
-        closed = true
-        main.removeCallbacks(heartbeat)
-        release()
+        heartbeat.close()
         link = null
         writer.shutdown()
     }
@@ -98,8 +102,14 @@ internal class CrownController(
     }
 
     fun refresh(blur: Boolean = false) {
-        if (closed) return
         val video = current()?.takeIf { it.crownLive }
+        // The decoder can finish after the last timer was removed.
+        if (video == null) {
+            if (link != null) release()
+            link = null
+            return
+        }
+        if (!heartbeat.active) return
         if (video !== link) {
             release()
             // A save from the previous socket may still be completing during wake.
@@ -107,11 +117,9 @@ internal class CrownController(
             if (saving?.result?.isDone == false) return
             saving = null
             link = video
-            state = video?.handshake?.state ?: newState()
-            nextCheck = 0
+            state = video.handshake?.state ?: newState()
             nextReport = 0
         }
-        if (video == null) return
         val now = SystemClock.elapsedRealtime()
         val candidate = CrownService.bound
         if (now >= nextCheck || service !== candidate) {

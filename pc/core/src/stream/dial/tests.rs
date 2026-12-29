@@ -84,6 +84,7 @@ fn extended_vectors_and_independent_home_ack() {
     assert!(status.arm_supported && status.arm_active && !status.arm_unavailable);
     assert_eq!(status.accessibility, Some(true));
     assert_eq!(status.service_bound, Some(true));
+    assert_eq!(status.power_allowlisted, None);
     assert_eq!(status.can_open_by_app, Some(false));
     assert_eq!(status.mask_enabled, Some(true));
     assert_eq!(status.passthrough, Some(true));
@@ -110,6 +111,31 @@ fn extended_vectors_and_independent_home_ack() {
     s.seq += 1;
     s.extra.as_mut().unwrap().nonce = [0; 16];
     assert!(link.receive(s, later).is_err());
+}
+
+#[test]
+fn extended_power_state_survives_framing_without_changing_binding_or_session() {
+    let mut wire = fixture(include_str!("../../../../../protocol/fixtures/xhi2.hex"));
+    let base = u32::from_be_bytes(wire[52..56].try_into().unwrap());
+    let now = Instant::now();
+    for (bits, expected) in [(0, None), (1, Some(false)), (2, Some(true)), (3, None)] {
+        wire[52..56].copy_from_slice(&(base | bits << 15).to_be_bytes());
+        let HeadsetPacket::Dial(s) = HeadsetPacket::read(&mut wire.as_slice()).unwrap() else {
+            panic!()
+        };
+        let mut link = Link {
+            serial: 7,
+            ..Default::default()
+        };
+        link.receive(s, now).unwrap();
+        let status = link.status(now);
+        let target = link.target(None, now).unwrap();
+        assert_eq!(status.power_allowlisted, expected);
+        assert_eq!(target.power_allowlisted, expected);
+        assert_eq!(target.nonce, std::array::from_fn(|i| i as u8 + 1));
+        assert!(status.authorized && status.bound && status.arm_active);
+        assert_eq!(link.status(now + ACTIVE).power_allowlisted, None);
+    }
 }
 
 #[test]

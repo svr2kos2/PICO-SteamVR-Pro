@@ -107,7 +107,6 @@ class StreamActivity : Activity() {
             connection.address.port, intent.getStringExtra("crownConsent")) && !probe && state == null
         if (allowCrown) {
             crown = CrownController(this, { client }, { wake.active() && generation == wake.generation })
-            crown?.start()
         }
         val synthetic = if (probe) createMicProbe() else null
         val resumable = !probe && state == null
@@ -345,7 +344,7 @@ class StreamActivity : Activity() {
 
     private fun updateForeground() {
         client?.audio?.setResumed(wake.active() && generation == wake.generation)
-        crown?.refresh()
+        crown?.updateForeground()
     }
 
     private fun xrFocus(focused: Boolean) {

@@ -281,6 +281,7 @@ struct HeadsetInput {
     allow_input: bool,
     accessibility: Option<bool>,
     service_bound: Option<bool>,
+    power_allowlisted: Option<bool>,
     can_open_by_app: Option<bool>,
     mask_enabled: Option<bool>,
     #[serde(default)]
@@ -1206,6 +1207,7 @@ mod tests {
         let legacy: Status = serde_json::from_value(status.clone()).unwrap();
         let input = legacy.stream.unwrap().headset_input.unwrap();
         assert!(!input.extended && input.accessibility.is_none() && input.passthrough.is_none());
+        assert!(input.power_allowlisted.is_none());
         status["stream"]["passthrough_supported"] = json!(true);
         status["capture"] = json!({"settings":5, "home":false});
         status["passthrough"] = json!({"enabled":true, "arms":false, "protect_overlay":true});
@@ -1232,6 +1234,12 @@ mod tests {
                 .unwrap()
                 .clone(),
             );
+        for allowlisted in [None, Some(false), Some(true)] {
+            let raw_input = &mut status["stream"]["headset_input"];
+            raw_input["power_allowlisted"] = json!(allowlisted);
+            let input: HeadsetInput = serde_json::from_value(raw_input.clone()).unwrap();
+            assert_eq!(input.power_allowlisted, allowlisted);
+        }
         for rotation in ["passthrough", "volume", "brightness"] {
             for press in ["off", "passthrough_toggle"] {
                 status["dial"] = json!({"enabled":true, "rotation":rotation, "press":press});

@@ -108,6 +108,7 @@ export type HeadsetInput = {
   allow_input: boolean;
   accessibility: boolean | null;
   service_bound: boolean | null;
+  power_allowlisted?: boolean | null;
   can_open_by_app: boolean | null;
   mask_enabled: boolean | null;
   home: boolean;

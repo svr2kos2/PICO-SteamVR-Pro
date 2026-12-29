@@ -26,6 +26,7 @@ pub(super) struct Status {
     allow_input: bool,
     accessibility: Option<bool>,
     service_bound: Option<bool>,
+    power_allowlisted: Option<bool>,
     can_open_by_app: Option<bool>,
     mask_enabled: Option<bool>,
     passthrough: Option<bool>,
@@ -296,6 +297,7 @@ impl Link {
         Some(Target {
             nonce: x.nonce,
             missing,
+            power_allowlisted: x.check(15),
             arms,
             can_open_by_app,
             mask_enabled,
@@ -391,6 +393,7 @@ impl Link {
             allow_input: s.extra.map_or(s.report & 1 != 0, |e| e.bits & 1 != 0),
             accessibility: x.check(1),
             service_bound: x.check(3),
+            power_allowlisted: x.check(15),
             can_open_by_app: x.check(5).map(|zero| !zero),
             mask_enabled: x.check(7),
             passthrough: x.check(9),

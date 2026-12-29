@@ -1614,6 +1614,9 @@ async function checkHeadsetSetup(page, text) {
   const mismatch = page.locator("#arms-requirements");
   const jump = text("查看透视设置");
   const configure = page.getByRole("button", { name: "通过 ADB 开启" });
+  const addPower = page.getByRole("button", { name: "通过 ADB 加入白名单" });
+  const powerNote = page.locator("#dial-setup-note");
+  const powerReady = text("PSVRP 已加入电池优化白名单。");
   const refresh = () => text("刷新状态").click();
   const report = async changes => {
     await page.evaluate(value => Object.assign(window.testState.stream.headset_input, value), changes);
@@ -1668,6 +1671,14 @@ async function checkHeadsetSetup(page, text) {
   await page.evaluate(() => { window.testState.headset_setup.can_configure = true; });
   await refresh();
   await configure.waitFor();
+  assert.match(await powerNote.innerText(), /无障碍服务.*开启时会同时将.*电池优化白名单.*待机耗电/s);
+  assert.equal(await addPower.count(), 0);
+  await report({ power_allowlisted: true });
+  await powerReady.waitFor();
+  assert(await configure.isEnabled());
+  assert.doesNotMatch(await powerNote.innerText(), /加入电池优化白名单/);
+  await report({ power_allowlisted: false });
+  assert.equal(await powerReady.count(), 0);
   assert(await home.isEnabled());
   assert.deepEqual(await changes(), [
     ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false }],
@@ -1676,9 +1687,9 @@ async function checkHeadsetSetup(page, text) {
   await configure.click();
   await text("正在开启…").waitFor();
   await page.evaluate(() => Object.assign(window.testState.headset_setup, {
-    busy: false, can_configure: true, message: "已发送无障碍配置，等待头显确认。",
+    busy: false, can_configure: true, message: "已发送配置，等待头显确认。",
   }));
-  await text("已发送无障碍配置，等待头显确认。").waitFor();
+  await text("已发送配置，等待头显确认。").waitFor();
   assert.deepEqual((await changes()).slice(2), [["configure_headset", {}]]);
   await page.evaluate(() => Object.assign(window.testState.headset_setup, { message: null, error: "未找到对应头显。" }));
   await refresh();
@@ -1688,9 +1699,50 @@ async function checkHeadsetSetup(page, text) {
   await text("概览").click();
   assert.equal(await armWarning.count(), 0); // Accessibility can still be off.
   await text("输入").click();
+  // An older APK may confirm the grant without reporting its power setting.
+  await page.evaluate(() => {
+    delete window.testState.stream.headset_input.power_allowlisted;
+    window.testState.headset_setup.message = "无障碍已授权，头显未回报电池优化状态。";
+  });
   await report({ accessibility: true, authorized: true, service_bound: false });
   assert.equal(await configure.count(), 0);
   await text("无障碍服务已授权，正在等待服务绑定。").waitFor();
+  await text("无障碍已授权，头显未回报电池优化状态。").waitFor();
+  assert.equal(await addPower.count(), 0);
+  assert.equal(await powerReady.count(), 0);
+  await page.evaluate(() => { window.testState.headset_setup.message = null; });
+  await report({ power_allowlisted: null });
+  assert.equal(await addPower.count(), 0);
+  assert.equal(await powerReady.count(), 0);
+  // Already authorized users can add the missing exception independently of service binding.
+  await page.evaluate(() => { window.testState.headset_setup.can_configure = false; });
+  await report({ power_allowlisted: false });
+  await page.getByText(/无法匹配头显.*通过 ADB 加入电池优化白名单/).waitFor();
+  assert.equal(await addPower.count(), 0);
+  await page.evaluate(() => { window.testState.headset_setup.can_configure = true; });
+  await refresh();
+  await addPower.waitFor();
+  assert.equal(await configure.count(), 0);
+  assert.match(await powerNote.innerText(), /电池优化白名单.*待机耗电/);
+  await addPower.click();
+  assert(await text("正在加入…").isDisabled());
+  assert.deepEqual((await changes()).slice(3), [["configure_headset", {}]]);
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    busy: false, can_configure: true, error: "无法加入电池优化白名单。",
+  }));
+  await refresh();
+  await text("无法加入电池优化白名单。").waitFor();
+  assert(await text("无障碍服务已授权，正在等待服务绑定。").isVisible());
+  assert(await addPower.isEnabled());
+  await page.evaluate(() => Object.assign(window.testState.headset_setup, {
+    error: null, message: "头显已确认配置。",
+  }));
+  await report({ power_allowlisted: true });
+  await powerReady.waitFor();
+  assert.equal(await addPower.count(), 0);
+  assert.equal(await text("头显已确认配置。").count(), 0);
+  assert(await text("无障碍服务已授权，正在等待服务绑定。").isVisible());
+  await page.evaluate(() => { window.testState.headset_setup.message = null; });
   await text("环境").click();
   await page.getByText(/前 5%.*10%.*手臂/).waitFor();
   await page.getByText(/SteamVR 单独合成的浮窗和菜单.*游戏画面/).waitFor();
@@ -1762,7 +1814,7 @@ async function checkHeadsetSetup(page, text) {
   assert.equal(await page.getByText(/请先连接头显|不支持浮窗保护|无法使用手臂透视/).count(), 0);
   await text("概览").click();
   assert.equal(await armWarning.count(), 0);
-  assert.deepEqual((await changes()).slice(3), [
+  assert.deepEqual((await changes()).slice(4), [
     ["set_passthrough", { enabled: false, arms: true, protect_overlay: false, projection_correction: false }],
     ["set_passthrough", { enabled: false, arms: true, protect_overlay: true, projection_correction: false }],
     ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],

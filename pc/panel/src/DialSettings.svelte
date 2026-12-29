@@ -27,6 +27,7 @@
     .filter(({ bit }) => bit === 16 ? input.rotating : input.intercept & bit)
     .map(({ name }) => name.replace("拦截", "")) : []);
   const report = $derived(streaming && input?.live && input.extended ? input : null);
+  const needsGrant = $derived(report && !(report.accessibility ?? report.authorized));
 
   function select(field: "rotation" | "press", element: HTMLSelectElement) {
     const value = element.value;
@@ -117,25 +118,37 @@
       {#if streaming && input?.live}
         {#if !input.extended}
           <p class="warning" role="status">请更新头显应用并重新连接。</p>
-        {:else if input.accessibility === false || (!input.authorized && input.accessibility !== true)}
-          {#if !setup || missingSession(setup)}
-            <p class="warning" role="status">本次连接无法匹配头显，请重新连接串流后再通过 ADB 开启无障碍服务。</p>
-          {:else}
-            <div class="adb-bar">
-              <p class="warning">头显按键和返回主菜单接管需要无障碍服务，请连接 ADB 后点击开启。</p>
-              <button id="dial-enable-accessibility" class="primary"
-                disabled={busy || setup.busy || !setup.can_configure}
-                onclick={() => void edit({ command: "configure_headset" })}>
-                {setup.busy ? "正在开启…" : "通过 ADB 开启"}
-              </button>
-            </div>
-            {#if setup.message}<p role="status">{setup.message}</p>{/if}
-            {#if setup.error}<div class="notice" role="alert"><CircleAlert size={17}/>{setup.error}</div>{/if}
+        {:else}
+          {#if input.accessibility === true && input.service_bound === false}
+            <p role="status">无障碍服务已授权，正在等待服务绑定。</p>
           {/if}
-        {:else if input.accessibility === true && input.service_bound === false}
-          <p role="status">无障碍服务已授权，正在等待服务绑定。</p>
-        {:else if setup?.message}
-          <p role="status">{setup.message}</p>
+          {#if needsGrant || input.power_allowlisted === false}
+            {#if !setup || missingSession(setup)}
+              <p class="warning" role="status">本次连接无法匹配头显，请重新连接串流后再通过 ADB {needsGrant ? "开启无障碍服务" : "加入电池优化白名单"}。</p>
+            {:else}
+              <div class="adb-bar">
+                <p class="warning" id="dial-setup-note">
+                  {#if needsGrant}接管头显按键和主菜单需要无障碍服务。{/if}
+                  {#if input.power_allowlisted !== true}
+                    {needsGrant ? "开启时会同时将" : "将"} PSVRP 主应用加入电池优化白名单，可减少休眠后接管失效的情况，但可能增加待机耗电。
+                  {/if}
+                </p>
+                <button id="dial-enable-accessibility" class="primary" aria-describedby="dial-setup-note"
+                  disabled={busy || setup.busy || !setup.can_configure}
+                  onclick={() => void edit({ command: "configure_headset" })}>
+                  {#if needsGrant}{setup.busy ? "正在开启…" : "通过 ADB 开启"}
+                  {:else}{setup.busy ? "正在加入…" : "通过 ADB 加入白名单"}{/if}
+                </button>
+              </div>
+            {/if}
+          {/if}
+          {#if input.power_allowlisted === true}
+            <p role="status">PSVRP 已加入电池优化白名单。</p>
+          {/if}
+          {#if setup?.message && (needsGrant || input.power_allowlisted !== true)}
+            <p role="status">{setup.message}</p>
+          {/if}
+          {#if setup?.error}<div class="notice" role="alert"><CircleAlert size={17}/>{setup.error}</div>{/if}
         {/if}
       {/if}
     </div>

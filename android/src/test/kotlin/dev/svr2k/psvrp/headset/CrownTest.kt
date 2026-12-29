@@ -149,6 +149,20 @@ class CrownTest {
         report.close()
     }
 
+    @Test fun powerAllowlistIsIndependentOfInputAndDoesNotExtendThePacket() {
+        val nonce = ByteArray(16) { (it + 1).toByte() }
+        val state = CrownState()
+        state.configure(false, false)
+        for ((allowed, bits) in listOf(null to 0, false to 0x8000, true to 0x10000)) {
+            val snapshot = SetupSnapshot(true, false, 10, powerAllowlisted = allowed)
+            val packet = snapshot.packet(state, false, PassthroughReport(true, false, true), nonce)
+            assertEquals(72, packet.size)
+            assertEquals(0x554d or bits, ByteBuffer.wrap(packet).getInt(52))
+            assertArrayEquals(nonce, packet.copyOfRange(56, 72))
+            assertTrue(snapshot.authorized)
+        }
+    }
+
     @Test fun armSubmissionAndFailureAreDistinctFromVisibilityAndSupport() {
         val checked = SetupSnapshot(true, true, 10)
         val arms = PassthroughReport(true, true, false)

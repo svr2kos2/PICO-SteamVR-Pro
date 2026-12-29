@@ -1,6 +1,7 @@
 package dev.svr2k.psvrp.headset
 
 import android.content.Context
+import android.os.PowerManager
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.SecureRandom
@@ -15,6 +16,7 @@ internal data class SetupSnapshot(
     val grant: Boolean?,
     val bound: Boolean?,
     val mask: Int,
+    val powerAllowlisted: Boolean? = null,
 ) {
     val authorized get() = grant == true
 
@@ -30,7 +32,8 @@ internal data class SetupSnapshot(
         0x1001 or (tri(grant) shl 1) or (tri(bound) shl 3) or
             (mask shl 5) or (tri(passthrough?.shown) shl 9) or (if (home) 1 shl 11 else 0) or
             (if (passthrough?.armsActive == true) 1 shl 13 else 0) or
-            (if (passthrough?.armsUnavailable == true) 1 shl 14 else 0)
+            (if (passthrough?.armsUnavailable == true) 1 shl 14 else 0) or
+            (tri(powerAllowlisted) shl 15)
 
     fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray): ByteArray {
         require(nonce.size == 16)
@@ -50,7 +53,10 @@ internal object HeadsetSetup {
         val mask = if (modern) try {
             maskStatus()
         } catch (_: LinkageError) { 0 } else 0
-        return SetupSnapshot(grant, bound, mask)
+        val powerAllowlisted = if (modern) try {
+            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (_: RuntimeException) { null } else null
+        return SetupSnapshot(grant, bound, mask, powerAllowlisted)
     }
 }
 

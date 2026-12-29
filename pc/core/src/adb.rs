@@ -1,5 +1,5 @@
-//! The APK is the only source of readiness. Explicit Accessibility requests or
-//! automatic arm-flag synchronization invoke bounded ADB jobs.
+//! The APK reports input readiness. Explicit input setup and automatic arm-flag
+//! synchronization use separate, bounded ADB jobs.
 mod server;
 mod usb;
 
@@ -11,6 +11,7 @@ pub(crate) const CAN_OPEN: u8 = 2;
 pub(crate) const MASK_ON: u8 = 4;
 pub(crate) const MASK_OFF: u8 = 8;
 pub(crate) const RESTORE: u8 = 16;
+pub(crate) const POWER_ALLOWLIST: u8 = 32;
 const ARM_SESSION: &str = include_str!("adb/arm-session.sh");
 const MATCH: &str = r#"session=/sdcard/Android/data/dev.svr2k.psvrp.headset/files/psvrp-session-id
 [ "$(getprop ro.product.model)" = B3110 ] || exit 1
@@ -39,6 +40,31 @@ case ":$old:" in
         settings --user "$user" put secure enabled_accessibility_services "$previous$component" || exit 1 ;;
 esac
 "#;
+
+// Keep package names on-device. Only full exemptions count, not system-excidle.
+// USB treats a nonzero exit as a session mismatch. A missing success marker
+// instead reports a power-specific configuration failure on both transports.
+const ADD_POWER_ALLOWLIST: &str = r#"pkg=dev.svr2k.psvrp.headset
+listed() {
+    rows=$(dumpsys deviceidle whitelist 2>/dev/null) || exit 0
+    valid=0
+    while IFS=, read -r kind name id; do
+        case "$kind" in system|user) ;; *) continue ;; esac
+        case "$id" in ''|*[!0-9]*) continue ;; esac
+        valid=1
+        [ "$name" = "$pkg" ] && return 0
+    done <<EOF
+$rows
+EOF
+    [ "$valid" = 1 ] || exit 0
+    return 1
+}
+if ! listed; then
+    [ "$(cat "$session" 2>/dev/null)" = '@nonce@' ] || exit 1
+    dumpsys deviceidle whitelist "+$pkg" >/dev/null 2>&1 || exit 0
+    listed || exit 0
+fi
+echo PSVRP_POWER_OK"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
@@ -88,9 +114,24 @@ impl Target {
     }
 
     fn apply(&self, shell: &impl Shell) -> Result<(), String> {
-        if self.missing == 0 {
-            return Ok(());
+        if self.missing & !POWER_ALLOWLIST != 0 {
+            self.apply_settings(shell)?;
         }
+        if self.missing & POWER_ALLOWLIST != 0 {
+            // Re-check the session on a separate request so the two deviceidle
+            // reads do not share the accessibility command's read timeout.
+            let cmd = self.guard() + &ADD_POWER_ALLOWLIST.replace("@nonce@", &hex(&self.nonce));
+            let output = shell
+                .run(&cmd)
+                .map_err(|e| format!("无法确认电池优化例外。{e}"))?;
+            if output.trim() != "PSVRP_POWER_OK" {
+                return Err("未能确认电池优化例外，请保持头显连接并单独重试。".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_settings(&self, shell: &impl Shell) -> Result<(), String> {
         // Repeat the connection guard in the same process as the mutations.
         // Only the fixed byte array's lowercase hex ever enters the script.
         let mut cmd = self.guard();
@@ -128,8 +169,13 @@ impl Target {
 }
 
 pub(crate) fn configure(nonce: [u8; 16], missing: u8) -> Result<(), Failure> {
+    let allowed = if missing & POWER_ALLOWLIST != 0 {
+        POWER_ALLOWLIST | ACCESSIBILITY
+    } else {
+        ACCESSIBILITY | CAN_OPEN | MASK_ON | MASK_OFF
+    };
     if nonce == [0; 16]
-        || (missing != RESTORE && missing & !(ACCESSIBILITY | CAN_OPEN | MASK_ON | MASK_OFF) != 0)
+        || (missing != RESTORE && missing & !allowed != 0)
         || (missing & (MASK_ON | MASK_OFF)) == (MASK_ON | MASK_OFF)
     {
         return Err(Failure::Other("请从头显连接页重新连接电脑。".into()));
