@@ -303,6 +303,22 @@ try {
   await text("概览").click();
   await text("等待头显连接").waitFor();
   await page.getByText(/本机地址.*192\.168\.1\.2/).waitFor();
+  const guidance = text("请在头显端选择这台电脑。");
+  const exitReminder = page.getByText(/请先退出 SteamVR/);
+  await guidance.waitFor(); // Older cores don't report SteamVR activity.
+  await page.evaluate(() => { window.testState.stream.steamvr_running = true; });
+  await text("刷新状态").click();
+  await exitReminder.waitFor();
+  await page.evaluate(() => { window.testState.stream.error = "头显连接失败。"; });
+  await text("刷新状态").click();
+  await text("头显连接失败。").waitFor();
+  assert.equal(await exitReminder.count(), 0);
+  await page.evaluate(() => { window.testState.stream.error = null; });
+  await text("刷新状态").click();
+  await exitReminder.waitFor();
+  await page.evaluate(() => { window.testState.stream.steamvr_running = false; });
+  await guidance.waitFor({ timeout: 6000 }); // Normal polling clears the warning.
+  assert.equal(await exitReminder.count(), 0);
   assert(!(await page.evaluate(() => window.calls.includes("start_stream"))));
   await text("等待连接").waitFor();
   await text("关闭服务").click();
@@ -649,6 +665,7 @@ async function checkSteamVrMode(page, text, toggle, sharing) {
   assert(!(await toggle.isChecked()));
   assert(await page.getByText(/默认沿用.*SteamVR 设置、输入绑定和其他驱动.*跳过 PICO Connect 驱动.*外部驱动只加载 PSVRP/).isVisible());
   assert(await page.getByText(/下次启动将使用个人环境/).isVisible());
+  assert.equal(await page.getByText(/请先退出 SteamVR/).count(), 0);
   assert.equal(await pending.count(), 0);
 
   await page.evaluate(() => {
@@ -690,9 +707,14 @@ async function checkSteamVrMode(page, text, toggle, sharing) {
   await page.evaluate(() => {
     window.testState.phase = "listening";
     window.testState.stream.private_steamvr = null;
+    window.testState.stream.steamvr_running = true;
   });
   await text("刷新状态").click();
   await page.getByText(/下次启动将使用私有实例/).waitFor();
+  await page.getByText(/请先退出 SteamVR/).waitFor();
+  await page.evaluate(() => { window.testState.stream.steamvr_running = null; });
+  await text("刷新状态").click();
+  await page.getByText(/请先退出 SteamVR/).waitFor({ state: "detached" });
   assert.equal(await pending.count(), 0);
   await page.evaluate(() => {
     window.testState.phase = "streaming";

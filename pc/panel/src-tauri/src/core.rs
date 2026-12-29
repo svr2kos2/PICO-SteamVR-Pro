@@ -194,6 +194,8 @@ impl AlignmentAction {
 #[derive(Debug, Serialize, Deserialize)]
 struct Stream {
     address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steamvr_running: Option<bool>,
     private_steamvr: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     index_fusion: Option<[String; 2]>,
@@ -884,6 +886,7 @@ mod tests {
         assert!(!legacy.private_steamvr);
         assert!(legacy.index_fusion.is_none());
         assert!(legacy.fusion_preset.is_none() && legacy.fusion_presets.is_none());
+        assert_eq!(legacy.stream.as_ref().unwrap().steamvr_running, None);
         assert_eq!(legacy.stream.unwrap().private_steamvr, None);
 
         for enabled in [true, false] {
@@ -892,6 +895,7 @@ mod tests {
                 serde_json::json!({"op":"set_index_fusion","enabled":enabled})
             );
             status["index_fusion"] = enabled.into();
+            status["stream"]["steamvr_running"] = enabled.into();
             status["stream"]["index_fusion"] = serde_json::json!(["matched", "ambiguous"]);
             status["stream"]["fusion_sources"] = serde_json::json!([4, null]);
             assert_eq!(
@@ -906,6 +910,7 @@ mod tests {
                 assert_eq!(parsed.stream.as_ref().unwrap().private_steamvr, active);
                 let result = serde_json::to_value(parsed).unwrap();
                 assert_eq!(result["index_fusion"], enabled);
+                assert_eq!(result["stream"]["steamvr_running"], enabled);
                 assert_eq!(
                     result["stream"]["fusion_sources"],
                     serde_json::json!([4, null])

@@ -271,6 +271,7 @@ export type Snapshot = Audio & {
   stream?: {
     address: string | null;
     private_steamvr?: boolean | null;
+    steamvr_running?: boolean | null;
     index_fusion?: [FusionState, FusionState] | null;
     fusion_preset?: string | null;
     fusion_sources?: [number | null, number | null] | null;
@@ -297,6 +298,11 @@ export type Snapshot = Audio & {
   downlink_active: boolean;
   uplink_active: boolean;
 };
+
+export function steamVrExitReminder(snapshot: Snapshot | null) {
+  return snapshot?.phase === "listening" && snapshot.stream?.steamvr_running === true
+    ? "请先退出 SteamVR，再在头显端选择这台电脑。" : "";
+}
 
 export function steamVrMode(snapshot: Snapshot | null) {
   const saved = snapshot?.private_steamvr ?? false;
@@ -466,7 +472,7 @@ export function direction(s: Snapshot | null, key: Direction): string {
 
 export const phases: Record<string, [string, string]> = {
   idle: ["串流服务已关闭", "开启服务后，头显就能在同一局域网内发现这台电脑。"],
-  listening: ["等待头显连接", "请先退出 SteamVR，再在头显端选择这台电脑。"],
+  listening: ["等待头显连接", "请在头显端选择这台电脑。"],
   connected: ["正在启动 SteamVR", "已收到头显位姿，正在等待第一帧。"],
   streaming: ["正在串流", "关闭控制面板不会中断串流。"],
   reconnecting: ["头显待机", "SteamVR 保持运行，等待原头显重连。休眠唤醒后会自动重连，已退出应用时请重新点选电脑。"],

@@ -35,7 +35,7 @@
 
 个人环境沿用你的 SteamVR 电源设置。私有实例设置 `power.pauseCompositorOnStandby = true`，允许 SteamVR 在待机时暂停合成器。驱动在串流姿态失效时将虚拟头显标为未佩戴。
 
-两种模式都使用已安装的 SteamVR。核心只为自己启动的进程设置 `VR_PATHREG_OVERRIDE`，单独保存本次日志。个人环境在本次外部驱动列表中加入 `psvrp_pro`，跳过 PICO Connect 的 `pico`、Lab 的 `psvrp` 和重复的 PSVRP 注册项。系统的 OpenVR 路径注册文件保持原样。要改用 PICO Connect，请先结束本次串流，等 SteamVR 退出再从官方应用连接。如果 SteamVR 已在运行，PSVRP 会提示先退出。
+两种模式都使用已安装的 SteamVR。核心只为自己启动的进程设置 `VR_PATHREG_OVERRIDE`，单独保存本次日志。个人环境在本次外部驱动列表中加入 `psvrp_pro`，跳过 PICO Connect 的 `pico`、Lab 的 `psvrp` 和重复的 PSVRP 注册项。系统的 OpenVR 路径注册文件保持原样。要改用 PICO Connect，请先结束本次串流，等 SteamVR 退出再从官方应用连接。等待头显连接时，面板会定期检查 SteamVR 的运行状态。检测到已有会话时会提示先退出，退出后下一次刷新会恢复头显连接引导。待机重连沿用已有会话。
 
 **OpenHouse 地图**只在本次正式对齐代理识别到 OpenHouse 时切换为 [PSVRP 独立房间](alignment.md#openhouse-独立房间)。仍使用已安装的驱动，不从 SteamVR 数据库读取房间。暂停对齐不会切回原地图。原版 Lighthouse、透明代理测试和其他会话不切换地图。
 

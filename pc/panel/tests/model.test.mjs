@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   applyingVideo, canApply, currentFusionSources, direction, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
-  qualityLevels, stationSource, stationUncertainty, steamVrMode, validVideo, videoChanged,
+  qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
 const base = {
@@ -162,6 +162,20 @@ test("tiny negative values never display a negative zero or change the raw pose"
   assert.deepEqual(posePreview(Object.freeze(m)), {
     position: ["0.000", "0.000", "0.000"], angles: ["0.00", "0.00", "0.00"], singular: false,
   });
+});
+
+test("only confirmed SteamVR activity while listening prompts the user to exit", () => {
+  const status = { ...base, phase: "listening", stream: {} };
+  assert.equal(steamVrExitReminder(null), "");
+  assert.equal(steamVrExitReminder(status), "");
+  for (const running of [true, false, true, null, undefined]) {
+    status.stream.steamvr_running = running;
+    assert.equal(steamVrExitReminder(status), running ? "请先退出 SteamVR，再在头显端选择这台电脑。" : "");
+  }
+  status.stream.steamvr_running = true;
+  for (const phase of ["idle", "connected", "streaming", "reconnecting", "stopping", "error"]) {
+    assert.equal(steamVrExitReminder({ ...status, phase }), "");
+  }
 });
 
 test("SteamVR defaults to the user's environment without guessing the running mode", () => {

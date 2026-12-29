@@ -59,6 +59,8 @@ pub struct Status {
     fps: f32,
     encode_us: u32,
     server_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steamvr_running: Option<bool>,
     private_steamvr: Option<bool>,
     index_fusion: Option<[FusionState; 2]>,
     fusion_preset: Option<String>,
@@ -82,6 +84,15 @@ pub struct Status {
 }
 
 impl Status {
+    fn refresh_steamvr(&mut self, probe: impl FnOnce() -> io::Result<bool>) {
+        // An active or sleeping session owns its own SteamVR process tree.
+        self.steamvr_running = if self.phase == "listening" {
+            probe().ok()
+        } else {
+            None
+        };
+    }
+
     fn observe_fusion(&mut self, sources: [u8; 2]) {
         // The preference may already have changed for the next launch.
         // Source 0 is a real diagnostic for a matched but inactive side.
@@ -148,7 +159,19 @@ impl Shared {
         *self.video.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn listening(&self, error: Option<String>) {
+    fn listening(&self, failure: Option<&io::Error>) {
+        // The next poll reports whether SteamVR is still blocking startup.
+        // Never keep a stale PID or hide unrelated launch/stream failures.
+        let error = failure.and_then(|e| {
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<crate::steamvr::SteamVrConflict>())
+            {
+                eprintln!("{e}");
+                None
+            } else {
+                Some(e.to_string())
+            }
+        });
         self.update(|s| {
             *s = Status {
                 phase: "listening",
@@ -405,6 +428,7 @@ impl Controller {
         if current.phase != "streaming" {
             current.fusion_sources = None;
         }
+        current.refresh_steamvr(crate::steamvr::is_running);
         current
     }
 
@@ -1135,7 +1159,7 @@ fn serve(
                 ) {
                     Ok(run) => live.insert(run),
                     Err(e) => {
-                        shared.listening(Some(e.to_string()));
+                        shared.listening(Some(&e));
                         continue;
                     }
                 }
@@ -1184,7 +1208,7 @@ fn serve(
         }
         if let Err(e) = result {
             live = None;
-            shared.listening(Some(e.to_string()));
+            shared.listening(Some(&e));
             continue;
         }
         resume_caps = client.caps;
@@ -1568,6 +1592,43 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn listening_warning_tracks_live_processes_without_masking_other_errors() {
+        let shared = Shared::default();
+        let conflict = crate::steamvr::conflict(42, "vrserver.exe".to_owned());
+        shared.listening(Some(&conflict));
+        let mut status = shared.snapshot.lock().unwrap().clone();
+        assert!(status.error.is_none());
+        for active in [false, true, false] {
+            status.refresh_steamvr(|| Ok(active));
+            assert_eq!(
+                serde_json::to_value(&status).unwrap()["steamvr_running"],
+                active
+            );
+        }
+        status.refresh_steamvr(|| Err(io::Error::other("cannot inspect processes")));
+        assert_eq!(status.steamvr_running, None);
+        for phase in [
+            "idle",
+            "connected",
+            "streaming",
+            "reconnecting",
+            "stopping",
+            "error",
+        ] {
+            status.phase = phase;
+            status.refresh_steamvr(|| panic!("session must not probe its own SteamVR"));
+            assert_eq!(status.steamvr_running, None);
+        }
+        shared.listening(Some(&io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "mapping busy",
+        )));
+        let mut status = shared.snapshot.lock().unwrap().clone();
+        status.refresh_steamvr(|| Ok(false));
+        assert_eq!(status.error.as_deref(), Some("mapping busy"));
+    }
+
+    #[test]
     fn fusion_selection_uses_discovered_families_and_preserves_saved_choices() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("psvrp-fusion-choice-{}", std::process::id()));
         let path = dir.join("settings-v1.json");
@@ -1691,7 +1752,7 @@ mod tests {
         let next = connect(None);
         assert!(!next.private_steamvr);
         assert!(!next.index_fusion);
-        shared.listening(Some("launch failed".into()));
+        shared.listening(Some(&io::Error::other("launch failed")));
         assert_eq!(active(), None);
         assert_eq!(preset(), None);
     }

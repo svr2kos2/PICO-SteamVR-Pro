@@ -457,12 +457,37 @@ impl Launch {
     }
 }
 
+// The listener can outlive other SteamVR sessions. Expose a fresh hint to
+// the panel, using exactly the same process filter as the launch guard.
+pub fn is_running() -> io::Result<bool> {
+    running().map(|processes| !processes.is_empty())
+}
+
+#[derive(Debug)]
+pub(super) struct SteamVrConflict {
+    pid: u32,
+    name: String,
+}
+
+impl std::fmt::Display for SteamVrConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "检测到 SteamVR 正在运行（{}，PID {}），请先正常退出。",
+            self.name, self.pid
+        )
+    }
+}
+
+impl std::error::Error for SteamVrConflict {}
+
+pub(super) fn conflict(pid: u32, name: String) -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, SteamVrConflict { pid, name })
+}
+
 fn require_stopped() -> io::Result<()> {
-    if let Some((id, name)) = running()?.first() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("检测到 SteamVR 正在运行（{name}，PID {id}），请先正常退出。"),
-        ));
+    if let Some((id, name)) = running()?.into_iter().next() {
+        return Err(conflict(id, name));
     }
     Ok(())
 }
@@ -609,10 +634,7 @@ impl Runtime {
                 // A simultaneous user launch must never be adopted or closed.
                 for (pid, name) in running()? {
                     if !self.job.owns(pid) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!("启动冲突，检测到另一会话的 {name}（PID {pid}）"),
-                        ));
+                        return Err(conflict(pid, name));
                     }
                 }
                 self.job.spawn(

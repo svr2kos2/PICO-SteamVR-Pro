@@ -6,7 +6,7 @@
     Hand, Mic, Monitor, PanelBottom, RefreshCw, Scan, Settings, Share2, SlidersHorizontal, Volume2, Wifi,
   } from "@lucide/svelte";
   import {
-    applyingVideo, canApply, changed, direction, phases, preferences, steamVrMode,
+    applyingVideo, canApply, changed, direction, phases, preferences, steamVrExitReminder, steamVrMode,
     validVideo, videoChanged, type AlignmentChange, type Audio, type GestureChange, type Snapshot, type Video,
   } from "./model";
   import AlignmentSettings from "./AlignmentSettings.svelte";
@@ -34,6 +34,7 @@
   };
   let settingErrors = $state({ share_inputs: "", private_steamvr: "", index_fusion: "" });
   const steamVr = $derived(steamVrMode(core));
+  const exitReminder = $derived(steamVrExitReminder(core));
   const steamVrRunning = $derived(steamVr.active !== null || !!core?.stream?.server_pid ||
     core?.phase === "streaming" || core?.phase === "reconnecting");
   let alignmentError = $state("");
@@ -365,7 +366,7 @@
           <p role="status">{session?.[1]}</p>
           {#if streamError || core.stream?.error}<p role="alert">{streamError || core.stream?.error}</p>{/if}
         {:else}
-          <p role="status">{streamError || core?.stream?.error || session?.[1] || failed || "正在读取本机串流状态。"}</p>
+          <p role="status">{streamError || core?.stream?.error || exitReminder || session?.[1] || failed || "正在读取本机串流状态。"}</p>
         {/if}
         {#if core?.phase === "listening" && core.stream?.address}
           <p class="metrics">本机地址　{core.stream.address}</p>
@@ -500,7 +501,7 @@
                 <p>默认沿用你的 SteamVR 设置、输入绑定和其他驱动。本次启动会跳过 PICO Connect 驱动。开启私有实例后使用独立设置，外部驱动只加载 PSVRP。</p>
                 <p role="status">
                   {#if steamVr.active === null}
-                    下次启动将使用{steamVr.saved ? "私有实例" : "个人环境"}。连接头显前，请先退出 SteamVR。
+                    下次启动将使用{steamVr.saved ? "私有实例" : "个人环境"}。{exitReminder}
                   {:else}
                     本次使用{steamVr.active ? "私有实例" : "个人环境"}。
                     {#if steamVr.pending}
