@@ -151,8 +151,12 @@ public:
                     D3D11_TEXTURE2D_DESC d{};
                     set.image[j]->GetDesc(&d);
                     auto size=strip?geometryNow.strip():(i<2?geometryNow.wide:geometryNow.detail);
+                    // SteamVR can allocate UE's packed D3D11 views as BGRA.
+                    // DirectComposite creates the matching sRGB view for each layout.
+                    const bool color=d.Format==DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                                     d.Format==DXGI_FORMAT_B8G8R8A8_TYPELESS;
                     if(d.Width!=size.width || d.Height!=size.height || d.ArraySize!=1 ||
-                        d.SampleDesc.Count!=1 || d.Format!=DXGI_FORMAT_R8G8B8A8_TYPELESS)return false;
+                        d.SampleDesc.Count!=1 || !color)return false;
                     if(i>=2)base.detail[i-2]=set.image[j];
                     found=true;
                 }

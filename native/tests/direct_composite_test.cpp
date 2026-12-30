@@ -441,6 +441,12 @@ int main() {
             sample(1,6,255,255,255);
             sample(0,19,255,0,0);
             sample(1,13,0,255,0);
+            // The same bytes in a BGRA strip must produce red instead of blue.
+            auto bgra=quad;
+            bgra.detail[0]=bgra.detail[1]=texture(64,32,DXGI_FORMAT_B8G8R8A8_TYPELESS,read,insets.data());
+            check(composite.draw(ctx.Get(),{bgra},left.Get(),edge,right.Get()));
+            sample(0,26,255,0,0);
+            sample(1,6,255,255,255);
             // Alpha in the detail texture belongs to the game. Only the
             // overlaid system layer contributes to inverse UI coverage.
             check(composite.draw(ctx.Get(),{quad,overlay},left.Get(),edge,right.Get(),Band::Coverage));

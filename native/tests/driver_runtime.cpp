@@ -903,7 +903,12 @@ void submitQuad(Direct& direct,Compositor& scene,psvrp_quad::Queue& queue,unsign
     const auto g=psvrp_quad::applicationGeometry(psvrp_quad::geometry(queue.video),frame.render);
     const bool fixed=serial==1;
     const bool strip=fixed || reopen;
-    constexpr uint32_t colors[]={0xff0000ff,0xff00ff00,0xffff0000,0xffffffff};
+    // UE's 5184 profile uses a 7600x2072 BGRA strip. Keep the same logical
+    // red/green wide views and blue/white insets for either memory layout.
+    const bool bgra=frame.render==5184;
+    const uint32_t format=bgra?DXGI_FORMAT_B8G8R8A8_TYPELESS:DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    const uint32_t colors[]={bgra?0xffff0000u:0xff0000ffu,0xff00ff00u,
+                             bgra?0xff0000ffu:0xffff0000u,0xffffffffu};
     frame.pid=GetCurrentProcessId();
     frame.serial=serial;
     if (queue.video.aadt()) {
@@ -922,7 +927,7 @@ void submitQuad(Direct& direct,Compositor& scene,psvrp_quad::Queue& queue,unsign
     if (allocate) require(scene.key->AcquireSync(0,1000)==S_OK,"quad write sync");
     for (unsigned i=0;i<allocate;++i) {
         const auto [w,h]=strip?g.strip():(i<2?g.wide:g.detail);
-        Direct::SwapTextureSetDesc_t spec{w,h,DXGI_FORMAT_R8G8B8A8_TYPELESS,9};
+        Direct::SwapTextureSetDesc_t spec{w,h,format,9};
         Direct::SwapTextureSet_t set{};
         direct.CreateSwapTextureSet(frame.pid,&spec,&set);
         const auto handle=set.rSharedTextureHandles[0];
