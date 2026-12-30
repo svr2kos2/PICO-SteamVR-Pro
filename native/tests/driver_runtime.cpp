@@ -1325,8 +1325,22 @@ static void testProfile(pvr1::VideoConfig profile, const std::filesystem::path& 
     provider.Cleanup();
 }
 
+static void checkSlowDashboard() {
+    using namespace std::chrono;
+    const auto now=pvr::Steady::now();
+    pvr::Submission s{};
+    s.start=now-milliseconds(22);
+    require(!s.timely(now,now,90),"slow game frame missed refresh deadline");
+    require(s.timely(now,now-milliseconds(110),90),"starved encoder must recover");
+    s.systemOnly=true;
+    require(s.timely(now,now,90),"dashboard can take more than one interval");
+    s.start=now-milliseconds(101);
+    require(!s.timely(now,now-seconds(2),90),"stale menu frame cannot be recycled");
+}
+
 int wmain(int argc,wchar_t** argv) {
     try {
+        checkSlowDashboard();
         testAmf=argc==4 && std::wstring_view(argv[3])==L"--amf";
         require(argc==2 || argc==3 || testAmf,"expected driver DLL and optional GPU test output path [--amf]");
         checkFactory(argv[1]);

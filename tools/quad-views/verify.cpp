@@ -15,6 +15,7 @@
 namespace {
 struct Frame {
     aadt_profile::Profile tier{};
+    bool submittedFov{};
     int width, height, inner, outer;
     int x[2], y[2];
     std::vector<unsigned char> pixels;
@@ -86,6 +87,10 @@ struct Frame {
 
     struct Color { int r, g, b; };
     Color sample(int eye, bool detail, double u, double v) const {
+        if(detail && submittedFov) {
+            u=(eye ? .01 : .19)+.8*u;
+            v=.1+.8*v;
+        }
         const int w = width/2;
         const int col = coordinate(x[eye],detail,u,false);
         const int row = coordinate(y[eye],detail,v,true);
@@ -124,13 +129,15 @@ Marker marker(Frame::Color c) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if ((argc != 2 && argc != 3) || _setmode(_fileno(stdin), _O_BINARY) < 0) {
-        std::fprintf(stderr, "Usage: verify.exe metadata.csv [VID4-render-side] < frames.rgb24\n");
+    const bool submittedFov=argc==4 && !std::wcscmp(argv[3],L"--submitted-fov");
+    if ((argc != 2 && argc != 3 && !submittedFov) || _setmode(_fileno(stdin), _O_BINARY) < 0) {
+        std::fprintf(stderr, "Usage: verify.exe metadata.csv [VID4-render-side [--submitted-fov]] < frames.rgb24\n");
         return 2;
     }
     std::ifstream csv{std::filesystem::path(argv[1])};
     Frame f{};
-    if(argc==3){
+    f.submittedFov=submittedFov;
+    if(argc>=3){
         f.tier=aadt_profile::profile(_wtoi(argv[2]));
         if(!f.tier.valid())return 2;
     }

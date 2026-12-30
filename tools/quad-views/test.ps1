@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param([switch]$Headset,[switch]$Verify,[switch]$Packed,[string]$ProjectWingman,[switch]$FollowGaze,
       [ValidateSet('d3d11','d3d12','vulkan')][string]$TextureApi,[switch]$FullRect,[switch]$Timing,[switch]$GpuQueue,
-      [switch]$Integration,[switch]$Float16,
+      [switch]$Integration,[switch]$Float16,[switch]$SubmittedFov,
       [ValidateSet(1728,1920,2208,2592,3120,3480,4320,5184)][int]$RenderSize=2592,
       [ValidateSet(1728,1920,2208,2592,3120,3480,4320,5184)][int]$SwitchTo,
       [ValidateSet('avc','hevc')][string]$Codec='avc')
@@ -23,6 +23,7 @@ if($SwitchTo -and (!$Integration -or $SwitchTo -eq $RenderSize)){
 if($Timing -and ($TextureApi -notin 'd3d12','vulkan' -or $FullRect)){throw 'Use -Timing with -TextureApi d3d12 or vulkan.'}
 if($FullRect -and (!$TextureApi -or !$Packed)){throw 'Use -FullRect with -TextureApi and -Packed.'}
 $production11=$Integration -and $TextureApi -eq 'd3d11'
+if($SubmittedFov -and !$Integration){throw 'Use -SubmittedFov with -Integration.'}
 if($TextureApi){
     if($Headset -or $Verify -or $ProjectWingman -or $FollowGaze){
         throw 'Texture verification requires a dedicated loopback session.'
@@ -56,8 +57,10 @@ foreach($file in @('psvrp-core.exe','psvrp_pro/bin/win64/driver_psvrp_pro.dll')+
 }
 function Test-QuadVideo {
     $side=if($SwitchTo){$SwitchTo}else{$RenderSize}
+    $verifyArgs=@()
+    if($SubmittedFov){$verifyArgs+='--submitted-fov'}
     ffmpeg -nostdin -loglevel error -xerror -i "$log/video.$ext" -i "$log/video.right.$ext" -filter_complex 'hstack=inputs=2,scale=1024:512:flags=area' -fps_mode passthrough -f rawvideo -pix_fmt rgb24 - |
-        & "$root/verify.exe" "$log/metadata.csv" $side | Tee-Object "$log/verified.log"
+        & "$root/verify.exe" "$log/metadata.csv" $side @verifyArgs | Tee-Object "$log/verified.log"
     if($LASTEXITCODE){throw 'VID4 synchronization check failed.'}
 }
 function Invoke-QuadControl([Diagnostics.Process]$Process,[string]$Operation='status',$Video=$null) {
@@ -110,7 +113,7 @@ function Start-QuadTestProcess([Diagnostics.ProcessStartInfo]$Info){
 }
 function Wait-QuadTracking($Process,$Run){
     # The D3D11 probe also requests a fixed frustum with a live gaze source.
-    $modes=if($production11){@('gaze','fixed','gaze')}else{,'gaze'}
+    $modes=if($production11 -and !$SubmittedFov){@('gaze','fixed','gaze')}else{,'gaze'}
     $timer=[Diagnostics.Stopwatch]::StartNew()
     foreach($mode in $modes){
         while($true){
@@ -169,6 +172,7 @@ function Test-QuadTier($Probe,[string]$Label,[int]$Side){
     Write-Host "SteamVR $($s.server_pid), app $($Probe.process.Id), verified R=$Side, wide=$wide detail=$detail"
 }
 function Invoke-QuadProbe($Info,[string]$Label,[int]$Timeout){
+    if($SubmittedFov){$Info.ArgumentList.Add('--submitted-fov')}
     if($SwitchTo){
         if(!$stream.dynamic_supported){throw 'Loopback did not negotiate dynamic video.'}
         $before=Start-QuadTestProcess $Info
@@ -185,7 +189,7 @@ function Invoke-QuadProbe($Info,[string]$Label,[int]$Timeout){
             if(!$before.process.HasExited){$before.process.Kill()}
         }
     }
-    if($production11){$Info.ArgumentList.Add('--toggle')}
+    if($production11 -and !$SubmittedFov){$Info.ArgumentList.Add('--toggle')}
     $probe=Start-QuadTestProcess $Info
     try{
         if($Integration){Wait-QuadTracking $core $probe}

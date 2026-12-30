@@ -162,6 +162,118 @@ static void quadProjections() {
     assert(!layer.renderingGaze(7).ns);
 }
 
+static void submittedProjections() {
+    using namespace psvrp_quad;
+    Mapping writer;
+    const DWORD pid=GetCurrentProcessId();
+    assert(writer.connect(pid,true));
+    auto& q=*writer.data;
+    q.owner=pid;
+    q.rotation[0][3]=q.rotation[1][3]=1;
+    q.signature=signature;
+    for(bool atlas:{false,true}){
+        q.video=atlas?pvr1::VideoConfig{1920,1776,1920,888,1000,333,1,3}:legend;
+        q.activeRender=atlas?0:legend.render_width;
+        Bridge layer;
+        assert(layer.open(pid));
+        XrView v[4]{};
+        v[0].fov=v[1].fov={-.8f,.8f,.8f,-.8f};
+        v[0].pose.orientation.w=v[1].pose.orientation.w=1;
+        auto locate=[&](XrTime time,float x,bool dynamic=false){
+            q.gaze.store({uint64_t(time*100),GetTickCount(),{x,0,-.8f}});
+            layer.locate(time,dynamic,v);
+        };
+        locate(10,-.4f);
+        assert(layer.renderingGaze(10).ns==1000);
+        locate(11,.4f);
+        assert(layer.renderingGaze(11).ns==1100);
+        XrCompositionLayerProjectionView submitted[4]{};
+        for(int j=0;j<4;++j){
+            submitted[j].pose=v[j].pose;
+            submitted[j].fov=v[j].fov;
+        }
+        auto shift=[&](float x,float y){
+            for(int j=2;j<4;++j){
+                auto& f=submitted[j].fov;
+                f=v[j].fov;
+                f.angleLeft+=x; f.angleRight+=x;
+                f.angleUp+=y; f.angleDown+=y;
+            }
+        };
+        shift(-.44f,.2f);
+        CopyFrame copy{};
+        copy.session=1;
+        copy.api=Api::dx12;
+        assert(!layer.beginCopy(9,submitted,copy));
+        assert(!layer.beginCopy(10,submitted,copy,reinterpret_cast<XrSession>(1ull)));
+        auto uv=[](float a){return .5f+.5f*std::tan(a)/std::tan(.8f);};
+        auto approx=[](float a,float b){return std::abs(a-b)<1e-6f;};
+        {
+            assert(layer.beginCopy(10,submitted,copy));
+            assert(copy.gazeNs==1000 && copy.region[0].u<.3f && copy.region[1].u<.3f);
+            const auto& r=copy.region[0];
+            assert(approx(r.u,uv(std::atan(-.5f))) && approx(r.v,.5f));
+            assert(std::abs(r.x-uv(submitted[2].fov.angleLeft))<1e-6f);
+            assert(std::abs(r.x+r.width-uv(submitted[2].fov.angleRight))<1e-6f);
+            assert(std::abs(r.y-uv(-submitted[2].fov.angleUp))<1e-6f);
+            assert(r.width>(atlas?.25f:.34f) && validProjection(copy,copy.render));
+            assert(copy.crop[0].x==appProjection.x && legacyCrop(r).valid());
+            auto malformed=copy;
+            malformed.crop[1]={};
+            assert(!validProjection(malformed,copy.render));
+            assert(layer.endCopy(copy));
+        }
+        shift(.55f,0);
+        copy.api=Api::vulkan;
+        {
+            assert(layer.beginCopy(11,submitted,copy));
+            assert(copy.gazeNs==1100 && copy.region[0].u>.7f && copy.region[1].u>.7f);
+            assert(copy.region[0].x+copy.region[0].width>1 && validProjection(copy,copy.render));
+            assert(layer.endCopy(copy));
+        }
+        // Independently resized insets, modified wide FoV and a dynamic
+        // recommendation. The unsnapped gaze is not the rectangle centre.
+        locate(12,0,true);
+        submitted[0].fov={-.7f,.92f,.6f,-.72f};
+        submitted[2].fov={-.5f,.1f,.3f,-.1f};
+        submitted[3].fov={-.05f,.08f,.07f,-.2f};
+        assert(layer.beginCopy(12,submitted,copy));
+        const auto& left=copy.region[0];
+        const auto& right=copy.region[1];
+        const auto span=std::tan(.92f)+std::tan(.7f);
+        assert(approx(left.width,(std::tan(.1f)+std::tan(.5f))/span));
+        assert(approx(left.u,std::tan(.7f)/span) && approx(right.u,.5f));
+        assert(approx(right.x,uv(-.05f)) && approx(right.y+right.height,uv(.2f)));
+        assert(copy.gazeNs==1200 && validProjection(copy,copy.render));
+        assert(layer.endCopy(copy));
+        // Motion alone must not report tracking. Clamp the encoder's
+        // target without moving the app's projection.
+        locate(13,-.4f);
+        assert(layer.beginCopy(13,submitted,copy));
+        assert(!copy.gazeNs && right.u==right.x && approx(right.x,uv(-.05f)));
+        assert(layer.endCopy(copy));
+        q.gaze.store({});
+        layer.locate(14,true,v);
+        assert(layer.beginCopy(14,submitted,copy));
+        assert(!copy.gazeNs && approx(right.u,right.x+right.width*.5f));
+        assert(layer.endCopy(copy));
+        submitted[2].pose.position.x=.02f;
+        assert(!layer.beginCopy(10,submitted,copy));
+        submitted[2].pose=submitted[0].pose;
+        submitted[0].fov.angleUp=INFINITY;
+        assert(!layer.beginCopy(10,submitted,copy));
+        submitted[0].fov=v[0].fov;
+        submitted[3].fov={.88f,1.f,.2f,-.2f};
+        assert(!layer.beginCopy(10,submitted,copy));
+        submitted[3].fov={.2f,.2f,.2f,-.2f};
+        assert(!layer.beginCopy(10,submitted,copy));
+        submitted[3].fov={-.2f,.2f,-.1f,.2f};
+        assert(!layer.beginCopy(10,submitted,copy));
+        submitted[3].fov.angleDown=NAN;
+        assert(!layer.beginCopy(10,submitted,copy));
+    }
+}
+
 static void aadtProjections() {
     using namespace psvrp_quad;
     for(const auto render:aadt_profile::sizes) {
@@ -244,7 +356,10 @@ static void aadtProjections() {
         assert(p.snap(right.region[1].u)==p.last);
     }
     submitted[2].fov.angleLeft+=.01f;
-    assert(!layer.beginCopy(1,submitted,right));
+    auto resized=right;
+    assert(layer.beginCopy(1,submitted,resized));
+    assert(validProjection(resized,legend.render_width) && resized.region[0].width<right.region[0].width);
+    assert(layer.endCopy(resized));
     right.region[1].x=0;
     assert(!validProjection(right,legend.render_width));
     right.region[1]=regionAt(.975f,.55f,legend.render_width);
@@ -389,12 +504,53 @@ static void readFences() {
     assert(layer.reclaim(shared.Get()));
     for(const auto& pending:q.frames)assert(!pending.serial);
     std::puts("D3D11 shared GPU read fence and texture reuse passed");
+
+    // Exercise four independent swapchains with a pre-located
+    // second frame. Exercise the real D3D11 handle path at the 5184 tier.
+    pvr1::Atomic(q.activeRender).store(5184);
+    Bridge separate;
+    assert(separate.open(pid));
+    separate.prepareRead(app.Get());
+    ComPtr<ID3D11Texture2D> textures[4],opened[4];
+    const auto sizes=separate.dimensions();
+    for(unsigned i=0;i<4;++i){
+        const auto size=i<2?sizes.wide:sizes.detail;
+        d.Width=size.width;
+        d.Height=size.height;
+        ComPtr<IDXGIResource> resource;
+        assert(SUCCEEDED(driver->CreateTexture2D(&d,nullptr,&textures[i])));
+        assert(SUCCEEDED(textures[i].As(&resource)));
+        assert(SUCCEEDED(resource->GetSharedHandle(&handle)));
+        assert(SUCCEEDED(app->OpenSharedResource(handle,IID_PPV_ARGS(&opened[i]))));
+        images[i]=opened[i].Get();
+        auto& sub=submitted[i].subImage;
+        sub.swapchain=reinterpret_cast<XrSwapchain>(images[i]);
+        sub.imageRect={{0,0},{int(d.Width),int(d.Height)}};
+    }
+    for(int i=1;i<=90;++i){
+        const float x=i%2?.4f:-.4f;
+        q.gaze.store({uint64_t(i),GetTickCount(),{x,0,-.8f}});
+        separate.locate(i,false,views);
+        assert(separate.renderingGaze(i).ns==uint64_t(i));
+        if(i==1)continue;
+        for(int j=0;j<4;++j)submitted[j].fov=views[j].fov;
+        for(int j=2;j<4;++j){
+            submitted[j].fov.angleLeft-=x;
+            submitted[j].fov.angleRight-=x;
+        }
+        assert(separate.publish(i-1,submitted,images));
+        assert(frame.gazeNs==uint64_t(i-1) && validProjection(frame,5184));
+        assert((frame.region[0].u>.5f)==(x<0) && (frame.region[1].u>.5f)==(x<0));
+        assert(reads.mark(frame) && separate.reclaim(images[0]) && !frame.serial);
+    }
+    std::puts("D3D11 four separate textures, 89 pipelined dynamic projections passed");
 }
 
 int main(int argc,char** argv) {
     gazeSnapshots();
     combinedEye();
     quadProjections();
+    submittedProjections();
     aadtProjections();
     liveRecommendations();
     if(argc==2 && !std::strcmp(argv[1],"--gpu"))readFences();

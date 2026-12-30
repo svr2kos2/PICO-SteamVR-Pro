@@ -279,6 +279,22 @@ int main() {
     expect(N+N/2,N/2,255,255,255,255);
     expect(0,0,255,0,0,255);
     expect(2*N-1,0,0,255,0,255);
+    // Legacy Atlas keeps the encoder centred, but displays the submitted
+    // left and right images at opposite edges, at independent scales.
+    auto submitted=base;
+    submitted.appProjection=true;
+    for(int e=0;e<2;++e) {
+        auto& rect=submitted.detailUV[e];
+        rect[0]=e?-.1f:.8f;
+        rect[1]=.3f;
+        rect[2]=e?.24f:.3f;
+        rect[3]=.4f;
+    }
+    render({submitted});
+    expect(N/2,N/2,255,0,0,255);
+    expect(N+N/2,N/2,0,255,0,255);
+    expect(N-1,N/2,0,0,255,255);
+    expect(N,N/2,255,255,255,255);
     overlay=layer();
     const uint32_t halfRed=0x800000ff;
     overlay.color[0]=overlay.color[1]=texture(1,1,srgb,read,&halfRed);
@@ -441,6 +457,22 @@ int main() {
             sample(1,6,255,255,255);
             sample(0,19,255,0,0);
             sample(1,13,0,255,0);
+            // DCS translates a fixed angular span. At the outer edge the
+            // projected texture may extend beyond the wide image. Clamping
+            // it into the eye would cover the two inner wide-view samples.
+            auto shifted=quad;
+            shifted.detailUV[0][0]=.71f;
+            shifted.detailUV[1][0]=-.21f;
+            shifted.detailUV[0][2]=shifted.detailUV[1][2]=.5f;
+            assert(composite.draw(ctx.Get(),{shifted},left.Get(),edge,right.Get())==E_INVALIDARG);
+            shifted.appProjection=true;
+            check(composite.draw(ctx.Get(),{shifted},left.Get(),edge,right.Get()));
+            sample(0,26,0,0,255);
+            sample(1,6,255,255,255);
+            sample(0,19,255,0,0);
+            sample(1,13,0,255,0);
+            shifted.detailUV[0][0]=1.f;
+            assert(composite.draw(ctx.Get(),{shifted},left.Get(),edge,right.Get())==E_INVALIDARG);
             // The same bytes in a BGRA strip must produce red instead of blue.
             auto bgra=quad;
             bgra.detail[0]=bgra.detail[1]=texture(64,32,DXGI_FORMAT_B8G8R8A8_TYPELESS,read,insets.data());

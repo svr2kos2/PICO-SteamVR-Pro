@@ -15,8 +15,10 @@ class Bridge {
     std::mutex guard;
     uint64_t serial{};
     struct Located {
+        XrSession session{};
         XrTime time{};
         uint64_t ns{};
+        Gaze ray{};
         bool dynamic{};
         pvr1::Crop crop[2]{{1440,1332},{1440,1332}};
         Region region[2]{};
@@ -26,7 +28,7 @@ class Bridge {
     // xrLocateSpace(COMBINED_EYE) and xrLocateViews can straddle a new EYE1
     // sample. Make the availability decision and projection agree for a frame.
     std::mutex sampleGuard;
-    struct Sample { XrTime time; Gaze ray; } samples[8]{};
+    struct Sample { XrTime time; Gaze ray; bool eyeSpace; } samples[8]{};
     unsigned nextSample=0;
     bool warned=false;
     bool reject(const char* why){
@@ -53,12 +55,6 @@ class Bridge {
         if(!std::isfinite(u) || !std::isfinite(v))return {};
         return regionAt(u,v,render);
     }
-    static pvr1::Crop legacyCrop(const Region& region) {
-        auto crop=[](float uv,float scale){
-            return 36u*uint32_t(std::round((std::clamp(uv,.125f,.875f)-.125f)*scale/36.f));
-        };
-        return {crop(region.u,3840),crop(region.v,3552)};
-    }
     static XrFovf inset(const XrFovf& f,const Region& c) {
         const float l=std::tan(f.angleLeft), r=std::tan(f.angleRight);
         const float t=std::tan(f.angleUp), b=std::tan(f.angleDown);
@@ -82,24 +78,36 @@ public:
         return true;
     }
     Geometry dimensions() const {return sizes;}
-    Gaze renderingGaze(XrTime time) {
+    Gaze renderingGaze(XrTime time) { return sampleGaze(time,true); }
+private:
+    Gaze sampleGaze(XrTime time,bool eyeSpace) {
         // The mapping is fixed after instance creation. Space queries need
         // not block on the frame queue or the GPU. Check freshness once per
         // display time, even if the second query crosses the age threshold.
         std::lock_guard lock(sampleGuard);
         if(!time || !link.data || !link.data->video.eyeTracking() ||
            pvr1::Atomic(link.data->signature).load()!=signature)return {};
-        for(const auto& entry:samples)if(entry.time==time)return entry.ray;
+        for(auto& entry:samples)if(entry.time==time){
+            entry.eyeSpace|=eyeSpace;
+            return entry.ray;
+        }
         auto ray=link.data->gaze.load(uint32_t(GetTickCount64()));
-        samples[nextSample++%8]={time,ray};
+        samples[nextSample++%8]={time,ray,eyeSpace};
         return ray;
     }
-    void locate(XrTime time,bool dynamic,XrView* views) {
+    bool queriedEye(const Located& info) {
+        std::lock_guard lock(sampleGuard);
+        for(const auto& sample:samples)
+            if(sample.time==info.time && sample.ray.ns==info.ray.ns)return sample.eyeSpace;
+        return false;
+    }
+public:
+    void locate(XrTime time,bool dynamic,XrView* views,XrSession session=XR_NULL_HANDLE) {
         std::lock_guard lock(guard);
         // Unreal can locate the same display time again for a late pose
         // update. Keep the render projection stable while refreshing poses.
         if (time && dynamic) for (const auto& previous:recent) {
-            if (previous.time!=time || !previous.dynamic ||
+            if (previous.session!=session || previous.time!=time || !previous.dynamic ||
                 std::memcmp(&previous.fov[0],&views[0].fov,sizeof(XrFovf)) ||
                 std::memcmp(&previous.fov[1],&views[1].fov,sizeof(XrFovf))) continue;
             for (unsigned i=0;i<2;i++) {
@@ -110,14 +118,17 @@ public:
         }
         auto& info=recent[next++%8];
         info=Located{};
+        info.session=session;
         info.time=time;
         info.dynamic=dynamic;
-        const auto ray=dynamic ? renderingGaze(time) : Gaze{};
-        info.ns=ray.ns;
+        // A fixed recommendation does not preclude application-side gaze.
+        // Never read a newer ray when the app later submits the image.
+        info.ray=sampleGaze(time,false);
+        info.ns=dynamic ? info.ray.ns : 0;
         const auto render=dimensions().render;
         if(info.ns){
             for(unsigned i=0;i<2;++i) {
-                info.region[i]=project(link.data->rotation[i],ray.direction,views[i].fov,render);
+                info.region[i]=project(link.data->rotation[i],info.ray.direction,views[i].fov,render);
                 if(!info.region[i].width)info.ns=0;
             }
         }
@@ -163,35 +174,90 @@ public:
     }
     DWORD owner() const {return link.data?link.data->owner:0;}
 private:
-    bool projection(XrTime time,const XrCompositionLayerProjectionView* views,Frame& frame) {
-        Located* match=nullptr;
-        for(unsigned i=0;i<8;i++){
-            auto& candidate=recent[(next-1-i)%8];
-            if(candidate.time!=time || !time) continue;
-            bool same=true;
-            for(unsigned j=0;j<4;j++) {
-                if(std::memcmp(&candidate.fov[j],&views[j].fov,sizeof(XrFovf)))same=false;
-            }
-            if(same){match=&candidate;break;}
+    static bool validFov(const XrFovf& f) {
+        const auto axis=[](float lo,float hi) {
+            return lo> -1.57079633f && hi<1.57079633f && hi-lo>1.e-6f;
+        };
+        return axis(f.angleLeft,f.angleRight) && axis(f.angleDown,f.angleUp);
+    }
+    // With co-located views the submitted perspective projections differ
+    // by an affine transform in tangent space. No angular-span assumption.
+    static bool submittedRegion(const XrFovf& wide,const XrFovf& detail,
+                                const Region& gaze,Region& r) {
+        const auto axis=[](float lo,float hi,float a,float b,float target,
+                           float& origin,float& size,float& focus) {
+            const float start=std::tan(lo),extent=std::tan(hi)-start;
+            const float first=std::tan(a);
+            origin=(first-start)/extent;
+            size=(std::tan(b)-first)/extent;
+            if(!validAppAxis(origin,size))return false;
+            // Only the encoder target is constrained to the visible part.
+            const float left=std::max(0.f,origin),right=std::min(1.f,origin+size);
+            focus=target<0 ? (left+right)*.5f : std::clamp(target,left,right);
+            return true;
+        };
+        return axis(wide.angleLeft,wide.angleRight,detail.angleLeft,detail.angleRight,
+                    gaze.width?gaze.u:-1.f,r.x,r.width,r.u) &&
+               axis(-wide.angleUp,-wide.angleDown,-detail.angleUp,-detail.angleDown,
+                    gaze.width?gaze.v:-1.f,r.y,r.height,r.v);
+    }
+    bool projection(XrSession session,XrTime time,const XrCompositionLayerProjectionView* views,Frame& frame) {
+        if(!time)return reject("missing display time");
+        for(int e=0;e<2;++e) {
+            if(!validFov(views[e].fov) || !validFov(views[e+2].fov))return reject("invalid FoV");
+            if(std::memcmp(&views[e+2].pose,&views[e].pose,sizeof(XrPosef)))return reject("inset pose mismatch");
         }
-        if(!match)return reject("projection time/FoV mismatch");
+        // Session and display time identify a locate. FoV equality only
+        // selects the lossless fast path for the original pixel-aligned grid.
+        const Located* match=nullptr;
+        bool exact=false;
+        for(unsigned i=0;i<8;i++){
+            const auto& candidate=recent[(next-1-i)%8];
+            if(candidate.session!=session || candidate.time!=time)continue;
+            if(!match)match=&candidate;
+            const auto same=[&](unsigned j){
+                return !std::memcmp(&candidate.fov[j],&views[j].fov,sizeof(XrFovf));
+            };
+            if(same(0) && same(1) && same(2) && same(3)){
+                match=&candidate;
+                exact=true;
+                break;
+            }
+        }
+        if(!match)return reject("no locate for session/display time");
         frame.pid=GetCurrentProcessId();
         frame.render=sizes.render;
         frame.tick=GetTickCount64();
-        frame.serial=++serial;
         frame.gazeNs=match->ns;
-        for(int e=0;e<2;++e) {
-            if(std::memcmp(&views[e+2].pose,&views[e].pose,sizeof(XrPosef)))return reject("inset pose mismatch");
-            frame.crop[e]=match->crop[e];
-            frame.region[e]=match->region[e];
+        if(exact){
+            std::copy_n(match->crop,2,frame.crop);
+            std::copy_n(match->region,2,frame.region);
+        } else {
+            // Motion of an inset alone does not prove eye tracking. The
+            // ray must have been used for a dynamic locate or exposed to
+            // the app through COMBINED_EYE for this same display time.
+            bool tracked=match->ray.ns && (match->dynamic || queriedEye(*match));
+            for(int e=0;e<2;++e) {
+                const auto& wide=views[e].fov;
+                const auto gaze=match->ray.ns
+                    ? project(link.data->rotation[e],match->ray.direction,wide,frame.render) : Region{};
+                auto& r=frame.region[e];
+                if(!submittedRegion(wide,views[e+2].fov,gaze,r))
+                    return reject("invalid submitted projection");
+                tracked=tracked && gaze.width && gaze.u==r.u && gaze.v==r.v;
+                frame.crop[e]=appProjection;
+            }
+            frame.gazeNs=tracked?match->ray.ns:0;
         }
+        frame.serial=++serial;
         return true;
     }
 public:
-    bool beginCopy(XrTime time,const XrCompositionLayerProjectionView* views,CopyFrame& f) {
+    bool beginCopy(XrTime time,const XrCompositionLayerProjectionView* views,CopyFrame& f,
+                   XrSession session=XR_NULL_HANDLE) {
         std::lock_guard lock(guard);
         Frame base{};
-        if(!f.session || !projection(time,views,base))return false;
+        if(!f.session || !projection(session,time,views,base))return false;
         f.pid=base.pid;
         f.render=base.render;
         f.tick=base.tick;
@@ -217,10 +283,11 @@ public:
         current={};
         return true;
     }
-    bool publish(XrTime time,const XrCompositionLayerProjectionView* views,ID3D11Texture2D* const* images) {
+    bool publish(XrTime time,const XrCompositionLayerProjectionView* views,ID3D11Texture2D* const* images,
+                 XrSession session=XR_NULL_HANDLE) {
         std::lock_guard lock(guard);
         Frame frame{};
-        if(!projection(time,views,frame))return false;
+        if(!projection(session,time,views,frame))return false;
         const bool strip=views[0].subImage.swapchain==views[1].subImage.swapchain;
         for(int i=0;i<4;i++){
             auto& sub=views[i].subImage;

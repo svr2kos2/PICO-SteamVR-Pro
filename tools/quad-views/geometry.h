@@ -23,6 +23,17 @@ struct Geometry {
 struct Region {
     float x,y,width,height,u,v;
 };
+// A projected rectangle can extend past either edge. Keep its scale and
+// only clip the part sampled by the compositor. Reject singular projections.
+inline bool validAppAxis(float origin,float size) noexcept {
+    return size>=1.e-6f && size<=2.f && origin<1 && origin+size>0;
+}
+inline pvr1::Crop legacyCrop(const Region& region) noexcept {
+    auto crop=[](float uv,float scale){
+        return 36u*uint32_t(std::round((std::clamp(uv,.125f,.875f)-.125f)*scale/36.f));
+    };
+    return {crop(region.u,3840),crop(region.v,3552)};
+}
 inline Region regionAt(float u,float v,std::uint32_t render) noexcept {
     u=std::clamp(u,0.f,1.f);
     v=std::clamp(v,0.f,1.f);

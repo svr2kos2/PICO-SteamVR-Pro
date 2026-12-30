@@ -8,6 +8,7 @@
 #define XR_NO_PROTOTYPES
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#include "probe_projection.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -162,15 +163,16 @@ struct Device {
 } // namespace
 
 int wmain(int argc,wchar_t** argv) try {
-    bool headset=false,packed=false,toggle=false,validArgs=argc>=2;
+    bool headset=false,packed=false,toggle=false,submittedFov=false,validArgs=argc>=2;
     for (int i=2;i<argc;++i) {
         if (!headset && !std::wcscmp(argv[i],L"--headset")) headset=true;
         else if (!packed && !std::wcscmp(argv[i],L"--packed")) packed=true;
         else if (!toggle && !std::wcscmp(argv[i],L"--toggle")) toggle=true;
+        else if (!submittedFov && !std::wcscmp(argv[i],L"--submitted-fov")) submittedFov=true;
         else validArgs=false;
     }
     if (!validArgs) {
-        std::fprintf(stderr,"Usage: probe.exe <absolute-path-to-openxr_loader.dll> [--headset] [--packed] [--toggle]\n");
+        std::fprintf(stderr,"Usage: probe.exe <absolute-path-to-openxr_loader.dll> [--headset] [--packed] [--toggle] [--submitted-fov]\n");
         return 2;
     }
     HMODULE loader=LoadLibraryExW(argv[1],nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -394,6 +396,7 @@ int wmain(int argc,wchar_t** argv) try {
                         require(!std::memcmp(&poses[i].fov,&late[i].fov,sizeof(XrFovf)),
                                 "inset changed within one frame");
                 }
+                if(submittedFov)resizeProbeInsets(poses);
                 uint32_t idx[4]{};
                 for (unsigned k=0;k<images.size();++k) {
                     auto& image=images[k];

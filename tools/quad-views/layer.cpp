@@ -200,7 +200,7 @@ struct Layer {
             }
         }
         if(app.api==Api::dx11) {
-            if(!bridge.publish(time,views,images))return false;
+            if(!bridge.publish(time,views,images,session))return false;
             for(unsigned i=0;i<4;++i)chains.at(views[i].subImage.swapchain).publishedDirect=true;
             return true;
         }
@@ -208,7 +208,7 @@ struct Layer {
         f.api=app.api;
         f.packed=packed;
         f.session=app.source->key();
-        return bridge.beginCopy(time,views,f);
+        return bridge.beginCopy(time,views,f,session);
     }
 };
 
@@ -269,7 +269,8 @@ XrResult XRAPI_CALL xrGetViewConfigurationProperties(XrInstance instance,XrSyste
     auto result=state->next.xrGetViewConfigurationProperties(instance,id,type==quad?stereo:type,props);
     if (type==quad && XR_SUCCEEDED(result)) {
         props->viewConfigurationType=quad;
-        props->fovMutable=XR_FALSE;
+        // Insets are mutable. The outer pair is forwarded to the stereo
+        // runtime, so its capability limits what the whole configuration offers.
     }
     return result;
 }
@@ -545,7 +546,7 @@ XrResult XRAPI_CALL xrLocateViews(XrSession session,const XrViewLocateInfo* info
         // Respect the app's per-locate switch when it uses the VARJO
         // extension. The compatibility mode only applies to quad-only apps.
         const bool follow=state->foveated ? foveation && foveation->foveatedRenderingActive : state->followGaze;
-        state->bridge.locate(info->displayTime,follow,views);
+        state->bridge.locate(info->displayTime,follow,views,session);
     }
     return result;
 }

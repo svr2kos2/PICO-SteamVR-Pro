@@ -1,6 +1,7 @@
 #pragma once
 
 #include "focus.h"
+#include "geometry.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -16,11 +17,12 @@ struct DirectLayer {
     ComPtr<ID3D11Texture2D> color[2];
     ComPtr<ID3D11Texture2D> detail[2];
     uint32_t detailX[2]{},detailWidth{},detailHeight{};
-    // Projection in the wide view and the unsnapped target from the same
-    // xrLocateViews. Neither is in the encoder's quantized coordinate system.
+    // Submitted projection in the wide view and the separate unsnapped
+    // encoder target for this display time.
     float detailUV[2][4]{},focusUV[2][2]{};
     Focus frameFocus{};
     bool quad{};
+    bool appProjection{};
     bool systemOnly{}; // A standalone SteamVR layer, with no game underneath.
 
     Focus renderedFocus(const aadt_profile::Profile& tier) const noexcept {
@@ -333,6 +335,19 @@ public:
                 float2 dt=float2(ddx(p.t.x),ddy(p.t.y));
                 float2 stepUV=du/max(dt,1e-8)/scale;
                 float2 delta=stepUV*map[0].bounds.zw;
+                #if LAYERS==1 && !defined(QUAD_DETAIL)
+                // A compositor dashboard can replace a small quad base with
+                // two full-resolution images. Filter directly, without
+                // allocating two new mip chains on every focus transition.
+                [branch] if (reserved.x>0) {
+                    float2 d=min(stepUV*.25,.5*max(stepUV-1/sourceExtent,0));
+                    float2 crossD=d*float2(1,-1);
+                    color=.25*(image[0].SampleLevel(linearClamp,texcoord(map[0],uv-d),0)
+                              +image[0].SampleLevel(linearClamp,texcoord(map[0],uv+d),0)
+                              +image[0].SampleLevel(linearClamp,texcoord(map[0],uv-crossD),0)
+                              +image[0].SampleLevel(linearClamp,texcoord(map[0],uv+crossD),0));
+                } else
+                #endif
                 color=image[0].SampleGrad(linearClamp,texcoord(map[0],uv),float2(delta.x,0),float2(0,delta.y));
                 #else
                 #if FILTER_SOURCE
@@ -354,15 +369,12 @@ public:
                 color=image[0].SampleLevel(linearClamp,texcoord(map[0],uv),0);
                 #endif
                 #if defined(QUAD_DETAIL) && PACKED
-                #if AADT
-                // p.t and origin are curved AADT coordinates. The inset
-                // belongs to the actual eye frustum, before that curve.
+                // Both formats sample detail in eye UV. The encoder's
+                // snapped origin may differ from the submitted projection.
                 float2 offset=uv-detailUV.xy;
                 float2 extent=detailUV.zw;
+                #if AADT
                 float2 footprint=abs(du);
-                #else
-                float2 offset=uv-origin;
-                float2 extent=.25;
                 #endif
                 float2 border=min(offset,extent-offset);
                 [branch] if (reserved.x>0 && all(border>=0)) {
@@ -377,7 +389,8 @@ public:
                         detail=.25*(detailAt(q+stepSize)+detailAt(q-stepSize)
                                    +detailAt(q+opposite)+detailAt(q-opposite));
                     else detail=detailAt(q);
-                    color.rgb=lerp(color.rgb,detail,smoothstep(0,.035,min(border.x,border.y)));
+                    float feather=min(.035,.25*min(extent.x,extent.y));
+                    color.rgb=lerp(color.rgb,detail,smoothstep(0,feather,min(border.x,border.y)));
                 }
                 #endif
                 color.a=1;
@@ -494,6 +507,7 @@ public:
         const unsigned count=unsigned(layers.size());
         if (band!=Band::Skip && (!video.aadt() || out.Height<=out.Width || !bandPs[0])) return E_INVALIDARG;
         const bool quad=layers.front().quad;
+        const bool systemAtlas=video.aadt() && !quad && count==1 && layers.front().systemOnly;
         auto& shader=(quad?quadPs:ps)[std::min(count,3u)-1];
         if (!shader) return E_INVALIDARG;
         Parameters params[2]{};
@@ -504,6 +518,7 @@ public:
             p.count=count;
             // White uses the single-layer shader, even when switching scenes.
             p.systemOnly=band==Band::Coverage && count==1 && layers.front().systemOnly;
+            if(systemAtlas)p.reserved[0]=1.f;
             if (video.aadt()) {
                 // Colour pixels per unit of the fixed curve. Its central
                 // slope is 3/2, so both tier families reconstruct 1:1 here.
@@ -542,7 +557,7 @@ public:
                     views[e][i]=views[0][i];
                     scratch[e][i]={};
                 } else {
-                    hr=input(ctx,src,d,scratch[e][i],views[e][i],video.aadt() && i==0);
+                    hr=input(ctx,src,d,scratch[e][i],views[e][i],video.aadt() && i==0 && !systemAtlas);
                     if (FAILED(hr)) return hr;
                 }
             }
@@ -562,11 +577,20 @@ public:
                 p.detailRect[0]=float(frame.detailX[e]);
                 p.detailRect[2]=1.f/d.Width;
                 p.detailRect[3]=1.f/d.Height;
-                if (video.aadt()) {
+                if (video.aadt() || frame.appProjection) {
                     const auto& rect=frame.detailUV[e];
-                    for (int j=0;j<2;++j)
-                        if (!(rect[j]>=0 && rect[j+2]>0 && rect[j]+rect[j+2]<=1.000001f)) return E_INVALIDARG;
+                    // An angularly shifted inset can straddle the wide edge.
+                    // Clip in the shader, keeping the original texture scale.
+                    for (int j=0;j<2;++j) {
+                        const auto a=rect[j],s=rect[j+2];
+                        if (frame.appProjection) {
+                            if (!psvrp_quad::validAppAxis(a,s)) return E_INVALIDARG;
+                        } else if (!(a>=0 && s>0 && a+s<=1.000001f)) return E_INVALIDARG;
+                    }
                     std::copy_n(rect,4,p.detailUV);
+                } else {
+                    std::copy_n(p.origin,2,p.detailUV);
+                    p.detailUV[2]=p.detailUV[3]=.25f;
                 }
             }
         }

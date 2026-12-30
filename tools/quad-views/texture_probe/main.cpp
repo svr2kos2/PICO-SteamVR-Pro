@@ -1,6 +1,7 @@
 #include "backend.h"
 #include "reader.h"
 #include "timing_client.h"
+#include "probe_projection.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -85,11 +86,13 @@ struct Measurement {
 }
 
 int main(int argc,char** argv) try {
+    const bool submittedFov=argc>4 && !std::strcmp(argv[argc-1],"--submitted-fov");
+    if(submittedFov)--argc;
     const bool float16=argc>4 && !std::strcmp(argv[argc-1],"--float16");
     if(float16)--argc;
     const bool fullRect=argc==5 && !std::strcmp(argv[4],"--full-rect");
     const bool packed=fullRect || (argc==5 && !std::strcmp(argv[4],"--packed"));
-    if (argc!=4 && !packed) throw std::runtime_error("usage: texture_probe loader.dll server_pid d3d11|d3d12|vulkan [--packed|--full-rect] [--float16]");
+    if (argc!=4 && !packed) throw std::runtime_error("usage: texture_probe loader.dll server_pid d3d11|d3d12|vulkan [--packed|--full-rect] [--float16] [--submitted-fov]");
     std::setvbuf(stdout,nullptr,_IONBF,0);
     const char* api=argv[3];
     const bool measuring=timing::enabled();
@@ -100,6 +103,7 @@ int main(int argc,char** argv) try {
     timing::Trial trial;
     const bool v=!std::strcmp(api,"vulkan"), d12=!std::strcmp(api,"d3d12");
     if (!v && !d12 && std::strcmp(api,"d3d11")) throw std::runtime_error("unknown backend");
+    if (submittedFov && !integration)throw std::runtime_error("--submitted-fov requires quad integration");
     if (integration && (measuring || fullRect || (!v && !d12)))
         throw std::runtime_error("quad integration requires d3d12 or vulkan, no timing or --full-rect");
     if (float16 && !integration)
@@ -235,6 +239,7 @@ int main(int argc,char** argv) try {
                     check(xrEndFrame(session,&end),"xrEndFrame without pose");
                     continue;
                 }
+                if(submittedFov)resizeProbeInsets(eyes);
                 const auto& f=eyes[2].fov;
                 if (submitted && (std::abs(f.angleLeft-lastInset.angleLeft)>1e-5f ||
                                   std::abs(f.angleUp-lastInset.angleUp)>1e-5f)) ++changes;

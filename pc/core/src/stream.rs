@@ -1575,6 +1575,29 @@ impl Drop for Resolution {
     }
 }
 
+// SteamVR may stop delivering new pictures while a dashboard is opening or
+// the game is loading. Modern receivers accept a repeated XFS1 between full
+// frames. An unchanged value leaves the capture epoch and permissions intact.
+// This keeps the 8 s receiver read deadline alive without replaying any video.
+struct VideoHeartbeat {
+    sent: Option<bool>,
+    last_write: Instant,
+}
+
+impl VideoHeartbeat {
+    fn refresh(&mut self, out: &mut impl Write, enabled: bool, now: Instant) -> io::Result<()> {
+        if let Some(previous) = self.sent
+            && (previous != enabled
+                || now.duration_since(self.last_write) >= Duration::from_secs(2))
+        {
+            out.write_all(&face::request(enabled))?;
+            self.sent = Some(enabled);
+            self.last_write = now;
+        }
+        Ok(())
+    }
+}
+
 fn pump(
     shared: &Shared,
     run: &mut Live,
@@ -1722,21 +1745,21 @@ fn pump(
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
-            let mut capture = caps.face;
+            let mut heartbeat = VideoHeartbeat {
+                sent: caps.face,
+                last_write: Instant::now(),
+            };
             loop {
                 // Also deliver a stop while SteamVR has paused picture production.
                 let packet = frames.recv_timeout(Duration::from_millis(50));
                 if shared.stopped() {
                     break;
                 }
-                if let Some(sent) = capture {
-                    let enabled = shared.face.enabled();
-                    if enabled != sent {
-                        if writer.write_all(&face::request(enabled)).is_err() {
-                            return;
-                        }
-                        capture = Some(enabled);
-                    }
+                if heartbeat
+                    .refresh(&mut writer, shared.face.enabled(), Instant::now())
+                    .is_err()
+                {
+                    return;
                 }
                 let packet = match packet {
                     Ok(packet) => packet,
@@ -1800,6 +1823,7 @@ fn pump(
                     eprintln!("Video send failed: {e}");
                     return;
                 }
+                heartbeat.last_write = Instant::now();
                 shared.update(|s| {
                     s.phase = "streaming";
                     s.frames = frame.id;
@@ -1954,7 +1978,9 @@ fn pump(
                 if last_sample.elapsed() > Duration::from_secs(2) {
                     break;
                 }
-                let timeout = if first_frame {
+                // Keep the independent 2 s tracking watchdog above. Give a
+                // live headset time to get through a scene or menu stall.
+                let timeout = if first_frame || caps.face.is_some() {
                     STARTUP
                 } else {
                     Duration::from_secs(10)
@@ -2044,6 +2070,44 @@ mod resume_tests;
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn video_stall_refreshes_only_negotiated_state_between_frames() -> io::Result<()> {
+        let start = Instant::now();
+        for state in [None, Some(false), Some(true)] {
+            let mut heartbeat = VideoHeartbeat {
+                sent: state,
+                last_write: start,
+            };
+            let mut wire = Vec::new();
+            let enabled = state.unwrap_or(false);
+            for second in 1..=12 {
+                heartbeat.refresh(&mut wire, enabled, start + Duration::from_secs(second))?;
+                assert_eq!(
+                    wire.len(),
+                    if state.is_some() {
+                        second as usize / 2 * 8
+                    } else {
+                        0
+                    }
+                );
+            }
+            if state.is_some() {
+                assert_eq!(wire, face::request(enabled).repeat(6));
+            }
+            wire.clear();
+            heartbeat.last_write = start + Duration::from_secs(13);
+            heartbeat.refresh(&mut wire, enabled, start + Duration::from_secs(14))?;
+            assert!(wire.is_empty());
+            heartbeat.refresh(&mut wire, !enabled, start + Duration::from_secs(14))?;
+            if state.is_some() {
+                assert_eq!(wire, face::request(!enabled));
+            } else {
+                assert!(wire.is_empty());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn switching_alignment_does_not_restart_the_stream_or_change_its_profile() -> io::Result<()> {

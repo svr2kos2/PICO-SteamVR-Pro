@@ -8,11 +8,21 @@
 
 自动模式会向请求 `XR_VARJO_quad_views` 的兼容应用优先提供四视图配置，同时保留双眼选项。由游戏选择会话类型。单纯枚举扩展不代表游戏实际选用了四视图。对没有请求 `XR_VARJO_foveated_rendering` 的四视图游戏，默认由 PSVRP 移动高清视锥。面板不改变游戏自身的图形 API 或 VRS 设置。
 
+### DCS World
+
+在 DCS 的 VR 设置里同时勾选「使用四视图」和「跟踪眼睛位置」，重启游戏。收起 SteamVR 菜单，转动眼睛时检查面板是否持续显示「四视图 · 眼动跟随」。普通双眼的编码焦点也会移动，单看编码焦点无法判断高清图有没有合成。
+
+DCS 会查询固定高清视锥，再根据眼动平移四个角度边界。它与其他四视图应用使用同一套合成逻辑。
+
 ### 视锥与分辨率
 
-每次创建 OpenXR 实例时，四视图层读取当前生效的单眼参考边长 R，计算[推荐尺寸](geometry.h)。全视场底图边长按本档外围密度乘 R 后就近对齐至 8 像素。高清区覆盖每眼切线空间各轴的 1/3，边长 R/3。以传奇+为例，底图 2072²、高清图 1728²。四视图的原始渲染像素总数约为完整双眼 5184² 的 27%，实际帧时间还取决于游戏的几何、后处理和 CPU 开销。
+对 VID4 和旧版 Atlas，按同一 OpenXR 会话和显示时间关联查询与提交。四个视锥与查询结果完全相同时，复用原始像素对齐坐标。游戏修改任意视锥时，[桥接层](bridge.h)按 `xrEndFrame` 提交的每眼底图及高清图的四个角度边界，在切线空间换算实际位置、宽高。两眼可分别移动或缩放，超出底图的部分按原比例裁切。底图仍交给 SteamVR，因此四视图的 `fovMutable` 沿用下游双眼配置报告的能力。
 
-同一显示时刻的合并眼参考空间和视锥查询共用一次眼动。丢失或过期时投影头部正前方。每眼高清区左上角对齐该游戏 R 的整像素，视锥始终在对应底图内。PVQ5 随帧传递游戏使用的 R、实际渲染的矩形与未量化注视目标。
+游戏修改视锥后，编码焦点优先使用同一显示时刻的眼动，限制在高清区与底图的交集内。无有效样本时选取交集中心。仅当应用请求动态视锥或查询了同一时刻的合并眼，且有效视线落在两眼对应的高清区内，才为自定义视锥标记眼动跟随。编码焦点的量化不改变高清区的合成位置。
+
+每次创建 OpenXR 实例时，四视图层读取当前生效的单眼参考边长 R，计算[推荐尺寸](geometry.h)。全视场底图边长按本档外围密度乘 R 后就近对齐至 8 像素。推荐高清区覆盖每眼切线空间各轴的 1/3，纹理边长 R/3。以传奇+为例，底图 2072²、高清图 1728²。四视图的原始渲染像素总数约为完整双眼 5184² 的 27%，实际帧时间还取决于游戏的几何、后处理和 CPU 开销。
+
+同一显示时刻的合并眼参考空间和视锥查询共用一次眼动。丢失或过期时投影头部正前方。由 PSVRP 定位时，每眼高清区左上角对齐该游戏 R 的整像素，视锥始终在对应底图内。PVQ5 随帧传递游戏使用的 R、实际渲染的矩形与未量化注视目标。
 
 串流中切档后，等面板「当前会话」显示新档位，即可启动游戏使用新的四视图尺寸，无需重启 SteamVR。已在运行的游戏保留原交换链，合成器按新编码档位重新量化视频焦点。要让已打开的游戏采用新尺寸，重开游戏即可。驱动日志中每条 `PSVRP quad: attached` 的 `render` 表示该游戏使用的 R。
 
@@ -21,7 +31,7 @@
 - D3D11 直接使用驱动提供的单采样、非数组纹理。支持 RGBA8 和 BGRA8 两种 typeless 格式，合成时按对应的 sRGB 格式读取。四个视图可共用一张横排纹理，也可各用一张纹理。驱动在绘制后发出[读完成标记](read_fence.h)，交换链图像再次交给应用时才检查 GPU 进度。无法共享 fence 时使用同步保护。D3D12 和 Vulkan 在游戏自己的 OpenXR 队列上复制高清区，底图仍交给 SteamVR。
 - 三种接口共用 [AADT 合成器](../../native/driver/direct_composite.h)。它在同一次彩色绘制内按原始眼 UV 混合高清区和底图，再叠加浮窗，覆盖率独立处理。每眼各一路 AVC 或 HEVC，头显仍展开到单个双眼投影层。
 - D3D12 和 Vulkan 路径接受单采样、二维、非数组的 RGBA8、BGRA8（UNORM 或 sRGB）和 RGBA16F 颜色交换链。半浮点高清区按原格式复制，在合成后转换到 SDR 视频。游戏需按推荐大小使用四条交换链或一张横排图集。Vulkan 还需要 Vulkan 1.1 及 Win32 外部内存和外部信号量互操作，应用创建设备时需启用层请求的扩展。仅支持双眼的应用不会被转换为四视图。
-- 无法取得高清区、视锥不一致或没有空闲纹理时，本帧只送全视场底图。四视图开关不控制游戏的着色率或渲染后端。
+- 缺少对应查询、同眼两图位姿不同、投影无效、高清区与底图没有交集或纹理不可用时，本帧只送全视场底图。四视图开关不控制游戏的着色率或渲染后端。
 
 ### 注册范围
 
@@ -117,16 +127,19 @@ D3D12 头显测试使用 100% 渲染设置、100% 中心采样和 33% 外围采�
 ./tools/quad-views/texture_probe/build.ps1
 ./tools/quad-views/test.ps1 -Integration -TextureApi d3d11
 ./tools/quad-views/test.ps1 -Integration -TextureApi d3d11 -Packed
+./tools/quad-views/test.ps1 -Integration -TextureApi d3d11 -SubmittedFov
+./tools/quad-views/test.ps1 -Integration -TextureApi d3d11 -Packed -SubmittedFov
 ./tools/quad-views/test.ps1 -Integration -TextureApi d3d11 -Packed -RenderSize 3120 -SwitchTo 5184
 foreach ($api in 'd3d12','vulkan') {
     ./tools/quad-views/test.ps1 -Integration -TextureApi $api
+    ./tools/quad-views/test.ps1 -Integration -TextureApi $api -SubmittedFov
     ./tools/quad-views/test.ps1 -Integration -TextureApi $api -Packed
     ./tools/quad-views/test.ps1 -Integration -TextureApi $api -Float16
 }
 ./tools/quad-views/test.ps1 -Integration -TextureApi vulkan -Float16 -Packed
 ```
 
-D3D11 自动回归会在模拟眼动持续有效时短暂请求固定视锥，再恢复跟随，同时检查核心上报的状态。`-Float16` 适用于 D3D12 和 Vulkan，要求运行时提供 RGBA16F，缺失时测试失败。查看每次运行的 `driver.log` 中的 `api`、`attached` 和对应后端的同步记录，再看 `verified.log` 中的四图帧号匹配结果。测试客户端没有给 OpenXR 交换链主动添加复制用途，由待测层处理。
+D3D11 默认回归会在模拟眼动持续有效时短暂请求固定视锥，再恢复跟随，同时检查核心上报的状态。加 `-SubmittedFov` 后，测试程序把每眼高清区的切线宽高缩至建议值的 80%，中心分别向右、左偏移原宽的 9%，再渲染并提交。解码器按修改后的位置检查两眼颜色标记和四图帧号。`-Float16` 适用于 D3D12 和 Vulkan，要求运行时提供 RGBA16F，缺失时测试失败。查看每次运行的 `driver.log` 中的 `api`、`attached` 和对应后端的同步记录，再看 `verified.log` 中的四图帧号匹配结果。测试客户端没有给 OpenXR 交换链主动添加复制用途，由待测层处理。
 
 `-SwitchTo` 在首个测试应用仍运行时切档，确认它可以继续提交原尺寸的四视图，再启动第二个应用。脚本检查两个应用的四张图尺寸、驱动匹配的进程与渲染档位，并核对 SteamVR 进程号未变。回环客户端检查切档前的 FRM9 序号、CFG1/RDY1 握手和切档后 720 对视频，后者保存到文件供 FFmpeg 检查。
 

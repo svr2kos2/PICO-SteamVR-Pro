@@ -20,7 +20,17 @@ struct Submission {
     Steady::time_point start;
     Focus focus;
     uint32_t flags;
-    bool quad;
+    bool quad,systemOnly;
+
+    // Only the newest pending surface can reach this check. A dashboard
+    // handoff may itself take more than a refresh interval. Never starve
+    // video when every draw is slow, or bypass currentSource's pose gate.
+    bool timely(Steady::time_point now,Steady::time_point lastOutput,uint32_t fps) const {
+        using namespace std::chrono;
+        if(systemOnly || now-lastOutput>=milliseconds(100))
+            return now-start<=milliseconds(100);
+        return now-start<=microseconds(1000000/fps);
+    }
 };
 
 enum class Backend : uint32_t { Auto, Nvenc, Amf };
@@ -285,6 +295,7 @@ class DirectVideo {
 
     void run() {
         std::unique_lock guard(device);
+        auto lastOutput=Steady::now();
         while (!quitting.load()) {
             const auto wake=[this] { return pending>=0 || quitting.load(); };
             if (streams==2) ready.wait_for(guard,std::chrono::milliseconds(5),wake);
@@ -298,15 +309,16 @@ class DirectVideo {
             }
             // Do not age out a fresh drawing solely because opening the new
             // encoder sessions took longer than one display interval.
-            const auto cutoff=Steady::now()-std::chrono::microseconds(1000000/channel->header.fps);
+            const auto now=Steady::now();
             if (streams==2) handleRequest(guard);
             if (pending<0 || quitting.load()) continue;
             active=std::exchange(pending,-1);
             const auto &s=slots[active].timing;
             try {
-                if (s.start>=cutoff && accepts(s.source)) {
+                if (s.timely(now,lastOutput,channel->header.fps) && accepts(s.source)) {
                     if (!encoder) initializeEncoder();
                     encode(guard,s);
+                    lastOutput=Steady::now();
                 }
             } catch (HRESULT hr) {
                 failure=hr;
@@ -410,7 +422,8 @@ public:
         // its render-time gaze only after selecting this slot's active tier.
         const bool quad=!layers.empty() && layers.front().quad;
         const Focus focus=quad ? layers.front().renderedFocus(config.tier()) : composite.snapshot(channel->header,source);
-        slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad};
+        slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad,
+                     layers.size()==1 && layers.front().systemOnly};
         // The band is part of each encoder surface. Clear each reused slot
         // once when overlays disappear, the setting changes or a peer leaves.
         const bool requested=streams==2 && config.video_height>config.video_width &&

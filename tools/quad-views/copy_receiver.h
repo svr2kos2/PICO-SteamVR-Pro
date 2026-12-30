@@ -14,6 +14,9 @@ inline void applyProjection(const T& f,pvr::DirectLayer& base) noexcept {
         base.focusUV[i][0]=r.u; base.focusUV[i][1]=r.v;
     }
     base.frameFocus={{f.crop[0],f.crop[1]},f.gazeNs};
+    base.appProjection=f.crop[0].x==appProjection.x;
+    if(base.appProjection && !f.render)
+        for(unsigned e=0;e<2;++e)base.frameFocus.eye[e]=legacyCrop(f.region[e]);
     base.quad=true;
 }
 
