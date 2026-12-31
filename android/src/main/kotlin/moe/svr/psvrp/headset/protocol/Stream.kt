@@ -449,8 +449,11 @@ internal class Stream private constructor(
             type == XAS1 || type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1 || type == XFS1) {
             if (type == XLB1) {
                 val value = readInt()
-                require(version?.telemetry == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XLB1" }
-                opaqueRequested = value == 1
+                // sendPose publishes lastPose after flushing the first pose packet.
+                synchronized(this@Stream) {
+                    require(version?.telemetry == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XLB1" }
+                    opaqueRequested = value == 1
+                }
             } else if (type == XFS1) {
                 val value = readInt()
                 synchronized(this@Stream) {

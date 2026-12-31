@@ -763,6 +763,30 @@ class LiveStreamTest {
         assertThrows(IllegalArgumentException::class.java) { old.readLiveFrame(onLeft = { fail() }) }
     }
 
+    @Test(timeout = 5000) fun opaqueControlWaitsForInitialPosePublication() {
+        val command = ByteBuffer.allocate(8).putInt(0x584c4231).putInt(1).array()
+        val input = vid4() + spatial(1) + facePolicy(Stream.Version.PSPZ) + eyes +
+            command + stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val peer = Peer(resumed + input)
+        Startup(request) { peer }.use {
+            it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true)
+            val stream = it.accept(Probe.optics)
+            // Hold the sender monitor while the reader handles a fast PC reply.
+            val read = java.util.concurrent.FutureTask { stream.readLiveFrame() }
+            val reader = Thread(read).apply { isDaemon = true }
+            synchronized(stream) {
+                reader.start()
+                val deadline = System.nanoTime() + 2_000_000_000L
+                while (reader.state != Thread.State.BLOCKED && !read.isDone && System.nanoTime() < deadline)
+                    Thread.sleep(1)
+                assertEquals(Thread.State.BLOCKED, reader.state)
+                stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+            }
+            assertNotNull(read.get(2, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
     @Test fun opaqueControlFollowsLatchedPtsAndRejectsLegacyOrInvalidValues() {
         fun control(value: Int) = ByteBuffer.allocate(8).putInt(0x584c4231).putInt(value).array()
         fun run(version: Stream.Version, value: Int) {

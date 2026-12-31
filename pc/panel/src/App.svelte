@@ -353,7 +353,7 @@
   }
 
   async function experiment(command: string, args: Record<string, unknown>) {
-    if (saving || switching) throw "上一个设置仍在处理中。";
+    if (saving || switching || videoDraft) throw "上一个设置仍在处理中。";
     saving = true;
     ++ticket;
     loading = false;
@@ -544,7 +544,7 @@
       {@render settingsHeader("video-title", "画面设置")}
       {#if core}
         {#if core.lab}
-          <Lab {core} settings={core.lab} {experiment} busy={saving || switching} />
+          <Lab {core} settings={core.lab} {experiment} busy={saving || switching || videoDraft !== null} />
         {/if}
         <div inert={core.benchmark?.running} class="lab-video">
         <VideoSettings

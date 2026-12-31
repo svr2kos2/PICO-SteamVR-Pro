@@ -510,6 +510,19 @@ try {
   });
   await refreshStatus.click();
   await lab.getByText("-0.50 ms", { exact:true }).first().waitFor();
+  // An uncommitted edit must prevent ABBA from sampling the previous tier.
+  const pendingQuality = page.locator("#quality");
+  const originalTier = await pendingQuality.inputValue();
+  await pendingQuality.evaluate(el => {
+    el.value = "3";
+    el.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  assert(await lab.getByText("开始对照").isDisabled());
+  await pendingQuality.evaluate((el, tier) => {
+    el.value = tier;
+    el.dispatchEvent(new Event("input", {bubbles: true}));
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+  }, originalTier);
   await lab.getByText("开始对照").click();
   assert(await lab.getByLabel("视频传输").isDisabled());
   await lab.getByText("停止对照").click();
