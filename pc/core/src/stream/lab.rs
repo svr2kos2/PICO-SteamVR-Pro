@@ -35,6 +35,41 @@ impl Settings {
     }
 }
 
+// One writer per TCP connection. XLB1 can only precede a complete video record.
+pub(super) fn sync_opaque(
+    writer: &mut impl std::io::Write,
+    negotiated: bool,
+    settings: Settings,
+    sent: &mut bool,
+) -> std::io::Result<()> {
+    let enabled = settings.flags & VULKAN != 0;
+    if negotiated && enabled != *sent {
+        let mut cmd = *b"XLB1\0\0\0\0";
+        cmd[7] = u8::from(enabled);
+        writer.write_all(&cmd)?;
+        *sent = enabled;
+    }
+    Ok(())
+}
+
+#[test]
+fn opaque_control_requires_negotiation_and_only_signals_edges() {
+    let mut wire = Vec::new();
+    let mut sent = false;
+    let on = Settings {
+        flags: VULKAN,
+        ..Settings::default()
+    };
+    sync_opaque(&mut wire, false, on, &mut sent).unwrap();
+    assert!(wire.is_empty());
+    assert!(sync_opaque(&mut &mut [0u8; 3][..], true, on, &mut sent).is_err());
+    assert!(!sent);
+    for next in [on, on, Settings::default()] {
+        sync_opaque(&mut wire, true, next, &mut sent).unwrap();
+    }
+    assert_eq!(wire.as_slice(), b"XLB1\0\0\0\x01XLB1\0\0\0\0");
+}
+
 #[test]
 fn lab_settings_are_opt_in_and_bounded() {
     let mut s = Settings::default();

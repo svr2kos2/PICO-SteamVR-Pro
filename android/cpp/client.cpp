@@ -863,7 +863,7 @@ struct Client {
                 if (legend) {
                     // Arrival measures when both AImages were acquired. Fence readiness
                     // is probed later, so flag observed waits and never infer a GPU timestamp.
-                    const jint flags=(pending?1:0)|(focused?2:0)|(sample.unsignalled?4:0);
+                    const jint flags=(pending?1:0)|(focused?2:0)|(sample.unsignalled?4:0)|(renderer.opaqueDrawn()?8:0);
                     bridge.env->CallVoidMethod(bridge.activity,bridge.xrTiming,
                         jlong(display),jlong(waitEnd),jlong(picked),jlong(sample.pairArrived),flags);
                     bridge.check();

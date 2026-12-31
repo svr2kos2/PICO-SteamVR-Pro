@@ -36,11 +36,11 @@ struct Meta {
     XrQuaternionf orientation;
     SourceEye eyes[2];
     XrVector2f focus[2];
-    float uniform,openxrRotation,opacity,peripheralVrs;
+    float uniform,openxrRotation,opacity,peripheralVrs,opaqueRequested;
 };
-static_assert(sizeof(Meta)==37*sizeof(float) && offsetof(Meta,eyes)==7*sizeof(float)
+static_assert(sizeof(Meta)==38*sizeof(float) && offsetof(Meta,eyes)==7*sizeof(float)
               && offsetof(Meta,openxrRotation)==34*sizeof(float) && offsetof(Meta,opacity)==35*sizeof(float)
-              && offsetof(Meta,peripheralVrs)==36*sizeof(float));
+              && offsetof(Meta,peripheralVrs)==36*sizeof(float) && offsetof(Meta,opaqueRequested)==37*sizeof(float));
 
 struct VideoLayout {
     int width, height;              // Encoded canvas, one eye for VID4, SBS otherwise.
@@ -65,6 +65,13 @@ struct VideoMix {
     bool arms=false;
     bool protectOverlay=false;
     bool extended=false;
+    // Only mode 3 (or a square canvas with no band) can ignore alpha.
+    // Decide again on repeats: passthrough and brightness are display controls.
+    bool canUseOpaque(const Meta& m,const VideoLayout& v,bool hasMask) const {
+        return v.legend && m.opaqueRequested==1.f && !hasMask && !arms &&
+               m.opacity==1.f && brightness==1.f && passthrough==0.f &&
+               (extended || v.width==v.height);
+    }
     void apply(Push& vid4) const {
         vid4.settings.x=brightness;
         vid4.settings.z*=1.f-passthrough;

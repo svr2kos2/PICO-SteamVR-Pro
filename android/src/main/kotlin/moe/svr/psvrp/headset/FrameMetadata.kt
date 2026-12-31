@@ -51,10 +51,11 @@ internal class FrameMetadata(frame: Frame, private val optics: Optics, val timin
     private val openXrRotation = frame.openXrRotation
     private val opacity = frame.opacity / 256f
     private val peripheralVrs = frame.peripheralVrs
+    private val opaqueRequested = frame.opaqueRequested
 
     /** Mirrors cpp/geometry.hpp. Use the returned FRM9 pose and applied XRF2 calibration. */
     fun publish(dest: FloatArray) {
-        require(dest.size == 37)
+        require(dest.size == 38)
         pose.transform.write(dest, 0)
         optics.left.write(dest, 7)
         optics.right.write(dest, 18)
@@ -66,6 +67,7 @@ internal class FrameMetadata(frame: Frame, private val optics: Optics, val timin
         dest[34] = if (openXrRotation) 1f else 0f
         dest[35] = opacity
         dest[36] = if (peripheralVrs) 1f else 0f
+        dest[37] = if (opaqueRequested) 1f else 0f
     }
 }
 

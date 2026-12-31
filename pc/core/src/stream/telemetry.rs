@@ -12,6 +12,7 @@ pub struct Telemetry {
     pub revision: u64,
     pub samples: u32,
     pub phase_samples: u32,
+    pub opaque_pct: f32,
     pub actual_mbps: f32,
     pub send_p95_ms: f32,
     pub encode_p95_ms: f32,
@@ -73,7 +74,7 @@ impl Sample {
             backlog: word(72),
             sequence: word(76),
         };
-        if row.flags > 7
+        if row.flags > 15
             || row.id == 0
             || row.display == 0
             || row.wake == 0
@@ -237,7 +238,7 @@ impl Window {
                 }
                 picked.push(delta_ms(r.display, r.picked));
                 // Focused, fresh, no observed fence stall, ordinary 90 Hz tick.
-                if r.flags == 3
+                if r.flags & 7 == 3
                     && r.arrival > 0
                     && r.arrival.abs_diff(r.wake) < PERIOD_NS * 2
                     && period.abs_diff(PERIOD_NS) <= 500_000
@@ -262,6 +263,8 @@ impl Window {
         result.receive_to_pred_ms = percentile(&mut received, 50);
         result.pose_to_pred_ms = percentile(&mut pose, 50);
         result.pick_to_pred_ms = percentile(&mut picked, 50);
+        let opaque = self.rows.iter().filter(|r| r.flags & 8 != 0).count();
+        result.opaque_pct = opaque as f32 * 100. / result.samples as f32;
         result.phase_samples = phases.len() as u32;
         (result.phase_us, result.phase_spread_us) = phase(&mut phases);
         self.start = Some(row);
@@ -329,7 +332,7 @@ mod tests {
         bytes[75] = 65;
         assert!(HeadsetPacket::read(&mut &bytes[..]).is_err());
         bytes[75] = 0;
-        bytes[7] = 8;
+        bytes[7] = 16;
         assert!(HeadsetPacket::read(&mut &bytes[..]).is_err());
     }
 
@@ -354,12 +357,16 @@ mod tests {
                 r.received -= PERIOD_NS;
                 r.right_us = 99_999;
             }
+            if i > 45 {
+                r.flags |= 8;
+            }
             if i == 1 {
                 r.flags |= 4;
             }
             t = w.push(r);
         }
         let t = t.unwrap();
+        assert_eq!(t.opaque_pct, 50.);
         assert_eq!((t.revision, t.samples, t.phase_samples), (1, 90, 59));
         assert!((t.fresh_fps - 60.).abs() < 0.01 && (t.xr_fps - 90.).abs() < 0.01);
         assert!(

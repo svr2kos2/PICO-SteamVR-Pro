@@ -10,6 +10,34 @@
 #include <memory>
 
 namespace {
+void opaqueCoverage() {
+    // Exhaustively compare the fast eligibility guard with the regular shader
+    // inputs for every VID4 canvas, current mix and optional mask combination.
+    for (auto size:aadt_profile::sizes) for (bool square:{false,true}) {
+        const auto t=aadt_profile::profile(size);
+        VideoLayout v{int(t.width),int(square?t.width:t.height),int(size),int(size),1.f,.4f,false,true};
+        for (unsigned bits=0;bits<512;++bits) {
+            Meta frame{};
+            frame.opaqueRequested=bits&1 ? 1.f : 0.f;
+            frame.opacity=bits&2 ? .5f : 1.f;
+            frame.peripheralVrs=bits&4 ? 1.f : 0.f;
+            const bool mask=bits&8;
+            VideoMix mix{bits&16 ? .5f : 0.f,bits&32 ? .95f : 1.f,
+                         bool(bits&64),bool(bits&128),bool(bits&256)};
+            Push p{};
+            p.settings={0.f,0.f,frame.opacity,mask?1.f:0.f};
+            mix.apply(p);
+            const bool readsCoverage=p.settings.w==1.f || (!square && p.settings.w!=3.f);
+            const bool expected=frame.opaqueRequested==1.f && !mix.arms &&
+                                !readsCoverage && p.settings.x==1.f && p.settings.z==1.f;
+            assert(mix.canUseOpaque(frame,v,mask)==expected);
+            v.legend=false;
+            assert(!mix.canUseOpaque(frame,v,mask));
+            v.legend=true;
+        }
+    }
+}
+
 void handSamples() {
     constexpr auto flags=XR_SPACE_LOCATION_POSITION_VALID_BIT|XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
@@ -557,6 +585,7 @@ void allPanelProfiles() {
 }
 
 int main() {
+    opaqueCoverage();
     handSamples();
     focusGrid();
     narrowFocusGrid();

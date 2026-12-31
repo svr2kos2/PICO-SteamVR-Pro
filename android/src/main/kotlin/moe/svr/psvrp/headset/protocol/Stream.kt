@@ -12,6 +12,7 @@ internal const val END1 = 0x454e4431
 private const val PVS9 = 0x50565339
 private const val XSP1 = 0x58535031
 private const val FRM9 = 0x46524d39
+private const val XLB1 = 0x584c4231
 private const val CFG1 = 0x43464731
 private const val CTL1 = 0x43544c31
 private const val XHC1 = 0x58484331
@@ -89,6 +90,7 @@ internal class Frame(
     val left: Focus, val right: Focus?, val opacity: Int, val plane: Plane?, val flags: Int,
     val auxiliary: ByteArray, val video: ByteArray, val leftBytes: Int = video.size,
     val mask: ByteArray? = null,
+    val opaqueRequested: Boolean = false,
 ) {
     // VID4 shares one backing array. The final four bytes are never sent to a codec.
     val rightBytes get() = if (leftBytes == video.size) 0 else video.size - leftBytes - 4
@@ -237,6 +239,7 @@ internal class Stream private constructor(
         private set
     private var reportedFaceEpoch = 0
     private var lastFrame = 0L
+    private var opaqueRequested = false
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
@@ -442,9 +445,13 @@ internal class Stream private constructor(
                           onLeft: ((Frame) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
-        while (type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
+        while (type == XLB1 || type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
             type == XAS1 || type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1 || type == XFS1) {
-            if (type == XFS1) {
+            if (type == XLB1) {
+                val value = readInt()
+                require(version?.telemetry == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XLB1" }
+                opaqueRequested = value == 1
+            } else if (type == XFS1) {
                 val value = readInt()
                 synchronized(this@Stream) {
                     require(version?.face == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XFS1" }
@@ -538,7 +545,7 @@ internal class Stream private constructor(
         val requireIdr = resized || (version?.requiresVid4 == true && lastFrame == 0L)
         val video = ByteArray(length)
         fun frame(split: Int) = Frame(id, pose, totalUs, encodeUs, eyeNs, left, right, opacity,
-            plane, flags, auxiliary, video, split, live?.mask)
+            plane, flags, auxiliary, video, split, live?.mask, opaqueRequested)
         // Never feed partial startup/reconfiguration pairs. A bad tail or EOF after
         // early enqueue terminates the generation without queuing a matching right.
         if (hintedLeft != null && !requireIdr && onLeft != null) {

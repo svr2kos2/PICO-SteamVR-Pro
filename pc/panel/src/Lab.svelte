@@ -57,6 +57,7 @@
           ["源姿态至预计显示", t.pose_to_pred_ms.toFixed(1) + " ms"],
           ["到帧相位", t.phase_samples ? (t.phase_us / 1000).toFixed(2) + " ms" : "—"],
           ["相位偏差 P90", t.phase_samples ? (t.phase_spread_us / 1000).toFixed(2) + " ms" : "—"],
+          ["Vulkan 快速合成", t.opaque_pct == null ? "—" : t.opaque_pct.toFixed(1) + "%"],
           ["请求偏移", ((stream?.phase_shift_us ?? 0) / 1000).toFixed(2) + " ms"],
         ] as item}
           <div><dt>{item[0]}</dt><dd>{item[1]}</dd></div>

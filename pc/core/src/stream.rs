@@ -1813,6 +1813,7 @@ fn pump(
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
+            let mut last_opaque = false;
             let mut heartbeat = VideoHeartbeat {
                 sent: caps.face,
                 last_write: Instant::now(),
@@ -1888,7 +1889,12 @@ fn pump(
                     }
                 };
                 let send_start = Instant::now();
-                let result = if caps.telemetry && shared.lab().flags & lab::STEREO != 0 {
+                let experiments = shared.lab();
+                if lab::sync_opaque(&mut writer, caps.telemetry, experiments, &mut last_opaque).is_err() {
+                    eprintln!("Vulkan control send failed");
+                    return;
+                }
+                let result = if caps.telemetry && experiments.flags & lab::STEREO != 0 {
                     frame.write_pipelined(&mut writer, profile, caps.vrs)
                 } else {
                     frame.write_aadt(&mut writer, profile, caps.vrs)

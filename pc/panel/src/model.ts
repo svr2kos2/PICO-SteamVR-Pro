@@ -520,6 +520,7 @@ export type Telemetry = {
   revision: number;
   samples: number;
   phase_samples: number;
+  opaque_pct?: number;
   actual_mbps: number;
   send_p95_ms: number;
   encode_p95_ms: number;
