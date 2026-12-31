@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { showModal } from "./modal";
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { onMount, tick } from "svelte";
   import { CircleAlert, MapPin } from "@lucide/svelte";
@@ -29,9 +31,9 @@
   onMount(() => {
     const element = dialog;
     draft = anchor.name;
-    element.showModal();
+    const dismiss = showModal(element);
     if (action === "rename") void tick().then(() => element.querySelector("input")?.select());
-    return () => element.close();
+    return dismiss;
   });
 
   async function submit(event: SubmitEvent) {
@@ -78,7 +80,7 @@
       </p>
     {/if}
     {#if failed && error}
-      <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
+      <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("alignment_incomplete_refresh")}/></div>
     {/if}
     <div class="actions">
       <button class="secondary" type="button" disabled={busy} onclick={close}>{msg("cancel")}</button>

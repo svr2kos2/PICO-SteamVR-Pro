@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { showModal } from "./modal";
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { onMount } from "svelte";
   import { CircleAlert, LoaderCircle, MapPin, X } from "@lucide/svelte";
@@ -18,8 +20,8 @@
 
   onMount(() => {
     const element = dialog;
-    element.showModal();
-    return () => element.close();
+    const dismiss = showModal(element);
+    return dismiss;
   });
 </script>
 
@@ -79,7 +81,7 @@
           <h3 id="station-check-title">{msg("compare_stations")} <span>{msg("snapshot_at_open")}</span>
             <Help label={msg("compare_stations")} text={msg("maximum_relative_position_and_angle_differences_across")}/>
           </h3>
-          <p>{info.station_check.summary}</p>
+          <p><Diagnostic raw={info.station_check.summary}/></p>
           {#if info.station_check.rows.length}
             <ul class="card checks">
               {#each info.station_check.rows as row (row.serial)}
@@ -93,7 +95,7 @@
                       {#if row.position_mm == null && row.angle_deg == null}<span>{msg("not_compared")}</span>{/if}
                     </div>
                   </div>
-                  {#if row.note}<p>{row.note}</p>{/if}
+                  {#if row.note}<p><Diagnostic raw={row.note}/></p>{/if}
                 </li>
               {/each}
             </ul>
@@ -128,7 +130,7 @@
       {/if}
     {:catch error}
       <div class="notice" role="alert">
-        <CircleAlert size={16}/>{typeof error === "string" ? error : msg("cannot_load_anchor_retry_later")}
+        <CircleAlert size={16}/><Diagnostic raw={typeof error === "string" ? error : null} action={msg("cannot_load_anchor_retry_later")}/>
       </div>
     {/await}
   </div>

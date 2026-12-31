@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg, quantity } from "./i18n.ts";
   import { Crosshair, LoaderCircle, Locate, RotateCcw, Trash2 } from "@lucide/svelte";
   import { positionPreview, type Alignment, type AlignmentChange, type ManualChange, type ManualTarget } from "./model";
@@ -99,7 +100,7 @@
     {/if}
   {:else if session.fitted}
     {#if error || session.message}
-      <p class="warning" role="alert">{error || session.message}</p>
+      <p class="warning" role="alert"><Diagnostic raw={error || session.message} action={msg("alignment_incomplete_refresh")}/></p>
     {:else if !device?.valid}
       <p role="status">{msg("waiting_for_tracking_recovery")}</p>
     {/if}
@@ -188,9 +189,9 @@
       </div>
     </div>
     {#if error}
-      <p class="warning" role="alert">{error}</p>
+      <p class="warning" role="alert"><Diagnostic raw={error} action={msg("alignment_incomplete_refresh")}/></p>
     {:else if session.message}
-      <p role="status">{session.message}</p>
+      <p role="status"><Diagnostic raw={session.message}/></p>
     {:else if !session.ready && !session.measuring}
       <p role="status">{device?.valid ? msg("waiting_for_preview_offset_confirmation") : msg("restore_headset_and_device_tracking")}</p>
     {:else if session.points.length >= 128}

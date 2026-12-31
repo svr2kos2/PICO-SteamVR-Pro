@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import Help from "./Help.svelte";
   import { CircleAlert, Eye, ScanLine } from "@lucide/svelte";
@@ -35,10 +36,10 @@
       {#if mode !== null}
         <div id="passthrough-note" role="status" class="modes">
           {#each [msg("vr_only"), msg("arms_only"), msg("panorama")] as label, i}
-            {const unavailable = $derived(i === 1 && mode !== 1 && (!headset.report?.arm_supported || headset.report.arm_unavailable))}
+            {const unavailable = $derived(i === 1 && mode !== 1 && (!headset.report?.arm_supported || headset.report.arm_unavailable || !settings.arms))}
             <span class={{ unavailable, current: i === mode }} aria-current={i === mode ? "true" : undefined}>
               {i === mode ? [msg("currently_vr_only"), msg("arm_passthrough_active"), msg("showing_surroundings")][i] : label}
-              {#if unavailable} · {msg("unavailable")}{/if}
+              {#if unavailable} · {settings.arms ? msg("unavailable") : msg("off")}{/if}
             </span>
           {/each}
         </div>
@@ -69,7 +70,7 @@
           (headset.armAlert ? "\n" + headset.armAlert : "")}/>
       </div>
       {#if headset.armError}
-        <p class="warning" role="alert" id="arms-requirements">{headset.armError}</p>
+        <p class="warning" role="alert" id="arms-requirements"><Diagnostic raw={headset.armError} action={msg("arm_passthrough_sync_failed")}/></p>
       {:else if armNote}
         <p class={{ warning: !!headset.armAlert }} role="status" id="arms-requirements" title={headset.armAlert ?? undefined}>{armNote}</p>
       {/if}
@@ -103,7 +104,7 @@
     <button class="switch" role="switch" aria-labelledby="projection-title" aria-describedby="projection-status"
       aria-checked={settings.projection_correction} disabled={busy} onclick={() => toggle("projection_correction")}></button>
   </div>
-  {#if error}<div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>{/if}
+  {#if error}<div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("headset_settings_unconfirmed_refresh")}/></div>{/if}
 </section>
 
 <style>

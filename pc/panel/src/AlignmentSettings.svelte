@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { Axis3d, CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pencil, Plus, Trash2, View } from "@lucide/svelte";
   import { alignmentPhase, alignmentPhases, transformSources, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
@@ -113,7 +114,7 @@
           <p>{msg("private_steamvr_does_not_support_alignment")}</p>
         {:else if !alignment.enabled}
           {#if external}<p>{msg("external_transform_detected_fusion_uses_measured_transform")}</p>{/if}
-          {#if alignment.message}<p class="warning">{alignment.message}</p>{/if}
+          {#if alignment.message}<p class="warning"><Diagnostic raw={alignment.message}/></p>{/if}
         {:else}
           {#if external}
             <p class="title-line">{msg("external_transform_paused_auto_alignment_and_calibration")}
@@ -124,7 +125,7 @@
             <p>{msg("switch_when_done")}</p>
           {/if}
           {#if alignment.message && !manual && !catalogNote}
-            <p>{alignment.message}</p>
+            <p><Diagnostic raw={alignment.message}/></p>
           {/if}
           {#if !cached && (alignment.position_error_mm != null || alignment.angle_error_deg != null)}
             <p class="difference">
@@ -146,7 +147,7 @@
       onclick={() => edit({ command: "set_alignment", args: { enabled: !alignment.enabled } })}></button>
   </div>
   {#if error && !dialog && !manual}
-    <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
+    <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("alignment_incomplete_refresh")}/></div>
   {/if}
 
   {#if live}
@@ -200,7 +201,7 @@
         <Plus size={17}/>{msg("add_anchor")}
       </button>
     </div>
-    {#if anchorGuide.text}<p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>{anchorGuide.text}</p>{/if}
+    {#if anchorGuide.text}<p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>{#if catalogNote}<Diagnostic raw={catalogNote} action={msg("waiting_for_anchor_sync")}/>{:else}{anchorGuide.text}{/if}</p>{/if}
     {#if noHeadsetDelete}
       <p class="hint" title={msg("update_the_headset_app_and_reconnect")}>{msg("cannot_delete_from_headset_now")}</p>
     {/if}
@@ -263,7 +264,7 @@
               </div>
             </div>
             {#if canCompare(item) && item.station_summary}
-              <p class="row-summary">{item.station_summary}</p>
+              <p class="row-summary"><Diagnostic raw={item.station_summary}/></p>
             {/if}
             {#if !cached && item.warning}
               <p class="row-warning"><CircleAlert size={15}/>{item.warning}</p>

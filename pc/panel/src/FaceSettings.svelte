@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { ChevronDown, CircleAlert, RotateCcw, ScanFace } from "@lucide/svelte";
   import { faceStatus, type FaceChange, type FaceReport, type FaceSettings } from "./model";
@@ -88,7 +89,7 @@
       disabled={busy} aria-checked={settings.enabled} onclick={() => save({ enabled: !settings.enabled })}></button>
   </div>
   {#if error}
-    <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
+    <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("face_settings_unchanged_refresh")}/></div>
   {/if}
   {#if live}
     <div class="channels" role="status" aria-label={msg("tracking_data")}>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { CircleAlert, CircleGauge, Square, SquareCheck } from "@lucide/svelte";
   import Help from "./Help.svelte";
@@ -149,9 +150,9 @@
             {/if}
           {/if}
           {#if setup?.message && (setup.rebind || needsGrant || input.power_allowlisted !== true)}
-            <p role="status">{setup.message}</p>
+            <p role="status"><Diagnostic raw={setup.message}/></p>
           {/if}
-          {#if setup?.error}<div class="notice" role="alert"><CircleAlert size={17}/>{setup.error}</div>{/if}
+          {#if setup?.error}<div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={setup.error} action={msg("button_settings_unchanged_refresh")}/></div>{/if}
         {/if}
       {/if}
     </div>
@@ -177,7 +178,7 @@
         onclick={() => void edit({ command: "set_home_capture", args: { enabled: !capture.home } })}></button>
     </div>
 
-    {#if error}<div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>{/if}
+    {#if error}<div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("button_settings_unchanged_refresh")}/></div>{/if}
   </div>
 </section>
 

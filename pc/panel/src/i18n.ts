@@ -27,9 +27,8 @@ export function quantity(count: number, one: keyof typeof messages, other: keyof
   return msg(plural.select(count) === "one" ? one : other);
 }
 
-// Core and third-party diagnostics are free-form. Keep them intact after the localized action.
+// Free-form reasons stay separate from the localized action in Diagnostic.
 export function diagnostic(detail: unknown, action: string) {
   const reason = typeof detail === "string" ? detail.trim() : "";
-  if (!reason || reason === action) return action;
-  return locale === "zh" ? reason : action + " · " + reason;
+  return reason || action;
 }

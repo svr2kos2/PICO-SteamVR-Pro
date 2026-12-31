@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { CircleAlert, Eye, Focus, Gauge, ScanLine } from "@lucide/svelte";
   import Help from "./Help.svelte";
@@ -202,7 +203,7 @@
   {#if applying && !error}<strong>{msg("applying")}</strong>{/if}
   {#if fallback}<strong>{msg("hevc_unsupported_using_avc")}</strong>{/if}
 </div>
-{#if error}<p class="invalid" role="alert"><CircleAlert size={16}/>{error}</p>{/if}
+{#if error}<p class="invalid" role="alert"><CircleAlert size={16}/><Diagnostic raw={error} action={msg("cannot_save_video_settings_retry")}/></p>{/if}
 
 <style>
   .metrics {

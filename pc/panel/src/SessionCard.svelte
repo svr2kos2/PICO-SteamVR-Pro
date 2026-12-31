@@ -1,7 +1,7 @@
 <script lang="ts">
   import { msg, locale } from "./i18n.ts";
   import Help from "./Help.svelte";
-  import { Play, RefreshCw, Square, Monitor, Headset, Unplug, CircleAlert, Moon, Activity } from "@lucide/svelte";
+  import { Play, RefreshCw, Square, Monitor, Unplug, CircleAlert, Moon, Activity } from "@lucide/svelte";
   import { phases, type Snapshot } from "./model";
 
   let { core, canStart, loading, busy, failed, streamError, exitReminder, toggleStream, refresh }: {
@@ -36,16 +36,19 @@
   // A retained session still has a peer and the previous frame's timings.
   const connected = $derived(phase === "connected" || phase === "streaming");
   const address = $derived(connected ? core?.peer :
-    phase === "listening" || phase === "reconnecting" ? stream?.address : null);
+    (phase === "listening" || phase === "reconnecting") && !stream?.address?.startsWith("127.") ? stream?.address : null);
 </script>
 
-<section class="session" data-phase={failed || error ? "error" : phase} aria-labelledby="session-title">
+<section class="session" data-phase={failed || (error && phase !== "reconnecting") ? "error" : phase} aria-labelledby="session-title">
   <div class="transport" aria-hidden="true">
     {#if failed}<Unplug size={28}/>
     {:else if error && phase !== "reconnecting" || phase === "error"}<CircleAlert size={28}/>
     {:else if phase === "reconnecting"}<Moon size={28}/>
     {:else if phase === "listening"}
-      <Monitor size={28}/><span class="link-path"></span><Headset size={28}/>
+      <Monitor size={28}/><span class="link-path"></span><svg width="36" height="28" viewBox="0 0 36 28" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M5 9Q7 3 12 3H24Q29 3 31 9M3 12Q3 8 8 8H28Q33 8 33 12L34 19Q34 24 29 24H24Q22 24 20 21Q18 18 16 21Q14 24 12 24H7Q2 24 2 19Z"/>
+        <path d="M8 14h3m14 0h3" stroke-linecap="round"/>
+      </svg>
     {:else if connected}<Activity size={28}/>
     {:else}<Monitor size={28}/>{/if}
   </div>

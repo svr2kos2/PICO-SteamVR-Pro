@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg } from "./i18n.ts";
   import { FlaskConical, RotateCcw } from "@lucide/svelte";
   import { labDefaults, type Lab, type Snapshot } from "./model";
@@ -92,7 +93,7 @@
         <button type="button" onclick={() => update(labDefaults)}><RotateCcw size={14}/>{msg("restore_defaults")}</button>
       </div>
     </fieldset>
-    {#if error}<p role="alert">{error}</p>{/if}
+    {#if error}<p role="alert"><Diagnostic raw={error} action={msg("failed_check_core")}/></p>{/if}
   {/if}
 </details>
 

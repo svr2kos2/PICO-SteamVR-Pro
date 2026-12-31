@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { showModal } from "./modal";
+  import Diagnostic from "./Diagnostic.svelte";
   import { targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
   import { onMount, untrack } from "svelte";
@@ -66,10 +68,10 @@
 
   onMount(() => {
     const element = dialog;
-    element.showModal();
+    const dismiss = showModal(element);
     // Keep focus on the choices instead of opening help as soon as the dialog appears.
     element.querySelector<HTMLInputElement>("input:enabled")?.focus({ preventScroll: true });
-    return () => element.close();
+    return dismiss;
   });
 </script>
 
@@ -108,7 +110,7 @@
     <p class="limit">{msg("steamvr_limit_of_96_targets_reached")}</p>
   {/if}
   {#if failed && error}
-    <div role="alert" class="notice"><CircleAlert size={17} />{error}</div>
+    <div role="alert" class="notice"><CircleAlert size={17} /><Diagnostic raw={error} action={msg("gestures_unchanged_refresh")}/></div>
   {/if}
   <div class="actions">
     <button class="link" disabled={busy || !targets.length} onclick={() => targets = []}>{msg("clear")}</button>

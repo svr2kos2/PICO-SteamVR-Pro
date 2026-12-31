@@ -17,6 +17,7 @@ try {
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = { invoke: async command => {
       if (command === "tray_language") return;
+      if (command === "bind_gesture") throw "目标已被其他模块占用。";
       if (command === "core_independent") return false;
       if (command !== "status") throw Error(command);
       const phase = sessionStorage.phase || "listening";
@@ -48,7 +49,8 @@ try {
         stream: { address: "192.168.1.2",
           error: phase === "error" ? sessionStorage.failure : null,
           passthrough_supported: true,
-          headset_input: { live: true, extended: true, passthrough: false, arm_active: false, arm_supported: true }, telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552 } : null, active_video: phase === "streaming" ? video : null,
+          headset_input: { live: true, extended: true, passthrough: false, arm_active: false, arm_supported: true,
+            authorized: true, bound: true, focused: true, power_allowlisted: true, mask_enabled: false }, telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552 } : null, active_video: phase === "streaming" ? video : null,
           gaze_active: true, hands_enabled: true, hands_active: [true, false],
           fps: 90, encode_us: 1250, dynamic_supported: true, hevc_supported: true },
         downlink: true, uplink: false, downlink_active: phase === "streaming", uplink_active: false,
@@ -68,7 +70,7 @@ try {
       .map(el => [el.tagName, el.textContent.slice(0, 40), el.scrollWidth - el.clientWidth]));
     if (over.length) errors.push([language, state, width, over]);
     if (process.env.SCREENSHOTS) await page.screenshot({
-      path: process.env.SCREENSHOTS + "/" + [language, state, width].join("-") + ".png", fullPage: true,
+      path: process.env.SCREENSHOTS + "/" + [language, state, width].join("-") + ".png", fullPage: state !== "edit",
     });
   };
   for (const language of languages) {
@@ -99,6 +101,29 @@ try {
         for (const tab of ["video", "audio", "input", "environment", "settings"]) {
           await page.locator("nav").getByText(translate(language, tab), { exact: true }).click();
           await check(language, tab, 640);
+          if (tab === "input") {
+            const edit = page.locator("button.targets").first();
+            await edit.press("Enter");
+            const dialog = page.getByRole("dialog");
+            const option = dialog.getByRole("checkbox").first();
+            assert(await option.evaluate(el => el === document.activeElement));
+            await page.keyboard.press("Space");
+            assert.equal(await option.isChecked(), false);
+            await dialog.locator(".primary").press("Enter");
+            const alert = dialog.getByRole("alert");
+            await alert.waitFor();
+            if (language !== "zh") {
+              assert(!(await alert.innerText()).includes("目标已被"));
+              assert((await alert.innerText()).includes(translate(language, "gestures_unchanged_refresh")));
+              await alert.getByRole("button").press("Enter");
+            }
+            assert((await alert.innerText()).includes("目标已被其他模块占用。"));
+            if (language !== "zh") await alert.getByRole("button").press("Enter");
+            await check(language, "edit", 640);
+            await page.keyboard.press("Escape");
+            await dialog.waitFor({ state: "hidden" });
+            assert(await edit.evaluate(el => el === document.activeElement));
+          }
           if (tab === "input" || tab === "environment") {
             const target = tab === "input" ? "gestures-label" : "anchors-title";
             await page.locator(".jump").selectOption(target);

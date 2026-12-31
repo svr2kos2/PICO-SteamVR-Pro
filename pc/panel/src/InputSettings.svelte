@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { displayModule, targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
   import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
@@ -113,7 +114,7 @@
       {/if}
     </div>
     {#if fusionError}
-      <div class="notice" role="alert"><CircleAlert size={17}/>{fusionError}</div>
+      <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={fusionError} action={msg("settings_unconfirmed_refresh")}/></div>
     {/if}
   </section>
 {/if}
@@ -146,7 +147,8 @@
 
 {#if (error && !editing) || core.gestures?.error || !core.gestures}
   <div class="notice" role="alert">
-    <CircleAlert size={17}/>{error || core.gestures?.error || msg("update_desktop_app_for_gesture_modules")}
+    <CircleAlert size={17}/>{#if error || core.gestures?.error}<Diagnostic raw={error || core.gestures?.error} action={msg("gestures_unchanged_refresh")}/>
+    {:else}{msg("update_desktop_app_for_gesture_modules")}{/if}
   </div>
 {/if}
 {#if core.gestures?.restart_required}
@@ -185,7 +187,7 @@
         }}></button>
     </div>
     {#if gesture.error}
-      <div class="notice" role="alert"><CircleAlert size={17}/>{gesture.error}</div>
+      <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={gesture.error} action={msg("paused")}/></div>
     {/if}
     {#if confirming && confirming !== "reset" && confirming.remove === gesture.id}
       <div class="notice confirm">

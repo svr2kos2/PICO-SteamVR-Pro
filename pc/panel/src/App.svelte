@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
   import { msg, diagnostic, locale, preference, storageKey } from "./i18n.ts";
   import { onMount, tick } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -80,6 +81,7 @@
   const armAlert = $derived(headset?.armAlert);
   let canStart = $derived(core?.phase === "idle" || core?.phase === "error");
   let failed = $state("");
+  const offlineNotice = $derived(failed && (locale === "zh" && failed.length <= 40 ? failed : msg("retry_core")));
   let restartError = "";
   let message = $state("");
   let saved = $state(false);
@@ -617,7 +619,7 @@
           {videoError} edit={editVideo} commit={commitVideo}
         />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_video_settings")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{offlineNotice || msg("loading_video_settings")}</div>
       {/if}
     </section>
   {:else if page === "input"}
@@ -628,7 +630,7 @@
           {showSection}
           fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_input_settings")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{offlineNotice || msg("loading_input_settings")}</div>
       {/if}
     </section>
   {:else if page === "environment"}
@@ -640,7 +642,7 @@
           busy={saving || switching} error={passthroughError} edit={editHeadset}/>
       {/if}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_environment")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{offlineNotice || msg("loading_environment")}</div>
       {:else if core.alignment}
         <AlignmentSettings alignment={core.alignment} session={core.phase} {steamVrRunning} privateMode={steamVr.active ?? steamVr.saved}
           busy={saving || switching} error={alignmentError} edit={editAlignment} {readDetails}/>
@@ -652,7 +654,7 @@
     <section class="settings general" aria-labelledby="settings-title">
       {@render settingsHeader("settings-title", msg("general_settings"))}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_settings")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{offlineNotice || msg("loading_settings")}</div>
       {:else}
         <div class="settings-card">
           <div class="option">
@@ -677,7 +679,7 @@
               disabled={saving || switching} onclick={() => saveSetting("private_steamvr")}></button>
           </div>
           {#if settingErrors.private_steamvr}
-            <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.private_steamvr}</div>
+            <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={settingErrors.private_steamvr} action={msg("settings_unconfirmed_refresh")}/></div>
           {:else if steamVr.pending}
             <div class="notice" role="status">
               <CircleAlert size={16}/>{msg("applies_next_steamvr_launch")}
@@ -701,7 +703,7 @@
               disabled={saving || switching} onclick={() => saveSetting("share_inputs")}></button>
           </div>
           {#if settingErrors.share_inputs || core.sharing_error}
-            <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.share_inputs || core.sharing_error}</div>
+            <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={settingErrors.share_inputs || core.sharing_error} action={msg("settings_unconfirmed_refresh")}/></div>
           {/if}
         </div>
         {#if wirelessAdb}
@@ -715,7 +717,8 @@
                     text={msg("detect_authorized_usb_headsets_while_the_core")} />
                 </div>
                 <p id="wireless-adb-note" role="status">
-                  {wirelessAdb.message || (wirelessAdb.busy ? msg("checking_headset") : msg("connect_via_usb_and_allow_debugging_on"))}
+                  <Diagnostic raw={wirelessAdb.message} action={wirelessAdb.busy ? msg("checking_headset") :
+                    wirelessAdb.message ? "" : msg("connect_via_usb_and_allow_debugging_on")}/>
                 </p>
               </div>
               {#if !wirelessAdb.automatic}
@@ -729,7 +732,7 @@
                 onclick={() => updateWirelessAdb("toggle")}></button>
             </div>
             {#if wirelessAdbError || wirelessAdb.error}
-              <div class="notice" role="alert"><CircleAlert size={17}/>{wirelessAdbError || wirelessAdb.error}</div>
+              <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={wirelessAdbError || wirelessAdb.error} action={msg("adb_incomplete_refresh")}/></div>
             {/if}
           </div>
         {/if}
@@ -757,7 +760,7 @@
             onclick={() => updateCoreMode(!independent)}></button>
         </div>
         {#if independentError}
-          <div class="notice" role="alert"><CircleAlert size={17}/><span>{independentError}</span>
+          <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={independentError} action={independent === null ? msg("cannot_read_core_mode") : msg("cannot_save_core_mode_retry")}/>
             {#if independent === null}<button class="link" onclick={() => updateCoreMode()}>{msg("reload")}</button>{/if}
           </div>
         {/if}
@@ -767,9 +770,9 @@
     <section class="settings audio" aria-labelledby="audio-title">
       {@render settingsHeader("audio-title", msg("audio_settings"))}
       {#if !core && failed}
-        <div class="notice" role="status"><CircleAlert size={17} />{failed}</div>
+        <div class="notice" role="status"><CircleAlert size={17} />{offlineNotice}</div>
       {:else if core?.audio_error}
-        <div class="notice" role="alert"><CircleAlert size={17} />{core.audio_error}</div>
+        <div class="notice" role="alert"><CircleAlert size={17} /><Diagnostic raw={core.audio_error} action={msg("check_device_connection")}/></div>
       {/if}
       <AudioSettings {core} {audio} busy={saving || switching}
         edit={(patch) => { clearMessage(); audio = { ...audio, ...patch }; }}
@@ -779,7 +782,7 @@
         <div class={["feedback", { success: saved, error: message && !saved }]} role="status">
           {#if message}
             {#if saved}<Check size={16}/>{:else}<CircleAlert size={16}/>{/if}
-            {message}
+            {#if saved}{message}{:else}<Diagnostic raw={message} action={msg("save_failed_retry")}/>{/if}
           {:else if core}
             {#if (core.downlink && !audio.downlink) || (core.uplink && !audio.uplink)}
               {msg("stops_immediately_other_direction_may_pause")}
