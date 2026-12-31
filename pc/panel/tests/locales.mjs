@@ -17,6 +17,10 @@ try {
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = { invoke: async command => {
       if (command === "tray_language") return;
+      if (["restart_core", "start_stream", "stop_stream"].includes(command)) {
+        sessionStorage.unexpected = command;
+        throw Error(command);
+      }
       if (command === "bind_gesture") throw "目标已被其他模块占用。";
       if (command === "core_independent") return false;
       if (command !== "status") throw Error(command);
@@ -46,7 +50,7 @@ try {
             outputs: [{ id: "pinch", name: "Pinch", kind: "button", targets: ["steamvr.right"], active: false, value: 0 }] }],
           destinations: [{ id: "steamvr.right", name: "Right", kinds: ["button"] }],
         },
-        stream: { address: "192.168.1.2",
+        stream: { address: sessionStorage.address || "192.168.1.2",
           error: phase === "error" ? sessionStorage.failure : null,
           passthrough_supported: true,
           headset_input: { live: true, extended: true, passthrough: false, arm_active: false, arm_supported: true,
@@ -148,6 +152,23 @@ try {
   assert(await page.locator("#open-audio").evaluate(el => el === document.activeElement));
   await page.locator('html[lang="ja"]').waitFor();
   assert.equal(await select.inputValue(), "");
+  await page.evaluate(() => {
+    sessionStorage.address = "127.0.0.1";
+    sessionStorage.phase = "listening";
+  });
+  await page.reload();
+  await page.getByText(translate("ja", "check_lan")).waitFor();
+  assert.equal(await page.locator(".session .address").count(), 0);
+  // The core wraps the platform socket error (pc/core/src/stream.rs).
+  const socketError = "无法监听 TCP 9944，请检查端口占用。Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)";
+  await page.evaluate(value => {
+    sessionStorage.phase = "error";
+    sessionStorage.failure = value;
+  }, socketError);
+  await page.reload();
+  await page.locator(".session summary").press("Enter");
+  assert.equal(await page.locator(".session pre").innerText(), socketError);
+  assert.equal(await page.evaluate(() => sessionStorage.unexpected), undefined);
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();
