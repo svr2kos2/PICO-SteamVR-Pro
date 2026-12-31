@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { ChevronDown } from "@lucide/svelte";
   import { posePreview, type Matrix3x4 } from "./model";
 
@@ -16,10 +17,10 @@
 </script>
 
 <details>
-  <summary class={{ components }} title="展开查看原始 3 × 4 矩阵">
+  <summary class={{ components }} title={msg("show_raw_3_4_matrix")}>
     {#if components}
-      <span class="source">平移（米）</span>
-      <span class="source">旋转</span>
+      <span class="source">{msg("translation_m")}</span>
+      <span class="source">{msg("rotate")}</span>
     {:else}
       <span class="source">{source}</span>
     {/if}
@@ -27,16 +28,16 @@
       {#each ["X", "Y", "Z"] as label, i}
         <span class="axis"><span>{label}</span>{preview.position[i]}</span>
       {/each}
-      {#each ["偏航", "俯仰", "滚转"] as label, i}
+      {#each [msg("yaw"), msg("pitch"), msg("roll")] as label, i}
         <span class="axis"><span>{label}</span>{preview.angles[i]}°</span>
       {/each}
       {#if preview.singular}
-        <span class="singular">俯仰接近 ±90°，滚转合并到偏航显示。</span>
+        <span class="singular">{msg("near_90_pitch_roll_is_included_in")}</span>
       {/if}
     </span>
-    <span class="expand">矩阵 <ChevronDown size={15}/></span>
+    <span class="expand">{msg("matrix")} <ChevronDown size={15}/></span>
   </summary>
-  <pre aria-label={source + "原始 3 × 4 矩阵"}>{rawMatrix(matrix)}</pre>
+  <pre aria-label={source + msg("raw_3_4_matrix")}>{rawMatrix(matrix)}</pre>
 </details>
 
 <style>

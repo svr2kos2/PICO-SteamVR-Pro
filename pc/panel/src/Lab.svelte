@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { FlaskConical, RotateCcw } from "@lucide/svelte";
   import { labDefaults, type Lab, type Snapshot } from "./model";
 
@@ -7,9 +8,9 @@
     setLab: (settings: Lab) => Promise<void>;
   } = $props();
   const features = [
-    [1, "常量辅助图", "跳过全不透明蒙版的复制"],
-    [2, "事件唤醒", "编码完成后立即通知核心"],
-    [8, "Vulkan 快速合成", "减少不透明画面的合成开销"],
+    [1, msg("constant_map"), msg("skip_opaque_mask_copies")],
+    [2, msg("event_wake_alt"), msg("notify_core_when_encoding_completes")],
+    [8, msg("fast_vulkan_composition"), msg("reduce_opaque_composition_cost")],
   ] as const;
   const stream = $derived(core.stream);
   const t = $derived(stream?.telemetry);
@@ -20,48 +21,48 @@
   async function update(change: Partial<Lab>) {
     error = "";
     try { await setLab({ ...settings, ...change }); }
-    catch (e) { error = typeof e === "string" ? e : "操作失败，请检查串流核心。"; }
+    catch (e) { error = typeof e === "string" ? e : msg("failed_check_core"); }
   }
 </script>
 
 <details class="settings-card lab" bind:open={expanded}>
   <summary>
-    <FlaskConical size={17}/> 串流实验室
-    <small>{total ? total + " 项优化" : "优化已关闭"}</small>
-    {#if t}<span>{t.fresh_fps.toFixed(1)} 新帧/秒 · 复用 {t.reuse_pct.toFixed(1)}%</span>{/if}
+    <FlaskConical size={17}/> {msg("stream_lab")}
+    <small>{total ? total + msg("optimizations") : msg("optimizations_off")}</small>
+    {#if t}<span>{t.fresh_fps.toFixed(1)} {msg("new_fps_reuse")} {t.reuse_pct.toFixed(1)}%</span>{/if}
     <b aria-hidden="true">{expanded ? "−" : "+"}</b>
   </summary>
   {#if expanded}
     {#if t}
       <dl>
         {#each [
-          ["视频载荷", t.actual_mbps.toFixed(1) + " Mbps"],
-          ["提交 / 新帧", t.xr_fps.toFixed(1) + " / " + t.fresh_fps.toFixed(1)],
-          ["复用 / 姿态异常", t.reuse_pct.toFixed(1) + "% / " + t.pose_jitter_pct.toFixed(1) + "%"],
-          ["解码积压 P95", !t.fresh_fps ? "—" : t.backlog.toFixed(0) + " 对"],
-          ["合成编码 P95", t.encode_p95_ms.toFixed(2) + " ms"],
-          ["TCP 往返", t.tcp_rtt_ms == null ? "—" : t.tcp_rtt_ms.toFixed(2) + " ms"],
-          ["TCP 重传", t.tcp_retrans_bytes == null ? "—" : (t.tcp_retrans_bytes / 1024).toFixed(1) + " KiB"],
-          ["TCP 在途数据", t.tcp_in_flight == null ? "—" : (t.tcp_in_flight / 1024).toFixed(1) + " KiB"],
-          ["收齐至预计显示 P95", !t.fresh_fps ? "—" : t.receive_to_pred_p95_ms.toFixed(1) + " ms"],
-          ["发送耗时 P95", t.send_p95_ms.toFixed(2) + " ms"],
-          ["收齐间隔 P95", !t.fresh_fps ? "—" : t.received_gap_p95_ms.toFixed(2) + " ms"],
-          ["左 / 右解码中位", !t.fresh_fps ? "—" : t.decode_left_ms.toFixed(1) + " / " + t.decode_right_ms.toFixed(1) + " ms"],
-          ["双眼出队差 P95", !t.fresh_fps ? "—" : t.pair_gap_p95_ms.toFixed(2) + " ms"],
-          ["双眼解码 P95", !t.fresh_fps ? "—" : t.decode_p95_ms.toFixed(2) + " ms"],
-          ["收齐至预计显示", !t.fresh_fps ? "—" : t.receive_to_pred_ms.toFixed(1) + " ms"],
-          ["取图至预计显示", !t.fresh_fps ? "—" : t.pick_to_pred_ms.toFixed(1) + " ms"],
-          ["源姿态至预计显示", !t.fresh_fps ? "—" : t.pose_to_pred_ms.toFixed(1) + " ms"],
-          ["到帧相位", t.phase_samples ? (t.phase_us / 1000).toFixed(2) + " ms" : "—"],
-          ["相位偏差 P90", t.phase_samples ? (t.phase_spread_us / 1000).toFixed(2) + " ms" : "—"],
-          ["Vulkan 快速合成", t.opaque_pct == null ? "—" : t.opaque_pct.toFixed(1) + "%"],
+          [msg("video_payload"), t.actual_mbps.toFixed(1) + " Mbps"],
+          [msg("submitted_new"), t.xr_fps.toFixed(1) + " / " + t.fresh_fps.toFixed(1)],
+          [msg("reuse_pose_errors"), t.reuse_pct.toFixed(1) + "% / " + t.pose_jitter_pct.toFixed(1) + "%"],
+          [msg("decode_backlog_p95"), !t.fresh_fps ? "—" : t.backlog.toFixed(0) + msg("pairs")],
+          [msg("composite_and_encode_p95"), t.encode_p95_ms.toFixed(2) + " ms"],
+          [msg("tcp_round_trip"), t.tcp_rtt_ms == null ? "—" : t.tcp_rtt_ms.toFixed(2) + " ms"],
+          [msg("tcp_retransmits"), t.tcp_retrans_bytes == null ? "—" : (t.tcp_retrans_bytes / 1024).toFixed(1) + " KiB"],
+          [msg("tcp_in_flight"), t.tcp_in_flight == null ? "—" : (t.tcp_in_flight / 1024).toFixed(1) + " KiB"],
+          [msg("receive_to_display_p95"), !t.fresh_fps ? "—" : t.receive_to_pred_p95_ms.toFixed(1) + " ms"],
+          [msg("send_time_p95"), t.send_p95_ms.toFixed(2) + " ms"],
+          [msg("receive_interval_p95"), !t.fresh_fps ? "—" : t.received_gap_p95_ms.toFixed(2) + " ms"],
+          [msg("median_decode_l_r"), !t.fresh_fps ? "—" : t.decode_left_ms.toFixed(1) + " / " + t.decode_right_ms.toFixed(1) + " ms"],
+          [msg("eye_dequeue_delta_p95"), !t.fresh_fps ? "—" : t.pair_gap_p95_ms.toFixed(2) + " ms"],
+          [msg("stereo_decode_p95"), !t.fresh_fps ? "—" : t.decode_p95_ms.toFixed(2) + " ms"],
+          [msg("receive_to_display"), !t.fresh_fps ? "—" : t.receive_to_pred_ms.toFixed(1) + " ms"],
+          [msg("acquire_to_display"), !t.fresh_fps ? "—" : t.pick_to_pred_ms.toFixed(1) + " ms"],
+          [msg("pose_to_display"), !t.fresh_fps ? "—" : t.pose_to_pred_ms.toFixed(1) + " ms"],
+          [msg("arrival_phase"), t.phase_samples ? (t.phase_us / 1000).toFixed(2) + " ms" : "—"],
+          [msg("phase_deviation_p90"), t.phase_samples ? (t.phase_spread_us / 1000).toFixed(2) + " ms" : "—"],
+          [msg("fast_vulkan_composition"), t.opaque_pct == null ? "—" : t.opaque_pct.toFixed(1) + "%"],
         ] as item}
           <div><dt>{item[0]}</dt><dd>{item[1]}</dd></div>
         {/each}
       </dl>
-      <p>最近 {t.samples} 次提交 · 有效相位 {t.phase_samples} 次。正相位表示双眼在唤醒后到达。预计显示时间由 OpenXR 提供。</p>
+      <p>{msg("last")} {t.samples} {msg("submissions_valid_phases")} {t.phase_samples} {msg("samples_positive_means_both_eyes_arrived_after")}</p>
     {:else}
-      <p>等待头显回传统计。旧版客户端会自动使用兼容模式。</p>
+      <p>{msg("waiting_for_stats_older_clients_use_compatibility")}</p>
     {/if}
     <fieldset disabled={busy}>
       <div class="options">
@@ -74,21 +75,21 @@
         {/each}
       </div>
       <div class="options">
-        <label>眼动中心滞回
+        <label>{msg("gaze_hysteresis")}
           <select value={settings.gaze_steps} onchange={e => update({gaze_steps: +e.currentTarget.value})}>
-            <option value={0}>关闭</option><option value={1}>0.25 格</option><option value={2}>0.5 格</option>
+            <option value={0}>{msg("disable")}</option><option value={1}>{msg("0_25_cells")}</option><option value={2}>{msg("0_5_cells")}</option>
           </select>
         </label>
-        <label>视频传输
+        <label>{msg("video_transport")}
           <select value={settings.flags & 16} onchange={e => update({flags: (settings.flags & ~16) | +e.currentTarget.value})}>
-            <option value={0}>TCP 整帧</option><option value={16}>TCP 双眼流水线</option>
+            <option value={0}>{msg("tcp_full_frame")}</option><option value={16}>{msg("tcp_stereo_pipeline")}</option>
           </select>
         </label>
       </div>
-      {#if settings.flags & 2}<p>事件唤醒 · {stream?.frame_event_active ? "已启用" : "等待驱动或使用轮询"}</p>{/if}
+      {#if settings.flags & 2}<p>{msg("event_wake")} {stream?.frame_event_active ? msg("enabled") : msg("driver_pending_or_polling")}</p>{/if}
       <div class="bottom">
-        <p>这些更改仅在本次运行中生效，重启串流核心后恢复默认设置。</p>
-        <button type="button" onclick={() => update(labDefaults)}><RotateCcw size={14}/>恢复默认</button>
+        <p>{msg("changes_reset_when_the_core_restarts")}</p>
+        <button type="button" onclick={() => update(labDefaults)}><RotateCcw size={14}/>{msg("restore_defaults")}</button>
       </div>
     </fieldset>
     {#if error}<p role="alert">{error}</p>{/if}

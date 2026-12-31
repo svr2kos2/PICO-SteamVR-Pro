@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
   import {
     currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type FaceChange, type GestureChange, type Snapshot,
@@ -25,18 +26,18 @@
   const presets = $derived(fusionOptions(core));
   const activeInputs = $derived(currentFusionSources(core));
   const fusionHelp = $derived(
-    "在 SteamVR 个人环境开启 PICO 手追并配对 Lighthouse 手柄。识别左右手后可分别切换，每次会话只支持一种手柄型号。" +
+    msg("use_personal_steamvr_enable_pico_hands_and") +
     (core.fusion_preset !== undefined
-      ? "指定预设只匹配该型号。自动识别会优先使用预设，再学习未知手柄的输入。"
-      : "Index 1.0 优先使用内置配置。其他型号首次正常注册时会学习输入，下次启动 SteamVR 生效。部分型号不兼容，保留普通输入。") +
-    "在 Dashboard 拿起手柄接管激光，放下恢复视线瞄准。扣扳机或捏合食指可换手点击，拖动时请先松开。更改融合不影响空间对齐。"
+      ? msg("presets_match_one_model_auto_checks_presets")
+      : msg("index_1_0_uses_built_in_settings")) +
+    msg("pick_up_a_controller_for_dashboard_laser")
   );
   const gestureHints: Record<string, string> = {
-    "psvrp.index": "在 Dashboard 看向目标，左右手都能捏合拇指和食指来点击。捏住并移动手掌可拖动，松开后再换手。",
-    "psvrp.swipes": "左手伸直食指和中指，收起无名指和小指。默认掌心朝下下滑打开 Dashboard，掌心朝上上滑关闭。",
-    "psvrp.middle": "左右手各有一个虚拟摇杆。伸直食指，捏合拇指和中指。在 Dashboard 中可锁定光标，移动手掌连续滚动。" +
-      "捏合时的掌心位置为中心，下移或前伸为前推，上移或后收为后拉，左右同向，松手回中。" +
-      "VRChat 默认左手移动（Move）、右手转向（Turn，动作名 Rotate）。融合侧沿用实体手柄的游戏绑定。",
+    "psvrp.index": msg("look_and_pinch_thumb_and_index_to"),
+    "psvrp.swipes": msg("extend_left_index_and_middle_fingers_only"),
+    "psvrp.middle": msg("extend_index_and_pinch_middle_finger_with") +
+      msg("pinch_at_center_down_or_forward_pushes") +
+      msg("vrchat_uses_left_move_and_right_rotate"),
   };
   const modules = $derived(core.gestures?.modules ?? []);
   const names = $derived(new Map(core.gestures?.destinations.map(d => [d.id, d.name])));
@@ -63,22 +64,22 @@
       <span class="tile"><Gamepad2 size={18}/></span>
       <div class="fusion-info">
         <div class="title-line">
-          <h2 id="fusion-label">手柄自动融合</h2>
-          <Help label="手柄自动融合" text={fusionHelp}/>
+          <h2 id="fusion-label">{msg("auto_controller_fusion")}</h2>
+          <Help label={msg("auto_controller_fusion")} text={fusionHelp}/>
         </div>
         <div id="fusion-note">
           {#if presets.unavailable}
-            <p role="status">已保存的预设在本机不可用，请重新选择</p>
+            <p role="status">{msg("preset_missing_select_another")}</p>
           {/if}
           {#if core.private_steamvr}
-            <p>请先在「设置」关闭私有 SteamVR 实例</p>
+            <p>{msg("disable_private_steamvr_in_settings")}</p>
           {:else if !fusion && !presets.unavailable}
-            <p>下次启动 SteamVR 时生效</p>
+            <p>{msg("applies_next_steamvr_launch")}</p>
           {/if}
           {#if fusion}<p role="status">{fusion}</p>{/if}
           {#if activeInputs.length}
-            <div class="fusion-sources" role="status" aria-label="当前输入来源">
-              <span>当前输入</span>
+            <div class="fusion-sources" role="status" aria-label={msg("current_input_source")}>
+              <span>{msg("current_input")}</span>
               {#each activeInputs as input (input.hand)}
                 <span class={["badge", { online: input.tracked }]}>
                   <i class="dot"></i>{input.hand} · {input.source}
@@ -128,38 +129,38 @@
 <div class="toolbar">
   <div class="card-title">
     <span class="tile"><Hand size={18}/></span>
-    <h2>手势模块</h2>
-    <Help label="手势模块" text="导入的 .wasm 模块默认停用。点击输出右侧的目标，选择兼容的设备、功能或模块输入，再启用模块。每项输出可发送给多个目标。可在 SteamVR Input 中为各应用改绑动作。"/>
+    <h2>{msg("gesture_modules")}</h2>
+    <Help label={msg("gesture_modules")} text={msg("imported_wasm_modules_start_disabled_assign_compatible")}/>
   </div>
   {#if core.gestures}
     <button class="link" disabled={busy} onclick={() => confirming = "reset"}>
-      <RotateCcw size={15}/>恢复默认
+      <RotateCcw size={15}/>{msg("restore_defaults")}
     </button>
     <button class="primary" disabled={busy} onclick={() => {
       confirming = null;
       edit({ command: "import_gesture" });
-    }}><FileUp size={16}/>导入模块</button>
+    }}><FileUp size={16}/>{msg("import_module")}</button>
   {/if}
 </div>
 
 {#if (error && !editing) || core.gestures?.error || !core.gestures}
   <div class="notice" role="alert">
-    <CircleAlert size={17}/>{error || core.gestures?.error || "当前核心不支持手势模块，请更新桌面程序。"}
+    <CircleAlert size={17}/>{error || core.gestures?.error || msg("update_desktop_app_for_gesture_modules")}
   </div>
 {/if}
 {#if core.gestures?.restart_required}
-  <div class="notice" role="status"><CircleAlert size={17}/>SteamVR 输入设备的配置已更改，请退出游戏并重启串流
-    <Help label="重启串流" text="退出游戏后，在概览页停止串流，再开启服务并连接头显。SteamVR 会自动重启。"/>
+  <div class="notice" role="status"><CircleAlert size={17}/>{msg("input_devices_changed_exit_game_and_restart")}
+    <Help label={msg("restart_stream")} text={msg("quit_game_stop_stream_in_overview_start")}/>
   </div>
 {/if}
 {#if confirming === "reset"}
   <div class="notice confirm">
-    <span>恢复预装模块和默认目标？已导入的模块会保留，清空其绑定并停用。</span>
-    <button disabled={busy} onclick={() => confirming = null}>取消</button>
+    <span>{msg("restore_bundled_modules_and_targets_imports_stay")}</span>
+    <button disabled={busy} onclick={() => confirming = null}>{msg("cancel")}</button>
     <button class="link" disabled={busy} onclick={() => {
       confirming = null;
       edit({ command: "reset_gestures" });
-    }}>确认恢复</button>
+    }}>{msg("confirm_restore")}</button>
   </div>
 {/if}
 
@@ -170,13 +171,13 @@
       {#if gesture.builtin && gestureHints[gesture.id]}
         <Help label={gesture.name} text={gestureHints[gesture.id]}/>
       {/if}
-      <span class="source">{gesture.builtin ? "预装" : "导入"}</span>
+      <span class="source">{gesture.builtin ? msg("bundled") : msg("imported")}</span>
       {#if !gesture.builtin}
         <span class="identifier">{gesture.id}</span>
-        <button class="remove" aria-label={"移除" + gesture.name} disabled={busy}
-          onclick={() => confirming = { remove: gesture.id }}><Trash2 size={15}/>移除</button>
+        <button class="remove" aria-label={msg("remove") + gesture.name} disabled={busy}
+          onclick={() => confirming = { remove: gesture.id }}><Trash2 size={15}/>{msg("remove")}</button>
       {/if}
-      <button class="switch" role="switch" aria-label={"启用" + gesture.name}
+      <button class="switch" role="switch" aria-label={msg("activate") + gesture.name}
         aria-checked={gesture.enabled} disabled={busy} onclick={() => {
           confirming = null;
           edit({ command: "enable_gesture", args: { id: gesture.id, enabled: !gesture.enabled } });
@@ -187,32 +188,32 @@
     {/if}
     {#if confirming && confirming !== "reset" && confirming.remove === gesture.id}
       <div class="notice confirm">
-        <span>移除此模块和它的绑定？原始文件不受影响。</span>
-        <button disabled={busy} onclick={() => confirming = null}>取消</button>
+        <span>{msg("remove_module_and_bindings_original_file_stays")}</span>
+        <button disabled={busy} onclick={() => confirming = null}>{msg("cancel")}</button>
         <button class="danger" disabled={busy} onclick={() => {
           confirming = null;
           edit({ command: "remove_gesture", args: { id: gesture.id } });
-        }}>确认移除</button>
+        }}>{msg("confirm_removal")}</button>
       </div>
     {/if}
     {#each gesture.inputs as input (input.id)}
       <div class="input-port">
-        <span class="kind">输入 · {gestureKinds[input.kind]}</span>
+        <span class="kind">{msg("input_alt")} {gestureKinds[input.kind]}</span>
         <span class="name">{input.name}</span>
-        <span class="origin">{sources.get("module:" + gesture.id + ":" + input.id) ?? "未连接"}</span>
+        <span class="origin">{sources.get("module:" + gesture.id + ":" + input.id) ?? msg("disconnected")}</span>
       </div>
     {/each}
     {#each gesture.outputs as output (output.id)}
       {const active = $derived(!!stream?.hands_enabled && gesture.enabled && !gesture.error && output.active)}
       <div class="output">
-        <span class="kind">输出 · {gestureKinds[output.kind]}</span>
+        <span class="kind">{msg("output_alt")} {gestureKinds[output.kind]}</span>
         <span class="name">{output.name}</span>
         <span class={["badge", { online: active }]}><i class="dot"></i>
-          {active ? (output.kind === "button" ? "已触发" : output.value.toFixed(2)) :
-            gesture.error ? "已暂停" : gesture.enabled ? "待触发" : "已停用"}
+          {active ? (output.kind === "button" ? msg("triggered") : output.value.toFixed(2)) :
+            gesture.error ? msg("paused") : gesture.enabled ? msg("armed") : msg("deactivated")}
         </span>
         <button class="targets" aria-haspopup="dialog"
-          aria-label={gesture.name + " · " + output.name + " 的目标"} disabled={busy}
+          aria-label={gesture.name + " · " + output.name + msg("targets")} disabled={busy}
           onclick={() => {
             confirming = null;
             editing = { id: gesture.id, output: output.id };
@@ -220,7 +221,7 @@
           {#each output.targets as target (target)}
             <span>{names.get(target) ?? target}</span>
           {:else}
-            <span class="empty">未绑定</span>
+            <span class="empty">{msg("unlinked")}</span>
           {/each}
           <ChevronDown size={15} />
         </button>

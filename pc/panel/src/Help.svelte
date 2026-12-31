@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { CircleHelp } from "@lucide/svelte";
 
   let { label, text }: { label: string; text: string } = $props();
@@ -73,7 +74,7 @@
 </script>
 
 <span class="help" role="presentation" onpointerenter={show} onpointerleave={leave}>
-  <button type="button" bind:this={trigger} aria-label={label + "说明"} aria-describedby={visible ? id : undefined}
+  <button type="button" bind:this={trigger} aria-label={msg("help_label", label)} aria-describedby={visible ? id : undefined}
     onfocus={show} onblur={hide} onclick={show}>
     <CircleHelp size={15} />
   </button>

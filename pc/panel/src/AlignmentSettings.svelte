@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { Axis3d, CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pencil, Plus, Trash2, View } from "@lucide/svelte";
   import { alignmentPhase, alignmentPhases, transformSources, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
   import AnchorDialog from "./AnchorDialog.svelte";
@@ -42,20 +43,20 @@
   const canUpdate = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_update;
   const canDelete = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_delete;
   const canPreview = (a: SpatialAnchor) => canEditAnchors && a.visible && a.can_preview;
-  const previewNote = "预览会暂停串流，SteamVR 将继续运行。在头显中退出预览后会自动恢复串流。";
+  const previewNote = msg("steamvr_stays_open_leave_preview_on_the");
   const noHeadsetDelete = $derived(canEditAnchors && visible > 0 && !anchors.some(canDelete));
   const activeAnchor = $derived(!cached && current?.source === "anchor" ? anchors.find(a => a.selected) : undefined);
   const anchorGuide = $derived.by(() => {
-    const storage = "添加、绑定或更新锚点时，将当前变换和位姿有效的基站记录保存到头显。下次定位到锚点后可自动恢复对齐。";
-    if (cached) return { text: "", help: "当前显示上次同步到这台电脑的锚点。连接头显并完成同步后可编辑。" };
-    if (!live) return { text: alignment.enabled && !privateMode ? "连接头显后同步" : "开启空间对齐后可用", help: storage };
-    if (!ready) return { text: catalogNote || (syncing ? "" : "等待头显同步锚点"), help: "旧版头显客户端请更新后重连。" };
-    if (manual) return { text: "本次操作结束后可保存", help: storage };
+    const storage = msg("adding_linking_or_updating_saves_the_transform");
+    if (cached) return { text: "", help: msg("last_sync_on_this_pc_connect_and") };
+    if (!live) return { text: alignment.enabled && !privateMode ? msg("syncs_on_connection") : msg("enable_spatial_alignment_first"), help: storage };
+    if (!ready) return { text: catalogNote || (syncing ? "" : msg("waiting_for_anchor_sync")), help: msg("update_the_headset_app_and_reconnect") };
+    if (manual) return { text: msg("save_when_finished"), help: storage };
     if (manageable && !canAdd && !alignment.valid_stations) {
-      return { text: "保存锚点需要至少一台基站的有效位姿", help: "请打开手柄或 Tracker，放到基站能看到的位置。" };
+      return { text: msg("a_valid_station_pose_is_required"), help: msg("turn_on_a_controller_or_tracker_in") };
     }
-    if (!canAdd && !anchors.some(canUpdate)) return { text: !working && !anchors.length ? "头显中暂无锚点" : "", help: storage };
-    return { text: "使用当前变换", help: storage };
+    if (!canAdd && !anchors.some(canUpdate)) return { text: !working && !anchors.length ? msg("no_anchors_on_headset") : "", help: storage };
+    return { text: msg("use_current_transform"), help: storage };
   });
 
   let details = $state.raw<{ target: string; request: Promise<AnchorDetails>; compare: boolean } | null>(null);
@@ -93,41 +94,41 @@
     <span class="tile"><LocateFixed size={18}/></span>
     <div>
       <div class="title-line">
-        <h2 id="alignment-label">空间对齐</h2>
-        <Help label="空间对齐" text="开启后可手动多点校准。头显锚点可自动恢复对齐，未授权锚点也能校准。关闭后撤销偏移并停止同步，独立的 OpenHouse 地图保持不变。旧版头显应用需更新后才能实时切换。"/>
+        <h2 id="alignment-label">{msg("spatial_alignment")}</h2>
+        <Help label={msg("spatial_alignment")} text={msg("multi_point_calibration_works_without_anchors_anchors")}/>
         {#if alignment.enabled && !privateMode}
           <span class={["badge", { online: alignment.applied, warning }]} role="status">
             {#if warning}<CircleAlert size={16}/>
             {:else if working && phase !== "active"}<LoaderCircle class="spin" size={16}/>
             {:else}<i class="dot"></i>{/if}
-            {alignmentPhases[phase] ?? "状态未知"}
+            {alignmentPhases[phase] ?? msg("status_unknown")}
           </span>
         {/if}
         {#if steamVrRunning && !privateMode && alignment.station_source === "openhouse"}
-          <span class="tag" title="本次使用 PSVRP 独立的 OpenHouse 房间地图。首次校准请在此会话中完成。">OpenHouse</span>
+          <span class="tag" title={msg("using_a_separate_openhouse_map_calibrate_in")}>OpenHouse</span>
         {/if}
       </div>
       <div id="alignment-note" class={{ warning }} role={warning ? "alert" : "status"}>
         {#if privateMode}
-          <p>私有 SteamVR 实例不支持空间对齐</p>
+          <p>{msg("private_steamvr_does_not_support_alignment")}</p>
         {:else if !alignment.enabled}
-          {#if external}<p>检测到外部变换，手柄融合继续使用实测变换。</p>{/if}
+          {#if external}<p>{msg("external_transform_detected_fusion_uses_measured_transform")}</p>{/if}
           {#if alignment.message}<p class="warning">{alignment.message}</p>{/if}
         {:else}
           {#if external}
-            <p class="title-line">检测到外部变换，已暂停自动对齐和手动校准。
-              <Help label="外部偏移" text="可用实测变换添加、绑定或更新锚点。撤销外部变换并经基站确认后，自动对齐会恢复。仅关闭校准工具窗口可能仍会保留偏移。"/>
+            <p class="title-line">{msg("external_transform_paused_auto_alignment_and_calibration")}
+              <Help label={msg("external_offset")} text={msg("add_link_or_update_using_measured_values")}/>
             </p>
           {/if}
           {#if locked}
-            <p>当前操作结束后可切换</p>
+            <p>{msg("switch_when_done")}</p>
           {/if}
           {#if alignment.message && !manual && !catalogNote}
             <p>{alignment.message}</p>
           {/if}
           {#if !cached && (alignment.position_error_mm != null || alignment.angle_error_deg != null)}
             <p class="difference">
-              锚点间偏差
+              {msg("anchor_deviation")}
               {#if alignment.position_error_mm != null}<b>{alignment.position_error_mm.toFixed(1)} mm</b>{/if}
               {#if alignment.angle_error_deg != null}<b>{alignment.angle_error_deg.toFixed(2)}°</b>{/if}
             </p>
@@ -137,7 +138,7 @@
     </div>
     {#if ready && !syncing && alignment.can_cancel}
       <button class="secondary" disabled={busy}
-        onclick={() => edit({ command: "alignment_action", args: { action: "cancel" } })}>取消操作</button>
+        onclick={() => edit({ command: "alignment_action", args: { action: "cancel" } })}>{msg("cancel_action")}</button>
     {/if}
     <button class="switch" role="switch" aria-labelledby="alignment-label"
       aria-describedby="alignment-note" aria-checked={alignment.enabled}
@@ -154,18 +155,18 @@
         <div class="line">
           <div class="card-title">
             <span class="tile"><Axis3d size={17}/></span>
-            <h3 id="transform-title">当前变换</h3>
-            <Help label="当前变换" text="本次会话从 Lighthouse 到 PICO 的变换，已计入调平补偿。旋转按偏航、俯仰、滚转（Y、X、Z）显示。保存锚点时使用经基站回读确认的实际变换。"/>
+            <h3 id="transform-title">{msg("current_transform")}</h3>
+            <Help label={msg("current_transform")} text={msg("lighthouse_to_pico_with_leveling_rotation_is")}/>
           </div>
           {#if current}
             <span class="tag" title={activeAnchor?.name || undefined}>{transformSources[current.source]}{activeAnchor ? " · " + (activeAnchor.name || activeAnchor.anchor) : ""}</span>
           {:else}
-            <span class="counts">等待定位</span>
+            <span class="counts">{msg("locating")}</span>
           {/if}
         </div>
       </div>
       {#if current}
-        <div class="matrix"><PoseRow source="当前变换" matrix={current.transform} components/></div>
+        <div class="matrix"><PoseRow source={msg("current_transform")} matrix={current.transform} components/></div>
       {/if}
     </section>
     {#if manual || alignment.can_manual !== undefined}
@@ -184,27 +185,27 @@
       <div class="line">
         <div class="card-title">
           <span class="tile"><MapPin size={16}/></span>
-          <h3 id="anchors-title" tabindex="-1">空间锚点</h3>
-          <Help label="空间锚点" text={anchorGuide.help}/>
+          <h3 id="anchors-title" tabindex="-1">{msg("spatial_anchors")}</h3>
+          <Help label={msg("spatial_anchors")} text={anchorGuide.help}/>
         </div>
         {#if cached}
-          <span class="tag pending-location">上次同步 · 只读</span>
-          <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved}</span>
+          <span class="tag pending-location">{msg("last_sync_read_only")}</span>
+          <span class="counts">{msg("total")} {anchors.length} {msg("linked_alt")} {alignment.saved}</span>
         {:else if ready}
-          <span class="counts">共 {anchors.length} 个 · 已绑定 {alignment.saved} · 已定位 {visible}</span>
+          <span class="counts">{msg("total")} {anchors.length} {msg("linked_alt")} {alignment.saved} {msg("located")} {visible}</span>
         {/if}
       </div>
       <button class="primary" disabled={busy || !canAdd}
         onclick={() => edit({ command: "alignment_action", args: { action: "add" } })}>
-        <Plus size={17}/>添加锚点
+        <Plus size={17}/>{msg("add_anchor")}
       </button>
     </div>
     {#if anchorGuide.text}<p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>{anchorGuide.text}</p>{/if}
     {#if noHeadsetDelete}
-      <p class="hint" title="旧版头显客户端请更新后重连。">暂时无法从头显删除锚点</p>
+      <p class="hint" title={msg("update_the_headset_app_and_reconnect")}>{msg("cannot_delete_from_headset_now")}</p>
     {/if}
     {#if anchors.some(canPreview)}
-      <p class="hint" id="anchor-preview-note" title={previewNote}>预览会暂停串流，退出预览后自动恢复</p>
+      <p class="hint" id="anchor-preview-note" title={previewNote}>{msg("preview_pauses_streaming_until_you_exit")}</p>
     {/if}
     {#if anchors.length}
       <ul>
@@ -216,21 +217,21 @@
               </span>
               <div class="description">
                 <div class="line">
-                  <strong>{item.name || "锚点 " + item.anchor}</strong>
+                  <strong>{item.name || msg("anchor") + item.anchor}</strong>
                   {#if item === activeAnchor}
-                    <span class="tag selected">当前使用</span>
+                    <span class="tag selected">{msg("in_use")}</span>
                   {:else if !cached && item.visible}
-                    <span class="tag">已定位</span>
+                    <span class="tag">{msg("located_alt")}</span>
                   {:else if !cached}
-                    <span class="tag pending-location" title="定位后可更新或删除锚点">未定位</span>
+                    <span class="tag pending-location" title={msg("locate_to_update_or_delete")}>{msg("not_located")}</span>
                   {/if}
                 </div>
                 <div class="metadata">
                   {#if item.name}<span>{item.anchor}</span>{/if}
                   {#if item.saved}
-                    <span>已保存 {item.stations} 台基站{#if item.stations > item.live_stations}（保存时驱动位姿有效 {item.live_stations} 台）{/if}</span>
+                    <span>{msg("saved")} {item.stations} {msg("stations")}{#if item.stations > item.live_stations}{msg("valid_when_saved")} {item.live_stations} {msg("stations_alt")}{/if}</span>
                   {:else}
-                    <span>未绑定对齐</span>
+                    <span>{msg("no_alignment")}</span>
                   {/if}
                 </div>
               </div>
@@ -238,26 +239,26 @@
                 {#if canPreview(item)}
                   <button class="link" disabled={busy} title={previewNote} aria-describedby="anchor-preview-note"
                     onclick={() => edit({ command: "alignment_action", args: { action: "preview", target: item.target } })}>
-                    <View size={15}/>在头显中预览
+                    <View size={15}/>{msg("preview_in_vr")}
                   </button>
                 {/if}
                 <button class="link" disabled={busy || (!cached && (!ready || syncing))}
-                  onclick={() => details = { target: item.target, request: readDetails(item.target), compare: canCompare(item) }}>详细信息</button>
+                  onclick={() => details = { target: item.target, request: readDetails(item.target), compare: canCompare(item) }}>{msg("details")}</button>
                 {#if canUpdate(item)}
                   <button class="link" disabled={busy}
                     onclick={() => dialog = { action: "update", anchor: item, source: current?.source, activeTarget: activeAnchor?.target }}>
-                    {item.saved ? "更新锚点" : "绑定对齐"}
+                    {item.saved ? msg("update_anchor") : msg("link_alignment")}
                   </button>
                 {/if}
-                <button class="icon" title="重命名" aria-label="重命名" disabled={busy || !canEditAnchors}
+                <button class="icon" title={msg("rename")} aria-label={msg("rename")} disabled={busy || !canEditAnchors}
                   onclick={() => dialog = { action: "rename", anchor: item }}><Pencil size={16}/></button>
                 {#if item.saved}
                   <button class="local" disabled={busy || !canEditAnchors}
-                    onclick={() => dialog = { action: "forget", anchor: item }}>解除绑定</button>
+                    onclick={() => dialog = { action: "forget", anchor: item }}>{msg("unlink")}</button>
                 {/if}
                 {#if canDelete(item)}
                   <button class="remove" disabled={busy}
-                    onclick={() => dialog = { action: "delete", anchor: item }}><Trash2 size={15}/>删除锚点</button>
+                    onclick={() => dialog = { action: "delete", anchor: item }}><Trash2 size={15}/>{msg("delete_anchor")}</button>
                 {/if}
               </div>
             </div>

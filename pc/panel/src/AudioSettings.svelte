@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { ChevronDown, Mic, Volume2 } from "@lucide/svelte";
   import Help from "./Help.svelte";
   import { direction, hasDevice, micSources, pendingAudio, type Audio, type Snapshot } from "./model";
@@ -15,9 +16,9 @@
   const missingOutput = $derived(!!audio.output_id && !hasDevice(core?.outputs, audio.output_id));
   const active = $derived(core?.active_audio);
   const activeOutput = $derived(active?.output_id
-    ? core?.outputs.find(d => d.id === active?.output_id)?.name ?? "原播放设备"
-    : "系统默认播放设备");
-  const activeInput = $derived(core?.devices.find(d => d.id === active?.device_id)?.name ?? "原录音设备");
+    ? core?.outputs.find(d => d.id === active?.output_id)?.name ?? msg("previous_output")
+    : msg("system_default_output"));
+  const activeInput = $derived(core?.devices.find(d => d.id === active?.device_id)?.name ?? msg("previous_input"));
 </script>
 
 <div class="routes">
@@ -26,21 +27,21 @@
       <span class="tile"><Volume2 size={18}/></span>
       <div>
         <div class="title-line">
-          <h2 id="sound-label">音频输出</h2>
-          <Help label="音频输出" text="头显可听到所选播放设备的全部声音。电脑继续播放，Windows 默认设备保持不变。请仅在可信局域网开启。" />
+          <h2 id="sound-label">{msg("audio_output")}</h2>
+          <Help label={msg("audio_output")} text={msg("the_headset_hears_all_audio_on_this")} />
         </div>
-        <p>电脑 → 头显</p>
+        <p>{msg("pc_headset")}</p>
       </div>
       <button class="switch" role="switch" aria-labelledby="sound-label" aria-describedby="output-note"
         aria-checked={!!core && audio.downlink} disabled={disabled || (missingOutput && !audio.downlink)}
         onclick={() => edit({ downlink: !audio.downlink })}></button>
     </div>
-    <label for="output">Windows 播放设备</label>
+    <label for="output">{msg("windows_playback_device")}</label>
     <div class="select-wrap">
       <select id="output" title={core?.outputs.find(d => d.id === audio.output_id)?.name} disabled={disabled} value={core ? audio.output_id ?? "" : ""}
         onchange={(e) => edit({ output_id: e.currentTarget.value || null })}>
-        <option value="">{core ? "系统默认播放设备" : "等待核心连接"}</option>
-        {#if core && missingOutput}<option value={audio.output_id} disabled>原播放设备不可用</option>{/if}
+        <option value="">{core ? msg("system_default_output") : msg("waiting_for_core")}</option>
+        {#if core && missingOutput}<option value={audio.output_id} disabled>{msg("previous_output_unavailable")}</option>{/if}
         {#each core?.outputs ?? [] as device}
           <option value={device.id}>{device.name}</option>
         {/each}
@@ -48,15 +49,15 @@
       <ChevronDown size={16}/>
     </div>
     {#if core && missingOutput}
-      <p class="warning">播放设备已离线，请重新选择</p>
+      <p class="warning">{msg("output_offline_select_another")}</p>
     {/if}
-    <p id="output-note">头显将收到此设备的全部声音</p>
+    <p id="output-note">{msg("shares_all_audio_on_this_device")}</p>
     <div class="current" role="status">
       <span class={["badge", { online: core?.downlink_active }]}>
         <span class="dot"></span><span>{direction(core, "downlink")}</span>
       </span>
-      {#if core?.downlink_active}<p>当前使用 {activeOutput}</p>{/if}
-      {#if core?.downlink_active && pendingAudio(core, "downlink")}<p>新设备下次连接生效</p>{/if}
+      {#if core?.downlink_active}<p>{msg("in_use")} {activeOutput}</p>{/if}
+      {#if core?.downlink_active && pendingAudio(core, "downlink")}<p>{msg("new_device_on_reconnect")}</p>{/if}
     </div>
   </section>
 
@@ -65,26 +66,26 @@
       <span class="tile"><Mic size={18}/></span>
       <div>
         <div class="title-line">
-          <h2 id="mic-label">音频输入</h2>
-          <Help label="音频输入" text="在头显上允许录音，并在 VRChat 或 Discord 中选择同名录音设备。可启用 PICO 或 Steam 虚拟麦克风，也可安装 VB-CABLE 后刷新设备列表。&#10;https://vb-audio.com/Cable/" />
+          <h2 id="mic-label">{msg("audio_input")}</h2>
+          <Help label={msg("audio_input")} text={msg("allow_recording_and_select_the_same_mic")} />
         </div>
-        <p>头显 → 电脑</p>
+        <p>{msg("headset_pc")}</p>
       </div>
       <button class="switch" role="switch" aria-labelledby="mic-label" aria-describedby="input-note"
         aria-checked={!!core && audio.uplink} disabled={disabled || (!chosen && !audio.uplink)}
         onclick={() => edit({ uplink: !audio.uplink })}></button>
     </div>
-    <label for="device">Windows 录音设备</label>
+    <label for="device">{msg("windows_recording_device")}</label>
     <div class="select-wrap">
       <select id="device" title={core?.devices.find(d => d.id === audio.device_id)?.name}
         disabled={disabled || !core?.devices.length}
         value={core ? audio.device_id ?? "" : ""}
         onchange={(e) => edit({ device_id: e.currentTarget.value || null })}>
         <option value="" disabled={audio.uplink}>
-          {!core ? "等待核心连接" : !core.devices.length ? "未检测到虚拟麦克风" : "选择虚拟麦克风"}
+          {!core ? msg("waiting_for_core") : !core.devices.length ? msg("no_virtual_mic") : msg("select_virtual_mic")}
         </option>
         {#if core && audio.device_id && !chosen}
-          <option value={audio.device_id} disabled>原录音设备不可用</option>
+          <option value={audio.device_id} disabled>{msg("previous_input_unavailable")}</option>
         {/if}
         {#each core?.devices ?? [] as device}
           <option value={device.id}>{device.name}</option>
@@ -93,14 +94,14 @@
       <ChevronDown size={16}/>
     </div>
     <p id="input-note" class={{ warning: core && !chosen && (audio.device_id || !core.devices.length) }}>
-      {#if !core}等待连接
-      {:else if !core.devices.length}请启用虚拟麦克风后刷新
-      {:else if !chosen}{audio.device_id ? "录音设备已离线，请重新选择" : "请先选择虚拟麦克风"}
-      {:else}需在头显上允许录音{/if}
+      {#if !core}{msg("awaiting_connection")}
+      {:else if !core.devices.length}{msg("enable_a_virtual_mic_and_refresh")}
+      {:else if !chosen}{audio.device_id ? msg("input_offline_select_another") : msg("select_a_virtual_mic_first")}
+      {:else}{msg("allow_recording_on_headset")}{/if}
     </p>
     <div class="title-line">
-      <label for="mic-source">麦克风处理模式</label>
-      <Help label="处理模式" text="原始采集会请求未经处理的声音。其他模式使用头显系统对应的音频处理，实际效果取决于系统。&#10;所选模式 · {audio.mic_source}" />
+      <label for="mic-source">{msg("mic_processing")}</label>
+      <Help label={msg("processing")} text={msg("raw_requests_unprocessed_sound_other_modes_depend") + " " + audio.mic_source} />
     </div>
     <div class="select-wrap">
       <select id="mic-source" title={audio.mic_source} disabled={disabled} value={audio.mic_source}
@@ -115,8 +116,8 @@
       <span class={["badge", { online: core?.uplink_active }]}>
         <span class="dot"></span><span>{direction(core, "uplink")}</span>
       </span>
-      {#if core?.uplink_active && active}<p>当前使用 {activeInput} · {micSources[active.mic_source]}</p>{/if}
-      {#if core?.uplink_active && pendingAudio(core, "uplink")}<p>新设置下次连接生效</p>{/if}
+      {#if core?.uplink_active && active}<p>{msg("in_use")} {activeInput} · {micSources[active.mic_source]}</p>{/if}
+      {#if core?.uplink_active && pendingAudio(core, "uplink")}<p>{msg("changes_apply_on_reconnect")}</p>{/if}
     </div>
   </section>
 </div>

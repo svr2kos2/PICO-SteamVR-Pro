@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import Help from "./Help.svelte";
   import { CircleAlert, Eye, ScanLine } from "@lucide/svelte";
   import type { HeadsetChange, Passthrough, headsetReport, projectionStatus } from "./model";
@@ -25,18 +26,18 @@
     <span class="tile"><Eye size={18}/></span>
     <div>
       <div class="title-line">
-        <h2 id="passthrough-title" tabindex="-1">透视</h2>
-        <Help label="透视" text="开启后可用旋钮或手势调节透视强度。打开开关不会立即显示实景。"/>
+        <h2 id="passthrough-title" tabindex="-1">{msg("passthrough")}</h2>
+        <Help label={msg("passthrough")} text={msg("use_dial_or_gestures_to_raise_passthrough")}/>
       </div>
       <p id="passthrough-note" role="status" class={{ warning: settings.enabled && headset.supported === false }}>
-        {#if settings.enabled && headset.supported === false}当前头显应用不支持透视
+        {#if settings.enabled && headset.supported === false}{msg("headset_app_lacks_passthrough")}
         {:else if streaming && (settings.enabled || headset.active || headset.report?.arm_active)}
-          {#if headset.report?.arm_active}手臂透视已生效
-          {:else if headset.active === true}正在显示实景
-          {:else if headset.active === false}当前为全虚拟画面
-          {:else if headset.legacy}头显应用不回报画面状态
-          {:else}等待头显回报画面状态{/if}
-        {:else}用旋钮或手势调节强度{/if}
+          {#if headset.report?.arm_active}{msg("arm_passthrough_active")}
+          {:else if headset.active === true}{msg("showing_surroundings")}
+          {:else if headset.active === false}{msg("currently_vr_only")}
+          {:else if headset.legacy}{msg("display_status_unsupported")}
+          {:else}{msg("waiting_for_display_status")}{/if}
+        {:else}{msg("adjust_with_dial_or_gestures")}{/if}
       </p>
     </div>
     <button class="switch" role="switch" aria-labelledby="passthrough-title" aria-describedby="passthrough-note"
@@ -45,11 +46,11 @@
   <div class="option sub">
     <div>
       <div class="title-line">
-        <h3 id="arms-title">手臂透视</h3>
-        <Help label="手臂透视" text={"开启时通过 ADB 按需设置两个头显标志\n" +
+        <h3 id="arms-title">{msg("arm_passthrough")}</h3>
+        <Help label={msg("arm_passthrough")} text={msg("sets_two_flags_via_adb_as_needed") +
           "debug.pxr.seg.mask.canopenbyapp=0\n" +
           "debug.pxr.seg.mask.enable=1\n" +
-          "单独关闭时只将 enable 设为 0。关闭透视总开关或结束串流后恢复原值。" +
+          msg("turning_this_off_sets_enable_to_0") +
           (headset.armAlert ? "\n" + headset.armAlert : "")}/>
       </div>
       {#if headset.armError}
@@ -65,11 +66,11 @@
   <div class="option sub">
     <div>
       <div class="title-line">
-        <h3 id="overlay-title">不透视 Overlay</h3>
-        <Help label="浮窗保护" text="全景透视时，SteamVR 单独合成的浮窗和菜单保持原有可见度。游戏画面内的界面仍会随背景淡出。"/>
+        <h3 id="overlay-title">{msg("opaque_overlays")}</h3>
+        <Help label={msg("overlay_protection")} text={msg("keep_steamvr_overlays_and_menus_visible_in")}/>
       </div>
       {#if settings.enabled && settings.protect_overlay && headset.extensionUnsupported && headset.supported !== false}
-        <p class="warning" role="status">当前头显应用不支持浮窗保护</p>
+        <p class="warning" role="status">{msg("overlay_protection_unsupported")}</p>
       {/if}
     </div>
     <button class="switch" role="switch" aria-labelledby="overlay-title"
@@ -79,8 +80,8 @@
     <span class="tile"><ScanLine size={18}/></span>
     <div>
       <div class="title-line">
-        <h2 id="projection-title">标定投影</h2>
-        <Help label="标定投影" text="开启后，虚拟画面将与透视画面对齐。"/>
+        <h2 id="projection-title">{msg("calibrated_projection")}</h2>
+        <Help label={msg("calibrated_projection")} text={msg("align_virtual_imagery_with_passthrough")}/>
       </div>
       <p id="projection-status" role="status" class={{ warning: projection.warning }}>{projection.text}</p>
     </div>

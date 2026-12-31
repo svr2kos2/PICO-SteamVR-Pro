@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg, diagnostic } from "./i18n.ts";
   import { Play, RefreshCw, Square, Wifi } from "@lucide/svelte";
   import { phases, type Snapshot } from "./model";
 
@@ -17,7 +18,7 @@
   const phase = $derived(core?.phase);
   const session = $derived(core ? phases[core.phase] : null);
   const stream = $derived(core?.stream);
-  const error = $derived(streamError || stream?.error);
+  const error = $derived(streamError || (stream?.error && diagnostic(stream.error, msg("check_device_connection"))));
   // A retained session still has a peer and the previous frame's timings.
   const connected = $derived(phase === "connected" || phase === "streaming");
   const address = $derived(connected ? core?.peer :
@@ -27,11 +28,11 @@
 <section class="session" aria-labelledby="session-title">
   <div class="transport"><Wifi size={23} />Wi-Fi</div>
   <div class="state" role="status">
-    <h1 id="session-title">{core ? session?.[0] ?? "未知会话状态" : failed ? "尚未连接核心" : "正在连接核心"}</h1>
+    <h1 id="session-title">{core ? session?.[0] ?? msg("unknown_session") : failed ? msg("core_disconnected") : msg("connecting_to_core")}</h1>
     {#if !core}
-      <p>{failed || "正在读取状态"}</p>
+      <p>{failed || msg("reading_status")}</p>
     {:else if !error || phase === "reconnecting"}
-      <p>{exitReminder || session?.[1] || "请检查版本"}</p>
+      <p>{exitReminder || session?.[1] || msg("check_versions")}</p>
     {/if}
     {#if core && error}<p class="error" role="alert">{error}</p>{/if}
   </div>
@@ -39,35 +40,35 @@
   <div class="metrics">
     {#if address}
       <div class="address">
-        <span>{connected ? "头显地址" : "本机地址"}</span>
+        <span>{connected ? msg("headset_ip") : msg("pc_address")}</span>
         <strong>{address}</strong>
       </div>
     {/if}
     {#if phase === "streaming" && stream}
-      <div><span>发送帧率</span><strong>{stream.fps.toFixed(1)} fps</strong></div>
-      <div><span>编码耗时</span><strong>{(stream.encode_us / 1000).toFixed(1)} ms</strong></div>
+      <div><span>{msg("frame_rate")}</span><strong>{stream.fps.toFixed(1)} fps</strong></div>
+      <div><span>{msg("encode_time")}</span><strong>{(stream.encode_us / 1000).toFixed(1)} ms</strong></div>
     {:else if phase === "reconnecting"}
-      <div><span>SteamVR</span><strong>运行中</strong></div>
+      <div><span>SteamVR</span><strong>{msg("running")}</strong></div>
     {/if}
   </div>
 
   <div class="controls">
     {#if core}
       <button class="toggle" disabled={busy || phase === "stopping"} onclick={toggleStream}
-        title={canStart ? "仅在可信局域网开启，同网段设备可直接连接" : phase === "listening" ? "停止接受头显连接" : "停止串流并关闭本次启动的 SteamVR"}>
+        title={canStart ? msg("use_a_trusted_lan_only_any_device") : phase === "listening" ? msg("stop_accepting_connections") : msg("end_stream_and_close_this_steamvr_session")}>
         {#if canStart}
-          <Play size={16} />开启服务
+          <Play size={16} />{msg("start_service")}
         {:else}
-          <Square size={15} />{phase === "listening" ? "关闭服务" : "停止串流"}
+          <Square size={15} />{phase === "listening" ? msg("stop_service") : msg("stop_stream")}
         {/if}
       </button>
       <button class="refresh" disabled={loading || busy} onclick={refresh}
-        aria-label="刷新状态" title="重新读取串流状态、设置和音频设备">
+        aria-label={msg("refresh_status")} title={msg("reload_session_settings_and_audio_devices")}>
         <span class={{ spin: loading }}><RefreshCw size={17} /></span>
       </button>
     {:else}
       <button class="toggle" disabled={loading || busy} onclick={refresh}>
-        <span class={{ spin: loading }}><RefreshCw size={16} /></span>重新连接
+        <span class={{ spin: loading }}><RefreshCw size={16} /></span>{msg("reconnect")}
       </button>
     {/if}
   </div>

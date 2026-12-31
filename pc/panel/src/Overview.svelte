@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg, quantity } from "./i18n.ts";
   import { ChevronRight, Hand, Headphones, Monitor, Scan, Settings } from "@lucide/svelte";
   import {
     alignmentPhase, alignmentPhases, audioSummary, codecs, direction, encoderPresets, fusionOptions,
@@ -24,32 +25,32 @@
   const live = $derived(core.phase === "streaming" ? core.stream : null);
   const fusion = $derived.by(() => {
     const preset = core.stream?.fusion_preset ?? core.fusion_preset;
-    if (preset) return fusionOptions(core).names.get(preset) ?? "预设不可用";
-    return core.index_fusion == null ? "—" : core.index_fusion ? "已开启" : "已关闭";
+    if (preset) return fusionOptions(core).names.get(preset) ?? msg("preset_unavailable");
+    return core.index_fusion == null ? "—" : core.index_fusion ? msg("on") : msg("off");
   });
   const modules = $derived(core.gestures?.modules);
   const alignment = $derived(core.alignment);
   const privateMode = $derived(steamVr.active ?? steamVr.saved);
   const alignmentState = $derived.by(() => {
     if (!alignment) return "—";
-    if (!alignment.enabled) return "已关闭";
-    if (privateMode) return "私有实例不支持";
-    return alignmentPhases[alignmentPhase(alignment)] ?? "未知";
+    if (!alignment.enabled) return msg("off");
+    if (privateMode) return msg("unavailable_in_private_mode");
+    return alignmentPhases[alignmentPhase(alignment)] ?? msg("unknown");
   });
   const passthrough = $derived.by(() => {
     if (!core.passthrough) return "—";
-    if (headset?.report?.arm_active) return "手臂透视";
-    if (headset?.active) return "全景透视";
-    if (!core.passthrough.enabled) return "已关闭";
-    if (headset?.supported === false) return "不支持";
-    if (headset?.active === false) return "全虚拟画面";
-    return live ? "未回报" : "已启用";
+    if (headset?.report?.arm_active) return msg("arm_passthrough");
+    if (headset?.active) return msg("full_passthrough");
+    if (!core.passthrough.enabled) return msg("off");
+    if (headset?.supported === false) return msg("unsupported");
+    if (headset?.active === false) return msg("vr_only");
+    return live ? msg("no_report") : msg("enabled");
   });
 </script>
 
 {#snippet heading(page: Destination, Icon: typeof Monitor, title: string, note = "")}
   <h2>
-    <button id={"open-" + page} aria-label={page === "settings" ? title : title + "设置"} onclick={() => navigate(page)}>
+    <button id={"open-" + page} aria-label={page === "settings" ? title : msg("settings_label", title)} onclick={() => navigate(page)}>
       <span class="icon"><Icon size={18} /></span>
       {title}{#if note}<small>{note}</small>{/if}
       <ChevronRight size={17} />
@@ -58,21 +59,21 @@
 {/snippet}
 
 <div class="overview">
-  <section id="overview-video" aria-label="画面">
-    {@render heading("video", Monitor, "画面", active ? "本次会话" : "已保存")}
+  <section id="overview-video" aria-label={msg("video")}>
+    {@render heading("video", Monitor, msg("video"), active ? msg("this_session") : msg("saved"))}
     <dl>
-      <dt title="SteamVR 推荐渲染尺寸">单眼分辨率</dt>
+      <dt title={msg("recommended_steamvr_render_size")}>{msg("per_eye")}</dt>
       <dd>{#if quality}{picture(quality).render}<span class="detail">{quality.name}</span>{:else}—{/if}</dd>
-      <dt>目标码率</dt><dd>{video.mbps} Mbps</dd>
-      <dt>编码格式</dt><dd>{codec?.name}<span class="detail">{codec?.detail}</span></dd>
-      <dt>编码质量</dt><dd>{preset?.name}<span class="detail">{preset?.detail}</span></dd>
+      <dt>{msg("target_bitrate")}</dt><dd>{video.mbps} Mbps</dd>
+      <dt>{msg("codec")}</dt><dd>{codec?.name}<span class="detail">{codec?.detail}</span></dd>
+      <dt>{msg("quality")}</dt><dd>{preset?.name}<span class="detail">{preset?.detail}</span></dd>
     </dl>
   </section>
 
-  <section id="overview-audio" aria-label="音频">
-    {@render heading("audio", Headphones, "音频")}
+  <section id="overview-audio" aria-label={msg("audio")}>
+    {@render heading("audio", Headphones, msg("audio"))}
     <dl>
-      <dt>输出设备</dt>
+      <dt>{msg("output_device")}</dt>
       <dd title={audio.output + " · " + outputState}>
         {#if core.downlink_active}<span class="online" role="img" aria-label={outputState}><i class="dot"></i></span>{/if}
         <span class="name">{audio.output}</span>
@@ -80,69 +81,69 @@
           <span class="detail">{outputState}</span>
         {/if}
       </dd>
-      <dt>输入设备</dt><dd><span class="name" title={audio.input}>{audio.input}</span></dd>
-      <dt>麦克风</dt>
+      <dt>{msg("input_device")}</dt><dd><span class="name" title={audio.input}>{audio.input}</span></dd>
+      <dt>{msg("microphone")}</dt>
       <dd class={{ online: core.uplink_active }}>{#if core.uplink_active}<i class="dot"></i>{/if}{direction(core, "uplink")}</dd>
-      <dt>处理模式</dt><dd>{audio.mode}</dd>
+      <dt>{msg("processing")}</dt><dd>{audio.mode}</dd>
     </dl>
   </section>
 
-  <section id="overview-input" aria-label="输入">
-    {@render heading("input", Hand, "输入")}
+  <section id="overview-input" aria-label={msg("input")}>
+    {@render heading("input", Hand, msg("input"))}
     <dl>
-      <dt>手部追踪</dt>
-      <dd title="显示头显的手部追踪状态。手柄接管情况见输入页的「手柄自动融合」。">
-        {#if !live}等待串流
-        {:else if !live.hands_enabled}<span title="请在头显上允许手部追踪后重新连接">未启用</span>
+      <dt>{msg("hand_tracking")}</dt>
+      <dd title={msg("for_controller_takeover_see_input_controller_fusion")}>
+        {#if !live}{msg("waiting_for_stream")}
+        {:else if !live.hands_enabled}<span title={msg("allow_hand_tracking_on_the_headset_and")}>{msg("disabled")}</span>
         {:else}
-          {#each ["左手", "右手"] as hand, side}
+          {#each [msg("left"), msg("right")] as hand, side}
             {const tracked = $derived(live.hands_active[side])}
-            <span class={["badge", { online: tracked }]}><i class="dot"></i>{hand}{tracked ? "已追踪" : "未追踪"}</span>
+            <span class={["badge", { online: tracked }]}><i class="dot"></i>{hand}{tracked ? msg("tracked") : msg("lost")}</span>
           {/each}
         {/if}
       </dd>
-      <dt>眼动追踪</dt>
+      <dt>{msg("eye_tracking")}</dt>
       <dd>
-        {#if !live}等待串流
+        {#if !live}{msg("waiting_for_stream")}
         {:else}
-          <span class={["badge", { online: live.gaze_active }]} title={live.gaze_active ? undefined : "请在头显上允许眼动追踪后重新连接"}>
-            <i class="dot"></i>{live.gaze_active ? "已就绪" : "暂无数据"}
+          <span class={["badge", { online: live.gaze_active }]} title={live.gaze_active ? undefined : msg("allow_eye_tracking_on_the_headset_and")}>
+            <i class="dot"></i>{live.gaze_active ? msg("ready") : msg("no_data")}
           </span>
         {/if}
       </dd>
-      <dt>手柄融合</dt><dd><span class="name" title={fusion}>{fusion}</span></dd>
-      <dt>手势模块</dt>
-      <dd>{#if modules}已启用 {modules.filter(m => m.enabled).length} / {modules.length}{:else}—{/if}</dd>
+      <dt>{msg("controller_fusion")}</dt><dd><span class="name" title={fusion}>{fusion}</span></dd>
+      <dt>{msg("gesture_modules")}</dt>
+      <dd>{#if modules}{msg("enabled")} {modules.filter(m => m.enabled).length} / {modules.length}{:else}—{/if}</dd>
     </dl>
   </section>
 
-  <section id="overview-environment" aria-label="环境">
-    {@render heading("environment", Scan, "环境")}
+  <section id="overview-environment" aria-label={msg("environment")}>
+    {@render heading("environment", Scan, msg("environment"))}
     <dl>
-      <dt>透视</dt><dd>{passthrough}</dd>
-      <dt>空间对齐</dt><dd class={{ online: alignment?.applied }}>{alignmentState}</dd>
-      <dt>空间锚点</dt>
+      <dt>{msg("passthrough")}</dt><dd>{passthrough}</dd>
+      <dt>{msg("spatial_alignment")}</dt><dd class={{ online: alignment?.applied }}>{alignmentState}</dd>
+      <dt>{msg("spatial_anchors")}</dt>
       <dd>
         {#if alignment && (alignment.cached || alignment.catalog_ready)}
-          {#if alignment.cached}<span class="detail">上次同步</span>{/if}
-          已绑定 {alignment.saved} 个
+          {#if alignment.cached}<span class="detail">{msg("last_sync")}</span>{/if}
+          {msg("linked")} {alignment.saved} {quantity(alignment.saved, "one_anchor", "anchors")}
         {:else}—{/if}
       </dd>
-      <dt>基站</dt>
+      <dt>{msg("base_stations")}</dt>
       <dd>
         {#if alignment?.station_status_known}
-          {alignment.online_stations} 台在线<span class="detail">{alignment.valid_stations} 台位姿有效</span>
+          {alignment.online_stations} {msg("online")}<span class="detail">{alignment.valid_stations} {msg("valid_poses")}</span>
         {:else}—{/if}
       </dd>
     </dl>
   </section>
 
-  <section id="overview-settings" aria-label="通用设置">
-    {@render heading("settings", Settings, "通用设置")}
+  <section id="overview-settings" aria-label={msg("general_settings")}>
+    {@render heading("settings", Settings, msg("general_settings"))}
     <dl>
-      <dt>SteamVR 环境</dt>
-      <dd>{privateMode ? "私有实例" : "个人环境"}{#if steamVr.pending}<span class="detail">下次切换</span>{/if}</dd>
-      <dt>共享输入数据</dt><dd>{core.sharing_error ? "异常" : core.share_inputs ? "已开启" : "已关闭"}</dd>
+      <dt>{msg("steamvr_mode")}</dt>
+      <dd>{privateMode ? msg("private") : msg("personal")}{#if steamVr.pending}<span class="detail">{msg("next_launch_mode")}</span>{/if}</dd>
+      <dt>{msg("share_input_data")}</dt><dd>{core.sharing_error ? msg("error") : core.share_inputs ? msg("on") : msg("off")}</dd>
     </dl>
   </section>
 </div>

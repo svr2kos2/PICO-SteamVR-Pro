@@ -10,8 +10,8 @@ const server = await preview({
 });
 let browser;
 try {
-  browser = await chromium.launch({ channel: "msedge", headless: true });
-  const page = await browser.newPage({ viewport: { width: 1024, height: 680 } });
+  browser = await chromium.launch({ ...(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : { channel: "msedge" }), headless: true });
+  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1024, height: 680 } });
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -34,6 +34,7 @@ try {
     window.headsetChanges = [];
     window.__TAURI_INTERNALS__ = {
       invoke: async (command, args) => {
+        if (command === "tray_language") return;
         window.calls.push(command);
         if (command === "core_independent") {
           if (window.rejectIndependentRead) throw "无法读取独立运行设置。";

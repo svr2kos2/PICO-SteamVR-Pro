@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg, diagnostic, locale, preference, storageKey } from "./i18n.ts";
   import { onMount, tick } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import {
@@ -54,15 +55,15 @@
     const state = core?.alignment;
     if (!state?.enabled || core?.phase !== "streaming") return null;
     if (state.phase === "error" || state.phase === "blocked") {
-      const text = alignmentPhase(state) === "active" ? "锚点同步失败，对齐仍生效" : "空间对齐暂不可用";
+      const text = alignmentPhase(state) === "active" ? msg("sync_failed_alignment_active") : msg("alignment_unavailable");
       return { text, detail: state.message };
     }
     if (state.cached) return null;
     const warning = state.anchors.find(a => a.visible && a.warning)?.warning ||
-      (state.phase === "conflict" ? "检测到锚点冲突，请检查房间和基站位置。" : "");
+      (state.phase === "conflict" ? msg("anchor_conflict_check_room_and_station_positions") : "");
     if (!warning) return null;
-    const text = state.phase === "conflict" ? "锚点冲突" : "请核对锚点和基站";
-    return { text: state.applied ? text + "，对齐仍生效" : text, detail: warning };
+    const text = state.phase === "conflict" ? msg("anchor_conflict") : msg("check_anchors_and_stations");
+    return { text: state.applied ? text + msg("alignment_active") : text, detail: warning };
   });
   let gestureError = $state("");
   let dialError = $state("");
@@ -78,6 +79,15 @@
   let ticket = 0;
   let dirty = $derived(!!core && changed(core, audio));
   const version = __APP_VERSION__;
+  function switchLanguage(value: string) {
+    if (value) localStorage.setItem(storageKey, value);
+    else localStorage.removeItem(storageKey);
+    location.reload();
+  }
+
+  onMount(() => {
+    if (isTauri()) void invoke("tray_language", { language: locale, automatic: !preference }).catch(console.warn);
+  });
 
   function applySnapshot(value: Snapshot, reset = false) {
     // A poll must not overwrite the user's draft while editing.
@@ -97,7 +107,7 @@
   }
 
   function stamp() {
-    lastCheck = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    lastCheck = new Date().toLocaleTimeString(locale, { hour12: false });
   }
 
   async function refresh(manual = false) {
@@ -116,7 +126,7 @@
       faceError = dialError = passthroughError = "";
     }
     try {
-      if (!isTauri()) throw "请使用桌面面板连接本机串流核心。";
+      if (!isTauri()) throw msg("use_the_desktop_panel_to_connect_to");
       const value = await invoke<Snapshot>(reconnect ? "restart_core" : "status");
       if (ticket === mine) applySnapshot(value);
     } catch (error) {
@@ -124,8 +134,8 @@
         core = null;
         const reason = typeof error === "string" ? error : error instanceof Error ? error.message : "";
         // A generic pipe error on a later poll must not hide the launch failure.
-        if (reconnect) restartError = reason || "无法启动串流核心。";
-        failed = restartError || reason || "暂时无法获取串流状态。";
+        if (reconnect) restartError = diagnostic(reason, msg("cannot_start_core"));
+        failed = restartError || diagnostic(reason, msg("stream_status_unavailable"));
         clearMessage();
         window.clearTimeout(videoTimer);
         videoDraft = null;
@@ -149,7 +159,7 @@
       applySnapshot(await invoke<Snapshot>(canStart ? "start_stream" : "stop_stream"));
       stamp();
     } catch (error) {
-      streamError = typeof error === "string" ? error : "操作未完成，请刷新状态。";
+      streamError = diagnostic(error, msg("action_incomplete_refresh_status"));
     } finally {
       switching = false;
     }
@@ -170,16 +180,15 @@
     independentError = "";
     if (writing) switching = true;
     try {
-      if (!isTauri()) throw "请在桌面面板中设置核心运行方式。";
+      if (!isTauri()) throw msg("set_core_mode_in_the_desktop_panel");
       const confirmed = writing
         ? await invoke<boolean>("set_core_independent", { enabled })
         : await invoke<boolean>("core_independent");
-      if (typeof confirmed !== "boolean") throw "未收到核心运行方式，请重试。";
+      if (typeof confirmed !== "boolean") throw msg("core_mode_missing_retry");
       independent = confirmed;
-      if (writing && confirmed !== enabled) independentError = "核心运行方式未改变，请重试。";
+      if (writing && confirmed !== enabled) independentError = msg("mode_unchanged_retry");
     } catch (error) {
-      independentError = typeof error === "string" && error.trim() ? error
-        : writing ? "无法保存核心运行方式，请重试。" : "无法读取核心运行方式。";
+      independentError = diagnostic(error, writing ? msg("cannot_save_core_mode_retry") : msg("cannot_read_core_mode"));
     } finally {
       if (writing) switching = false;
       independentBusy = false;
@@ -200,7 +209,7 @@
       applySnapshot(updated);
       stamp();
     } catch (error) {
-      settingErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
+      settingErrors[key] = diagnostic(error, msg("settings_unconfirmed_refresh"));
     } finally {
       switching = false;
     }
@@ -220,7 +229,7 @@
       applySnapshot(updated);
       stamp();
     } catch (error) {
-      wirelessAdbError = typeof error === "string" ? error : "无线 ADB 操作未完成，请刷新状态。";
+      wirelessAdbError = diagnostic(error, msg("adb_incomplete_refresh"));
     } finally {
       switching = false;
     }
@@ -250,9 +259,9 @@
       }
       return !!updated;
     } catch (error) {
-      if (command === "set_face") faceError = typeof error === "string" ? error : "面部追踪设置未更新，请刷新状态。";
-      else if (dial) dialError = typeof error === "string" ? error : "头显按键设置未更新，请刷新状态。";
-      else gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
+      if (command === "set_face") faceError = diagnostic(error, msg("face_settings_unchanged_refresh"));
+      else if (dial) dialError = diagnostic(error, msg("button_settings_unchanged_refresh"));
+      else gestureError = diagnostic(error, msg("gestures_unchanged_refresh"));
       return false;
     } finally {
       switching = false;
@@ -296,7 +305,7 @@
       applySnapshot(await invoke<Snapshot>(command, args));
       stamp();
     } catch (error) {
-      passthroughError = typeof error === "string" ? error : "无法确认头显设置，请刷新状态。";
+      passthroughError = diagnostic(error, msg("headset_settings_unconfirmed_refresh"));
     } finally {
       switching = false;
     }
@@ -307,7 +316,7 @@
     // the open dialog consumes it, never replace the main snapshot with it.
     const snapshot = await invoke<Snapshot>("alignment_details", { target });
     const details = snapshot.alignment?.details;
-    if (!details || details.target !== target) throw "锚点已变化，请刷新后重试。";
+    if (!details || details.target !== target) throw msg("anchors_changed_refresh_and_retry");
     return details;
   }
 
@@ -322,7 +331,7 @@
       stamp();
       return true;
     } catch (error) {
-      alignmentError = typeof error === "string" ? error : "空间对齐操作未完成，请刷新状态。";
+      alignmentError = diagnostic(error, msg("alignment_incomplete_refresh"));
       return false;
     } finally {
       switching = false;
@@ -353,7 +362,7 @@
   }
 
   async function setLab(settings: LabSettings) {
-    if (saving || switching || videoDraft) throw "上一个设置仍在处理中。";
+    if (saving || switching || videoDraft) throw msg("previous_change_pending");
     saving = true;
     ++ticket;
     loading = false;
@@ -383,7 +392,7 @@
       stamp();
     } catch (error) {
       if (videoDraft === settings) {
-        videoError = typeof error === "string" ? error : "画面设置保存失败，请重试。";
+        videoError = diagnostic(error, msg("cannot_save_video_settings_retry"));
       }
     } finally {
       if (videoDraft === settings) videoDraft = null;
@@ -401,10 +410,10 @@
       const value = await invoke<Snapshot>("set_audio", { settings: $state.snapshot(audio) });
       applySnapshot(value, true);
       stamp();
-      message = "音频设置已保存";
+      message = msg("audio_settings_saved");
       saved = true;
     } catch (error) {
-      message = typeof error === "string" ? error : "保存失败，请重试。";
+      message = diagnostic(error, msg("save_failed_retry"));
     } finally {
       saving = false;
     }
@@ -471,38 +480,46 @@
 <header>
   <div class="bar">
     <div class="brand">
-      <button class="back" aria-label="返回" title="返回" disabled={!trail.length} onclick={goBack}>
-        <ArrowLeft size={18} /><span>返回</span>
+      <button class="back" aria-label={msg("back")} title={msg("back")} disabled={!trail.length} onclick={goBack}>
+        <ArrowLeft size={18} /><span>{msg("back")}</span>
       </button>
       <img src={mark} alt="" width="35" height="35" />
       PICO SteamVR Pro
     </div>
-    <nav aria-label="控制面板">
+    <nav aria-label={msg("control_panel")}>
       <button aria-current={page === "overview" ? "page" : undefined} onclick={() => navigate("overview")}>
-        <LayoutDashboard size={17} />概览
+        <LayoutDashboard size={17} />{msg("overview")}
       </button>
       <button aria-current={page === "video" ? "page" : undefined} onclick={() => navigate("video")}>
-        <Monitor size={17} />画面
-        {#if videoError || core?.stream?.video_error}<span class="pending" aria-label="画面设置异常"></span>{/if}
+        <Monitor size={17} />{msg("video")}
+        {#if videoError || core?.stream?.video_error}<span class="pending" aria-label={msg("video_settings_error")}></span>{/if}
       </button>
       <button aria-current={page === "audio" ? "page" : undefined} onclick={() => navigate("audio")}>
-        <SlidersHorizontal size={17} />音频
-        {#if dirty}<span class="pending" aria-label="有未保存的音频设置"></span>{/if}
+        <SlidersHorizontal size={17} />{msg("audio")}
+        {#if dirty}<span class="pending" aria-label={msg("unsaved_audio_settings")}></span>{/if}
       </button>
       <button aria-current={page === "input" ? "page" : undefined} onclick={() => navigate("input")}>
-        <Hand size={17} />输入
+        <Hand size={17} />{msg("input")}
       </button>
       <button aria-current={page === "environment" ? "page" : undefined} onclick={() => navigate("environment")}>
-        <Scan size={17} />环境
-        {#if alignmentAlert || armAlert}<span class="pending warning" aria-label={alignmentAlert ? "空间对齐提醒" : "手臂透视提醒"}></span>{/if}
+        <Scan size={17} />{msg("environment")}
+        {#if alignmentAlert || armAlert}<span class="pending warning" aria-label={alignmentAlert ? msg("alignment_warning") : msg("arm_passthrough_warning")}></span>{/if}
       </button>
       <button aria-current={page === "settings" ? "page" : undefined} onclick={() => navigate("settings")}>
-        <Settings size={17} />设置
+        <Settings size={17} />{msg("settings")}
       </button>
     </nav>
+    <select class="language" aria-label={msg("language")} value={preference}
+      disabled={dirty || saving || switching || !!videoDraft} onchange={e => switchLanguage(e.currentTarget.value)}>
+      <option value="">{msg("system_language")}</option>
+      <option value="zh">简体中文</option>
+      <option value="en">English</option>
+      <option value="ja">日本語</option>
+      <option value="ko">한국어</option>
+    </select>
     <div class={["connection", { online: !!core }]} role="status">
       <span class="dot"></span>
-      {core ? "核心在线" : lastCheck ? "核心离线" : "正在检测"}
+      {core ? msg("core_online") : lastCheck ? msg("core_offline") : msg("checking")}
     </div>
   </div>
 </header>
@@ -511,11 +528,11 @@
   <div class="section-title">
     <h1 {id}>{title}</h1>
     <button class={core ? "read-status" : "link"}
-      aria-label={core ? (page === "audio" ? "重新检测" : "刷新状态") : "重新连接"}
-      title={core ? "重新读取串流状态、设置和音频设备" : "重新连接本机核心"}
+      aria-label={core ? (page === "audio" ? msg("check_again") : msg("refresh_status")) : msg("reconnect")}
+      title={core ? msg("reload_session_settings_and_audio_devices") : msg("reconnect_to_local_core")}
       disabled={loading || saving || switching} onclick={() => refresh(true)}>
       <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-      {#if !core}重新连接{/if}
+      {#if !core}{msg("reconnect")}{/if}
     </button>
   </div>
 {/snippet}
@@ -527,13 +544,13 @@
     {#if alignmentAlert}
       <div class="notice alignment-alert" role="alert" title={alignmentAlert.detail}>
         <CircleAlert size={17}/>{alignmentAlert.text}
-        <button id="overview-anchors-link" class="link" onclick={() => showSection("anchors")}>查看锚点 <ArrowRight size={15}/></button>
+        <button id="overview-anchors-link" class="link" onclick={() => showSection("anchors")}>{msg("view_anchors")} <ArrowRight size={15}/></button>
       </div>
     {/if}
     {#if armAlert && headset?.armHint}
       <div class="notice arm-alert" role="alert" title={armAlert}>
         <CircleAlert size={17}/>{headset.armHint}
-        <button id="overview-arms-link" class="link" onclick={() => showSection("passthrough")}>查看透视设置 <ArrowRight size={15}/></button>
+        <button id="overview-arms-link" class="link" onclick={() => showSection("passthrough")}>{msg("passthrough_settings")} <ArrowRight size={15}/></button>
       </div>
     {/if}
     {#if core}
@@ -541,7 +558,7 @@
     {/if}
   {:else if page === "video"}
     <section class="settings picture" aria-labelledby="video-title">
-      {@render settingsHeader("video-title", "画面设置")}
+      {@render settingsHeader("video-title", msg("video_settings"))}
       {#if core}
         {#if core.lab}
           <Lab {core} settings={core.lab} {setLab} busy={saving || switching || videoDraft !== null} />
@@ -551,58 +568,58 @@
           {videoError} edit={editVideo} commit={commitVideo}
         />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_video_settings")}</div>
       {/if}
     </section>
   {:else if page === "input"}
     <section class="settings input" aria-labelledby="input-title">
-      {@render settingsHeader("input-title", "输入设置")}
+      {@render settingsHeader("input-title", msg("input_settings"))}
       {#if core}
         <InputSettings {core} error={gestureError} {dialError} {faceError} busy={saving || switching} edit={editInput}
           {showSection}
           fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取输入设置。"}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_input_settings")}</div>
       {/if}
     </section>
   {:else if page === "environment"}
     <section class="settings environment" aria-labelledby="environment-title">
-      {@render settingsHeader("environment-title", "环境设置")}
+      {@render settingsHeader("environment-title", msg("environment_settings"))}
       {#if core?.passthrough && headset}
         <PassthroughSettings settings={core.passthrough} {headset} projection={projectionStatus(core)}
           streaming={core.phase === "streaming"}
           busy={saving || switching} error={passthroughError} edit={editHeadset}/>
       {/if}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取环境设置。"}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_environment")}</div>
       {:else if core.alignment}
         <AlignmentSettings alignment={core.alignment} session={core.phase} {steamVrRunning} privateMode={steamVr.active ?? steamVr.saved}
           busy={saving || switching} error={alignmentError} edit={editAlignment} {readDetails}/>
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>当前核心不支持空间对齐，请更新桌面程序。</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{msg("update_the_desktop_app_for_spatial_alignment")}</div>
       {/if}
     </section>
   {:else if page === "settings"}
     <section class="settings general" aria-labelledby="settings-title">
-      {@render settingsHeader("settings-title", "通用设置")}
+      {@render settingsHeader("settings-title", msg("general_settings"))}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取设置。"}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_settings")}</div>
       {:else}
         <div class="settings-card">
           <div class="option">
             <span class="tile"><Box size={18}/></span>
             <div>
               <div class="title-line">
-                <h2 id="steamvr-label">使用私有 SteamVR 实例</h2>
-                <Help label="私有 SteamVR 实例"
-                  text="默认沿用你的 SteamVR 设置、输入绑定和其他驱动，跳过 PICO Connect 驱动。私有实例使用独立设置，外部驱动只加载 PSVRP。更改在下次启动 SteamVR 时生效，不会中断串流。" />
+                <h2 id="steamvr-label">{msg("use_a_private_steamvr_instance")}</h2>
+                <Help label={msg("private_steamvr")}
+                  text={msg("personal_mode_keeps_settings_bindings_and_drivers")} />
               </div>
               <p id="steamvr-note" role="status">
                 {#if steamVr.active === null}
-                  下次启动将使用{steamVr.saved ? "私有实例" : "个人环境"}{#if exitReminder} · {exitReminder}{/if}
+                  {msg("next_launch")}{steamVr.saved ? msg("private") : msg("personal")}{#if exitReminder} · {exitReminder}{/if}
                 {:else}
-                  本次使用{steamVr.active ? "私有实例" : "个人环境"}
-                  {#if steamVr.pending} · 下次切换到{steamVr.saved ? "私有实例" : "个人环境"}{/if}
+                  {msg("current")}{steamVr.active ? msg("private") : msg("personal")}
+                  {#if steamVr.pending} {msg("next")}{steamVr.saved ? msg("private") : msg("personal")}{/if}
                 {/if}
               </p>
             </div>
@@ -614,8 +631,8 @@
             <div class="notice" role="alert"><CircleAlert size={17}/>{settingErrors.private_steamvr}</div>
           {:else if steamVr.pending}
             <div class="notice" role="status">
-              <CircleAlert size={16}/>下次启动 SteamVR 时生效
-              <Help label="切换环境" text="要立即切换，请退出游戏，在概览页停止串流，再开启服务并重新连接头显。" />
+              <CircleAlert size={16}/>{msg("applies_next_steamvr_launch")}
+              <Help label={msg("switch_environment")} text={msg("quit_the_game_stop_streaming_in_overview")} />
             </div>
           {/if}
         </div>
@@ -624,11 +641,11 @@
             <span class="tile"><Share2 size={18}/></span>
             <div>
               <div class="title-line">
-                <h2 id="sharing-label">共享输入数据</h2>
-                <Help label="共享输入数据"
-                  text="串流时，同一 Windows 登录会话的应用可通过共享内存读取头部位姿、瞳距和经头显授权的视线方向、双手关节与捏合强度。更改立即生效，关闭不影响 SteamVR 手追、眼动或串流。" />
+                <h2 id="sharing-label">{msg("share_input_data")}</h2>
+                <Help label={msg("share_input_data")}
+                  text={msg("during_streaming_apps_in_this_windows_session")} />
               </div>
-              <p id="sharing-note">允许本机应用读取头部、手部和已授权的眼动数据</p>
+              <p id="sharing-note">{msg("allow_local_apps_to_read_head_hand")}</p>
             </div>
             <button class="switch" role="switch" aria-labelledby="sharing-label"
               aria-describedby="sharing-note" aria-checked={core.share_inputs}
@@ -644,18 +661,18 @@
               <span class="tile"><Wifi size={18}/></span>
               <div>
                 <div class="title-line">
-                  <h2 id="wireless-adb-label">自动开启无线 ADB</h2>
-                  <Help label="自动开启无线 ADB"
-                    text="开启后，核心运行期间会自动检测通过 USB 连接并已授权调试的头显。首次开启无线 ADB 会短暂重启头显调试服务。调试流量未加密，请仅在可信局域网内使用。关闭开关只停止自动开启，头显已开启的调试端口仍会保留。" />
+                  <h2 id="wireless-adb-label">{msg("auto_enable_wireless_adb")}</h2>
+                  <Help label={msg("auto_enable_wireless_adb")}
+                    text={msg("detect_authorized_usb_headsets_while_the_core")} />
                 </div>
                 <p id="wireless-adb-note" role="status">
-                  {wirelessAdb.message || (wirelessAdb.busy ? "正在检查头显连接…" : "用 USB 连接头显并允许调试，仅限可信局域网")}
+                  {wirelessAdb.message || (wirelessAdb.busy ? msg("checking_headset") : msg("connect_via_usb_and_allow_debugging_on"))}
                 </p>
               </div>
               {#if !wirelessAdb.automatic}
                 <button class="secondary adb-once" aria-describedby="wireless-adb-note"
                   disabled={saving || switching || wirelessAdb.busy}
-                  onclick={() => updateWirelessAdb("once")}>开启无线 ADB</button>
+                  onclick={() => updateWirelessAdb("once")}>{msg("enable_wireless_adb")}</button>
               {/if}
               <button class="switch" role="switch" aria-labelledby="wireless-adb-label"
                 aria-describedby="wireless-adb-note" aria-checked={wirelessAdb.automatic}
@@ -673,15 +690,15 @@
           <span class="tile"><Server size={18}/></span>
           <div>
             <div class="title-line">
-              <h2 id="independent-label">核心独立运行</h2>
-              <Help label="核心独立运行"
-                text="切换立即生效，不会中断串流。关闭窗口只会将面板收至托盘。开启后，选择「仅退出控制面板」或面板意外退出时，核心继续运行，重开面板会自动接回。「退出 PSVRP」始终关闭面板和核心。" />
+              <h2 id="independent-label">{msg("standalone_core")}</h2>
+              <Help label={msg("standalone_core")}
+                text={msg("applies_immediately_closing_the_window_keeps_the")} />
             </div>
             <p id="independent-note" role="status">
-              {#if independentBusy}{independent === null ? "正在读取设置…" : "正在应用…"}
-              {:else if independent === null}暂时无法确认运行方式
-              {:else if independent}面板退出后核心继续运行
-              {:else}核心随面板一起退出
+              {#if independentBusy}{independent === null ? msg("reading_settings") : msg("applying")}
+              {:else if independent === null}{msg("core_mode_unknown")}
+              {:else if independent}{msg("core_stays_running_after_panel_exits")}
+              {:else}{msg("core_exits_with_panel")}
               {/if}
             </p>
           </div>
@@ -692,14 +709,14 @@
         </div>
         {#if independentError}
           <div class="notice" role="alert"><CircleAlert size={17}/><span>{independentError}</span>
-            {#if independent === null}<button class="link" onclick={() => updateCoreMode()}>重新读取</button>{/if}
+            {#if independent === null}<button class="link" onclick={() => updateCoreMode()}>{msg("reload")}</button>{/if}
           </div>
         {/if}
       </div>
     </section>
   {:else}
     <section class="settings audio" aria-labelledby="audio-title">
-      {@render settingsHeader("audio-title", "音频设置")}
+      {@render settingsHeader("audio-title", msg("audio_settings"))}
       {#if !core && failed}
         <div class="notice" role="status"><CircleAlert size={17} />{failed}</div>
       {:else if core?.audio_error}
@@ -716,22 +733,22 @@
             {message}
           {:else if core}
             {#if (core.downlink && !audio.downlink) || (core.uplink && !audio.uplink)}
-              关闭立即生效，另一方向可能短暂中断
+              {msg("stops_immediately_other_direction_may_pause")}
             {:else}
-              保存后，下次连接生效
+              {msg("applies_on_next_connection_after_saving")}
             {/if}
-            <Help label="音频生效时间" text="保存后，关闭的方向立即停止，另一方向可能短暂中断。更换设备、处理模式或开启传输会在头显下次连接时生效。" />
+            <Help label={msg("when_audio_changes_apply")} text={msg("disabling_stops_that_direction_immediately_and_may")} />
           {/if}
         </div>
-        <button class="secondary" disabled={!dirty || saving || switching} onclick={reset}>还原</button>
+        <button class="secondary" disabled={!dirty || saving || switching} onclick={reset}>{msg("revert")}</button>
         <button class="primary" disabled={!canApply(core, audio) || saving || switching} onclick={save}>
-          {saving ? "保存中…" : "保存设置"}
+          {saving ? msg("saving") : msg("save_settings")}
         </button>
       </div>
     </section>
   {/if}
 
   <footer>
-    {#if lastCheck}上次检测 {lastCheck} · {/if}v{version}
+    {#if lastCheck}{msg("last_check")} {lastCheck} · {/if}v{version}
   </footer>
 </main>

@@ -179,3 +179,23 @@ footer { text-align: right; margin-top: clamp(12px, 2.5vh, 24px); padding-bottom
 @media (max-height: 600px) and (max-width: 635px) {
   :root { scroll-padding-top: 106px }
 }
+.language { border: 1px solid var(--border); border-radius: 8px; padding: 6px; background: white; font-size: 13px }
+.bar { gap: 16px }
+nav { gap: 8px }
+@media (max-width: 1160px) {
+  nav button { padding: 0 4px }
+  .back span { display: none }
+}
+@media (max-width: 1050px) {
+  :root { --bar-height: 98px }
+  .bar { flex-wrap: wrap; height: auto; gap: 0; padding-top: 10px }
+  .language { margin-left: auto }
+  .connection { margin-left: 18px }
+  nav { order: 3; height: 49px; width: 100%; justify-content: space-between; gap: 4px }
+}
+@media (max-height: 540px) and (min-width: 636px) {
+  .bar { padding-top: 4px }
+  nav { height: 34px }
+  .brand img { width: 26px; height: 26px }
+  .brand button, .language { height: 28px }
+}
