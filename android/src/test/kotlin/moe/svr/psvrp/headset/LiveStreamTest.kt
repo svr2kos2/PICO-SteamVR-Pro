@@ -648,6 +648,97 @@ class LiveStreamTest {
     private fun preview(id: UUID) = ByteBuffer.allocate(20).put("XAP1".toByteArray())
         .putLong(id.mostSignificantBits).putLong(id.leastSignificantBits).array()
 
+    private fun xsp(left: Int, body: ByteArray): ByteArray =
+        ByteBuffer.allocate(8).put("XSP1".toByteArray()).putInt(left).array() + body
+
+    private fun pipelinePeer(tail: ByteArray, run: (Stream, Peer) -> Unit) {
+        val first = stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val peer = Peer(resumed + vid4() + spatial(1) + facePolicy(Stream.Version.PSPZ) + eyes +
+            xsp(avcLeft.size, first) + tail)
+        Startup(request) { peer }.use {
+            it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true)
+            val stream = it.accept(Probe.optics, dynamic = true)
+            stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+            assertEquals(1L, stream.readLiveFrame(onLeft = { fail("startup IDR must be atomic") }).id)
+            run(stream, peer)
+        }
+    }
+
+    @Test fun xspEarlyLeftCanDrainBeforeRightArrivesAndSurvivesCodecSwitch() {
+        val largeRight = avcRight + ByteArray(192 * 1024) { 42 }
+        val payload = stereoPayload(avcRight, largeRight)
+        val avc = xsp(avcRight.size, stereoFrame(2, payload))
+        val hevcIdr = xsp(hevcLeft.size, stereoFrame(3, stereoPayload(hevcLeft, hevcRight)))
+        val next = stereoPayload(hevc(1), hevc(0))
+        val hevcPacket = xsp(hevc(1).size, stereoFrame(4, next))
+        val tail = resize(vid4(flags = 3)) + hevcIdr + hevcPacket + stereoFrame(5, next)
+        pipelinePeer(avc + tail) { stream, peer ->
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            val received = stream.readLiveFrame(onLeft = { partial ->
+                // Even after 64 KiB socket read-ahead, right bytes are still on the wire.
+                assertTrue(peer.getInputStream().available() > tail.size)
+                assertArrayEquals(avcRight, partial.video.copyOf(partial.leftBytes))
+                outputs.beginLeft(123, partial)
+                outputs.dequeued(0, 123, 200_000)
+                assertEquals(0L, outputs.released(0, 123, 200_001, 200_002))
+                assertEquals(0, frames.pendingCount())
+            })
+            assertArrayEquals(payload, received.video)
+            val metadata = FrameMetadata(received, Probe.optics, receivedNs = 210_000)
+            assertEquals(123L, outputs.finishLeft(received, metadata))
+            outputs.dequeued(1, 123, 235_000)
+            assertEquals(1L, outputs.released(1, 123, 235_001, 235_002))
+            assertSame(metadata, frames.latch(123))
+            assertEquals(77, metadata.decodedLeftUs)
+            assertEquals(112, metadata.decodedRightUs)
+
+            assertEquals(3L, stream.readLiveFrame(onLeft = { fail("must validate both IDRs") }) { _, layout ->
+                assertEquals(VideoCodec.HEVC, layout.codec)
+            }.id)
+            val second = stream.readLiveFrame(onLeft = { outputs.beginLeft(124, it) })
+            assertArrayEquals(next, second.video)
+            assertEquals(124L, outputs.finishLeft(second, FrameMetadata(second, Probe.optics)))
+            outputs.dequeued(1, 124, 300_000)
+            outputs.dequeued(0, 124, 301_000)
+            assertEquals(4L, frames.latch(124).id)
+            assertEquals(5L, stream.readLiveFrame(onLeft = { fail("plain FRM9") }).id)
+        }
+    }
+
+    @Test fun xspRejectsMalformedOrTruncatedPairsAndLegacySenders() {
+        val second = stereoFrame(2)
+        val packet = xsp(avcLeft.size, second)
+        for (bad in listOf(xsp(-1, second), xsp(Int.MAX_VALUE, second), xsp(4, second),
+            xsp(avcLeft.size, stereoFrame(2, stereoPayload(ByteArray(avcLeft.size), avcRight))))) {
+            pipelinePeer(bad) { stream, _ ->
+                assertThrows(IllegalArgumentException::class.java) {
+                    stream.readLiveFrame(onLeft = { fail("bad left must not be queued") })
+                }
+            }
+        }
+        val malformed = packet.copyOf().also { it[it.lastIndex] = 1 }
+        val truncated = packet.copyOf(packet.size - avcRight.size - 4)
+        for (bad in listOf(malformed, truncated)) pipelinePeer(bad) { stream, _ ->
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            var started = false
+            val failure = if (bad === truncated) EOFException::class.java else IllegalArgumentException::class.java
+            assertThrows(failure) {
+                stream.readLiveFrame(onLeft = {
+                    outputs.beginLeft(123, it)
+                    outputs.dequeued(0, 123, 123_000)
+                    started = true
+                })
+            }
+            assertTrue(started)
+            assertEquals(0, frames.pendingCount())
+        }
+        val old = negotiate5(vid4() + eyes + packet).accept(Probe.optics)
+        assertThrows(IllegalArgumentException::class.java) { old.readLiveFrame(onLeft = { fail() }) }
+    }
+
     @Test fun telemetryBindsDisplayToTheSelectedPairAndBoundsQueues() {
         val version = Stream.Version.PSPZ
         val input = vid4() + spatial(1) + facePolicy(version) + eyes +

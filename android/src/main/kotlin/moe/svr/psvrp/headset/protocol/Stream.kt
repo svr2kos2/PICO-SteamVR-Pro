@@ -10,6 +10,7 @@ import java.util.zip.Inflater
 
 internal const val END1 = 0x454e4431
 private const val PVS9 = 0x50565339
+private const val XSP1 = 0x58535031
 private const val FRM9 = 0x46524d39
 private const val CFG1 = 0x43464731
 private const val CTL1 = 0x43544c31
@@ -151,56 +152,57 @@ internal fun stereoSplit(video: ByteArray, codec: VideoCodec, requireIdr: Boolea
     val end = video.size - 4
     val split = ByteBuffer.wrap(video).order(ByteOrder.LITTLE_ENDIAN).getInt(end)
     require(split in 5..(end - 5)) { "Invalid VID4 left length" }
+    checkUnit(video, codec, 0, split, requireIdr)
+    checkUnit(video, codec, split, end, requireIdr)
+    return split
+}
+
+private fun checkUnit(video: ByteArray, codec: VideoCodec, start: Int, limit: Int, requireIdr: Boolean) {
     val hevc = codec == VideoCodec.HEVC
     val header = if (hevc) 2 else 1
-    fun checkUnit(start: Int, limit: Int) {
-        var prefix = start
-        var sets = 0
-        while (prefix + 4 + header <= limit) {
-            val one = prefix + if (video[prefix + 2].toInt() == 0) 3 else 2
-            val body = one + 1 + header
-            require(video[prefix].toInt() == 0 && video[prefix + 1].toInt() == 0 &&
-                video[one].toInt() == 1 && body < limit) { "Expected VID4 $codec Annex B" }
-            val nal = video[one + 1].toInt()
-            require(nal >= 0) { "Invalid VID4 $codec NAL header" }
-            if (hevc) {
-                // Single layer, nonzero nuh_temporal_id_plus1.
-                require(nal and 1 == 0 && video[one + 2].toInt() in 1..7) { "Invalid VID4 HEVC header" }
-                when (val kind = nal shr 1) {
-                    in 0..31 -> {
-                        require(!requireIdr || (kind in 19..20 && sets == 7)) {
-                            "Expected VID4 HEVC VPS, SPS, PPS and IDR"
-                        }
-                        return
+    var prefix = start
+    var sets = 0
+    while (prefix + 4 + header <= limit) {
+        val one = prefix + if (video[prefix + 2].toInt() == 0) 3 else 2
+        val body = one + 1 + header
+        require(video[prefix].toInt() == 0 && video[prefix + 1].toInt() == 0 &&
+            video[one].toInt() == 1 && body < limit) { "Expected VID4 $codec Annex B" }
+        val nal = video[one + 1].toInt()
+        require(nal >= 0) { "Invalid VID4 $codec NAL header" }
+        if (hevc) {
+            // Single layer, nonzero nuh_temporal_id_plus1.
+            require(nal and 1 == 0 && video[one + 2].toInt() in 1..7) { "Invalid VID4 HEVC header" }
+            when (val kind = nal shr 1) {
+                in 0..31 -> {
+                    require(!requireIdr || (kind in 19..20 && sets == 7)) {
+                        "Expected VID4 HEVC VPS, SPS, PPS and IDR"
                     }
-                    in 32..34 -> sets = sets or (1 shl (kind - 32))
-                    35, 38, 39, 40 -> Unit // AUD, filler, prefix or suffix SEI.
-                    else -> throw IllegalArgumentException("Unsupported VID4 HEVC NAL type")
-                }
-            } else when (nal and 31) {
-                5 -> {
-                    require(!requireIdr || sets == 3) { "Expected VID4 SPS and PPS after CFG1" }
                     return
                 }
-                1 -> {
-                    require(!requireIdr) { "Expected a VID4 IDR pair after CFG1" }
-                    return
-                }
-                7 -> sets = sets or 1
-                8 -> sets = sets or 2
-                6, 9, 12 -> Unit // SEI, AUD or filler before the picture.
-                else -> throw IllegalArgumentException("Unsupported VID4 AVC NAL type")
+                in 32..34 -> sets = sets or (1 shl (kind - 32))
+                35, 38, 39, 40 -> Unit // AUD, filler, prefix or suffix SEI.
+                else -> throw IllegalArgumentException("Unsupported VID4 HEVC NAL type")
             }
-            prefix = body
-            while (prefix + 3 <= limit && !(video[prefix].toInt() == 0 &&
-                    video[prefix + 1].toInt() == 0 && video[prefix + 2].toInt() == 1)) prefix++
-            require(prefix > body) { "Empty VID4 $codec NAL" }
+        } else when (nal and 31) {
+            5 -> {
+                require(!requireIdr || sets == 3) { "Expected VID4 SPS and PPS after CFG1" }
+                return
+            }
+            1 -> {
+                require(!requireIdr) { "Expected a VID4 IDR pair after CFG1" }
+                return
+            }
+            7 -> sets = sets or 1
+            8 -> sets = sets or 2
+            6, 9, 12 -> Unit // SEI, AUD or filler before the picture.
+            else -> throw IllegalArgumentException("Unsupported VID4 AVC NAL type")
         }
-        throw IllegalArgumentException("Missing VID4 $codec slice")
+        prefix = body
+        while (prefix + 3 <= limit && !(video[prefix].toInt() == 0 &&
+                video[prefix + 1].toInt() == 0 && video[prefix + 2].toInt() == 1)) prefix++
+        require(prefix > body) { "Empty VID4 $codec NAL" }
     }
-    checkUnit(0, split)
-    checkUnit(split, end)
-    return split
+    throw IllegalArgumentException("Missing VID4 $codec slice")
 }
 
 private fun DataInputStream.readFocus(aadt: AadtProfile?) = Focus(readInt(), readInt(), aadt)
@@ -407,8 +409,9 @@ internal class Stream private constructor(
                       onCrown: ((Int) -> Unit)? = null,
                       onPreview: ((UUID) -> Unit)? = null,
                       onAnchorSync: ((Boolean) -> Unit)? = null,
+                      onLeft: ((Frame) -> Unit)? = null,
                       resize: ((Config, VideoLayout) -> Unit)? = null): Frame =
-        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown, onPreview, onAnchorSync)
+        readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown, onPreview, onAnchorSync, onLeft)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
         require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
@@ -435,7 +438,8 @@ internal class Stream private constructor(
                           onAnchorWrite: ((AnchorWrite) -> Unit)? = null,
                           onCrown: ((Int) -> Unit)? = null,
                           onPreview: ((UUID) -> Unit)? = null,
-                          onAnchorSync: ((Boolean) -> Unit)? = null): Frame = with(input) {
+                          onAnchorSync: ((Boolean) -> Unit)? = null,
+                          onLeft: ((Frame) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
         while (type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
@@ -491,6 +495,10 @@ internal class Stream private constructor(
         }
         val layout = this@Stream.layout
         if (type == END1) throw HostStopped()
+        val hintedLeft = if (type == XSP1) {
+            require(version?.telemetry == true && layout?.legend == true) { "Unnegotiated XSP1" }
+            readInt().also { type = readInt() }
+        } else null
         require(type == FRM9) { "Expected FRM9" }
         val id = readLong()
         require(id > lastFrame) { "Non-increasing FRM9 id" }
@@ -498,6 +506,7 @@ internal class Stream private constructor(
         val sampleNs = readLong()
         val length = readInt()
         require(length in 4..MAX_VIDEO) { "Invalid video length" }
+        require(hintedLeft == null || hintedLeft in 5..(length - 9)) { "Invalid XSP1 split" }
         val pose = Pose(poseId, sampleNs, readTransform(), readFloat())
         val totalUs = readDuration()
         val encodeUs = readDuration()
@@ -526,9 +535,32 @@ internal class Stream private constructor(
         require(size in 1..MAX_COMPRESSED) { "Invalid zlib length" }
         val compressed = ByteArray(size).also(input::readFully)
         if (live == null) inflateAuxiliary(compressed, auxiliary) else live.read(compressed, legend)
-        val video = ByteArray(length).also(input::readFully)
+        val requireIdr = resized || (version?.requiresVid4 == true && lastFrame == 0L)
+        val video = ByteArray(length)
+        fun frame(split: Int) = Frame(id, pose, totalUs, encodeUs, eyeNs, left, right, opacity,
+            plane, flags, auxiliary, video, split, live?.mask)
+        // Never feed partial startup/reconfiguration pairs. A bad tail or EOF after
+        // early enqueue terminates the generation without queuing a matching right.
+        if (hintedLeft != null && !requireIdr && onLeft != null) {
+            val codec = checkNotNull(layout).codec
+            input.readFully(video, 0, hintedLeft)
+            checkUnit(video, codec, 0, hintedLeft, false)
+            val pair = frame(hintedLeft)
+            onLeft(pair)
+            input.readFully(video, hintedLeft, length - hintedLeft)
+            val end = length - 4
+            require(ByteBuffer.wrap(video).order(ByteOrder.LITTLE_ENDIAN).getInt(end) == hintedLeft) {
+                "XSP1 split differs from VID4"
+            }
+            checkUnit(video, codec, hintedLeft, end, false)
+            lastFrame = id
+            return@with pair
+        }
+        input.readFully(video)
         val leftBytes = if (legend) {
-            stereoSplit(video, layout.codec, requireIdr = resized || (version?.requiresVid4 == true && lastFrame == 0L))
+            stereoSplit(video, layout.codec, requireIdr).also {
+                require(hintedLeft == null || it == hintedLeft) { "XSP1 split differs from VID4" }
+            }
         } else {
             require(video[0] == 0.toByte() && video[1] == 0.toByte() &&
                 (video[2] == 1.toByte() || (video[2] == 0.toByte() && video[3] == 1.toByte()))) {
@@ -537,6 +569,6 @@ internal class Stream private constructor(
             video.size
         }
         lastFrame = id
-        Frame(id, pose, totalUs, encodeUs, eyeNs, left, right, opacity, plane, flags, auxiliary, video, leftBytes, live?.mask)
+        frame(leftBytes)
     }
 }

@@ -348,7 +348,27 @@ internal class VideoClient(
             }
         }
 
+        private var leftQueued = false
+
+        fun queueLeft(frame: Frame) {
+            val slot = prepare(left, frame.video, 0, frame.leftBytes, label)
+            lastPts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
+            checkNotNull(stereo).beginLeft(lastPts, frame)
+            leftQueued = true
+            left.queueInputBuffer(slot, 0, frame.leftBytes, lastPts, 0)
+        }
+
         fun queue(frame: Frame, applied: Optics, receivedNs: Long) {
+            if (leftQueued) {
+                val decoder = checkNotNull(right)
+                val slot = prepare(decoder, frame.video, frame.leftBytes, frame.rightBytes, rightLabel)
+                val row = timing?.input(frame, receivedNs, lastPts) ?: -1
+                val metadata = FrameMetadata(frame, applied, row, receivedNs)
+                val pts = checkNotNull(stereo).finishLeft(frame, metadata)
+                decoder.queueInputBuffer(slot, 0, frame.rightBytes, pts, 0)
+                leftQueued = false
+                return
+            }
             val slot = prepare(left, frame.video, 0, frame.leftBytes, label)
             val rightSlot = right?.let {
                 prepare(it, frame.video, frame.leftBytes, frame.rightBytes, rightLabel)
@@ -421,7 +441,7 @@ internal class VideoClient(
                     if (resumeId != null && anchorStore?.hasAccess() == true &&
                         observation?.let { it.epoch == anchorEpoch && it.report.canPreview(id) } == true)
                         preview.compareAndSet(null, id)
-                }, onAnchorSync = ::anchorSync, resize = resize)
+                }, onAnchorSync = ::anchorSync, onLeft = { checkNotNull(codecs).queueLeft(it) }, resize = resize)
                 if (offer.version?.crown == true) lastVideoMs = SystemClock.elapsedRealtime()
                 val receivedNs = if (timing != null || timings != null) System.nanoTime() else 0L
                 latestFrame = frame.id
