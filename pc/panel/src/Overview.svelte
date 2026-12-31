@@ -150,7 +150,7 @@
 
 <style>
   .overview {
-    --gap: clamp(10px, 4vh - 14px, 18px);
+    --gap: clamp(10px, 4vh - 16px, 18px);
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--gap); margin-top: var(--gap); font-variant-numeric: tabular-nums;
   }
@@ -160,12 +160,14 @@
     box-shadow: 0 2px 5px #10265004;
   }
   h2 { font-size: 16px }
+  section:has(button:is(:hover,:focus-visible)) { border-color: #63a8a3; box-shadow: 0 3px 12px #1234400c }
+  dd { min-width: 0; overflow-wrap: anywhere; flex-wrap: wrap }
   button { width: 100%; gap: 10px; border-radius: 6px }
   button > :global(svg) { color: #8997af; margin-left: auto }
   button:hover, button:hover > :global(svg) { color: var(--blue) }
   .icon {
     width: 30px; height: 30px; display: grid; place-items: center;
-    border-radius: 9px; color: var(--blue); background: #eaf1ff;
+    border-radius: 9px; color: var(--blue); background: #def4f1;
   }
   #overview-audio .icon { color: #7651c2; background: #f2eeff }
   #overview-input .icon { color: #087d75; background: #e2f7f3 }
@@ -213,7 +215,7 @@
   }
   @media (max-height: 540px) {
     .overview { --gap: 8px }
-    section, #overview-settings { padding-block: 7px }
+    section, #overview-settings { padding-block: 5px }
     dl { row-gap: 2px; margin-top: 5px; line-height: 18px }
     h2 { font-size: 15px }
     .icon { width: 24px; height: 24px }

@@ -1,13 +1,14 @@
 :root {
   font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-size: 14px;
-  color: #15203a;
-  background: #f4f6fb;
+  color: #142c38;
+  background: #f1f5f6;
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
-  --secondary: #637089;
-  --blue: #245cdf;
-  --border: #dfe5ef;
+  --secondary: #526976;
+  --blue: #006d73;
+  --console: radial-gradient(ellipse at 94% 130%, #135966, transparent 63%), linear-gradient(112deg, #101e31, #113948);
+  --border: #d8e3e6;
   --pad: clamp(24px, 4.4vw, 56px);
   --card-pad: clamp(16px, 2.2vw, 27px);
   --card-gap: clamp(12px, 2vh, 18px);
@@ -41,7 +42,7 @@ header { position: sticky; top: 0; z-index: 10; background: white; border-bottom
   font-weight: 500; color: #425575;
 }
 .back:disabled { color: #a7b3c7; background: #f8f9fc }
-.back:hover:enabled { background: #eaf1ff; color: var(--blue); border-color: #cfddfa }
+.back:hover:enabled { background: #def4f1; color: var(--blue); border-color: #cfddfa }
 nav { gap: 20px; height: 100% }
 nav button {
   position: relative; height: 100%; padding: 0 8px; color: var(--secondary);
@@ -87,7 +88,7 @@ h2 { font-size: 16px }
 .row, .option { gap: 12px }
 .tile {
   display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px;
-  flex-shrink: 0; color: var(--blue); background: #eaf1ff;
+  flex-shrink: 0; color: var(--blue); background: #def4f1;
 }
 .audio .tile { color: #7651c2; background: #f2eeff }
 .input .tile { color: #087d75; background: #e2f7f3 }
@@ -134,9 +135,9 @@ footer { text-align: right; margin-top: clamp(12px, 2.5vh, 24px); padding-bottom
 .actions .success { color: #0b7b5c }
 .actions > button { border-radius: 9px; min-height: 38px; padding: 8px 18px; flex-shrink: 0 }
 .primary { color: white; background: var(--blue) }
-.primary:hover:not(:disabled) { background: #1744b1 }
+.primary:hover:not(:disabled) { background: #00575e }
 .secondary { border: 1px solid #c9d2e2; background: white }
-.secondary:hover:not(:disabled) { background: #eaf1ff }
+.secondary:hover:not(:disabled) { background: #def4f1 }
 .actions button:disabled { opacity: .55 }
 @media (max-width: 970px) {
   .back { padding: 0; margin-right: 2px }
@@ -198,4 +199,17 @@ nav { gap: 8px }
   nav { height: 34px }
   .brand img { width: 26px; height: 26px }
   .brand button, .language { height: 28px }
+}
+.jump { margin: 0 12px 0 auto; background: white; padding: 6px 10px; border: 1px solid var(--border); border-radius: 9px }
+.settings :is(h2,h3)[tabindex="-1"] { scroll-margin-top: 18px }
+.settings :is(h2,h3):focus-visible { outline: 2px solid var(--blue); outline-offset: 5px }
+.settings .switch:focus-visible, .bar button:focus-visible { outline-color: #00949a }
+.settings-card:focus-within { border-color: #6facaf }
+select:enabled:hover { border-color: var(--blue) }
+nav button[aria-current] { font-weight: 650 }
+nav button[aria-current]::after { background: #00958c }
+@media (min-width: 806px) {
+  nav button { border-radius: 10px }
+  nav button[aria-current] { background: #e0f5f2; height: 34px; padding-inline: 12px }
+  nav button[aria-current]::after { display: none }
 }

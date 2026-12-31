@@ -79,6 +79,34 @@
   let ticket = 0;
   let dirty = $derived(!!core && changed(core, audio));
   const version = __APP_VERSION__;
+  const sections = $derived.by(() => {
+    if (!core) return [];
+    const links: [string, string][] = [];
+    if (page === "input") {
+      if (core.fusion_preset !== undefined || core.index_fusion !== undefined) links.push(["fusion-label", msg("controller_fusion")]);
+      if (core.face) links.push(["face-label", msg("face_tracking")]);
+      if (core.dial && core.capture) links.push(["dial-label", msg("headset_buttons")]);
+      links.push(["gestures-label", msg("gesture_modules")]);
+    } else if (page === "environment") {
+      if (core.passthrough && headset) links.push(["passthrough-title", msg("passthrough")]);
+      if (core.alignment) {
+        links.push(["alignment-label", msg("spatial_alignment")]);
+        if (steamVrRunning) links.push(["stations-label", msg("base_stations")]);
+        links.push(["anchors-title", msg("spatial_anchors")]);
+      }
+    }
+    return links;
+  });
+
+  function jump(select: HTMLSelectElement) {
+    const heading = document.getElementById(select.value);
+    select.selectedIndex = 0;
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: "start" });
+  }
+
   function switchLanguage(value: string) {
     if (value) localStorage.setItem(storageKey, value);
     else localStorage.removeItem(storageKey);
@@ -527,6 +555,12 @@
 {#snippet settingsHeader(id: string, title: string)}
   <div class="section-title">
     <h1 {id}>{title}</h1>
+    {#if sections.length > 1}
+      <select class="jump" aria-label={msg("jump")} onchange={event => jump(event.currentTarget)}>
+        <option value="">{msg("jump")}</option>
+        {#each sections as [target, name]}<option value={target}>{name}</option>{/each}
+      </select>
+    {/if}
     <button class={core ? "read-status" : "link"}
       aria-label={core ? (page === "audio" ? msg("check_again") : msg("refresh_status")) : msg("reconnect")}
       title={core ? msg("reload_session_settings_and_audio_devices") : msg("reconnect_to_local_core")}
@@ -616,10 +650,10 @@
               </div>
               <p id="steamvr-note" role="status">
                 {#if steamVr.active === null}
-                  {msg("next_launch")}{steamVr.saved ? msg("private") : msg("personal")}{#if exitReminder} · {exitReminder}{/if}
+                  {msg("next_mode", steamVr.saved ? msg("private") : msg("personal"))}{#if exitReminder} · {exitReminder}{/if}
                 {:else}
-                  {msg("current")}{steamVr.active ? msg("private") : msg("personal")}
-                  {#if steamVr.pending} {msg("next")}{steamVr.saved ? msg("private") : msg("personal")}{/if}
+                  {msg("current_mode", steamVr.active ? msg("private") : msg("personal"))}
+                  {#if steamVr.pending} {msg("pending_mode", steamVr.saved ? msg("private") : msg("personal"))}{/if}
                 {/if}
               </p>
             </div>

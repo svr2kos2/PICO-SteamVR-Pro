@@ -129,7 +129,7 @@
 <div class="toolbar">
   <div class="card-title">
     <span class="tile"><Hand size={18}/></span>
-    <h2>{msg("gesture_modules")}</h2>
+    <h2 id="gestures-label">{msg("gesture_modules")}</h2>
     <Help label={msg("gesture_modules")} text={msg("imported_wasm_modules_start_disabled_assign_compatible")}/>
   </div>
   {#if core.gestures}

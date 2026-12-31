@@ -25,7 +25,7 @@ try {
       return {
         phase, video, peer: phase === "streaming" ? "192.168.1.3" : null,
         share_inputs: false, sharing_error: null,
-        stream: { address: "192.168.1.2", active_video: phase === "streaming" ? video : null,
+        stream: { address: "192.168.1.2", telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552 } : null, active_video: phase === "streaming" ? video : null,
           gaze_active: true, hands_enabled: true, hands_active: [true, false],
           fps: 90, encode_us: 1250, dynamic_supported: true, hevc_supported: true },
         downlink: true, uplink: false, downlink_active: phase === "streaming", uplink_active: false,

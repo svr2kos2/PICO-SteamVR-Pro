@@ -179,7 +179,7 @@
     </span>
   {/if}
   <span id="quad-note" class={{ pending: quadPending }}>
-    {msg("next_steamvr_launch")}{quadPending ? (video.quad_views ? msg("enable") : msg("disable")) : msg("applies")}
+    {quadPending ? (video.quad_views ? msg("quad_enable") : msg("quad_disable")) : msg("applies_next_steamvr_launch")}
   </span>
   <button class="switch" role="switch" aria-labelledby="quad-label" aria-describedby="quad-note"
     aria-checked={video.quad_views} onclick={() => selectOption({ quad_views: !video.quad_views })}></button>
@@ -197,7 +197,7 @@
   {:else if stream?.dynamic_supported}
     {msg("changing_quality_or_codec_may_briefly_blank")}
   {:else}
-    {fallback ? msg("quality_level") : msg("quality_and_codec")}{msg("next_session")}
+    {msg("apply_next_session", fallback ? msg("quality_level") : msg("quality_and_codec"))}
   {/if}
   {#if applying && !error}<strong>{msg("applying")}</strong>{/if}
   {#if fallback}<strong>{msg("hevc_unsupported_using_avc")}</strong>{/if}
@@ -207,7 +207,7 @@
 <style>
   .metrics {
     --help-color: #c2d6f8;
-    background: linear-gradient(110deg, #102042, #1c3a70 68%, #2956a3);
+    background: var(--console);
     color: white; padding: 16px clamp(20px, 2.6vw, 32px) 18px; border-radius: 17px;
     font-variant-numeric: tabular-nums;
   }
