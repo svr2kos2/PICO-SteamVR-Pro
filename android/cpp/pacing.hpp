@@ -89,6 +89,7 @@ struct Pick {
     Mode mode{};
     int64_t pairWindowNs=standardWindowNs;
     int64_t start{},deadline{},acquired{},ptsUs{};
+    int64_t pairArrived{};
     int64_t gpuTag{},gpuNs{};
     int queued=-1;
     bool carried{},empty{},retried{},unsignalled{},next{};

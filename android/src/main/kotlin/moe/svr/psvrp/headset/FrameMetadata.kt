@@ -35,7 +35,13 @@ private fun Eye.write(dest: FloatArray, at: Int) {
 }
 
 /** Retain only metadata and any non-opaque R8 mask after queueInputBuffer. */
-internal class FrameMetadata(frame: Frame, private val optics: Optics, val timingRow: Int = -1) {
+internal class FrameMetadata(frame: Frame, private val optics: Optics, val timingRow: Int = -1,
+                             val receivedNs: Long = 0L) {
+    // Published before releaseOutputBuffer on the second drain. The XR thread
+    // reads these only after both images with this PTS have been acquired.
+    @Volatile var decodedLeftUs = 0
+    @Volatile var decodedRightUs = 0
+    @Volatile var backlog = 0
     val id = frame.id
     val pose = frame.pose
     val mask = frame.mask

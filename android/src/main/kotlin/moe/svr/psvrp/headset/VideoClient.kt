@@ -67,6 +67,8 @@ internal class VideoClient(
     synthetic: (() -> ByteArray)?,
 ) : AutoCloseable {
     val frames = SurfaceFrames()
+    var timings: XrTimings? = null
+        private set
     val audio = HeadsetAudio(synthetic)
     val mix = VideoMix()
     private val startup = Startup(connection)
@@ -145,7 +147,8 @@ internal class VideoClient(
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
             resumable = resumable, resumeId = resumeId, crown = crown, setup = crown,
-            liveAnchors = liveAnchors, face = face, floor = true)
+            liveAnchors = liveAnchors, face = face, floor = true, telemetry = true)
+        if (offer.version?.telemetry == true) timings = XrTimings()
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
     }
@@ -215,6 +218,7 @@ internal class VideoClient(
 
     private fun sendPoses(stream: Stream) {
         fun sendReports() {
+            timings?.drain(stream::sendTiming)
             latestFloor.getAndSet(null)?.let { stream.sendFloor(it.generation, it.source, it.shiftY) }
             // On live enable, storage may be ready long after the first POS1.
             val store = anchorStore
@@ -352,7 +356,7 @@ internal class VideoClient(
             val pts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
             lastPts = pts
             val row = timing?.input(frame, receivedNs, pts) ?: -1
-            val metadata = FrameMetadata(frame, applied, row)
+            val metadata = FrameMetadata(frame, applied, row, receivedNs)
             if (stereo != null) stereo.queue(pts, metadata) else {
                 check(submitted.size < 64) { "HEVC output stalled" }
                 submitted[pts] = metadata
@@ -419,7 +423,7 @@ internal class VideoClient(
                         preview.compareAndSet(null, id)
                 }, onAnchorSync = ::anchorSync, resize = resize)
                 if (offer.version?.crown == true) lastVideoMs = SystemClock.elapsedRealtime()
-                val receivedNs = if (timing != null) System.nanoTime() else 0L
+                val receivedNs = if (timing != null || timings != null) System.nanoTime() else 0L
                 latestFrame = frame.id
                 if (++received == 1L) {
                     socket.soTimeout = 8_000

@@ -359,6 +359,8 @@ struct Stream {
     #[serde(skip_serializing_if = "Option::is_none")]
     phase_shift_us: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     udp_state: Option<String>,
     server_pid: Option<u32>,
 }
