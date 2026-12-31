@@ -276,7 +276,7 @@ export function captureStatus(input: HeadsetInput | null | undefined, streaming:
 }
 
 export const alignmentPhases = {
-  external: msg("external_calibration_active"),
+  external: msg("external_calibration_active"), paused: msg("paused"),
   disabled: msg("off"), waiting: msg("pending"), ready: msg("ready"),
   creating: msg("creating_anchor"), applying: msg("applying_transform"),
   conflict: msg("anchor_conflict"), deleting: msg("deleting_anchor"), syncing: msg("syncing_anchors"),

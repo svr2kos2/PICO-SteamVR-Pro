@@ -67,7 +67,7 @@
           "debug.pxr.seg.mask.canopenbyapp=0\n" +
           "debug.pxr.seg.mask.enable=1\n" +
           msg("turning_this_off_sets_enable_to_0") +
-          (headset.armAlert ? "\n" + headset.armAlert : "")}/>
+          (headset.armAlert ? "\n" + (headset.armError ? msg("arm_passthrough_sync_failed") : headset.armAlert) : "")}/>
       </div>
       {#if headset.armError}
         <p class="warning" role="alert" id="arms-requirements"><Diagnostic raw={headset.armError} action={msg("arm_passthrough_sync_failed")}/></p>

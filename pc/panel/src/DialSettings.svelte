@@ -150,7 +150,8 @@
             {/if}
           {/if}
           {#if setup?.message && (setup.rebind || needsGrant || input.power_allowlisted !== true)}
-            <p role="status"><Diagnostic raw={setup.message}/></p>
+            <p role="status"><Diagnostic raw={setup.message} status action={setup.busy ? msg("checking_headset") :
+              setup.rebind ? msg("waiting_for_accessibility_service") : needsGrant ? msg("enable_accessibility") : msg("exclude_from_battery_optimization")}/></p>
           {/if}
           {#if setup?.error}<div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={setup.error} action={msg("button_settings_unchanged_refresh")}/></div>{/if}
         {/if}

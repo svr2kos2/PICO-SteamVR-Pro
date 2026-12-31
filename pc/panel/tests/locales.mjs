@@ -23,6 +23,13 @@ try {
       }
       if (command === "bind_gesture") throw "目标已被其他模块占用。";
       if (command === "core_independent") return false;
+      if (command === "alignment_details") return { alignment: { details: {
+        target: "studio", anchor: "a1", format: null, revision: 1, stations: [],
+        station_check: { summary: "两台基站的相对位置偏差已超限。", rows: [
+          ...["A", "B"].map(serial => ({ serial, note: "位置偏差超限。", position_mm: 41.01, angle_deg: 0.61, exceeded: true })),
+          { serial: "C", note: "当前未收到有效驱动位姿。", position_mm: null, angle_deg: null, exceeded: false },
+        ] },
+      } } };
       if (command !== "status") throw Error(command);
       const phase = sessionStorage.phase || "listening";
       if (phase === "offline") throw Error();
@@ -44,6 +51,7 @@ try {
           saved: 0, applied: false, can_add: false, can_cancel: false, current: null,
           station_universe: null, station_status_known: false, online_stations: 0, valid_stations: 0,
           stations: [], anchors: [],
+          ...JSON.parse(sessionStorage.alignment || "{}"),
         },
         gestures: {
           modules: [{ id: "psvrp.index", name: "Index", builtin: true, enabled: true, inputs: [],
@@ -74,7 +82,7 @@ try {
       .map(el => [el.tagName, el.textContent.slice(0, 40), el.scrollWidth - el.clientWidth]));
     if (over.length) errors.push([language, state, width, over]);
     if (process.env.SCREENSHOTS) await page.screenshot({
-      path: process.env.SCREENSHOTS + "/" + [language, state, width].join("-") + ".png", fullPage: state !== "edit",
+      path: process.env.SCREENSHOTS + "/" + [language, state, width].join("-") + ".png", fullPage: !["edit", "comparison"].includes(state),
     });
   };
   for (const language of languages) {
@@ -168,6 +176,52 @@ try {
   await page.reload();
   await page.locator(".session summary").press("Enter");
   assert.equal(await page.locator(".session pre").innerText(), socketError);
+  for (const language of languages) {
+    const t = (key, ...args) => translate(language, key, ...args);
+    const showAlignment = async alignment => {
+      await page.evaluate(({ language, alignment }) => {
+        localStorage.setItem("psvrp.language", language);
+        sessionStorage.phase = "streaming";
+        sessionStorage.alignment = JSON.stringify({ enabled: true, catalog_ready: true, ...alignment });
+      }, { language, alignment });
+      await page.reload();
+      await page.locator("#open-environment").press("Enter");
+      await page.locator("#alignment-label").waitFor();
+    };
+    const checkContext = async () => {
+      const empty = await page.locator(".diagnostic").evaluateAll(nodes =>
+        nodes.filter(el => ![...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).length);
+      assert.equal(empty, 0, language);
+      if (language !== "zh") assert.doesNotMatch(await page.locator("body").innerText(), /偏差超限|未收到有效|核对校准|采样点不足|请等待确认/);
+    };
+    await showAlignment({ phase: "conflict", applied: true, message: "请核对校准。",
+      saved: 1, valid_stations: 2, anchors: [{ target: "studio", anchor: "a1", name: "Studio",
+        saved: true, visible: true, selected: true, stations: 2, live_stations: 2,
+        warning: "请核对校准。" + failure, station_summary: "两台基站的相对位置偏差已超限。" }] });
+    const warning = page.locator(".row-warning");
+    assert((await warning.innerText()).includes(t("review_anchor")));
+    assert(!(await warning.innerText()).includes("WSAETIMEDOUT"));
+    if (language !== "zh") assert((await page.locator("#alignment-note").innerText()).includes(t("anchor_conflict_check_room_and_station_positions")));
+    await checkContext();
+    await warning.locator("button").press("Enter");
+    assert((await warning.innerText()).includes("WSAETIMEDOUT"));
+    assert(await warning.locator(".raw").evaluate(el => el.scrollHeight > el.clientHeight));
+    await warning.locator("button").press("Enter");
+    await page.locator(".entry .tools .link").first().press("Enter");
+    await page.locator("#station-check-title").waitFor();
+    const report = await page.locator("dialog").innerText();
+    assert(report.includes(t("layout_over")));
+    if (language !== "zh") assert(report.includes(t("layout_max", 2, "41.0", "0.61")));
+    await checkContext();
+    await check(language, "comparison", 640);
+    await page.keyboard.press("Escape");
+    await showAlignment({ phase: "manual", targets: [{ serial: "T1", tracker: true, valid: true }],
+      manual: { serial: "T1", id: 5, offset_mm: [0,0,0], ready: true, message: "采样点不足，请等待确认。",
+        points: [{ source_m: [1,0,0], target_m: [0,0,1] }] } });
+    if (language !== "zh") assert((await page.locator(".manual").innerText()).includes(t("align_to_the_object_sample_at_least")));
+    await checkContext();
+    await check(language, "manual", 640);
+  }
   assert.equal(await page.evaluate(() => sessionStorage.unexpected), undefined);
   assert.deepEqual(errors, []);
 } finally {

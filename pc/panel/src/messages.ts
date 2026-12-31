@@ -1,5 +1,16 @@
 // English fallback, Simplified Chinese, Japanese, Korean. Indexed arguments can be reordered.
 export const messages = {
+  "review_alignment": ["Check tracking and calibration before relying on this alignment.", "使用当前对齐前，请核对追踪和校准。", "この調整を使う前に追跡と較正を確認してください。", "이 정렬을 사용하기 전에 추적과 보정 상태를 확인하세요."],
+  "alignment_off_note": ["Check the current transform before enabling alignment.", "开启对齐前请核对当前变换。", "調整を有効にする前に現在の変換を確認してください。", "정렬을 켜기 전에 현재 변환을 확인하세요."],
+  "review_anchor": ["Check anchor alignment and base station positions before use.", "使用前请核对锚点校准和基站位置。", "使用前にアンカーの較正とベースステーションの位置を確認してください。", "사용 전 앵커 보정과 베이스 스테이션 위치를 확인하세요."],
+  "layout_requires_pair": ["Comparison needs two matching stations with valid saved and live poses.", "比对布局需要至少两台保存时和当前位姿都有效的共同基站。", "比較には保存時と現在の姿勢が有効な共通の基地局が2台必要です。", "비교하려면 저장 당시와 현재의 자세가 모두 유효한 공통 베이스 스테이션이 2대 이상 필요합니다."],
+  "inspect_layout": ["Open anchor details to check relative station positions.", "在锚点详情中核对基站相对位置。", "アンカーの詳細で基地局の相対位置を確認できます。", "앵커 세부 정보에서 베이스 스테이션의 상대 위치를 확인하세요."],
+  "layout_max": ["{0} stations compared · Maximum deviation {1} mm / {2}°", "已比对 {0} 台基站，最大偏差 {1} mm / {2}°", "基地局 {0} 台を比較 · 最大偏差 {1} mm / {2}°", "베이스 스테이션 {0}대 비교 · 최대 편차 {1} mm / {2}°"],
+  "layout_over": ["Limit exceeded. Check station positions and calibration.", "偏差超限，请检查基站位置和校准。", "許容範囲を超えています。基地局の位置と較正を確認してください。", "허용 범위를 초과했습니다. 베이스 스테이션 위치와 보정을 확인하세요."],
+  "pose_missing": ["Verify that this station has a valid pose in both sets.", "请核对该基站在保存时和当前的位姿是否有效。", "保存時と現在の両方でこの基地局の姿勢が有効か確認してください。", "이 베이스 스테이션의 저장된 자세와 현재 자세가 모두 유효한지 확인하세요."],
+  "fit_more": ["Sample another point away from the line through the others.", "在远离已有采样点连线的位置再采一点。", "他の測定点を結ぶ直線から離れた位置でもう1点測定してください。", "기존 측정점을 잇는 직선에서 떨어진 곳에 점을 하나 더 찍으세요."],
+  "steady_offset": ["Hold the device still and check for external offsets.", "放稳设备，检查有无外部偏移。", "機器を静止させ、外部オフセットを確認してください。", "기기를 움직이지 말고 외부 오프셋을 확인하세요."],
+  "adb_verify": ["Check wireless debugging on the headset.", "请在头显上核对无线调试状态。", "ヘッドセットでワイヤレスデバッグの状態を確認してください。", "헤드셋에서 무선 디버깅 상태를 확인하세요."],
   "unknown_session": ["Unknown session", "未知会话状态", "不明な状態", "알 수 없는 세션"],
   "core_disconnected": ["Core disconnected", "尚未连接核心", "コア未接続", "코어 연결 끊김"],
   "connecting_to_core": ["Connecting to core", "正在连接核心", "コアに接続中", "코어 연결 중"],

@@ -1,6 +1,6 @@
 <script lang="ts">
   import Diagnostic from "./Diagnostic.svelte";
-  import { msg } from "./i18n.ts";
+  import { locale, msg } from "./i18n.ts";
   import { Axis3d, CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pencil, Plus, Trash2, View } from "@lucide/svelte";
   import { alignmentPhase, alignmentPhases, transformSources, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
   import AnchorDialog from "./AnchorDialog.svelte";
@@ -31,8 +31,18 @@
   const current = $derived(alignment.current);
   const catalogNote = $derived(phase === "active" && !alignment.catalog_ready &&
     alignment.phase !== phase && alignment.phase !== "conflict" ? alignment.message : "");
+  const guidance = $derived.by(() => {
+    if (!alignment.enabled) return msg("alignment_off_note");
+    if (alignment.phase === "conflict") return msg("anchor_conflict_check_room_and_station_positions");
+    if (alignment.phase === "blocked" || alignment.phase === "error") return msg("review_alignment");
+    if (alignment.phase === "waiting") return alignment.station_status_known && !alignment.valid_stations
+      ? msg("turn_on_a_controller_or_tracker_in") : msg("checking_room_and_transform");
+    if (alignment.phase === "active" && (alignment.position_error_mm != null || alignment.angle_error_deg != null))
+      return msg("check_anchors_and_stations");
+    return alignmentPhases[alignment.phase] ?? msg("unknown");
+  });
   const external = $derived(alignment.external_active || current?.external);
-  const warning = $derived(external || ["blocked", "error", "conflict"].includes(phase));
+  const warning = $derived(external || ["blocked", "error", "conflict"].includes(alignment.phase));
   const visible = $derived(anchors.filter(a => a.visible).length);
   const manageable = $derived(ready && !working);
   const manual = $derived(alignment.manual);
@@ -114,7 +124,7 @@
           <p>{msg("private_steamvr_does_not_support_alignment")}</p>
         {:else if !alignment.enabled}
           {#if external}<p>{msg("external_transform_detected_fusion_uses_measured_transform")}</p>{/if}
-          {#if alignment.message}<p class="warning"><Diagnostic raw={alignment.message}/></p>{/if}
+          {#if alignment.message}<p class="warning"><Diagnostic raw={alignment.message} action={guidance}/></p>{/if}
         {:else}
           {#if external}
             <p class="title-line">{msg("external_transform_paused_auto_alignment_and_calibration")}
@@ -124,8 +134,8 @@
           {#if locked}
             <p>{msg("switch_when_done")}</p>
           {/if}
-          {#if alignment.message && !manual && !catalogNote}
-            <p><Diagnostic raw={alignment.message}/></p>
+          {#if alignment.message && !manual && !catalogNote && (locale === "zh" || guidance !== alignmentPhases[phase])}
+            <p><Diagnostic raw={alignment.message} action={guidance} status={!warning}/></p>
           {/if}
           {#if !cached && (alignment.position_error_mm != null || alignment.angle_error_deg != null)}
             <p class="difference">
@@ -201,7 +211,14 @@
         <Plus size={17}/>{msg("add_anchor")}
       </button>
     </div>
-    {#if anchorGuide.text}<p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>{#if catalogNote}<Diagnostic raw={catalogNote} action={msg("waiting_for_anchor_sync")}/>{:else}{anchorGuide.text}{/if}</p>{/if}
+    {#if anchorGuide.text}
+      <p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>
+        {#if catalogNote}
+          <Diagnostic raw={catalogNote} status={alignment.phase !== "error"}
+            action={alignment.phase === "error" ? msg("sync_failed_alignment_active") : msg("waiting_for_anchor_sync")}/>
+        {:else}{anchorGuide.text}{/if}
+      </p>
+    {/if}
     {#if noHeadsetDelete}
       <p class="hint" title={msg("update_the_headset_app_and_reconnect")}>{msg("cannot_delete_from_headset_now")}</p>
     {/if}
@@ -264,10 +281,12 @@
               </div>
             </div>
             {#if canCompare(item) && item.station_summary}
-              <p class="row-summary"><Diagnostic raw={item.station_summary}/></p>
+              <p class="row-summary"><Diagnostic raw={item.station_summary} status
+                action={item.live_stations < 2 || (alignment.station_status_known && alignment.valid_stations < 2)
+                  ? msg("layout_requires_pair") : msg("inspect_layout")}/></p>
             {/if}
             {#if !cached && item.warning}
-              <p class="row-warning"><CircleAlert size={15}/>{item.warning}</p>
+              <p class="row-warning"><CircleAlert size={15}/><Diagnostic raw={item.warning} action={msg("review_anchor")}/></p>
             {/if}
           </li>
         {/each}

@@ -593,13 +593,13 @@
     <SessionCard {core} {canStart} {loading} busy={saving || switching}
       {failed} {streamError} {exitReminder} {toggleStream} refresh={() => refresh(true)} />
     {#if alignmentAlert}
-      <div class="notice alignment-alert" role="alert" title={alignmentAlert.detail}>
+      <div class="notice alignment-alert" role="alert" title={locale === "zh" ? alignmentAlert.detail : undefined}>
         <CircleAlert size={17}/>{alignmentAlert.text}
         <button id="overview-anchors-link" class="link" onclick={() => showSection("anchors")}>{msg("view_anchors")} <ArrowRight size={15}/></button>
       </div>
     {/if}
     {#if armAlert && headset?.armHint}
-      <div class="notice arm-alert" role="alert" title={armAlert}>
+      <div class="notice arm-alert" role="alert" title={locale === "zh" ? armAlert : undefined}>
         <CircleAlert size={17}/>{headset.armHint}
         <button id="overview-arms-link" class="link" onclick={() => showSection("passthrough")}>{msg("passthrough_settings")} <ArrowRight size={15}/></button>
       </div>
@@ -718,7 +718,7 @@
                 </div>
                 <p id="wireless-adb-note" role="status">
                   <Diagnostic raw={wirelessAdb.message} action={wirelessAdb.busy ? msg("checking_headset") :
-                    wirelessAdb.message ? "" : msg("connect_via_usb_and_allow_debugging_on")}/>
+                    wirelessAdb.message ? msg("adb_verify") : msg("connect_via_usb_and_allow_debugging_on")}/>
                 </p>
               </div>
               {#if !wirelessAdb.automatic}

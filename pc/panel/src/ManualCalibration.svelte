@@ -20,6 +20,14 @@
   const confirming = $derived(ending !== null && ending === session?.id);
   const disabled = $derived(busy || alignment.external_active || alignment.current?.external || confirming || session?.measuring);
   const device = $derived(targets.find(t => t.serial === (session?.serial ?? serial)));
+  const nextStep = $derived.by(() => {
+    if (!session || !device?.valid) return msg("restore_headset_and_device_tracking");
+    if (session.measuring) return msg("preparing_keep_device_steady");
+    if (session.fitted || !session.ready) return msg("steady_offset");
+    if (session.points.length >= 128) return msg("128_sample_limit_delete_a_sample_first");
+    if (session.fit) return msg("resample_large_residuals_before_applying_apply_immediately");
+    return session.points.length < 3 ? msg("align_to_the_object_sample_at_least") : msg("fit_more");
+  });
   const setupHelp = msg("start_from_current_transform_without_an_anchor");
   const sampleHelp = msg("use_passthrough_hold_still_and_align_the");
 
@@ -100,7 +108,7 @@
     {/if}
   {:else if session.fitted}
     {#if error || session.message}
-      <p class="warning" role="alert"><Diagnostic raw={error || session.message} action={msg("alignment_incomplete_refresh")}/></p>
+      <p class="warning" role="alert"><Diagnostic raw={error || session.message} action={error ? msg("alignment_incomplete_refresh") : nextStep}/></p>
     {:else if !device?.valid}
       <p role="status">{msg("waiting_for_tracking_recovery")}</p>
     {/if}
@@ -191,7 +199,7 @@
     {#if error}
       <p class="warning" role="alert"><Diagnostic raw={error} action={msg("alignment_incomplete_refresh")}/></p>
     {:else if session.message}
-      <p role="status"><Diagnostic raw={session.message}/></p>
+      <p role="status"><Diagnostic raw={session.message} action={nextStep}/></p>
     {:else if !session.ready && !session.measuring}
       <p role="status">{device?.valid ? msg("waiting_for_preview_offset_confirmation") : msg("restore_headset_and_device_tracking")}</p>
     {:else if session.points.length >= 128}

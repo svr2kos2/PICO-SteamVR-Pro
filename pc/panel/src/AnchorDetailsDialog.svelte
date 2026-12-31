@@ -1,7 +1,7 @@
 <script lang="ts">
   import { showModal } from "./modal";
   import Diagnostic from "./Diagnostic.svelte";
-  import { msg } from "./i18n.ts";
+  import { msg, locale } from "./i18n.ts";
   import { onMount } from "svelte";
   import { CircleAlert, LoaderCircle, MapPin, X } from "@lucide/svelte";
   import Help from "./Help.svelte";
@@ -15,6 +15,15 @@
     request: Promise<AnchorDetails>;
     close: () => void;
   } = $props();
+
+  // Use the snapshot captured when the dialog opened, not the latest poll.
+  function comparison(check: NonNullable<AnchorDetails["station_check"]>) {
+    const measured = check.rows.filter(r => r.position_mm != null && r.angle_deg != null);
+    if (measured.length < 2) return msg("layout_requires_pair");
+    const position = Math.max(...measured.map(r => r.position_mm!)).toFixed(1);
+    const angle = Math.max(...measured.map(r => r.angle_deg!)).toFixed(2);
+    return msg("layout_max", measured.length, position, angle);
+  }
 
   let dialog: HTMLDialogElement;
 
@@ -81,7 +90,10 @@
           <h3 id="station-check-title">{msg("compare_stations")} <span>{msg("snapshot_at_open")}</span>
             <Help label={msg("compare_stations")} text={msg("maximum_relative_position_and_angle_differences_across")}/>
           </h3>
-          <p><Diagnostic raw={info.station_check.summary}/></p>
+          <p><Diagnostic raw={info.station_check.summary} action={comparison(info.station_check)} status/></p>
+          {#if info.station_check.rows.some(row => row.exceeded)}
+            <p class="limit">{msg("layout_over")}</p>
+          {/if}
           {#if info.station_check.rows.length}
             <ul class="card checks">
               {#each info.station_check.rows as row (row.serial)}
@@ -95,7 +107,9 @@
                       {#if row.position_mm == null && row.angle_deg == null}<span>{msg("not_compared")}</span>{/if}
                     </div>
                   </div>
-                  {#if row.note}<p><Diagnostic raw={row.note}/></p>{/if}
+                  {#if row.note && (locale === "zh" || (row.position_mm == null && row.angle_deg == null))}
+                    <p><Diagnostic raw={row.note} action={msg("pose_missing")}/></p>
+                  {/if}
                 </li>
               {/each}
             </ul>
