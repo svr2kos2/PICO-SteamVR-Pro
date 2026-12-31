@@ -159,6 +159,8 @@
 
             <EditText
                 android:id="@+id/host"
+                android:nextFocusRight="@id/port"
+                android:nextFocusForward="@id/port"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="2"
@@ -174,6 +176,8 @@
 
             <EditText
                 android:id="@+id/port"
+                android:nextFocusRight="@id/connect"
+                android:nextFocusForward="@id/connect"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
@@ -190,6 +194,7 @@
 
             <Button
                 android:id="@+id/connect"
+                android:nextFocusUp="@id/manual_toggle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="12dp"

@@ -69,7 +69,7 @@ class MainActivity : Activity() {
                     .setTitle(R.string.language)
                     .setSingleChoiceItems(names, selected) { dialog, index ->
                         dialog.dismiss()
-                        locales.applicationLocales = android.os.LocaleList.forLanguageTags(tags[index])
+                        if (index != selected) locales.applicationLocales = android.os.LocaleList.forLanguageTags(tags[index])
                     }.show()
             }
         }
@@ -83,7 +83,10 @@ class MainActivity : Activity() {
         requireViewById<Button>(R.id.manual_toggle).setOnClickListener {
             val expanding = requireViewById<View>(R.id.manual_fields).visibility != View.VISIBLE
             showManual(expanding)
-            if (expanding) host.requestFocus()
+            if (expanding) {
+                host.requestFocus()
+                revealManualInput()
+            } else it.requestFocus()
         }
         showManual(savedInstanceState?.getBoolean("manual") == true)
         offline = requireViewById(R.id.offline)
@@ -145,6 +148,17 @@ class MainActivity : Activity() {
         }
         port.setOnEditorActionListener { _, action, _ ->
             action == EditorInfo.IME_ACTION_DONE && connect.performClick()
+        }
+    }
+
+    // Peer rows arrive above the form. Keep the active field in view without
+    // stealing focus from a newly selected PC or reopening the keyboard.
+    private fun revealManualInput() {
+        val fields = requireViewById<View>(R.id.manual_fields)
+        fields.post {
+            if (fields.hasFocus() && fields.isShown) {
+                fields.requestRectangleOnScreen(android.graphics.Rect(0, 0, fields.width, fields.height))
+            }
         }
     }
 
@@ -318,9 +332,11 @@ class MainActivity : Activity() {
     private fun search(number: Int) {
         if (!canLaunch || scan != null) return
         val token = ++scanId
-        find.isEnabled = false
+        // Disabling the focused refresh button sends D-pad focus to the top.
+        find.isClickable = false
         find.alpha = .55f
         status.setText(R.string.searching)
+        if (peers.hasFocus()) find.requestFocus()
         peers.removeAllViews()
         empty.setText(R.string.waiting)
         empty.visibility = View.VISIBLE
@@ -337,8 +353,9 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (token != scanId) return@runOnUiThread
                 scan = null
-                find.isEnabled = true
+                find.isClickable = true
                 find.alpha = 1f
+                revealManualInput()
                 if (peers.childCount == 0) {
                     status.setText(R.string.no_pc)
                     empty.setText(if (result.isFailure) R.string.off_network else R.string.no_pc_help)
@@ -359,6 +376,7 @@ class MainActivity : Activity() {
             if (token == scanId) launchStream(ip, number)
         }
         peers.addView(row)
+        revealManualInput()
     }
 
     private fun localPreview(texture: SurfaceTexture) {

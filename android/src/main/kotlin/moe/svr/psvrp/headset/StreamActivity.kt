@@ -249,7 +249,7 @@ class StreamActivity : Activity() {
                             Toast.makeText(this, getString(R.string.xr_failed,
                                 when (problem) {
                                     is SettingsChanged -> getString(R.string.changed)
-                                    is java.net.IOException -> getString(R.string.no_pc_help)
+                                    is java.io.IOException -> getString(R.string.no_pc_help)
                                     else -> problem.message ?: problem.javaClass.simpleName
                                 }), Toast.LENGTH_LONG).show()
                         }
