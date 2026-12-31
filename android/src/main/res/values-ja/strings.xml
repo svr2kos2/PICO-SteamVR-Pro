@@ -38,6 +38,7 @@
     <string name="bad_address">ポートは 1～65535 です。</string>
     <string name="bad_connection">IPv4 とポートを確認してください。</string>
     <string name="xr_start">接続中…</string>
+    <string name="retry_app">PSVRP を開き直し、PC を再選択してください。</string>
     <string name="xr_failed">接続失敗 · %1$s</string>
     <string name="invalid">プロトコルまたはテスト映像が非対応です。</string>
     <string name="no_decoder">HEVC テスト映像を表示できません。</string>

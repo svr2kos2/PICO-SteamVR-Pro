@@ -249,8 +249,8 @@ class StreamActivity : Activity() {
                             Toast.makeText(this, getString(R.string.xr_failed,
                                 when (problem) {
                                     is SettingsChanged -> getString(R.string.changed)
-                                    is java.io.IOException -> getString(R.string.no_pc_help)
-                                    else -> problem.message ?: problem.javaClass.simpleName
+                                    is IOException -> getString(R.string.no_pc_help)
+                                    else -> getString(if (problem.cause is LinkageError) R.string.xr_missing else R.string.retry_app)
                                 }), Toast.LENGTH_LONG).show()
                         }
                         if (launcherClosed && !closed && !isFinishing && wake.active()) {
@@ -398,7 +398,7 @@ class StreamActivity : Activity() {
     private fun previewFailure(error: Throwable) {
         Log.e(TAG, "Anchor preview failed", error)
         runOnUiThread {
-            if (!closed) Toast.makeText(this, getString(R.string.anchor_preview_failed) + " · " + error.message, Toast.LENGTH_LONG).show()
+            if (!closed) Toast.makeText(this, R.string.anchor_preview_failed, Toast.LENGTH_LONG).show()
         }
     }
 

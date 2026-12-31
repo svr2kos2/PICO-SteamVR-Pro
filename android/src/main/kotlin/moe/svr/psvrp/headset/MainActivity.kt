@@ -280,7 +280,8 @@ class MainActivity : Activity() {
         } catch (error: RuntimeException) {
             launcherHandoff.take(ticket)
             resumeLauncher()
-            status.text = getString(R.string.xr_failed, error.message ?: error.javaClass.simpleName)
+            android.util.Log.e("PSVRP", "Cannot open stream activity", error)
+            status.text = getString(R.string.xr_failed, getString(R.string.retry_app))
         }
     }
 
