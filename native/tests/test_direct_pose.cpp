@@ -195,6 +195,64 @@ static void frameOrder() {
     assert(!order.regresses(restart));
 }
 
+static void gazeHysteresis() {
+    pvr1::Header h{};
+    auto head=sample(1);
+    head.xyzw[1]=0;
+    head.xyzw[3]=1;
+    StereoProjection optics{};
+    for(auto& eye:optics.eyes) eye={-1,1,1,-1,0,0,0,0,0,0,1};
+    auto& g=h.gaze;
+    FocusHistory held{};
+    uint32_t now=UINT32_MAX-20;
+    for(auto size:aadt_profile::sizes) {
+        const auto tier=aadt_profile::profile(size);
+        const auto lo=tier.snap(.5f),hi=lo+tier.step;
+        auto at=[&](float cell,float margin,uint64_t epoch=1) {
+            const float u=(float(lo-tier.bias)+cell*tier.step)/size;
+            const float angle=-.5f*std::atan(2*u-1);
+            g[5]=std::bit_cast<uint32_t>(std::sin(angle));
+            g[7]=std::bit_cast<uint32_t>(std::cos(angle));
+            g[1]=++now;
+            ++g[2];
+            const auto raw=headGaze(h,head,now);
+            const auto f=captureFocus(h,head,optics,now,false,tier,&held,margin,epoch);
+            assert(f.ns==g[2] && raw.ns==f.ns);
+            assert(headGaze(h,head,now).x==raw.x);
+            for(const auto& c:f.eye)
+                assert(c.validAadt(tier) && c.y==tier.snap(.5f) && c.x==f.eye[0].x);
+            return f.eye[0].x;
+        };
+        for(float margin:{0.f,.25f,.5f}) {
+            auto last=at(.4f,margin);
+            unsigned changes=0;
+            for(int i=0;i<120;++i) {
+                const auto next=at(i%2?.4f:.6f,margin);
+                changes+=last!=next;
+                last=next;
+            }
+            assert(changes==(margin>0 ? 0u : 120u));
+            assert(at(.51f+margin,margin)==hi);
+            assert(at(.49f-margin,margin)==lo);
+            assert(at(6.f,margin)==lo+6*tier.step); // saccade, no intermediate steps
+            assert(at(-500.f,margin)==tier.first);
+            assert(at(500.f,margin)==tier.last);
+        }
+        assert(at(.4f,.25f)==lo && at(.6f,.25f)==lo);
+        assert(at(.6f,.5f)==hi); // live setting changed
+        assert(at(.4f,.5f,2)==lo);
+        assert(at(.6f,.5f,2)==lo);
+        now+=100;
+        assert(at(.6f,.5f,2)==hi); // no intervening Present during tracking gap
+        g[2]=1;
+        assert(at(.4f,.5f,2)==lo); // clock reset
+        g[2]=0;
+        assert(!captureFocus(h,head,optics,now,false,tier,&held,.5f,2).ns);
+        assert(at(.6f,.5f,2)==hi);
+        assert(at(.4f,0)==lo && at(.6f,.25f)==hi);
+    }
+}
+
 static void gaze() {
     pvr1::Header h{};
     auto head=sample(3); // translated head, yaw already applied in world space
@@ -412,6 +470,7 @@ static void aadtModel() {
 
 int main() {
     gaze();
+    gazeHysteresis();
     aadtModel();
     conversion();
     matching();
