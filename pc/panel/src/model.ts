@@ -515,6 +515,7 @@ const fusionLabels = {
 type FusionState = keyof typeof fusionLabels;
 
 export type Lab = { flags: number; gaze_steps: number; phase_target_us: number; abr: number };
+
 export type Telemetry = {
   revision: number;
   samples: number;

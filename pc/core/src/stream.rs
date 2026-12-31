@@ -1,5 +1,6 @@
 //! A trusted-LAN listener owned by the desktop core. The panel can stop the
 //! listener without exiting the application. Only validated tracking starts VR.
+mod benchmark;
 mod dial;
 mod floor;
 pub mod lab;
@@ -366,6 +367,7 @@ impl Shared {
 }
 
 pub struct Controller {
+    benchmark: benchmark::Runner,
     pub gestures: Library,
     wireless: wireless::Control,
     fusion_presets: Vec<FusionPreset>,
@@ -377,6 +379,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
+            benchmark: benchmark::Runner::default(),
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
             wireless: wireless::Control::default(),
             fusion_presets: crate::steamvr::fusion_presets()
@@ -603,11 +606,13 @@ impl Controller {
         self.shared.lab()
     }
     pub fn set_lab(&self, next: lab::Settings) -> Result<(), String> {
+        self.benchmark.require_idle()?;
         next.validate()?;
         *self.shared.lab.lock().unwrap() = next;
         Ok(())
     }
     pub fn save_video(&self, video: Video) -> Result<(), String> {
+        self.benchmark.require_idle()?;
         video.layout().map_err(|e| e.to_string())?;
         settings::persist(&video, &self.path)
             .map_err(|_| "无法保存画面设置，请检查配置目录。".to_string())?;
@@ -699,6 +704,7 @@ impl Controller {
             face: Arc::clone(&self.shared.face),
             preferences: Mutex::new(self.shared.preferences().clone()),
             preference_file: Mutex::new(self.path.with_file_name("settings-v1.json")),
+            lab: Mutex::new(self.lab()),
             video: Mutex::new(self.video()),
             ..Default::default()
         });
