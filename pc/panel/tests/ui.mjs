@@ -761,13 +761,13 @@ try {
   assert.equal(await rate.inputValue(), "575");
 
   // A status snapshot created before an edit must not overwrite it.
-  await page.evaluate(() => {
+  await text("刷新状态").evaluate(button => {
     window.rejectVideo = false;
     window.testState.stream.dynamic_supported = true;
     window.testState.stream.hevc_supported = true;
     window.pausePoll = true;
+    button.click();
   });
-  await text("刷新状态").click();
   await page.waitForFunction(() => !!window.releasePoll);
   await rate.fill("625");
   await text("当前会话 · 超高清+ · 625 Mbps · HEVC P5").waitFor();
@@ -846,8 +846,13 @@ try {
   await text("无法保存共享设置。").waitFor();
   assert(!(await sharing.isChecked()));
   // A slow poll started before saving must not replace the confirmed setting.
-  await page.evaluate(() => { window.rejectSharing = false; window.pausePoll = true; });
-  await text("刷新状态").click();
+  // Arm the mock and start this read in the same task. A background poll
+  // between separate Playwright commands could otherwise disable Refresh.
+  await text("刷新状态").evaluate(button => {
+    window.rejectSharing = false;
+    window.pausePoll = true;
+    button.click();
+  });
   await page.waitForFunction(() => !!window.releasePoll);
   await sharing.click();
   assert(await sharing.isChecked());
