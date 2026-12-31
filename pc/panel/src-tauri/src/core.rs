@@ -356,6 +356,10 @@ struct Stream {
     dropped: u64,
     fps: f32,
     encode_us: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase_shift_us: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_state: Option<String>,
     server_pid: Option<u32>,
 }
 

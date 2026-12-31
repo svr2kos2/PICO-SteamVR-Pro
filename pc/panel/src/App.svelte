@@ -16,6 +16,7 @@
   import Overview from "./Overview.svelte";
   import SessionCard from "./SessionCard.svelte";
   import PassthroughSettings from "./PassthroughSettings.svelte";
+  import Lab from "./Lab.svelte";
   import VideoSettings from "./VideoSettings.svelte";
   import mark from "../app-icon.svg";
 
@@ -351,6 +352,19 @@
     videoTimer = window.setTimeout(saveVideo, 180);
   }
 
+  async function experiment(command: string, args: Record<string, unknown>) {
+    if (saving || switching) throw "上一个设置仍在处理中。";
+    saving = true;
+    ++ticket;
+    loading = false;
+    try {
+      applySnapshot(await invoke<Snapshot>(command, args));
+      stamp();
+    } finally {
+      saving = false;
+    }
+  }
+
   async function saveVideo() {
     if (!core || !videoDraft) return;
     // Serialize writes without disabling the controls. A previous save may
@@ -430,6 +444,14 @@
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 300);
+    return () => window.clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (page !== "video" || !core?.lab || core.phase !== "streaming") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 1000);
     return () => window.clearInterval(timer);
   });
 
@@ -521,6 +543,9 @@
     <section class="settings picture" aria-labelledby="video-title">
       {@render settingsHeader("video-title", "画面设置")}
       {#if core}
+        {#if core.lab}
+          <Lab {core} settings={core.lab} {experiment} busy={saving || switching} />
+        {/if}
         <VideoSettings
           video={videoDraft ?? core.video} {core}
           {videoError} edit={editVideo} commit={commitVideo}

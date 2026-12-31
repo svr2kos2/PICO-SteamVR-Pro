@@ -561,6 +561,8 @@ export type Snapshot = Audio & {
     dropped: number;
     fps: number;
     encode_us: number;
+    phase_shift_us?: number;
+    udp_state?: string;
     server_pid: number | null;
   } | null;
   devices: Device[];
@@ -677,7 +679,7 @@ export function applyingVideo(core: Snapshot): boolean {
   // An AVC fallback or an option deferred to the next session must not
   // keep the fast status poll running.
   const codec = stream.hevc_supported ? target.codec : "avc";
-  return target.mbps !== active.mbps || target.preset !== active.preset ||
+  return (!core.lab?.abr && target.mbps !== active.mbps) || target.preset !== active.preset ||
     (stream.dynamic_supported && (target.render_size !== active.render_size || codec !== active.codec));
 }
 
