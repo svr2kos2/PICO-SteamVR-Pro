@@ -87,6 +87,10 @@ impl<'a> Shared<'a> {
         self.word(OVERLAY_BAND).store(u32::from(enabled), Release);
     }
 
+    pub(super) fn lab_control(self, control: u32) {
+        self.word(TRAILER + 660).store(control, Release);
+    }
+
     pub(super) fn headset_input(self, held: u8, turn: i8) {
         let word = u32::from_le_bytes([held & 15, turn as u8, 0, 0]);
         self.word(HEADSET_INPUT).store(word, Release);

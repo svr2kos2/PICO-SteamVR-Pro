@@ -138,6 +138,10 @@ impl Host {
     }
 
     /// Authorized XHI keys and signed crown motion, independent of hand tracking.
+    pub fn publish_lab(&mut self, control: u32) {
+        self.mapping.shared().lab_control(control);
+    }
+
     pub fn publish_headset_input(&mut self, held: u8, turn: i8) {
         self.mapping.shared().headset_input(held, turn);
     }

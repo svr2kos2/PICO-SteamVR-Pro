@@ -17,6 +17,8 @@ pub struct Status {
     phase: String,
     peer: Option<String>,
     stream: Option<Stream>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lab: Option<Lab>,
     video: Video,
     #[serde(default)]
     private_steamvr: bool,
@@ -440,6 +442,7 @@ enum Request {
     StartStream,
     StopStream,
     SetAudio(Audio),
+    SetLab(Lab),
     SetVideo(Video),
     SetInputSharing {
         enabled: bool,
@@ -715,6 +718,22 @@ pub async fn restart_core(app: tauri::AppHandle) -> Result<Status, String> {
     .await
     .map_err(|e| e.to_string())??;
     send(pid, Request::Status).await
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Lab {
+    flags: u32,
+    gaze_steps: u8,
+    phase_target_us: i32,
+    abr: u8,
+}
+
+#[tauri::command]
+pub async fn set_lab(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    settings: Lab,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetLab(settings)).await
 }
 
 #[tauri::command]

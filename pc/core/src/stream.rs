@@ -2,6 +2,7 @@
 //! listener without exiting the application. Only validated tracking starts VR.
 mod dial;
 mod floor;
+pub mod lab;
 mod setup;
 mod wireless;
 
@@ -145,12 +146,17 @@ struct Shared {
     preference_file: Mutex<PathBuf>,
     headset: Mutex<Option<dial::Link>>,
     setup: Arc<setup::Control>,
+    lab: Mutex<lab::Settings>,
     video: Mutex<Video>,
     video_changed: AtomicBool,
     projection_changed: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
 }
 impl Shared {
+    fn lab(&self) -> lab::Settings {
+        *self.lab.lock().unwrap()
+    }
+
     fn inputs(&self) -> std::sync::MutexGuard<'_, Option<Inputs>> {
         self.inputs.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -570,6 +576,14 @@ impl Controller {
     pub fn save_sharing(&mut self, enabled: bool) -> Result<(), String> {
         self.save_preferences(|prefs| prefs.share_inputs = enabled)?;
         self.shared.set_sharing(enabled && self.running());
+        Ok(())
+    }
+    pub fn lab(&self) -> lab::Settings {
+        self.shared.lab()
+    }
+    pub fn set_lab(&self, next: lab::Settings) -> Result<(), String> {
+        next.validate()?;
+        *self.shared.lab.lock().unwrap() = next;
         Ok(())
     }
     pub fn save_video(&self, video: Video) -> Result<(), String> {
@@ -1873,6 +1887,7 @@ fn pump(
                     shared.update(|s| s.active_video = Some(run.video));
                 }
                 if samples.iter().any(Option::is_some) {
+                    run.host.publish_lab(shared.lab().driver_word());
                     run.host.set_overlay(shared.environment().protect_overlay);
                     if caps.dial {
                         let (held, turn) = shared

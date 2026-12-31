@@ -115,6 +115,7 @@ enum Request {
     Status,
     StartStream,
     StopStream,
+    SetLab(crate::stream::lab::Settings),
     SetVideo(crate::settings::Video),
     SetDial(crate::settings::Dial),
     SetFace(crate::face::Settings),
@@ -221,6 +222,7 @@ fn dispatch(
             .map(|()| stream.audio().configure(audio.clone()))
             .map_err(|e| e.to_string()),
         Request::StartStream => stream.start().map_err(|e| e.to_string()),
+        Request::SetLab(next) => stream.set_lab(next),
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetDial(next) => stream.save_dial(next),
         Request::SetFace(next) => stream.save_face(next),
@@ -282,7 +284,7 @@ fn dispatch(
     let sound = stream.audio().status();
     json!({"ok":true,"status":{
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
-        "stream":active,"video":stream.video(),"dial":stream.dial(),
+        "stream":active,"lab":stream.lab(),"video":stream.video(),"dial":stream.dial(),
         "capture":stream.capture(),"passthrough":stream.passthrough(),
         "face":stream.face().status(),
         "headset_setup":stream.headset_setup(),
