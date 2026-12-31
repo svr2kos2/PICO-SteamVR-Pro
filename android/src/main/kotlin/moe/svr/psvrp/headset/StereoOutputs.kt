@@ -1,15 +1,17 @@
 package moe.svr.psvrp.headset
 
+import moe.svr.psvrp.headset.protocol.Frame
 import java.util.TreeMap
 import kotlin.math.abs
 
 /**
  * One input thread, one drain per eye. Publish metadata on the first
- * dequeue, before either surface can expose its image. Only native acquisition
+ * dequeue or, if the left eye beats the network, once its tail is verified.
+ * The right input always waits for the complete pair. Only native acquisition
  * of matching image timestamps can latch it. No codec calls under this lock.
  */
 internal class StereoOutputs(private val frames: SurfaceFrames, private val timing: DecodeTiming?) {
-    private class Pending(val frame: FrameMetadata) {
+    private class Pending(var frame: FrameMetadata?) {
         val output = LongArray(2)
         var before = 0L
         var after = 0L
@@ -26,7 +28,31 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
     private var maxSkewUs = 0L
     private var maxDecodeUs = 0L
 
+    private var early: Frame? = null
+
     @Synchronized fun queue(pts: Long, frame: FrameMetadata) {
+        check(early == null)
+        register(pts, frame)
+    }
+
+    @Synchronized fun beginLeft(pts: Long, frame: Frame) {
+        check(early == null)
+        register(pts, null)
+        early = frame
+    }
+
+    /** Complete exactly the provisional input. A short read never gets this far. */
+    @Synchronized fun finishLeft(frame: Frame, metadata: FrameMetadata): Long {
+        check(early === frame && metadata.id == frame.id)
+        val item = checkNotNull(pending[queued])
+        check(item.frame == null && item.output[1] == 0L)
+        item.frame = metadata
+        early = null
+        if (item.output[0] != 0L) frames.submit(queued, metadata)
+        return queued
+    }
+
+    private fun register(pts: Long, frame: FrameMetadata?) {
         check(pts > queued) { "Non-increasing stereo PTS" }
         check(pending.size < 64) { "Stereo output stalled" }
         queued = pts
@@ -36,13 +62,15 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
     @Synchronized fun dequeued(eye: Int, pts: Long, nowNs: Long) {
         check(pts > last[eye]) { "Non-increasing stereo output PTS eye=$eye" }
         val item = checkNotNull(pending[pts]) { "Unknown stereo PTS eye=$eye pts=$pts" }
-        if (item.output[1 - eye] == 0L) frames.submit(pts, item.frame)
+        val frame = item.frame
+        check(eye == 0 || frame != null)
+        if (frame != null && item.output[1 - eye] == 0L) frames.submit(pts, frame)
         item.output[eye] = nowNs
-        if (item.frame.receivedNs > 0L && item.output[1 - eye] != 0L) {
+        if (frame != null && frame.receivedNs > 0L && item.output[1 - eye] != 0L) {
             fun delay(i: Int) = (item.output[i] / 1_000 - pts).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
-            item.frame.decodedLeftUs = delay(0)
-            item.frame.decodedRightUs = delay(1)
-            item.frame.backlog = if (queued == pts) 0 else pending.tailMap(pts, false).size
+            frame.decodedLeftUs = delay(0)
+            frame.decodedRightUs = delay(1)
+            frame.backlog = if (queued == pts) 0 else pending.tailMap(pts, false).size
         }
         last[eye] = pts
         counts[eye]++
@@ -62,7 +90,7 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
         pending.remove(pts)
         val outputNs = maxOf(item.output[0], item.output[1])
         // The two drain threads publish only one complete timing row per PTS.
-        timing?.released(item.frame.timingRow, outputNs, item.before, item.after)
+        timing?.released(checkNotNull(item.frame).timingRow, outputNs, item.before, item.after)
         if (pairs == 0L) firstNs = outputNs
         else maxGapUs = maxOf(maxGapUs, (outputNs - lastNs) / 1_000)
         lastNs = outputNs

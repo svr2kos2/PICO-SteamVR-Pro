@@ -123,6 +123,22 @@ impl Frame {
     pub fn write_legend(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_aadt(out, AadtProfile::LEGEND_PLUS, false)
     }
+    /// PSPY/Z only. Prefix a complete FRM9 with the same left length as the
+    /// trailing VID4 split. A failure after publishing the prefix ends this TCP
+    /// stream; no other record may be interleaved in a pair.
+    pub fn write_pipelined(
+        &self,
+        out: &mut impl Write,
+        profile: AadtProfile,
+        vrs_supported: bool,
+    ) -> io::Result<()> {
+        let (left, _) = super::legend::split_pair(&self.hevc)?;
+        let mut prefix = *b"XSP1\0\0\0\0";
+        prefix[4..].copy_from_slice(&(left.len() as u32).to_be_bytes());
+        out.write_all(&prefix)?;
+        self.write_aadt(out, profile, vrs_supported)
+    }
+
     /// Use peripheral VRS on every frame negotiated with XRV1 or XRD1.
     pub fn write_aadt(
         &self,

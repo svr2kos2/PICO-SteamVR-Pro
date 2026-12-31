@@ -1886,7 +1886,12 @@ fn pump(
                     }
                 };
                 let send_start = Instant::now();
-                if let Err(e) = frame.write_aadt(&mut writer, profile, caps.vrs) {
+                let result = if caps.telemetry && shared.lab().flags & lab::STEREO != 0 {
+                    frame.write_pipelined(&mut writer, profile, caps.vrs)
+                } else {
+                    frame.write_aadt(&mut writer, profile, caps.vrs)
+                };
+                if let Err(e) = result {
                     eprintln!("Video send failed: {e}");
                     return;
                 }
