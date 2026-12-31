@@ -242,6 +242,8 @@
   .shading span { color: #334662; margin-left: 4px }
   .line { justify-content: space-between; gap: 10px }
   .line strong { font-weight: 600; color: var(--blue); font-variant-numeric: tabular-nums }
+  .target strong, .target label { white-space: nowrap }
+  .line.target { flex-wrap: wrap; row-gap: 3px }
   input[type="range"] {
     display: block; width: 100%; margin: 0; height: 19px;
     accent-color: var(--blue); cursor: pointer;
