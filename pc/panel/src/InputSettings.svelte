@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { displayModule, targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
   import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
   import {
@@ -39,8 +40,8 @@
       msg("pinch_at_center_down_or_forward_pushes") +
       msg("vrchat_uses_left_move_and_right_rotate"),
   };
-  const modules = $derived(core.gestures?.modules ?? []);
-  const names = $derived(new Map(core.gestures?.destinations.map(d => [d.id, d.name])));
+  const modules = $derived(core.gestures?.modules.map(displayModule) ?? []);
+  const names = $derived(new Map(core.gestures?.destinations.map(d => [d.id, targetName(d)])));
   const sources = $derived.by(() => {
     const ports = new Map<string, string>();
     for (const m of modules) {

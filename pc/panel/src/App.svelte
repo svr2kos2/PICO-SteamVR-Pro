@@ -280,7 +280,7 @@
     else gestureError = "";
     try {
       // Cancelling the native file picker leaves the confirmed state intact.
-      const updated = await invoke<Snapshot | null>(command, args);
+      const updated = await invoke<Snapshot | null>(command, command === "import_gesture" ? { language: locale } : args);
       if (updated) {
         applySnapshot(updated);
         stamp();
@@ -558,7 +558,7 @@
     {#if sections.length > 1}
       <select class="jump" aria-label={msg("jump")} onchange={event => jump(event.currentTarget)}>
         <option value="">{msg("jump")}</option>
-        {#each sections as [target, name]}<option value={target}>{name}</option>{/each}
+        {#each sections as [target, name]}<option value={target} label={name}></option>{/each}
       </select>
     {/if}
     <button class={core ? "read-status" : "link"}

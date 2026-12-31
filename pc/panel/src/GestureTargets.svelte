@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
   import { onMount, untrack } from "svelte";
   import { CircleAlert } from "@lucide/svelte";
@@ -49,7 +50,7 @@
     return [...groups].filter(([, group]) => group.length);
   });
   const steamCount = $derived(gestures.modules.reduce((sum, m) =>
-    sum + m.outputs.reduce((n, o) => n + (o === output ? 0 : o.targets.filter(isSteam).length), 0),
+    sum + m.outputs.reduce((n, o) => n + (m.id === module.id && o.id === output.id ? 0 : o.targets.filter(isSteam).length), 0),
   0) + targets.filter(isSteam).length);
 
   async function save() {
@@ -95,7 +96,7 @@
           <label>
             <input type="checkbox" value={target.id} bind:group={targets}
               disabled={busy || !!source || blocked}/>
-            <span>{target.name}{#if source}<small>{msg("connected_to")} {source}</small>{/if}</span>
+            <span>{targetName(target)}{#if source}<small>{msg("connected_to")} {source}</small>{/if}</span>
           </label>
         {/each}
       </fieldset>

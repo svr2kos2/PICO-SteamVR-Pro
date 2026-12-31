@@ -24,3 +24,14 @@ test("every translation has the same indexed arguments", () => {
   }
   assert.equal(translate("en", "unavailable_0", "$&"), "Unavailable ($&)");
 });
+
+test("gesture display uses IDs and preserves imported names and routing", async () => {
+  const { displayModule, targetName } = await import("../src/gestureLabels.ts");
+  const custom = { id: "psvrp.index", name: "Custom", outputs: [{ id: "pinch", name: "Custom output", targets: ["steamvr.left"] }] };
+  assert.equal(displayModule(custom), custom);
+  const shown = displayModule({ ...custom, builtin: true });
+  assert.equal(shown.name, "食指捏合");
+  assert.equal(shown.outputs[0].name, "右手食指捏合");
+  assert.deepEqual(shown.outputs[0].targets, ["steamvr.left"]);
+  assert.equal(targetName({ id: "module:local:x", name: "Custom input" }), "Custom input");
+});

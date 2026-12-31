@@ -117,15 +117,21 @@ fn import_request(path: String) -> Result<Request, String> {
 }
 
 #[cfg(windows)]
-fn pick_module(owner: usize) -> Result<Option<String>, String> {
+fn pick_module(owner: usize, language: &str) -> Result<Option<String>, String> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER,
         OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    let filter = "WebAssembly 手势模块 (*.wasm)\0*.wasm\0\0"
+    let (label, title) = match language {
+        "zh" => ("WebAssembly 手势模块", "导入手势模块"),
+        "ja" => ("WebAssembly ジェスチャー", "モジュールを追加"),
+        "ko" => ("WebAssembly 제스처", "모듈 가져오기"),
+        _ => ("WebAssembly gestures", "Import gesture module"),
+    };
+    let filter = format!("{label} (*.wasm)\0*.wasm\0\0")
         .encode_utf16()
         .collect::<Vec<_>>();
-    let title = "导入手势模块\0".encode_utf16().collect::<Vec<_>>();
+    let title = format!("{title}\0").encode_utf16().collect::<Vec<_>>();
     let mut path = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -162,13 +168,16 @@ fn pick_module(owner: usize) -> Result<Option<String>, String> {
 pub async fn import_gesture(
     core: tauri::State<'_, Core>,
     window: tauri::WebviewWindow,
+    language: Option<String>,
 ) -> Result<Option<Status>, String> {
     #[cfg(windows)]
     {
         let owner = window.hwnd().map_err(|_| "无法获取控制面板窗口。")?.0 as usize;
-        let path = tauri::async_runtime::spawn_blocking(move || pick_module(owner))
-            .await
-            .map_err(|_| "无法选择手势模块。")??;
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            pick_module(owner, language.as_deref().unwrap_or("en"))
+        })
+        .await
+        .map_err(|_| "无法选择手势模块。")??;
         match path {
             Some(path) => send(core.pid(false)?, import_request(path)?)
                 .await
@@ -178,7 +187,7 @@ pub async fn import_gesture(
     }
     #[cfg(not(windows))]
     {
-        let _ = (core, window);
+        let _ = (core, window, language);
         Err("此版本仅支持 Windows。".into())
     }
 }

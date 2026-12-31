@@ -130,7 +130,7 @@
           {/if}
           {#if !rebinding && (needsGrant || input.power_allowlisted === false)}
             {#if !setup || missingSession(setup)}
-              <p class="warning" role="status">{msg("headset_mismatch_reconnect_before_using_adb")} {needsGrant ? msg("enable_accessibility") : msg("exclude_from_battery_optimization")}。</p>
+              <p class="warning" role="status">{msg("headset_mismatch_reconnect_before_using_adb")} {needsGrant ? msg("enable_accessibility") : msg("exclude_from_battery_optimization")}</p>
             {:else}
               <div class="adb-bar">
                 <p class="warning" id="dial-setup-note">

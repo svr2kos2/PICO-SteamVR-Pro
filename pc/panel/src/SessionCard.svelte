@@ -20,9 +20,9 @@
   const session = $derived(core ? phases[core.phase] : null);
   const stream = $derived(core?.stream);
   const error = $derived(streamError || (stream?.error && diagnostic(stream.error, msg("check_device_connection"))));
-  // A retained session still has a peer and the previous frame's timings.
   const help = $derived(failed ? msg("core_help") : phase === "reconnecting" ? msg("resume_help")
     : phase === "error" || error ? msg("stream_help") : phase === "listening" ? msg("discovery_help") : "");
+  // A retained session still has a peer and the previous frame's timings.
   const connected = $derived(phase === "connected" || phase === "streaming");
   const address = $derived(connected ? core?.peer :
     phase === "listening" || phase === "reconnecting" ? stream?.address : null);
@@ -95,7 +95,8 @@
   .session[data-phase="streaming"] { --signal: #6cf0bb }
   .session[data-phase="error"], .session[data-phase="reconnecting"] { --signal: #ffd08b }
   .transport {
-    color: var(--signal);    display: grid; place-items: center; gap: 2px; flex: none;
+    color: var(--signal);
+    display: grid; place-items: center; gap: 2px; flex: none;
     width: 58px; height: 58px; padding: 6px; border-radius: 14px;
     background: #ffffff15; border: 1px solid #ffffff24; font-size: 13px; font-weight: 600;
   }
@@ -131,7 +132,7 @@
     .metrics strong { font-size: 14px }
     .toggle { padding: 0 12px }
   }
-  @media (max-width: 920px), (max-width: 1150px) and (min-height: 541px) {
+  @media (max-width: 1150px) {
     .session:not([data-phase="streaming"]) { display: flex }
     .session { display: grid; grid-template-columns: auto 1fr auto; row-gap: 8px }
     .metrics { grid-area: 2 / 1 / 3 / -1; gap: 10px 18px; flex-wrap: wrap }
@@ -143,6 +144,10 @@
     .session:not([data-phase="streaming"]) { display: grid }
     .session:not([data-phase="streaming"]) .metrics div { display: flex; gap: 8px }
   }
+  @media (min-width: 601px) and (max-width: 775px) {
+    .session[data-phase="streaming"] .metrics { justify-content: space-between; gap: 8px }
+    .session[data-phase="streaming"] .metrics div { display: grid; gap: 0 }
+  }
   @media (max-width: 500px) {
     .session { grid-template-columns: auto 1fr }
     .controls { grid-column: 1 / -1 }
@@ -153,7 +158,8 @@
     h1 { font-size: 20px }
   }
   @media (max-height: 540px) {
-    .session { padding-block: 8px; row-gap: 5px }
+    .session { padding-block: 7px; row-gap: 4px }
+    .session[data-phase="streaming"] .metrics { line-height: 1.1 }
     .transport { width: 48px; height: 48px; padding: 3px }
     p { margin-top: 2px }
   }

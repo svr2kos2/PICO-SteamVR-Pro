@@ -4,7 +4,7 @@ import { chromium } from "playwright-core";
 import { preview } from "vite";
 import { languages, translate } from "../src/i18n.ts";
 
-const server = await preview({ preview: { host: "127.0.0.1", port: 4187 } });
+const server = await preview({ preview: { host: "127.0.0.1", port: 4188 } });
 const browser = await chromium.launch(process.env.CHROMIUM
   ? { executablePath: process.env.CHROMIUM } : { channel: "msedge" });
 try {
@@ -24,7 +24,26 @@ try {
         inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600 };
       return {
         phase, video, peer: phase === "streaming" ? "192.168.1.3" : null,
-        share_inputs: false, sharing_error: null,
+        share_inputs: false, sharing_error: null, index_fusion: false, private_steamvr: false,
+        face: {
+          settings: { enabled: false, output: "vrchat", direct_gaze: true, gain_x: 100, gain_up: 100, gain_down: 100,
+            pitch_offset: 0, yaw_offset: 0, jaw_gain: 100, smile_gain: 100, wink_latch: true, smoothing_ms: 0 },
+          state: "off", route: "none", upper: false, lower: false, gaze: false, face_active: null, eye_active: null,
+        },
+        dial: { enabled: true, rotation: "passthrough", press: "off" },
+        capture: { settings: 0, home: false },
+        passthrough: { enabled: false, arms: false, protect_overlay: false, projection_correction: false },
+        alignment: {
+          enabled: false, catalog_ready: false, cached: false, phase: "disabled", message: "", devices: 0,
+          saved: 0, applied: false, can_add: false, can_cancel: false, current: null,
+          station_universe: null, station_status_known: false, online_stations: 0, valid_stations: 0,
+          stations: [], anchors: [],
+        },
+        gestures: {
+          modules: [{ id: "psvrp.index", name: "Index", builtin: true, enabled: true, inputs: [],
+            outputs: [{ id: "pinch", name: "Pinch", kind: "button", targets: ["steamvr.right"], active: false, value: 0 }] }],
+          destinations: [{ id: "steamvr.right", name: "Right", kinds: ["button"] }],
+        },
         stream: { address: "192.168.1.2", telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552 } : null, active_video: phase === "streaming" ? video : null,
           gaze_active: true, hands_enabled: true, hands_active: [true, false],
           fps: 90, encode_us: 1250, dynamic_supported: true, hevc_supported: true },
@@ -49,11 +68,10 @@ try {
   for (const language of languages) {
     await Promise.all([page.waitForEvent("load"), select.selectOption(language)]);
     for (const [phase, key] of Object.entries({ listening: "waiting_for_headset", streaming: "streaming",
-      reconnecting: "headset_on_standby", offline: "core_disconnected" })) {
+      reconnecting: "headset_on_standby", error: "stream_ended", offline: "core_disconnected" })) {
       await page.evaluate(value => sessionStorage.phase = value, phase);
       await page.reload();
-      await page.locator("#session-title").getByText(translate(language, key), { exact: true }).or(
-        page.locator("#session-title").filter({ hasText: translate(language, key) })).first().waitFor();
+      await page.locator("#session-title").filter({ hasText: translate(language, key) }).waitFor();
       assert.equal(await select.inputValue(), language);
       for (const [width, height] of [[1024, 700], [640, 480]]) {
         await page.setViewportSize({ width, height });
@@ -63,6 +81,11 @@ try {
         for (const tab of ["video", "audio", "input", "environment", "settings"]) {
           await page.locator("nav").getByText(translate(language, tab), { exact: true }).click();
           await check(language, tab, 640);
+          if (tab === "input" || tab === "environment") {
+            const target = tab === "input" ? "gestures-label" : "anchors-title";
+            await page.locator(".jump").selectOption(target);
+            assert.equal(await page.evaluate(() => document.activeElement.id), target);
+          }
         }
       }
     }

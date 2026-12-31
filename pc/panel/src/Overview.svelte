@@ -200,6 +200,7 @@
   }
   @media (max-width: 700px) {
     .name { font-size: 12px }
+    #overview-input .badge { gap: 3px; font-size: 11px }
     section { padding-inline: 12px }
     #overview-settings dl { margin-right: 23px }
   }
