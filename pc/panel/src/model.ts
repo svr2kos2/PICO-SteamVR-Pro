@@ -541,6 +541,10 @@ export type Telemetry = {
 
 export type Snapshot = Audio & {
   lab?: Lab;
+  benchmark?: {
+    running: boolean; stage: string; remaining_s: number; samples: number;
+    report: string | null; error: string | null;
+  };
   phase: string;
   peer: string | null;
   video: Video;

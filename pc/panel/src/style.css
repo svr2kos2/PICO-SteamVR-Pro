@@ -179,3 +179,6 @@ footer { text-align: right; margin-top: clamp(12px, 2.5vh, 24px); padding-bottom
 @media (max-height: 600px) and (max-width: 635px) {
   :root { scroll-padding-top: 106px }
 }
+
+.lab-video { display: contents }
+.lab-video[inert] > * { opacity: .55 }

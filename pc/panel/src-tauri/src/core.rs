@@ -19,6 +19,8 @@ pub struct Status {
     stream: Option<Stream>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lab: Option<Lab>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    benchmark: Option<serde_json::Value>,
     video: Video,
     #[serde(default)]
     private_steamvr: bool,
@@ -449,6 +451,8 @@ enum Request {
     StopStream,
     SetAudio(Audio),
     SetLab(Lab),
+    StartBenchmark,
+    StopBenchmark,
     SetVideo(Video),
     SetInputSharing {
         enabled: bool,
@@ -732,6 +736,19 @@ pub struct Lab {
     gaze_steps: u8,
     phase_target_us: i32,
     abr: u8,
+}
+
+#[tauri::command]
+pub async fn benchmark(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    start: bool,
+) -> Result<Status, String> {
+    let request = if start {
+        Request::StartBenchmark
+    } else {
+        Request::StopBenchmark
+    };
+    send(core.pid(false)?, request).await
 }
 
 #[tauri::command]

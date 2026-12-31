@@ -63,6 +63,10 @@ try {
           window.testState.phase = "idle";
           window.testState.stream = null;
           window.testState.peer = null;
+        } else if (command === "set_lab") {
+          window.testState.lab = args.settings;
+        } else if (command === "benchmark") {
+          window.testState.benchmark.running = args.start;
         } else if (command === "set_video") {
           window.videoChanges.push(args.settings);
           if (window.rejectVideo) throw "无法保存画面设置。";
@@ -477,6 +481,26 @@ try {
   await text("参考视场 105°").waitFor();
   assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|AADT/).count(), 0);
   await text("自动保存，下次串流生效").waitFor();
+  await page.evaluate(() => {
+    window.testState.lab = {flags: 0, gaze_steps: 0, phase_target_us: 0, abr: 0};
+    window.testState.benchmark = {running: false, stage: "基线", remaining_s: 0, samples: 0};
+  });
+  await refreshStatus.click();
+  const lab = page.locator("details.lab");
+  await lab.locator("summary").click();
+  await lab.getByRole("checkbox", {name: /常量辅助图/}).check();
+  await lab.getByLabel("眼动中心滞回").selectOption("1");
+  await lab.getByLabel("视频传输").selectOption("16");
+  await lab.getByLabel("视频传输").selectOption("32");
+  assert.equal(await page.evaluate(() => window.testState.lab.flags), 33);
+  assert.equal(await page.evaluate(() => window.testState.lab.gaze_steps), 1);
+  assert(await lab.getByText("开始对照").isDisabled());
+  await lab.getByText("恢复基线").click();
+  assert.equal(await page.evaluate(() => window.testState.lab.flags), 0);
+  assert.equal(await page.evaluate(() => window.videoChanges.length), 0);
+  await lab.locator("summary").click();
+  await page.evaluate(() => { delete window.testState.lab; delete window.testState.benchmark; });
+  await refreshStatus.click();
   await checkHelp(page, "画面指标", /当前会话的实际参数.*PPD/);
   await checkHelp(page, "画质档位", /部分游戏会沿用原渲染尺寸/);
   await checkHelp(page, "目标码率", /左右眼平分总码率/);

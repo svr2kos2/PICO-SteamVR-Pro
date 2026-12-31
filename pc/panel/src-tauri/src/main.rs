@@ -80,6 +80,7 @@ fn main() -> tauri::Result<()> {
             core::status,
             core::start_stream,
             core::stop_stream,
+            core::benchmark,
             core::set_lab,
             core::set_video,
             core::set_audio,

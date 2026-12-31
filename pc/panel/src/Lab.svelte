@@ -14,6 +14,7 @@
     [8, "Vulkan 快速合成", "减少不透明画面的合成开销"],
   ] as const;
   const udpNames: Record<string, string> = { off:"关闭", unsupported:"版本不支持", probing:"探测中", active:"已启用", fallback:"已回退 TCP" };
+  const bench = $derived(core.benchmark);
   const stream = $derived(core.stream);
   const t = $derived(stream?.telemetry);
   const total = $derived(features.filter(([bit]) => settings.flags & bit).length + Number(!!settings.gaze_steps)
@@ -33,7 +34,7 @@
 <details class="settings-card lab" bind:open={expanded}>
   <summary>
     <FlaskConical size={17}/> 串流实验室
-    <small>{total ? total + " 项实验" : "基线"}</small>
+    <small>{bench?.running ? bench.stage : total ? total + " 项实验" : "基线"}</small>
     {#if t}<span>{t.fresh_fps.toFixed(1)} 新帧/秒 · 复用 {t.reuse_pct.toFixed(1)}%</span>{/if}
     <b aria-hidden="true">{expanded ? "−" : "+"}</b>
   </summary>
@@ -48,7 +49,7 @@
           ["合成编码 P95", t.encode_p95_ms.toFixed(2) + " ms"],
           ["发送耗时 P95", t.send_p95_ms.toFixed(2) + " ms"],
           ["收齐间隔 P95", t.received_gap_p95_ms.toFixed(2) + " ms"],
-          ["左 / 右解码中位", t.decode_left_ms.toFixed(1) + " / " + t.decode_right_ms.toFixed(1) + " ms"],
+          ["首眼入队至左右出队", t.decode_left_ms.toFixed(1) + " / " + t.decode_right_ms.toFixed(1) + " ms"],
           ["双眼出队差 P95", t.pair_gap_p95_ms.toFixed(2) + " ms"],
           ["双眼解码 P95", t.decode_p95_ms.toFixed(2) + " ms"],
           ["收齐至预计显示", t.receive_to_pred_ms.toFixed(1) + " ms"],
@@ -65,7 +66,19 @@
     {:else}
       <p>等待实验版头显回传统计。旧客户端仅使用兼容路径，无法测试新传输和头显功能。</p>
     {/if}
-    <fieldset disabled={busy}>
+    {#if bench}
+      <div class="test">
+        <div>
+          <strong>{bench.running ? bench.stage + " · " + bench.remaining_s + " 秒 · " + bench.samples + " 个样本" : "自动对照 · A B B A"}</strong>
+          <p>预热 15 秒，基线和当前方案各测两段，每段 30 秒。结束后恢复当前方案。</p>
+          {#if bench.report}<p class="path">报告 · {bench.report}</p>{/if}
+          {#if bench.error}<p role="alert">{bench.error}</p>{/if}
+        </div>
+        <button type="button" disabled={busy || (!bench.running && (!total || !t || core.phase !== "streaming"))}
+          onclick={() => run("benchmark", { start: !bench.running })}>{bench.running ? "停止对照" : "开始对照"}</button>
+      </div>
+    {/if}
+    <fieldset disabled={busy || bench?.running}>
       <div class="options">
         {#each features as [bit, name, info]}
           <label class="toggle">
@@ -113,7 +126,11 @@
 <style>
   .lab {margin-bottom: var(--card-gap)}
   summary {display:flex; align-items:center; gap:10px; min-height:48px; cursor:pointer; font-weight:600}
-  summary svg, b, button {color:var(--blue)}
+  .test {display:flex; align-items:center; justify-content:space-between; gap:14px; margin-top:14px}
+  .test button:enabled {background:var(--blue); color:white}
+  .test button:disabled {opacity:.6}
+  .path {overflow-wrap:anywhere; user-select:text}
+  b, button {color:var(--blue)}
   summary span, em, dt {font-size:12px; font-style:normal; color:var(--secondary); font-weight:400}
   small {background:#eaf1ff; color:#2154bf; padding:3px 9px; border-radius:9px}
   b {margin-left:auto; font-size:18px}

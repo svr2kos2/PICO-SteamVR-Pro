@@ -546,10 +546,12 @@
         {#if core.lab}
           <Lab {core} settings={core.lab} {experiment} busy={saving || switching} />
         {/if}
+        <div inert={core.benchmark?.running} class="lab-video">
         <VideoSettings
           video={videoDraft ?? core.video} {core}
           {videoError} edit={editVideo} commit={commitVideo}
         />
+        </div>
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
       {/if}
