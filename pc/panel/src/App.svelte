@@ -23,8 +23,15 @@
 
   type Page = "overview" | "audio" | "video" | "input" | "environment" | "settings";
   type Section = "passthrough" | "anchors";
-  let page = $state<Page>("overview");
-  const trail = $state<{ page: Page; top: number; focus: string }[]>([]);
+  // The message tables are initialized at module load. Only a deliberate
+  // language change hands navigation state to the next WebView document.
+  const resumeKey = "psvrp.resumeNavigation";
+  type Visit = { page: Page; top: number; focus: string };
+  const resume: { page: Page; top: number; trail: Visit[] } | null =
+    JSON.parse(sessionStorage.getItem(resumeKey) ?? "null");
+  sessionStorage.removeItem(resumeKey);
+  let page = $state<Page>(resume?.page ?? "overview");
+  const trail = $state<Visit[]>(resume?.trail ?? []);
   let core = $state.raw<Snapshot | null>(null);
   let audio = $state<Audio>({
     downlink: false, uplink: false, device_id: null, output_id: null, mic_source: "UNPROCESSED",
@@ -110,6 +117,7 @@
   function switchLanguage(value: string) {
     if (value) localStorage.setItem(storageKey, value);
     else localStorage.removeItem(storageKey);
+    sessionStorage.setItem(resumeKey, JSON.stringify({ page, top: window.scrollY, trail }));
     location.reload();
   }
 
@@ -162,8 +170,8 @@
         core = null;
         const reason = typeof error === "string" ? error : error instanceof Error ? error.message : "";
         // A generic pipe error on a later poll must not hide the launch failure.
-        if (reconnect) restartError = diagnostic(reason, msg("cannot_start_core"));
-        failed = restartError || diagnostic(reason, msg("stream_status_unavailable"));
+        if (reconnect) restartError = reason || msg("cannot_start_core");
+        failed = restartError || reason || msg("stream_status_unavailable");
         clearMessage();
         window.clearTimeout(videoTimer);
         videoDraft = null;
@@ -187,7 +195,7 @@
       applySnapshot(await invoke<Snapshot>(canStart ? "start_stream" : "stop_stream"));
       stamp();
     } catch (error) {
-      streamError = diagnostic(error, msg("action_incomplete_refresh_status"));
+      streamError = typeof error === "string" ? error : msg("action_incomplete_refresh_status");
     } finally {
       switching = false;
     }
@@ -458,7 +466,14 @@
   });
 
   onMount(() => {
-    void refresh();
+    void refresh().then(async () => {
+      if (!resume) return;
+      await tick();
+      if (page === resume.page) {
+        window.scrollTo(0, resume.top);
+        document.querySelector<HTMLSelectElement>(".language")?.focus({ preventScroll: true });
+      }
+    });
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 3000);
@@ -538,7 +553,7 @@
       </button>
     </nav>
     <select class="language" aria-label={msg("language")} value={preference}
-      disabled={dirty || saving || switching || !!videoDraft} onchange={e => switchLanguage(e.currentTarget.value)}>
+      disabled={dirty || saving || switching || independentBusy || !!videoDraft || (!core && loading && !!failed)} onchange={e => switchLanguage(e.currentTarget.value)}>
       <option value="">{msg("system_language")}</option>
       <option value="zh">简体中文</option>
       <option value="en">English</option>
@@ -602,7 +617,7 @@
           {videoError} edit={editVideo} commit={commitVideo}
         />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_video_settings")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_video_settings")}</div>
       {/if}
     </section>
   {:else if page === "input"}
@@ -613,7 +628,7 @@
           {showSection}
           fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_input_settings")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_input_settings")}</div>
       {/if}
     </section>
   {:else if page === "environment"}
@@ -625,7 +640,7 @@
           busy={saving || switching} error={passthroughError} edit={editHeadset}/>
       {/if}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_environment")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_environment")}</div>
       {:else if core.alignment}
         <AlignmentSettings alignment={core.alignment} session={core.phase} {steamVrRunning} privateMode={steamVr.active ?? steamVr.saved}
           busy={saving || switching} error={alignmentError} edit={editAlignment} {readDetails}/>
@@ -637,7 +652,7 @@
     <section class="settings general" aria-labelledby="settings-title">
       {@render settingsHeader("settings-title", msg("general_settings"))}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || msg("loading_settings")}</div>
+        <div class="notice" role="status"><CircleAlert size={17}/>{(failed && (locale === "zh" ? failed : msg("retry_core"))) || msg("loading_settings")}</div>
       {:else}
         <div class="settings-card">
           <div class="option">

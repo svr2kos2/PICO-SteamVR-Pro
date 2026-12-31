@@ -9,6 +9,7 @@ const browser = await chromium.launch(process.env.CHROMIUM
   ? { executablePath: process.env.CHROMIUM } : { channel: "msedge" });
 try {
   const page = await browser.newPage({ locale: "ja-JP" });
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.setDefaultTimeout(5000);
@@ -32,7 +33,7 @@ try {
         },
         dial: { enabled: true, rotation: "passthrough", press: "off" },
         capture: { settings: 0, home: false },
-        passthrough: { enabled: false, arms: false, protect_overlay: false, projection_correction: false },
+        passthrough: { enabled: true, arms: false, protect_overlay: false, projection_correction: false },
         alignment: {
           enabled: false, catalog_ready: false, cached: false, phase: "disabled", message: "", devices: 0,
           saved: 0, applied: false, can_add: false, can_cancel: false, current: null,
@@ -44,7 +45,10 @@ try {
             outputs: [{ id: "pinch", name: "Pinch", kind: "button", targets: ["steamvr.right"], active: false, value: 0 }] }],
           destinations: [{ id: "steamvr.right", name: "Right", kinds: ["button"] }],
         },
-        stream: { address: "192.168.1.2", telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552 } : null, active_video: phase === "streaming" ? video : null,
+        stream: { address: "192.168.1.2",
+          error: phase === "error" ? sessionStorage.failure : null,
+          passthrough_supported: true,
+          headset_input: { live: true, extended: true, passthrough: false, arm_active: false, arm_supported: true }, telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552 } : null, active_video: phase === "streaming" ? video : null,
           gaze_active: true, hands_enabled: true, hands_active: [true, false],
           fps: 90, encode_us: 1250, dynamic_supported: true, hevc_supported: true },
         downlink: true, uplink: false, downlink_active: phase === "streaming", uplink_active: false,
@@ -54,6 +58,8 @@ try {
     }};
   });
   await page.goto(server.resolvedUrls.local[0]);
+  const failure = "与头显的连接已中断。\n" + "WSAETIMEDOUT (10060) 192.168.1.3:9944\n".repeat(18) + "x".repeat(256);
+  await page.evaluate(value => sessionStorage.failure = value, failure);
   const select = page.locator(".language");
   const check = async (language, state, width) => {
     await page.evaluate(() => document.fonts.ready);
@@ -77,6 +83,18 @@ try {
         await page.setViewportSize({ width, height });
         await check(language, phase, width);
       }
+      if (phase === "error") {
+        assert(!(await page.locator("main").innerText()).includes("WSAETIMEDOUT"));
+        const summary = page.locator(".session summary");
+        await summary.focus();
+        await page.keyboard.press("Enter");
+        assert.equal(await page.locator(".session pre").innerText(), failure);
+        await page.keyboard.press("Tab");
+        assert(await page.locator(".session details button").evaluate(el => el === document.activeElement));
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(async value => await navigator.clipboard.readText() === value, failure);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      }
       if (phase === "streaming") {
         for (const tab of ["video", "audio", "input", "environment", "settings"]) {
           await page.locator("nav").getByText(translate(language, tab), { exact: true }).click();
@@ -90,7 +108,19 @@ try {
       }
     }
   }
+  await page.evaluate(() => sessionStorage.phase = "streaming");
+  await page.reload();
+  await page.locator("#open-audio").press("Enter");
+  const sound = page.locator('button[aria-labelledby="sound-label"]');
+  await sound.press("Space");
+  assert(await select.isDisabled());
+  await sound.press("Space");
   await Promise.all([page.waitForEvent("load"), select.selectOption("")]);
+  await page.locator("#audio-title").waitFor();
+  assert(await select.evaluate(el => el === document.activeElement));
+  await page.locator(".bar button").first().click();
+  await page.locator("#session-title").waitFor();
+  assert(await page.locator("#open-audio").evaluate(el => el === document.activeElement));
   await page.locator('html[lang="ja"]').waitFor();
   assert.equal(await select.inputValue(), "");
   assert.deepEqual(errors, []);

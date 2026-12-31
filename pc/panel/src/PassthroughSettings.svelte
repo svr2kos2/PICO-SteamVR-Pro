@@ -14,6 +14,9 @@
     edit: (change: HeadsetChange) => Promise<void>;
   } = $props();
 
+  const mode = $derived(headset.report && headset.supported !== false &&
+    (settings.enabled || headset.active || headset.report.arm_active)
+    ? headset.report.arm_active ? 1 : headset.active ? 2 : 0 : null);
   const armNote = $derived(headset.armError || headset.armHint || headset.armStatus);
 
   function toggle(key: keyof Passthrough) {
@@ -29,6 +32,17 @@
         <h2 id="passthrough-title" tabindex="-1">{msg("passthrough")}</h2>
         <Help label={msg("passthrough")} text={msg("use_dial_or_gestures_to_raise_passthrough")}/>
       </div>
+      {#if mode !== null}
+        <div id="passthrough-note" role="status" class="modes">
+          {#each [msg("vr_only"), msg("arms_only"), msg("panorama")] as label, i}
+            {const unavailable = $derived(i === 1 && mode !== 1 && (!headset.report?.arm_supported || headset.report.arm_unavailable))}
+            <span class={{ unavailable, current: i === mode }} aria-current={i === mode ? "true" : undefined}>
+              {i === mode ? [msg("currently_vr_only"), msg("arm_passthrough_active"), msg("showing_surroundings")][i] : label}
+              {#if unavailable} · {msg("unavailable")}{/if}
+            </span>
+          {/each}
+        </div>
+      {:else}
       <p id="passthrough-note" role="status" class={{ warning: settings.enabled && headset.supported === false }}>
         {#if settings.enabled && headset.supported === false}{msg("headset_app_lacks_passthrough")}
         {:else if streaming && (settings.enabled || headset.active || headset.report?.arm_active)}
@@ -39,6 +53,7 @@
           {:else}{msg("waiting_for_display_status")}{/if}
         {:else}{msg("adjust_with_dial_or_gestures")}{/if}
       </p>
+      {/if}
     </div>
     <button class="switch" role="switch" aria-labelledby="passthrough-title" aria-describedby="passthrough-note"
       aria-checked={settings.enabled} disabled={busy} onclick={() => toggle("enabled")}></button>
@@ -97,4 +112,8 @@
   .sub { margin-left: 44px; padding-block: 12px }
   .sub h3 { font-size: 14px }
   p.warning { color: #965208; overflow-wrap: anywhere }
+  .modes { display: flex; flex-wrap: wrap; margin-top: 8px; gap: 3px; font-size: 13px }
+  .modes span { padding: 5px 9px; border-radius: 6px; background: #edf3f5; color: #455864 }
+  .modes .current { background: #07675f; color: white; font-weight: 600 }
+  .modes .unavailable { background: transparent; color: #925114 }
 </style>

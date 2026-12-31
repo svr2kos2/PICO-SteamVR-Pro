@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { msg, diagnostic } from "./i18n.ts";
+  import { msg, locale } from "./i18n.ts";
   import Help from "./Help.svelte";
-  import { Play, RefreshCw, Square, Wifi } from "@lucide/svelte";
+  import { Play, RefreshCw, Square, Monitor, Headset, Unplug, CircleAlert, Moon, Activity } from "@lucide/svelte";
   import { phases, type Snapshot } from "./model";
 
   let { core, canStart, loading, busy, failed, streamError, exitReminder, toggleStream, refresh }: {
@@ -19,7 +19,18 @@
   const phase = $derived(core?.phase);
   const session = $derived(core ? phases[core.phase] : null);
   const stream = $derived(core?.stream);
-  const error = $derived(streamError || (stream?.error && diagnostic(stream.error, msg("check_device_connection"))));
+  const error = $derived(streamError || stream?.error);
+  const raw = $derived(failed || error || "");
+  const inline = $derived(locale === "zh" && raw.length <= 40 && !/[\r\n]/.test(raw));
+  let copied = $state("");
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = msg("copy_ok");
+    } catch {
+      copied = msg("copy_manual");
+    }
+  }
   const help = $derived(failed ? msg("core_help") : phase === "reconnecting" ? msg("resume_help")
     : phase === "error" || error ? msg("stream_help") : phase === "listening" ? msg("discovery_help") : "");
   // A retained session still has a peer and the previous frame's timings.
@@ -29,18 +40,35 @@
 </script>
 
 <section class="session" data-phase={failed || error ? "error" : phase} aria-labelledby="session-title">
-  <div class="transport"><Wifi size={23} />Wi-Fi</div>
+  <div class="transport" aria-hidden="true">
+    {#if failed}<Unplug size={28}/>
+    {:else if error && phase !== "reconnecting" || phase === "error"}<CircleAlert size={28}/>
+    {:else if phase === "reconnecting"}<Moon size={28}/>
+    {:else if phase === "listening"}
+      <Monitor size={28}/><span class="link-path"></span><Headset size={28}/>
+    {:else if connected}<Activity size={28}/>
+    {:else}<Monitor size={28}/>{/if}
+  </div>
   <div class="state" role="status">
     <div class="title-line">
       <h1 id="session-title">{core ? session?.[0] ?? msg("unknown_session") : failed ? msg("core_disconnected") : msg("connecting_to_core")}</h1>
       {#if help}<Help label={msg("connection_help")} text={help}/>{/if}
     </div>
     {#if !core}
-      <p>{failed || msg("reading_status")}</p>
-    {:else if phase !== "streaming" && (!error || phase === "reconnecting")}
+      <p>{failed ? msg("retry_core") : msg("reading_status")}</p>
+    {:else if phase === "reconnecting"}
+      <p>{msg("wake_now")}</p>
+    {:else if phase === "error"}
+      <p>{msg("retry_session")}</p>
+    {:else if phase === "listening" && !error}
+      <p>{exitReminder || (address ? msg("match_ip") : msg("check_lan"))}</p>
+    {:else if phase !== "streaming" && !error}
       <p>{exitReminder || session?.[1] || msg("check_versions")}</p>
     {/if}
-    {#if core && error}<p class="error" role="alert">{error}</p>{/if}
+    {#if raw && inline}<p class="error" role="alert">{raw}</p>
+    {:else if error && (streamError || phase !== "error" && phase !== "reconnecting")}
+      <p class="error" role="alert">{streamError ? msg("action_incomplete_refresh_status") : msg("check_device_connection")}</p>
+    {/if}
   </div>
 
   <div class="metrics">
@@ -56,7 +84,7 @@
       {#if stream.telemetry?.samples}
         <div><span>{msg("payload_rate")}</span><strong>{stream.telemetry.actual_mbps.toFixed(0)} Mbps</strong></div>
       {/if}
-    {:else if phase === "reconnecting"}
+    {:else if phase === "reconnecting" && stream?.steamvr_running}
       <div><span>SteamVR</span><strong>{msg("running")}</strong></div>
     {/if}
   </div>
@@ -81,6 +109,16 @@
       </button>
     {/if}
   </div>
+  {#if raw && !inline}
+    {#key raw}
+      <details ontoggle={() => copied = ""}>
+        <summary>{msg("details")}</summary>
+        <button onclick={() => copy(raw)}>{msg("copy_raw")}</button>
+        <span role="status">{copied}</span>
+        <pre>{raw}</pre>
+      </details>
+    {/key}
+  {/if}
 </section>
 
 <style>
@@ -96,7 +134,7 @@
   .session[data-phase="error"], .session[data-phase="reconnecting"] { --signal: #ffd08b }
   .transport {
     color: var(--signal);
-    display: grid; place-items: center; gap: 2px; flex: none;
+    display: flex; justify-content: center; align-items: center; gap: 4px; flex: none;
     width: 58px; height: 58px; padding: 6px; border-radius: 14px;
     background: #ffffff15; border: 1px solid #ffffff24; font-size: 13px; font-weight: 600;
   }
@@ -162,5 +200,21 @@
     .session[data-phase="streaming"] .metrics { line-height: 1.1 }
     .transport { width: 48px; height: 48px; padding: 3px }
     p { margin-top: 2px }
+  }
+  .session:has(details) { flex-wrap: wrap }
+  details { flex: 1 0 100%; grid-column: 1 / -1; min-width: 0; color: #d7ecf1; font-size: 13px }
+  summary { width: fit-content; cursor: pointer }
+  summary:focus-visible { outline: 2px solid var(--signal) }
+  details button { color: var(--signal); margin-right: 12px }
+  pre { max-height: 9em; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
+  .session[data-phase="listening"] .transport { width: auto; border: none; background: none }
+  .link-path { width: clamp(18px, 3vw, 40px); border-top: 3px dotted currentColor }
+  .session[data-phase="listening"] .toggle { border-color: transparent; color: #c6dce3; font-weight: 400 }
+  .session[data-phase="listening"] .address strong { font-size: clamp(22px, 2.7vw, 32px); letter-spacing: .02em }
+  .session[data-phase="streaming"] .metrics div:not(.address) strong { font-size: clamp(18px, 2vw, 24px); color: var(--signal) }
+  .session[data-phase="streaming"] .address strong { color: white }
+  @media (max-width: 775px) {
+    .session[data-phase="listening"] .metrics { grid-column: 2 / -1 }
+    .session[data-phase="listening"] .transport { padding: 0 }
   }
 </style>

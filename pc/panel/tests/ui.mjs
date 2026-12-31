@@ -425,7 +425,7 @@ try {
   await text("等待头显连接").waitFor();
   await text("本机地址").waitFor();
   await text("192.168.1.2").waitFor();
-  assert.match(await page.locator("main").innerText(), /Wi-Fi/);
+  await checkHelp(page, "连接帮助", /Wi-Fi/);
   const overviewVideo = page.locator("#overview-video");
   const overviewAudio = page.locator("#overview-audio");
   for (const value of ["5184 × 5184", "600 Mbps", "AVC", "P1"]) {
@@ -446,7 +446,7 @@ try {
     await back.click();
     assert.equal(await text("概览").getAttribute("aria-current"), "page");
   }
-  const guidance = text("在头显上选择这台电脑");
+  const guidance = text("在头显上选择相同的地址");
   const exitReminder = page.getByText(/请先退出 SteamVR/);
   await guidance.waitFor(); // Older cores don't report SteamVR activity.
   assert.equal(await refreshStatus.innerText(), "");
@@ -919,7 +919,7 @@ try {
   });
   await refreshStatus.click();
   await text("头显待机").waitFor();
-  assert(await text("等待头显重新连接").isVisible());
+  assert(await text("唤醒头显，回到 PSVRP").isVisible());
   assert.equal(await page.getByText(/休眠唤醒后|30 秒|头显驱动已就绪|192\.168\.1\.3|发送帧率|编码耗时/).count(), 0);
   const stop = text("停止串流");
   assert.match(await stop.getAttribute("title"), /关闭.*SteamVR/);

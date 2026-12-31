@@ -14,7 +14,7 @@
     navigate: (page: Destination) => void;
   } = $props();
 
-  const active = $derived(core.stream?.active_video);
+  const active = $derived(core.phase === "streaming" ? core.stream?.active_video : null);
   const video = $derived(active ?? core.video);
   const quality = $derived(qualityLevels.find(q => q.size === video.render_size));
   const codec = $derived(codecs.find(c => c.value === video.codec));
@@ -58,7 +58,7 @@
   </h2>
 {/snippet}
 
-<div class="overview">
+<div class={["overview", { standby: !live }]}>
   <section id="overview-video" aria-label={msg("video")}>
     {@render heading("video", Monitor, msg("video"), active ? msg("this_session") : msg("saved"))}
     <dl>
@@ -91,10 +91,10 @@
   <section id="overview-input" aria-label={msg("input")}>
     {@render heading("input", Hand, msg("input"))}
     <dl>
+      {#if live}
       <dt>{msg("hand_tracking")}</dt>
       <dd title={msg("for_controller_takeover_see_input_controller_fusion")}>
-        {#if !live}{msg("waiting_for_stream")}
-        {:else if !live.hands_enabled}<span title={msg("allow_hand_tracking_on_the_headset_and")}>{msg("disabled")}</span>
+        {#if !live.hands_enabled}<span title={msg("allow_hand_tracking_on_the_headset_and")}>{msg("disabled")}</span>
         {:else}
           {#each [msg("left"), msg("right")] as hand, side}
             {const tracked = $derived(live.hands_active[side])}
@@ -104,13 +104,11 @@
       </dd>
       <dt>{msg("eye_tracking")}</dt>
       <dd>
-        {#if !live}{msg("waiting_for_stream")}
-        {:else}
           <span class={["badge", { online: live.gaze_active }]} title={live.gaze_active ? undefined : msg("allow_eye_tracking_on_the_headset_and")}>
             <i class="dot"></i>{live.gaze_active ? msg("ready") : msg("no_data")}
           </span>
-        {/if}
       </dd>
+      {/if}
       <dt>{msg("controller_fusion")}</dt><dd><span class="name" title={fusion}>{fusion}</span></dd>
       <dt>{msg("gesture_modules")}</dt>
       <dd>{#if modules}{msg("enabled")} {modules.filter(m => m.enabled).length} / {modules.length}{:else}—{/if}</dd>
@@ -122,6 +120,7 @@
     <dl>
       <dt>{msg("passthrough")}</dt><dd>{passthrough}</dd>
       <dt>{msg("spatial_alignment")}</dt><dd class={{ online: alignment?.applied }}>{alignmentState}</dd>
+      {#if live || alignment?.cached || alignment?.catalog_ready}
       <dt>{msg("spatial_anchors")}</dt>
       <dd>
         {#if alignment && (alignment.cached || alignment.catalog_ready)}
@@ -129,12 +128,15 @@
           {msg("linked")} {alignment.saved} {quantity(alignment.saved, "one_anchor", "anchors")}
         {:else}—{/if}
       </dd>
+      {/if}
+      {#if live || alignment?.station_status_known}
       <dt>{msg("base_stations")}</dt>
       <dd>
         {#if alignment?.station_status_known}
           {alignment.online_stations} {msg("online")}<span class="detail">{alignment.valid_stations} {msg("valid_poses")}</span>
         {:else}—{/if}
       </dd>
+      {/if}
     </dl>
   </section>
 
@@ -221,4 +223,9 @@
     h2 { font-size: 15px }
     .icon { width: 24px; height: 24px }
   }
+  .standby :is(#overview-input, #overview-environment) {
+    background: transparent; box-shadow: none; padding-block: 8px;
+  }
+  .standby :is(#overview-input, #overview-environment) dl { row-gap: 3px; margin-top: 6px }
+  .standby :is(#overview-video, #overview-audio) dd:first-of-type { color: #006c6b; font-weight: 650 }
 </style>
