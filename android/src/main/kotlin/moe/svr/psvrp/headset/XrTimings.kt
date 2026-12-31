@@ -12,12 +12,12 @@ internal class XrTimings {
 
     fun submitted(display: Long, wait: Long, picked: Long, arrival: Long, flags: Int) {
         val frame = latched ?: return
-        val packet = ByteBuffer.allocate(80)
+        val packet = ByteBuffer.allocate(84)
             .putInt(0x58544d31).putInt(flags)
             .putLong(frame.id).putLong(frame.pose.sampleNs)
             .putLong(display).putLong(wait).putLong(picked).putLong(arrival)
             .putLong(frame.receivedNs).putInt(frame.decodedLeftUs).putInt(frame.decodedRightUs)
-            .putInt(frame.backlog).putInt(++sequence).array()
+            .putInt(frame.backlog).putInt(++sequence).putInt(frame.outputSkewUs).array()
         if (!pending.offer(packet)) {
             pending.poll()
             pending.offer(packet)

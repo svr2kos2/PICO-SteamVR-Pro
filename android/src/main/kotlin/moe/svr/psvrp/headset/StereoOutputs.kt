@@ -12,6 +12,7 @@ import kotlin.math.abs
  */
 internal class StereoOutputs(private val frames: SurfaceFrames, private val timing: DecodeTiming?) {
     private class Pending(var frame: FrameMetadata?) {
+        val input = LongArray(2)
         val output = LongArray(2)
         var before = 0L
         var after = 0L
@@ -59,6 +60,12 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
         pending[pts] = Pending(frame)
     }
 
+    // A common PTS pairs the images but may precede receipt of the right
+    // access unit. Observe each queueInputBuffer call using the monotonic clock.
+    @Synchronized fun entering(eye: Int, pts: Long, nowNs: Long = System.nanoTime()) {
+        checkNotNull(pending[pts]).input[eye] = nowNs
+    }
+
     @Synchronized fun dequeued(eye: Int, pts: Long, nowNs: Long) {
         check(pts > last[eye]) { "Non-increasing stereo output PTS eye=$eye" }
         val item = checkNotNull(pending[pts]) { "Unknown stereo PTS eye=$eye pts=$pts" }
@@ -67,10 +74,16 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
         if (frame != null && item.output[1 - eye] == 0L) frames.submit(pts, frame)
         item.output[eye] = nowNs
         if (frame != null && frame.receivedNs > 0L && item.output[1 - eye] != 0L) {
-            fun delay(i: Int) = (item.output[i] / 1_000 - pts).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
-            frame.decodedLeftUs = delay(0)
-            frame.decodedRightUs = delay(1)
-            frame.backlog = if (queued == pts) 0 else pending.tailMap(pts, false).size
+            fun us(ns: Long) = (ns / 1_000).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+            frame.decodedLeftUs = us(item.output[0] - item.input[0])
+            frame.decodedRightUs = us(item.output[1] - item.input[1])
+            frame.outputSkewUs = us(abs(item.output[0] - item.output[1]))
+            val later = maxOf(item.output[0], item.output[1])
+            // Count only newer complete pairs entered by the time the late
+            // eye dequeued. Either drain can wait for this lock after dequeue.
+            frame.backlog = if (queued == pts) 0 else pending.tailMap(pts, false).values.count {
+                it.input[0] in 1..later && it.input[1] in 1..later
+            }
         }
         last[eye] = pts
         counts[eye]++

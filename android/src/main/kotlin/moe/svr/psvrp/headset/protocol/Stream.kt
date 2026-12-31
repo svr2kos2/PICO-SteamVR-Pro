@@ -331,7 +331,7 @@ internal class Stream private constructor(
 
     @Synchronized fun sendTiming(packet: ByteArray) {
         check(version?.telemetry == true && lastPose != 0L)
-        require(packet.size == 80 && ByteBuffer.wrap(packet).int == 0x58544d31)
+        require(packet.size == 84 && ByteBuffer.wrap(packet).int == 0x58544d31)
         output.write(packet)
         output.flush()
     }

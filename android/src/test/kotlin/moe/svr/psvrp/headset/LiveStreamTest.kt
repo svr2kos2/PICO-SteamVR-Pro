@@ -681,6 +681,7 @@ class LiveStreamTest {
                 assertTrue(peer.getInputStream().available() > tail.size)
                 assertArrayEquals(avcRight, partial.video.copyOf(partial.leftBytes))
                 outputs.beginLeft(123, partial)
+                outputs.entering(0, 123, 123_000)
                 outputs.dequeued(0, 123, 200_000)
                 assertEquals(0L, outputs.released(0, 123, 200_001, 200_002))
                 assertEquals(0, frames.pendingCount())
@@ -688,11 +689,13 @@ class LiveStreamTest {
             assertArrayEquals(payload, received.video)
             val metadata = FrameMetadata(received, Probe.optics, receivedNs = 210_000)
             assertEquals(123L, outputs.finishLeft(received, metadata))
+            outputs.entering(1, 123, 215_000)
             outputs.dequeued(1, 123, 235_000)
             assertEquals(1L, outputs.released(1, 123, 235_001, 235_002))
             assertSame(metadata, frames.latch(123))
             assertEquals(77, metadata.decodedLeftUs)
-            assertEquals(112, metadata.decodedRightUs)
+            assertEquals(20, metadata.decodedRightUs)
+            assertEquals(35, metadata.outputSkewUs)
 
             assertEquals(3L, stream.readLiveFrame(onLeft = { fail("must validate both IDRs") }) { _, layout ->
                 assertEquals(VideoCodec.HEVC, layout.codec)
@@ -704,6 +707,27 @@ class LiveStreamTest {
             outputs.dequeued(0, 124, 301_000)
             assertEquals(4L, frames.latch(124).id)
             assertEquals(5L, stream.readLiveFrame(onLeft = { fail("plain FRM9") }).id)
+        }
+    }
+
+    @Test fun xspPartialInputDoesNotCountAsANewerCompletePair() {
+        val payload = stereoPayload(avcRight, avcRight)
+        pipelinePeer(stereoFrame(2, payload) + xsp(avcRight.size, stereoFrame(3, payload))) { stream, _ ->
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            val first = FrameMetadata(stream.readLiveFrame(), Probe.optics, receivedNs = 99_000)
+            outputs.queue(100, first)
+            outputs.entering(0, 100, 100_000)
+            outputs.entering(1, 100, 101_000)
+            outputs.dequeued(0, 100, 120_000)
+            stream.readLiveFrame(onLeft = {
+                outputs.beginLeft(125, it)
+                outputs.entering(0, 125, 125_000)
+                outputs.dequeued(1, 100, 145_000)
+                assertEquals(0, first.backlog)
+                assertEquals(25, first.outputSkewUs)
+            })
+            assertEquals(44, first.decodedRightUs)
         }
     }
 
@@ -779,24 +803,29 @@ class LiveStreamTest {
             val outputs = StereoOutputs(frames, null)
             val xr = XrTimings()
             outputs.queue(100, FrameMetadata(stream.readLiveFrame(), Probe.optics, receivedNs = 90_000))
+            outputs.entering(0, 100, 100_000)
+            outputs.entering(1, 100, 120_000)
             outputs.dequeued(1, 100, 200_000)
             outputs.queue(200, FrameMetadata(stream.readLiveFrame(), Probe.optics, receivedNs = 180_000))
+            outputs.entering(0, 200, 200_000)
+            outputs.entering(1, 200, 210_000)
             outputs.dequeued(0, 100, 250_000)
             xr.latched = frames.latch(100)
             repeat(5) { xr.submitted(500_000L + it, 300_000, 400_000, 275_000, 3) }
             peer.sent.reset()
             xr.drain(stream::sendTiming)
             val data = ByteBuffer.wrap(peer.sent.toByteArray())
-            assertEquals(320, data.remaining())
+            assertEquals(336, data.remaining())
             assertEquals(0x58544d31, data.int)
             assertEquals(3, data.int)
             assertEquals(1L, data.long)
             assertEquals(500_001L, data.getLong(24))
             assertEquals(90_000L, data.getLong(56))
             assertEquals(150, data.getInt(64))
-            assertEquals(100, data.getInt(68))
+            assertEquals(80, data.getInt(68))
             assertEquals(1, data.getInt(72))
             assertEquals(2, data.getInt(76))
+            assertEquals(50, data.getInt(80))
         }
     }
 
@@ -813,7 +842,7 @@ class LiveStreamTest {
                 assertArrayEquals(resume + sessionId + latest.name.toByteArray(), unsupported.sent.toByteArray())
                 val stream = it.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = fixture("xhi2"))
-                assertThrows(IllegalStateException::class.java) { stream.sendTiming(ByteArray(80)) }
+                assertThrows(IllegalStateException::class.java) { stream.sendTiming(ByteArray(84)) }
             }
         }
     }

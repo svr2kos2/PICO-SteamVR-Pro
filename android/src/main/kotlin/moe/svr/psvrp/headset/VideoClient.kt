@@ -355,6 +355,7 @@ internal class VideoClient(
             lastPts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
             checkNotNull(stereo).beginLeft(lastPts, frame)
             leftQueued = true
+            stereo.entering(0, lastPts)
             left.queueInputBuffer(slot, 0, frame.leftBytes, lastPts, 0)
         }
 
@@ -365,6 +366,7 @@ internal class VideoClient(
                 val row = timing?.input(frame, receivedNs, lastPts) ?: -1
                 val metadata = FrameMetadata(frame, applied, row, receivedNs)
                 val pts = checkNotNull(stereo).finishLeft(frame, metadata)
+                stereo.entering(1, pts)
                 decoder.queueInputBuffer(slot, 0, frame.rightBytes, pts, 0)
                 leftQueued = false
                 return
@@ -381,7 +383,9 @@ internal class VideoClient(
                 check(submitted.size < 64) { "HEVC output stalled" }
                 submitted[pts] = metadata
             }
+            if (receivedNs != 0L) stereo?.entering(0, pts)
             left.queueInputBuffer(slot, 0, frame.leftBytes, pts, 0)
+            if (receivedNs != 0L) stereo?.entering(1, pts)
             right?.queueInputBuffer(checkNotNull(rightSlot), 0, frame.rightBytes, pts, 0)
         }
 

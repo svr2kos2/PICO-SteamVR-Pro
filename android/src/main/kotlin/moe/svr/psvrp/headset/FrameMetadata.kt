@@ -41,6 +41,7 @@ internal class FrameMetadata(frame: Frame, private val optics: Optics, val timin
     // reads these only after both images with this PTS have been acquired.
     @Volatile var decodedLeftUs = 0
     @Volatile var decodedRightUs = 0
+    @Volatile var outputSkewUs = 0
     @Volatile var backlog = 0
     val id = frame.id
     val pose = frame.pose

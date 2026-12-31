@@ -52,11 +52,12 @@ pub(super) struct Sample {
     right_us: u32,
     backlog: u32,
     sequence: u32,
+    skew_us: u32,
 }
 
 impl Sample {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
-        let mut p = [0u8; 80];
+        let mut p = [0u8; 84];
         input.read_exact(&mut p[4..])?;
         let word = |i: usize| u32::from_be_bytes(p[i..i + 4].try_into().unwrap());
         let wide = |i: usize| u64::from_be_bytes(p[i..i + 8].try_into().unwrap());
@@ -73,6 +74,7 @@ impl Sample {
             right_us: word(68),
             backlog: word(72),
             sequence: word(76),
+            skew_us: word(80),
         };
         if row.flags > 15
             || row.id == 0
@@ -227,7 +229,7 @@ impl Window {
                 left.push(r.left_us as f32 / 1000.);
                 right.push(r.right_us as f32 / 1000.);
                 slow.push(r.left_us.max(r.right_us) as f32 / 1000.);
-                skew.push(r.left_us.abs_diff(r.right_us) as f32 / 1000.);
+                skew.push(r.skew_us as f32 / 1000.);
                 backlog.push(r.backlog as f32);
                 if r.received > prev.received {
                     gaps.push(delta_ms(r.received, prev.received));
@@ -292,6 +294,7 @@ mod tests {
             received: wake - 11_000_000,
             left_us: 6_000,
             right_us: 8_000,
+            skew_us: 3_500,
             backlog: 1,
         }
     }
@@ -306,11 +309,11 @@ mod tests {
         ] {
             bytes.extend(n.to_be_bytes());
         }
-        for n in [r.left_us, r.right_us, r.backlog, r.sequence] {
+        for n in [r.left_us, r.right_us, r.backlog, r.sequence, r.skew_us] {
             bytes.extend(n.to_be_bytes());
         }
-        assert_eq!(bytes.len(), 80);
-        assert!(HeadsetPacket::read(&mut &bytes[..79]).is_err());
+        assert_eq!(bytes.len(), 84);
+        assert!(HeadsetPacket::read(&mut &bytes[..83]).is_err());
         bytes.extend(b"RDY1\x00\x00\x10\x00");
         let mut input = &bytes[..];
         let HeadsetPacket::Timing(parsed) = HeadsetPacket::read(&mut input).unwrap() else {
@@ -321,9 +324,10 @@ mod tests {
                 parsed.sequence,
                 parsed.flags,
                 parsed.display,
-                parsed.right_us
+                parsed.right_us,
+                parsed.skew_us
             ),
-            (10, 3, r.display, 8000)
+            (10, 3, r.display, 8000, 3500)
         );
         assert!(matches!(
             HeadsetPacket::read(&mut input).unwrap(),
@@ -374,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             (t.decode_p95_ms, t.pair_gap_p95_ms, t.backlog),
-            (8., 2., 1.)
+            (8., 3.5, 1.)
         );
         assert_eq!(
             (t.receive_to_pred_ms, t.pick_to_pred_ms, t.pose_to_pred_ms),
