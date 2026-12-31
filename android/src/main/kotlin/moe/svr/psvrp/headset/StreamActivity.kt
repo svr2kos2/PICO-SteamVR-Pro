@@ -232,7 +232,7 @@ class StreamActivity : Activity() {
             } catch (_: Stream.HostStopped) {
                 Log.i(TAG, "Session cancelled by PC")
             } catch (error: LinkageError) {
-                problem = IllegalStateException("无法加载 OpenXR 组件", error)
+                problem = IllegalStateException(getString(R.string.xr_missing), error)
             } catch (error: Exception) {
                 problem = error
             } finally {
@@ -247,7 +247,11 @@ class StreamActivity : Activity() {
                         releaseLauncher()
                         if (problem != null && !closed) {
                             Toast.makeText(this, getString(R.string.xr_failed,
-                                problem.message ?: problem.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                                when (problem) {
+                                    is SettingsChanged -> getString(R.string.changed)
+                                    is java.net.IOException -> getString(R.string.no_pc_help)
+                                    else -> problem.message ?: problem.javaClass.simpleName
+                                }), Toast.LENGTH_LONG).show()
                         }
                         if (launcherClosed && !closed && !isFinishing && wake.active()) {
                             // Only return after the entire stream ends in the foreground.
@@ -313,7 +317,7 @@ class StreamActivity : Activity() {
             if (target != null && (closed || isFinishing || video.hostStopped || problem != null ||
                     timeout || !resumable || video.resumeId == null)) anchorPreviews.reject(target)
             if (closed || isFinishing || video.hostStopped) return
-            if (timeout && !projected) throw IllegalStateException("等待首帧超时")
+            if (timeout && !projected) throw IllegalStateException(getString(R.string.timeout))
             // Pre-projection recovery may have obtained a replacement ID.
             // Never auto-start a fresh PC session or replay the original intent.
             if (projected || target != null) {
@@ -370,15 +374,15 @@ class StreamActivity : Activity() {
         val id = session.id
         try {
             if (session.exiting) return
-            check(anchorAllowed()) { "请在主界面允许访问空间数据" }
-            val anchor = checkNotNull(AnchorStore.readLocal(this)?.previewAnchor(id)) { "锚点已删除或档案不可用" }
-            check(anchorAllowed()) { "请允许访问空间数据" }
+            check(anchorAllowed()) { getString(R.string.spatial_required) }
+            val anchor = checkNotNull(AnchorStore.readLocal(this)?.previewAnchor(id)) { getString(R.string.missing_anchor) }
+            check(anchorAllowed()) { getString(R.string.spatial_required) }
             if (closed || isFinishing || session.exiting) return
             System.loadLibrary("psvrp_headset")
             val poses = FloatArray(7 * anchor.stations.size)
             anchor.stations.forEachIndexed { i, station -> station.pose.copyInto(poses, 7 * i) }
             previewSession = session
-            previewHud = PreviewHud(anchor, resume)
+            previewHud = PreviewHud(this, anchor, resume)
             val bytes = ByteBuffer.allocate(16).putLong(id.mostSignificantBits).putLong(id.leastSignificantBits)
             renderAnchor(bytes.array(), poses, anchor.stations.map { it.serial }.toTypedArray())
         } catch (error: LinkageError) {
@@ -394,7 +398,7 @@ class StreamActivity : Activity() {
     private fun previewFailure(error: Throwable) {
         Log.e(TAG, "Anchor preview failed", error)
         runOnUiThread {
-            if (!closed) Toast.makeText(this, "无法预览锚点 · ${error.message}", Toast.LENGTH_LONG).show()
+            if (!closed) Toast.makeText(this, getString(R.string.anchor_preview_failed) + " · " + error.message, Toast.LENGTH_LONG).show()
         }
     }
 

@@ -10,11 +10,11 @@ import android.text.TextPaint
 import android.text.TextUtils
 
 /** Upload only on a change of tracking/room visibility. The XR thread owns the bound texture. */
-internal class PreviewHud(anchor: PreviewAnchor, private val resume: Boolean) {
-    private val name = anchor.name.ifBlank { "锚点 " + anchor.id.toString().take(8) }
+internal class PreviewHud(private val context: android.content.Context, anchor: PreviewAnchor, private val resume: Boolean) {
+    private val name = anchor.name.ifBlank { context.getString(R.string.anchor_label) + " " + anchor.id.toString().take(8) }
     private val stations = when (val count = anchor.stations.size) {
-        0 -> "未绑定基站"
-        else -> "已保存 $count 台基站"
+        0 -> context.getString(R.string.stations_none)
+        else -> context.getString(R.string.stations_saved, count)
     }
 
     fun upload(located: Boolean, passthrough: Boolean) {
@@ -34,13 +34,15 @@ internal class PreviewHud(anchor: PreviewAnchor, private val resume: Boolean) {
             paint.textSize = 27f
             paint.textAlign = Paint.Align.RIGHT
             paint.color = if (located) 0xff65efcc.toInt() else 0xffffcb80.toInt()
-            canvas.drawText(if (located) stations else "定位中 · 请环顾锚点所在房间", 860f, 59f, paint)
+            canvas.drawText(if (located) stations else context.getString(R.string.locating), 860f, 59f, paint)
             paint.typeface = Typeface.DEFAULT
             paint.textAlign = Paint.Align.LEFT
             paint.color = 0xffccdbea.toInt()
-            val exit = if (resume) "恢复串流" else "返回列表"
-            val mode = if (passthrough) "透视预览" else "透视不可用"
-            canvas.drawText("$mode    ·    按返回键或低头看向地面 1.5 秒可$exit", 34f, 112f, paint)
+            val exit = context.getString(if (resume) R.string.resume_stream else R.string.back_list)
+            val mode = context.getString(if (passthrough) R.string.pass_on else R.string.pass_off)
+            val hint = context.getString(R.string.hud_exit, mode, exit)
+            paint.textScaleX = minOf(1f, 828f / paint.measureText(hint))
+            canvas.drawText(hint, 34f, 112f, paint)
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
         } finally {
             bitmap.recycle()

@@ -58,6 +58,21 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main)
+        val locales = requireNotNull(getSystemService(android.app.LocaleManager::class.java))
+        val tags = listOf("", "zh-Hans", "en", "ja", "ko")
+        val names = arrayOf(getString(R.string.automatic), "简体中文", "English", "日本語", "한국어")
+        requireViewById<Button>(R.id.language).apply {
+            val selected = tags.indexOf(locales.applicationLocales.toLanguageTags()).coerceAtLeast(0)
+            text = getString(R.string.language) + " · " + names[selected]
+            setOnClickListener {
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle(R.string.language)
+                    .setSingleChoiceItems(names, selected) { dialog, index ->
+                        dialog.dismiss()
+                        locales.applicationLocales = android.os.LocaleList.forLanguageTags(tags[index])
+                    }.show()
+            }
+        }
         offline = requireViewById(R.id.offline)
         connect = requireViewById(R.id.connect)
         peers = requireViewById(R.id.peers)

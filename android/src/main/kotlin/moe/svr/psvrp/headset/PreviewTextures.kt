@@ -31,7 +31,7 @@ internal object PreviewTextures {
         return mesh
     }
 
-    @JvmStatic fun label(index: Int, serial: String) {
+    @JvmStatic fun label(context: Context, index: Int, serial: String) {
         val bitmap = Bitmap.createBitmap(384, 80, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
@@ -46,7 +46,7 @@ internal object PreviewTextures {
         if (index == 0) {
             paint.textSize = 43f
             paint.typeface = Typeface.DEFAULT_BOLD
-            canvas.drawText("空间锚点", 192f, 55f, paint)
+            canvas.drawText(context.getString(R.string.anchor_label), 192f, 55f, paint)
         } else {
             canvas.drawRoundRect(12f, 12f, 84f, 68f, 15f, 15f, paint)
             paint.color = 0xff0b1930.toInt()

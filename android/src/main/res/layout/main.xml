@@ -21,6 +21,13 @@
             android:letterSpacing="0.06"
             android:textSize="14sp" />
 
+        <Button
+            android:id="@+id/language"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="end"
+            android:text="@string/language" />
+
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

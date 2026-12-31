@@ -190,13 +190,11 @@ internal class Startup(
             replaceSocket()
             onRetry(error)
             val next = connect(checkNotNull(original.version), retry = true)
-            require(next.config == original.config && next.layout == original.layout &&
+            if (!(next.config == original.config && next.layout == original.layout &&
                 next.version?.floor == original.version?.floor &&
                 next.version?.telemetry == original.version?.telemetry &&
                 next.switchableAnchors == original.switchableAnchors &&
-                (original.switchableAnchors || next.anchors == original.anchors)) {
-                "电脑端画面、眼动或空间对齐设置已更改，请重新连接"
-            }
+                (original.switchableAnchors || next.anchors == original.anchors))) throw SettingsChanged()
             if (input.available() > 0) checkStop()
             return next
         }
@@ -235,3 +233,5 @@ internal class Startup(
         runCatching { active.getAndSet(null)?.close() }
     }
 }
+
+internal class SettingsChanged : IllegalArgumentException("PC settings changed")

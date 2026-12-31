@@ -1,0 +1,4 @@
+<resources>
+    <string name="crown_service">PSVRP 헤드셋 입력</string>
+    <string name="crown_description">선택한 PC가 전경 스트리밍 중에만 다이얼, AI, 볼륨, 홈을 제어합니다. 포커스를 잃거나 연결이 끊기면 시스템으로 돌아갑니다. 화면을 읽지 않습니다. 다이얼을 3초간 눌러 누르기 또는 홈 제어를 일시 중지하세요.</string>
+</resources>

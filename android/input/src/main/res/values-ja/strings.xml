@@ -1,0 +1,4 @@
+<resources>
+    <string name="crown_service">PSVRP ヘッドセット入力</string>
+    <string name="crown_description">選択した PC は配信が前面の間だけダイヤル、AI、音量、ホームを操作できます。フォーカス喪失や切断でシステムに戻ります。画面内容は読みません。ダイヤルを 3 秒長押しすると押下とホームの制御を一時停止できます。</string>
+</resources>
