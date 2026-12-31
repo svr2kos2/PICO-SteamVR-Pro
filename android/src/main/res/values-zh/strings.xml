@@ -38,6 +38,7 @@
     <string name="bad_address">请输入 1 至 65535 之间的端口。</string>
     <string name="bad_connection">请核对局域网 IPv4、端口。</string>
     <string name="xr_start">正在连接电脑…</string>
+    <string name="retry_app">请重新打开 PSVRP，再次选择电脑。</string>
     <string name="xr_failed">连接失败　%1$s</string>
     <string name="invalid">协议或测试帧与本版本不匹配。</string>
     <string name="no_decoder">未能显示 HEVC 测试帧。</string>
@@ -62,5 +63,4 @@
     <string name="privacy">数据与权限</string>
     <string name="hide_manual">收起手动连接</string>
     <string name="optional_anchors">空间锚点 · 可选</string>
-    <string name="retry_app">请重新打开 PSVRP，再次选择电脑。</string>
 </resources>

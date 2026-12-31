@@ -38,6 +38,7 @@
     <string name="bad_address">Enter a port from 1 to 65535.</string>
     <string name="bad_connection">Check the LAN IPv4 address and port.</string>
     <string name="xr_start">Connecting…</string>
+    <string name="retry_app">Reopen PSVRP and select the PC again.</string>
     <string name="xr_failed">Connection failed · %1$s</string>
     <string name="invalid">Protocol or test frame mismatch.</string>
     <string name="no_decoder">Cannot display HEVC test frames.</string>
@@ -64,5 +65,4 @@
     <string name="privacy">Data and permissions</string>
     <string name="hide_manual">Hide manual connection</string>
     <string name="optional_anchors">Spatial anchors · Optional</string>
-    <string name="retry_app">Reopen PSVRP and select the PC again.</string>
 </resources>
