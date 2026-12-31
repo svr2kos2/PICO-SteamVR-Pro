@@ -515,6 +515,7 @@ const fusionLabels = {
 type FusionState = keyof typeof fusionLabels;
 
 export type Lab = { flags: number; gaze_steps: number };
+export const labDefaults: Readonly<Lab> = { flags: 1 | 2 | 8 | 16, gaze_steps: 1 };
 
 export type Telemetry = {
   revision: number;
@@ -548,11 +549,6 @@ export type Telemetry = {
 
 export type Snapshot = Audio & {
   lab?: Lab;
-  benchmark?: {
-    running: boolean; stage: string; remaining_s: number; samples: number;
-    report: string | null; error: string | null;
-    results?: Record<string, { A: number; B: number; B_minus_A: number }> | null;
-  };
   phase: string;
   peer: string | null;
   video: Video;

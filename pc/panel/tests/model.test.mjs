@@ -2,8 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   alignmentPhase, applyingVideo, armFlagRequirements, audioSummary, canApply, captureOptions, captureStatus, currentFusionSources, direction, faceStatus, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
-  headsetReport, projectionStatus, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
+  headsetReport, labDefaults, projectionStatus, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
+
+test("restoring stream defaults enables the five supported optimizations", () => {
+  assert.deepEqual(labDefaults, { flags: 27, gaze_steps: 1 });
+});
 
 test("face capture, output and avatar support are independent", () => {
   const report = { state: "tracking", route: "native", settings: { output: "vrchat" } };

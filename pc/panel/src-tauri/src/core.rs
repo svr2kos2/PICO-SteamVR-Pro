@@ -19,8 +19,6 @@ pub struct Status {
     stream: Option<Stream>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lab: Option<Lab>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    benchmark: Option<serde_json::Value>,
     video: Video,
     #[serde(default)]
     private_steamvr: bool,
@@ -449,8 +447,6 @@ enum Request {
     StopStream,
     SetAudio(Audio),
     SetLab(Lab),
-    StartBenchmark,
-    StopBenchmark,
     SetVideo(Video),
     SetInputSharing {
         enabled: bool,
@@ -735,19 +731,6 @@ pub struct Lab {
 }
 
 #[tauri::command]
-pub async fn benchmark(
-    core: tauri::State<'_, crate::lifecycle::Core>,
-    start: bool,
-) -> Result<Status, String> {
-    let request = if start {
-        Request::StartBenchmark
-    } else {
-        Request::StopBenchmark
-    };
-    send(core.pid(false)?, request).await
-}
-
-#[tauri::command]
 pub async fn set_lab(
     core: tauri::State<'_, crate::lifecycle::Core>,
     settings: Lab,
@@ -968,6 +951,22 @@ mod tests {
                 "output_id":"playback-1", "mic_source":"VOICE_RECOGNITION"
             })
         );
+    }
+
+    #[test]
+    fn lab_settings_round_trip_for_defaults_and_manual_overrides() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let old: Status = serde_json::from_value(raw["status"].clone()).unwrap();
+        assert!(old.lab.is_none());
+        for (flags, gaze_steps) in [(27, 1), (0, 0), (2, 2)] {
+            raw["status"]["lab"] = json!({ "flags": flags, "gaze_steps": gaze_steps });
+            let status: Status = serde_json::from_value(raw["status"].clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(Request::SetLab(status.lab.unwrap())).unwrap(),
+                json!({ "op": "set_lab", "flags": flags, "gaze_steps": gaze_steps })
+            );
+        }
     }
 
     #[test]

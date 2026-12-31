@@ -1,4 +1,4 @@
-//! Experiments are session-local to the core. Never modify stored user preferences.
+//! Streaming defaults and per-process overrides. Never modify stored user preferences.
 use serde::{Deserialize, Serialize};
 
 pub const BUFFER: u32 = 1;
@@ -6,11 +6,20 @@ pub const SCHEDULING: u32 = 2;
 pub const VULKAN: u32 = 8;
 pub const STEREO: u32 = 16;
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub flags: u32,
     pub gaze_steps: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            flags: BUFFER | SCHEDULING | VULKAN | STEREO,
+            gaze_steps: 1, // One quarter of a gaze grid step.
+        }
+    }
 }
 
 impl Settings {
@@ -47,25 +56,33 @@ pub(super) fn sync_opaque(
 fn opaque_control_requires_negotiation_and_only_signals_edges() {
     let mut wire = Vec::new();
     let mut sent = false;
-    let on = Settings {
-        flags: VULKAN,
-        ..Settings::default()
+    let on = Settings::default();
+    let off = Settings {
+        flags: on.flags & !VULKAN,
+        ..on
     };
     sync_opaque(&mut wire, false, on, &mut sent).unwrap();
     assert!(wire.is_empty());
     assert!(sync_opaque(&mut &mut [0u8; 3][..], true, on, &mut sent).is_err());
     assert!(!sent);
-    for next in [on, on, Settings::default()] {
+    for next in [on, on, off] {
         sync_opaque(&mut wire, true, next, &mut sent).unwrap();
     }
     assert_eq!(wire.as_slice(), b"XLB1\0\0\0\x01XLB1\0\0\0\0");
 }
 
 #[test]
-fn lab_settings_are_opt_in_and_bounded() {
+fn streaming_defaults_enable_supported_paths_and_allow_manual_fallback() {
     let mut s = Settings::default();
+    assert!(s.validate().is_ok());
+    assert_eq!(s.flags, 27);
+    assert_eq!(s.gaze_steps, 1);
+    assert_eq!(s.driver_word(), 259);
+    s.flags = 0;
+    s.gaze_steps = 0;
+    assert!(s.validate().is_ok());
     assert_eq!(s.driver_word(), 0);
-    for flags in [4, 32, 48, u32::MAX] {
+    for flags in [4, 32, 48, 256, u32::MAX] {
         s.flags = flags;
         assert!(s.validate().is_err());
     }

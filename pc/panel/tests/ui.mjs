@@ -65,8 +65,6 @@ try {
           window.testState.peer = null;
         } else if (command === "set_lab") {
           window.testState.lab = args.settings;
-        } else if (command === "benchmark") {
-          window.testState.benchmark.running = args.start;
         } else if (command === "set_video") {
           window.videoChanges.push(args.settings);
           if (window.rejectVideo) throw "无法保存画面设置。";
@@ -481,23 +479,31 @@ try {
   await text("参考视场 105°").waitFor();
   assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|AADT/).count(), 0);
   await text("自动保存，下次串流生效").waitFor();
-  await page.evaluate(() => {
-    window.testState.lab = {flags: 0, gaze_steps: 0};
-    window.testState.benchmark = {running: false, stage: "基线", remaining_s: 0, samples: 0};
-  });
+  const labDefaults = {flags: 27, gaze_steps: 1};
+  await page.evaluate(settings => { window.testState.lab = settings; }, labDefaults);
   await refreshStatus.click();
   const lab = page.locator("details.lab");
   await lab.locator("summary").click();
-  await lab.getByRole("checkbox", {name: /常量辅助图/}).check();
-  await lab.getByLabel("眼动中心滞回").selectOption("1");
+  const toggles = lab.getByRole("checkbox");
+  const gazeMargin = lab.getByLabel("眼动中心滞回");
+  const transport = lab.getByLabel("视频传输");
+  const restoreLab = lab.getByRole("button", { name: "恢复默认", exact: true });
+  await lab.getByText("5 项优化").waitFor();
+  assert.equal(await toggles.count(), 3);
+  assert.equal(await lab.getByRole("checkbox", { checked: true }).count(), 3);
+  assert.equal(await gazeMargin.inputValue(), "1");
+  assert.equal(await transport.inputValue(), "16");
+  assert.equal(await lab.getByRole("button").count(), 1);
+  assert.equal(await lab.getByRole("table").count(), 0);
   assert.equal(await lab.getByLabel("码率控制").count(), 0);
   assert.equal(await lab.getByText("刷新相位同步").count(), 0);
   assert.equal(await lab.getByLabel("视频传输").locator("option").count(), 2);
   await page.getByRole("slider", { name: "目标码率" }).waitFor();
-  await lab.getByLabel("视频传输").selectOption("16");
-  assert.equal(await page.evaluate(() => window.testState.lab.flags), 17);
-  assert.equal(await page.evaluate(() => window.testState.lab.gaze_steps), 1);
-  assert(await lab.getByText("开始对照").isDisabled());
+  for (const toggle of await toggles.all()) await toggle.uncheck();
+  await gazeMargin.selectOption("0");
+  await transport.selectOption("0");
+  await lab.getByText("优化已关闭").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.testState.lab), {flags: 0, gaze_steps: 0});
   await page.evaluate(() => {
     window.testState.phase = "streaming";
     window.testState.stream.telemetry = {
@@ -510,34 +516,39 @@ try {
   });
   await refreshStatus.click();
   await lab.getByText("-0.50 ms", { exact:true }).first().waitFor();
-  // An uncommitted edit must prevent ABBA from sampling the previous tier.
+  // Manual controls remain available while streaming, except during a pending edit.
+  assert.equal(await lab.getByRole("button").count(), 1);
+  await lab.getByRole("checkbox", { name: /事件唤醒/ }).check();
+  await gazeMargin.selectOption("2");
+  assert.deepEqual(await page.evaluate(() => window.testState.lab), {flags: 2, gaze_steps: 2});
   const pendingQuality = page.locator("#quality");
   const originalTier = await pendingQuality.inputValue();
   await pendingQuality.evaluate(el => {
     el.value = "3";
     el.dispatchEvent(new Event("input", {bubbles: true}));
   });
-  assert(await lab.getByText("开始对照").isDisabled());
+  assert(await restoreLab.isDisabled());
+  assert(await transport.isDisabled());
   await pendingQuality.evaluate((el, tier) => {
     el.value = tier;
     el.dispatchEvent(new Event("input", {bubbles: true}));
     el.dispatchEvent(new Event("change", {bubbles: true}));
   }, originalTier);
-  await lab.getByText("开始对照").click();
-  assert(await lab.getByLabel("视频传输").isDisabled());
-  await lab.getByText("停止对照").click();
+  await restoreLab.click();
+  await lab.getByText("5 项优化").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.testState.lab), labDefaults);
+  assert.equal(await lab.getByRole("checkbox", { checked: true }).count(), 3);
+  assert.equal(await gazeMargin.inputValue(), "1");
+  assert.equal(await transport.inputValue(), "16");
+  assert(await pendingQuality.isEnabled());
   await page.evaluate(() => {
     window.testState.phase = "listening";
     delete window.testState.stream.telemetry;
-    window.testState.benchmark.results = {fresh_fps:{A:85,B:90,B_minus_A:5}};
   });
   await refreshStatus.click();
-  await lab.getByText("+5.00").waitFor();
-  await lab.getByRole("button", { name: "恢复基线", exact: true }).click();
-  assert.equal(await page.evaluate(() => window.testState.lab.flags), 0);
   assert.equal(await page.evaluate(() => window.videoChanges.length), 0);
   await lab.locator("summary").click();
-  await page.evaluate(() => { delete window.testState.lab; delete window.testState.benchmark; });
+  await page.evaluate(() => { delete window.testState.lab; });
   await refreshStatus.click();
   await checkHelp(page, "画面指标", /当前会话的实际参数.*PPD/);
   await checkHelp(page, "画质档位", /部分游戏会沿用原渲染尺寸/);

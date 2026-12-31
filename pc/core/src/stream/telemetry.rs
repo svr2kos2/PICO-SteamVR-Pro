@@ -355,7 +355,7 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{HeadsetPacket, Shared};
+    use super::super::{HeadsetPacket, Status};
     use super::*;
 
     fn sample(i: u32) -> Sample {
@@ -561,15 +561,15 @@ mod tests {
             (t.send_p95_ms, t.encode_p95_ms, t.actual_mbps),
             (2., 2.5, 360.)
         );
-        let shared = Shared::default();
-        shared.update(|s| {
-            s.telemetry = Some(t);
-            s.telemetry_at = Some(start);
-        });
-        assert!(shared.telemetry().is_none());
-        shared.update(|s| s.phase = "streaming");
-        assert!(shared.telemetry().is_some());
-        shared.update(|s| s.telemetry_at = Some(start - Duration::from_secs(3)));
-        assert!(shared.telemetry().is_none());
+        let mut status = Status {
+            telemetry: Some(t),
+            telemetry_at: Some(start),
+            ..Status::default()
+        };
+        assert!(status.active_telemetry().is_none());
+        status.phase = "streaming";
+        assert!(status.active_telemetry().is_some());
+        status.telemetry_at = Some(start - Duration::from_secs(3));
+        assert!(status.active_telemetry().is_none());
     }
 }

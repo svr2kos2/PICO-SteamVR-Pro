@@ -113,8 +113,6 @@ enum Request {
         action: owner::Action,
     },
     Status,
-    StartBenchmark,
-    StopBenchmark,
     StartStream,
     StopStream,
     SetLab(crate::stream::lab::Settings),
@@ -219,11 +217,6 @@ fn dispatch(
     let mut alignment = None;
     let result = match req {
         Request::Status => Ok(()),
-        Request::StartBenchmark => stream.start_benchmark(),
-        Request::StopBenchmark => {
-            stream.stop_benchmark();
-            Ok(())
-        }
         Request::SetAudio(next) => audio
             .update(next, &inventory.devices, &inventory.outputs, path)
             .map(|()| stream.audio().configure(audio.clone()))
@@ -280,7 +273,6 @@ fn dispatch(
             Err("AADT 串流需要 OpenXR 旋转重投影。".to_string())
         }
         Request::StopStream => {
-            stream.stop_benchmark();
             stream.stop();
             Ok(())
         }
@@ -292,7 +284,6 @@ fn dispatch(
     let sound = stream.audio().status();
     json!({"ok":true,"status":{
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
-        "benchmark":stream.benchmark_status(),
         "stream":active,"lab":stream.lab(),"video":stream.video(),"dial":stream.dial(),
         "capture":stream.capture(),"passthrough":stream.passthrough(),
         "face":stream.face().status(),
@@ -350,18 +341,11 @@ async fn listen(
     let mut audio = Audio::load(path)?;
     let mut stream = Controller::new(path.with_file_name("video-v1.json"), managed, audio.clone());
     println!("READY {name}");
-    // Drive experiments independently of panel polling and webview visibility.
-    let mut benchmark = tokio::time::interval(Duration::from_millis(100));
-    benchmark.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut usb = tokio::time::interval(Duration::from_secs(3));
     usb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             connected = pending.connect() => connected?,
-            _ = benchmark.tick(), if stream.benchmark_status().running => {
-                stream.tick_benchmark();
-                continue;
-            }
             _ = usb.tick(), if stream.auto_wireless_adb() => {
                 stream.poll_wireless_adb();
                 continue;
@@ -442,14 +426,18 @@ mod tests {
             assert!(reply["error"].is_string());
         }
         let r = exchange(&name, b"{\"op\":\"status\"}\n").await?;
-        assert_eq!(r["status"]["benchmark"]["running"], false);
         let base = r["status"]["lab"].clone();
+        assert_eq!(base, json!({"flags":27,"gaze_steps":1}));
         for flags in [1, 4, 32, 48, 64, 0] {
-            let cmd = json!({"op":"set_lab","flags":flags,"gaze_steps":1});
+            let gaze_steps = if flags == 0 { 0 } else { 1 };
+            let cmd = json!({"op":"set_lab","flags":flags,"gaze_steps":gaze_steps});
             let reply = exchange(&name, format!("{cmd}\n").as_bytes()).await?;
             assert_eq!(reply["ok"], flags == 1 || flags == 0);
-            if flags == 1 {
-                assert_eq!(reply["status"]["lab"]["flags"], 1);
+            if flags == 1 || flags == 0 {
+                assert_eq!(
+                    reply["status"]["lab"],
+                    json!({"flags":flags,"gaze_steps":gaze_steps})
+                );
                 assert_eq!(reply["status"]["video"], r["status"]["video"]);
             }
         }
@@ -457,11 +445,6 @@ mod tests {
         reset["op"] = "set_lab".into();
         let reply = exchange(&name, format!("{reset}\n").as_bytes()).await?;
         assert_eq!(reply["status"]["lab"], base);
-        let start = exchange(&name, b"{\"op\":\"start_benchmark\"}\n").await?;
-        assert_eq!(start["ok"], false);
-        assert!(start["error"].as_str().unwrap().contains("串流"));
-        let stop = exchange(&name, b"{\"op\":\"stop_benchmark\"}\n").await?;
-        assert_eq!(stop["status"]["benchmark"]["running"], false);
         assert_eq!(
             r["status"]["dial"],
             json!({"enabled":true,"rotation":"passthrough","press":"off"})

@@ -7,7 +7,7 @@
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
-    validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type FaceChange, type GestureChange, type HeadsetChange, type Snapshot, type Video,
+    validVideo, videoChanged, type AlignmentChange, type Audio, type DialChange, type FaceChange, type GestureChange, type HeadsetChange, type Lab as LabSettings, type Snapshot, type Video,
   } from "./model";
   import AlignmentSettings from "./AlignmentSettings.svelte";
   import AudioSettings from "./AudioSettings.svelte";
@@ -352,13 +352,13 @@
     videoTimer = window.setTimeout(saveVideo, 180);
   }
 
-  async function experiment(command: string, args: Record<string, unknown>) {
+  async function setLab(settings: LabSettings) {
     if (saving || switching || videoDraft) throw "上一个设置仍在处理中。";
     saving = true;
     ++ticket;
     loading = false;
     try {
-      applySnapshot(await invoke<Snapshot>(command, args));
+      applySnapshot(await invoke<Snapshot>("set_lab", { settings }));
       stamp();
     } finally {
       saving = false;
@@ -544,14 +544,12 @@
       {@render settingsHeader("video-title", "画面设置")}
       {#if core}
         {#if core.lab}
-          <Lab {core} settings={core.lab} {experiment} busy={saving || switching || videoDraft !== null} />
+          <Lab {core} settings={core.lab} {setLab} busy={saving || switching || videoDraft !== null} />
         {/if}
-        <div inert={core.benchmark?.running} class="lab-video">
         <VideoSettings
           video={videoDraft ?? core.video} {core}
           {videoError} edit={editVideo} commit={commitVideo}
         />
-        </div>
       {:else}
         <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
       {/if}
