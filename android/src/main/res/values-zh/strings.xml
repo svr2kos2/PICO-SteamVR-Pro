@@ -59,4 +59,7 @@
     <string name="spatial_required">请在主界面允许访问空间数据</string>
     <string name="missing_anchor">锚点已删除或档案不可用</string>
     <string name="changed">电脑端画面、眼动或空间对齐设置已更改，请重新连接</string>
+    <string name="privacy">数据与权限</string>
+    <string name="hide_manual">收起手动连接</string>
+    <string name="optional_anchors">空间锚点 · 可选</string>
 </resources>

@@ -59,4 +59,7 @@
     <string name="spatial_required">ホームで空間データを許可してください。</string>
     <string name="missing_anchor">アンカーがありません</string>
     <string name="changed">PC の設定変更後は再接続してください。</string>
+    <string name="privacy">データと権限</string>
+    <string name="hide_manual">手動接続を閉じる</string>
+    <string name="optional_anchors">空間アンカー · 任意</string>
 </resources>

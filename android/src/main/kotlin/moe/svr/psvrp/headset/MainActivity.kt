@@ -73,6 +73,19 @@ class MainActivity : Activity() {
                     }.show()
             }
         }
+        requireViewById<Button>(R.id.privacy).setOnClickListener {
+            android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.privacy)
+                .setMessage(R.string.data_note)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        }
+        requireViewById<Button>(R.id.manual_toggle).setOnClickListener {
+            val expanding = requireViewById<View>(R.id.manual_fields).visibility != View.VISIBLE
+            showManual(expanding)
+            if (expanding) host.requestFocus()
+        }
+        showManual(savedInstanceState?.getBoolean("manual") == true)
         offline = requireViewById(R.id.offline)
         connect = requireViewById(R.id.connect)
         peers = requireViewById(R.id.peers)
@@ -98,7 +111,7 @@ class MainActivity : Activity() {
         }
         val dp = resources.displayMetrics.density
         requireViewById<View>(R.id.body).addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
-            val side = maxOf(24 * dp, (view.width - 560 * dp) / 2).roundToInt()
+            val side = maxOf(24 * dp, (view.width - 640 * dp) / 2).roundToInt()
             if (view.paddingLeft != side) view.setPadding(side, view.paddingTop, side, view.paddingBottom)
         }
         preview.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
@@ -133,6 +146,16 @@ class MainActivity : Activity() {
         port.setOnEditorActionListener { _, action, _ ->
             action == EditorInfo.IME_ACTION_DONE && connect.performClick()
         }
+    }
+
+    private fun showManual(expanded: Boolean) {
+        requireViewById<View>(R.id.manual_fields).visibility = if (expanded) View.VISIBLE else View.GONE
+        requireViewById<Button>(R.id.manual_toggle).setText(if (expanded) R.string.hide_manual else R.string.manual)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("manual", requireViewById<View>(R.id.manual_fields).visibility == View.VISIBLE)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {
@@ -247,6 +270,7 @@ class MainActivity : Activity() {
     private fun readPort(): Int? {
         val number = port.text.toString().toIntOrNull()
         if (number != null && number in 1..65535) return number
+        showManual(true)
         port.requestFocus()
         port.error = getString(R.string.bad_address)
         return null
@@ -257,6 +281,7 @@ class MainActivity : Activity() {
         try {
             lanAddress(ip, number)
         } catch (_: IllegalArgumentException) {
+            showManual(true)
             host.requestFocus()
             host.error = getString(R.string.bad_connection)
             return
