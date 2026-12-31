@@ -125,6 +125,34 @@ fn frame(mem: Shared<'_>, seq: u32, tick: u32, data: &[u8]) {
 }
 
 #[test]
+fn implicit_plane_marker_is_frame_scoped_and_cannot_hide_depth() {
+    fixture(|mem, mut reader| {
+        assert_eq!(mem.get(AUX_CAP), AUX1);
+        mem.word(AUX).store(0x1122_3344, Relaxed);
+        mem.word(OPAQUE_SEQ).store(1, Relaxed);
+        frame(mem, 2, 101, IDR);
+        let opaque = reader.poll(mem, || 102).unwrap().unwrap();
+        assert!(matches!(opaque.aux, std::borrow::Cow::Borrowed(_)));
+        // Legacy producer leaves a stale marker in the extension.
+        frame(mem, 4, 103, DELTA);
+        let explicit = reader.poll(mem, || 104).unwrap().unwrap();
+        assert_eq!(&explicit.aux[..4], &[0x44, 0x33, 0x22, 0x11]);
+        mem.word(OPAQUE_SEQ).store(5, Relaxed);
+        mem.word(TRAILER + 224).store(1, Relaxed);
+        frame(mem, 6, 105, DELTA);
+        assert!(matches!(reader.poll(mem, || 106), Err(Error::InvalidFrame)));
+        assert_eq!(mem.get(ACK), 6);
+        reader.reset(mem, 107);
+        mem.word(TRAILER + 224).store(0, Relaxed);
+        mem.word(OPAQUE_SEQ).store(7, Relaxed);
+        frame(mem, 8, 108, IDR);
+        let again = reader.poll(mem, || 109).unwrap().unwrap();
+        assert!(std::ptr::eq(&*opaque.aux, &*again.aux));
+        assert_eq!(&again.aux[..4], &[255, 0, 255, 0]);
+    });
+}
+
+#[test]
 fn startup_optics_publish_once_and_require_a_valid_receipt() {
     fixture(|mem, _| {
         let eyes = [-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]);
@@ -712,4 +740,61 @@ fn sequence_rollover_is_not_a_gap() {
         assert!(reader.poll(mem, || 101).unwrap().is_some());
         assert_eq!(mem.get(ACK), 0);
     })
+}
+
+/// Run: cargo test --release -p psvrp-channel bench_aux_snapshot -- --ignored --nocapture
+/// Includes slot snapshot, ACK and FRM9 serialization. Excludes producer,
+/// networking and video decoding. No machine-dependent timing assertion.
+#[test]
+#[ignore = "offline release microbenchmark"]
+fn bench_aux_snapshot() {
+    use std::time::Instant;
+    fixture(|mem, mut reader| {
+        for at in (AUX..AUX + AUX_BYTES).step_by(4) {
+            mem.word(at).store(0x00ff_00ff, Relaxed);
+        }
+        let mut seq = 0;
+        let mut canonical = None;
+        let mut wire = Vec::new();
+        for implicit in [false, true, true, false] {
+            let mut samples = Vec::new();
+            for i in 0..110 {
+                seq += 2;
+                mem.word(OPAQUE_SEQ)
+                    .store(if implicit { seq - 1 } else { 0 }, Relaxed);
+                frame(mem, seq, 101, IDR);
+                wire.clear();
+                let start = Instant::now();
+                let f = reader.poll(mem, || 102).unwrap().unwrap();
+                let packet = psvrp_protocol::Frame {
+                    id: 1,
+                    pose: psvrp_protocol::Pose {
+                        id: f.pose_id,
+                        sample_ns: 1,
+                        values: f.pose,
+                    },
+                    pc_us: 0,
+                    encode_us: 0,
+                    focus_ns: 0,
+                    focus: [f.left, f.right],
+                    opacity: 256,
+                    flags: 0,
+                    aux: f.aux,
+                    hevc: f.hevc,
+                };
+                packet.write(&mut wire).unwrap();
+                drop(packet);
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(canonical.get_or_insert_with(|| wire.clone()), &wire);
+                if i >= 10 {
+                    samples.push(ns);
+                }
+            }
+            samples.sort_unstable();
+            println!(
+                "implicit={implicit} snapshot+FRM9 median={} ns p95={} ns",
+                samples[49], samples[94]
+            );
+        }
+    });
 }

@@ -43,6 +43,9 @@ const ENCODER_REQUEST: usize = TRAILER + 636;
 const ENCODER_ACTIVE: usize = TRAILER + 640;
 const ENCODER_ERROR: usize = TRAILER + 644;
 const HEADSET_INPUT: usize = TRAILER + 648;
+const AUX_CAP: usize = TRAILER + 652;
+const OPAQUE_SEQ: usize = TRAILER + 656;
+const AUX1: u32 = u32::from_le_bytes(*b"AUX1");
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -249,7 +252,11 @@ impl<'a> Shared<'a> {
         let focus_ns = self.wide(176);
         let quad_mode = self.get(200);
         let depth = self.get(TRAILER + 224) & 0xff;
-        if [self.get(68), self.get(72)] != coded
+        // Only the exact marker for this publication can bypass the slot.
+        // Older producers never write the marker. Their RG8 is always copied.
+        let opaque = self.get(OPAQUE_SEQ) == seq.wrapping_sub(1);
+        if (opaque && (depth != 0 || self.get(AUX_CAP) != AUX1))
+            || [self.get(68), self.get(72)] != coded
             || !(1..=MAX_HEVC).contains(&len)
             || !check_focus(left)
             || !check_focus(right)
@@ -286,7 +293,11 @@ impl<'a> Shared<'a> {
             live_depth: depth == 1,
             keyframe: false,
             hevc: self.copy(HEVC, len),
-            aux: self.copy(AUX, AUX_BYTES),
+            aux: if opaque {
+                psvrp_protocol::Frame::opaque_aux()
+            } else {
+                self.copy(AUX, AUX_BYTES).into()
+            },
         }))
     }
 }
@@ -412,6 +423,7 @@ impl Reader {
             mem.word(VIDEO + 4 * i).store(v, Relaxed);
         }
         for (at, value) in [
+            (AUX_CAP, AUX1),
             (56, config.mbps),
             (60, config.fps),
             (128, 1),

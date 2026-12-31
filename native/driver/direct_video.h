@@ -1,5 +1,6 @@
 #pragma once
 #include "direct_pose.h"
+#include "lab.h"
 #include "direct_composite.h"
 #include <d3d10.h>
 #include <dxgi1_2.h>
@@ -84,7 +85,7 @@ class DirectVideo {
     std::function<PublishedPose()> readPose;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> context;
-    std::vector<uint8_t> aux;
+    std::vector<uint8_t> opaquePlane;
     std::unique_ptr<Encoder[]> encoder;
     std::vector<uint8_t> joined;
     unsigned streams=1;
@@ -273,7 +274,13 @@ class DirectVideo {
             payload=joined;
         }
         const auto us=std::chrono::duration_cast<std::chrono::microseconds>(Steady::now()-sample.start).count();
-        pvr1::Picture packet{sample.source.packet(),payload,aux};
+        // This producer owns the constant RG8 plane; inverse overlay
+        // coverage is separately encoded in the video alpha band.
+        pvr1::Picture packet{sample.source.packet(),payload,{}};
+        if (channel->aux_cap==pvr1::aux1 && pvr::lab::enabled(pvr::lab::BufferPool))
+            packet.opaque_aux=true;
+        else
+            packet.aux=opaquePlane;
         packet.left=sample.focus.eye[0];
         packet.right=sample.focus.eye[1];
         packet.focus_ns=sample.focus.ns;
@@ -362,8 +369,8 @@ public:
             openAdapter(static_cast<Backend>(pvr1::Atomic(slot.encoder_request).load()));
             renderSide.store(config.aadt()?config.render_width:0);
             // A constant valid RG8 plane avoids GPU readback in opaque mode.
-            aux.resize(pvr1::aux_bytes);
-            for (size_t i=0; i<aux.size(); i+=2) aux[i]=255;
+            opaquePlane.resize(pvr1::aux_bytes);
+            for (size_t i=0; i<opaquePlane.size(); i+=2) opaquePlane[i]=255;
             quitting=false;
             worker=std::thread(&DirectVideo::run,this);
             pvr1::Atomic(slot.encoder_active).store(uint32_t(backend),std::memory_order_release);

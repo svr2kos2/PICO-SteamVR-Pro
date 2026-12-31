@@ -142,7 +142,7 @@ mod tests {
             focus_flags: 0,
             live_depth: false,
             keyframe,
-            aux: vec![],
+            aux: vec![].into(),
             hevc: vec![],
         }
     }

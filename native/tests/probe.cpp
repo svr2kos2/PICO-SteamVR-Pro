@@ -91,7 +91,23 @@ void interop(Layout& slot) {
     const Picture second{next.pose, delta, aux};
     require(try_publish(slot, second, GetTickCount64()) == Result::published, "second publish");
     wait_for([&] { return writable(slot); });
-    require(Atomic(slot.header.ack).load() == 4, "wrong final ACK");
+    require(Atomic(slot.header.ack).load() == 4, "wrong second ACK");
+    require(slot.aux_cap == aux1, "missing AUX1 capability");
+    Picture constant{next.pose, delta, {}};
+    constant.opaque_aux = true;
+    constant.live_depth = true;
+    require(try_publish(slot, constant, GetTickCount64()) == Result::invalid, "accepted implicit depth");
+    constant.live_depth = false;
+    constant.aux = aux;
+    require(try_publish(slot, constant, GetTickCount64()) == Result::invalid, "ignored explicit plane");
+    constant.aux = {};
+    require(try_publish(slot, constant, GetTickCount64()) == Result::published, "opaque publish");
+    wait_for([&] { return writable(slot); });
+    require(slot.aux[0] == 0x8b && slot.aux[aux_bytes-1] == 0x8b, "rewrote implicit plane");
+    aux.back() = 0x11;
+    require(try_publish(slot, second, GetTickCount64()) == Result::published, "changed mask");
+    wait_for([&] { return writable(slot); });
+    require(!slot.opaque_seq && Atomic(slot.header.ack).load() == 8, "stale marker or wrong ACK");
 }
 } // namespace
 
