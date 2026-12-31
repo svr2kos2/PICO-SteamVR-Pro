@@ -19,7 +19,7 @@ struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
     jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
-    jmethodID passthroughShown,supportArms,faceEpoch,faceStatus,floorUpdate,floorPlanesAllowed;
+    jmethodID xrTiming,passthroughShown,supportArms,faceEpoch,faceStatus,floorUpdate,floorPlanesAllowed;
     jfloatArray meta,sample,joints,expressions;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
@@ -43,6 +43,7 @@ struct Bridge final : Receiver {
         future=method("futureFrame","()Z");
         queued=method("pendingImages","()I");
         first=method("firstFrame","()V");
+        xrTiming=method("xrTiming","(JJJJI)V");
         eyePermission=method("eyePermission","()Z");
         handPermission=method("handPermission","()Z");
         faceEpoch=method("faceEpoch","()I");
@@ -695,7 +696,7 @@ struct Client {
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
             const int64_t waitStart=layersTest && trace?nowNs():0;
             CHECK(xrWaitFrame(session,&wi,&fs));
-            const int64_t waitEnd=layersTest && trace?nowNs():0;
+            const int64_t waitEnd=legend || (layersTest && trace)?nowNs():0;
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
             CHECK(xrBeginFrame(session,&bi));
             const int64_t begin=trace?nowNs():0;
@@ -752,10 +753,10 @@ struct Client {
                 const bool drawEnabled=fs.shouldRender && profile!=0;
                 if (drawEnabled && hasSource) renderer.acquire(profile);
                 const bool eligible=fs.shouldRender && focused && !pending;
-                if (trace || eligible) display=displayNs(fs.predictedDisplayTime);
+                if (legend || trace || eligible) display=displayNs(fs.predictedDisplayTime);
                 const auto cutoff=eligible ? display-fs.predictedDisplayPeriod*3/2 : 0;
                 const auto pick=renderer.pick(bridge,sample,cutoff);
-                if (trace) picked=nowNs();
+                if (legend || trace) picked=nowNs();
                 if (pick==Renderer::Pick::Ready || pick==Renderer::Pick::RetryReady) pending=true;
                 // Empty frames still drain the same decoder and run the same pick
                 // policy. Never count a discarded image as a fresh submission.
@@ -857,6 +858,14 @@ struct Client {
                 if (++videoCount==1) {
                     firstVideo=submitted;
                     bridge.env->CallVoidMethod(bridge.activity,bridge.first);
+                    bridge.check();
+                }
+                if (legend) {
+                    // Arrival measures when both AImages were acquired. Fence readiness
+                    // is probed later, so flag observed waits and never infer a GPU timestamp.
+                    const jint flags=(pending?1:0)|(focused?2:0)|(sample.unsignalled?4:0);
+                    bridge.env->CallVoidMethod(bridge.activity,bridge.xrTiming,
+                        jlong(display),jlong(waitEnd),jlong(picked),jlong(sample.pairArrived),flags);
                     bridge.check();
                 }
                 freshCount+=pending;

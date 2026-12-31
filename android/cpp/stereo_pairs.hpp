@@ -62,7 +62,10 @@ public:
         for (unsigned n=0;n<count;n++) {
             auto *left=matches[n].left,*right=matches[n].right;
             if (!ready(left->buffer,right->buffer)) continue;
-            if (timing) timing->next=preferOlder && n==0;
+            if (timing) {
+                timing->next=preferOlder && n==0;
+                timing->pairArrived=matches[n].arrived;
+            }
             consumed=left->pts;
             output[0]=std::move(left->buffer);
             output[1]=std::move(right->buffer);
