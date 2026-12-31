@@ -328,6 +328,10 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     require(backend.server->TrackedDeviceAdded("LHR-89ABCDEF",TrackedDeviceClass_Controller,&right),
             "dual laser right attach");
     const auto claimL=host.components.at({21,"/input/psvrp_claim/click"});
+    const auto optical=host.components.at({22,"/input/psvrp_optical/click"});
+    const auto held=host.components.at({22,"/input/psvrp_held/click"});
+    const auto rawL=host.components.at({21,"/input/psvrp_index_pinch/click"});
+    const auto middleL=host.components.at({21,"/input/psvrp_middle_pinch/click"});
     const auto claimR=host.components.at({22,"/input/psvrp_claim/click"});
     const auto aimL=host.components.at({21,"/pose/psvrp_gaze"});
     const auto aimR=host.components.at({22,"/pose/psvrp_gaze"});
@@ -356,6 +360,8 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
         frame.sample_ns+=dt*1'000'000;
         frame.gaze_ns=frame.pose_ns=frame.sample_ns;
         route.pose_id=++frame.pose_id;
+        route.pinches[0]=uint8_t(route.capture(routes::Left));
+        route.pinches[1]=uint8_t(route.capture(routes::Right));
         return proxy.pulse(&frame,&route,now,frame.pose_id==1?1:visibility);
     };
     auto& pinchL=route.slots[3].values[0];
@@ -365,6 +371,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     for (int i=0;i<4;++i) tick();
     pinchL=routes::Index;
     tick();
+    require(host.values[optical] && !host.values[held] && host.values[rawL],"independent optical press");
     require(host.values[claimL] && !host.values[claimR] && !host.values[clickL] && !host.values[clickR] &&
             host.offsets[aimL].m[0][3]==.25f,"left pinch did not claim and click with the left palm");
     tick();
@@ -413,6 +420,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     require(!host.values[moveX] && !host.values[moveY],"Dashboard scroll reached the game");
     tick(20,0);
     require(!host.values[moveY],"Dashboard close leaked held scroll into movement");
+    require(host.values[middleL] && !host.values[rawL],"independent middle pinch after Dashboard close");
     route.slots[4].values[0]=0;
     move.active=0;
     tick();
@@ -465,11 +473,16 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     auto physical=lighthouse::FusionSelection::palm(&frame.hands[0]);
     physical.vecPosition[0]=2;
     for (auto id:{left.id,right.id}) backend.server->TrackedDevicePoseUpdated(id,physical,sizeof(physical));
+    frame.hands[1].valid=0;
+    require(tick(1)==0x0201 && !host.values[optical] && !host.values[held],
+            "fallback to unattended controller reported a pickup");
+    frame.hands[1].valid=0x03ffffff;
     const auto beforeR=host.presses[claimR];
     right.input->UpdateScalarComponent(right.trigger,.9f,0);
     require(tick(10)==0x0201 && host.values[right.trigger]==.9f &&
             host.presses[claimR]>beforeR && host.offsets[aimR].m[2][3]==.020f,"right Index takeover");
     right.input->UpdateScalarComponent(right.trigger,0,0);
+    require(!host.values[optical] && host.values[held],"physical pickup did not reach application");
     const auto beforeL=host.presses[claimL];
     left.input->UpdateScalarComponent(left.trigger,.9f,0);
     require(tick(10)==0x0202 && host.values[left.trigger]==.9f &&
@@ -496,6 +509,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
             "first left pinch during Index release was lost");
     tick(2);
     require(host.presses[clickL]==priorLeftClicks+1,"handoff repeated first pinch");
+    require(host.values[optical] && !host.values[held] && host.values[rawL],"return to optical input");
     proxy.Cleanup();
 }
 
@@ -527,7 +541,8 @@ void exercise() {
     require(map && GetLastError()!=ERROR_ALREADY_EXISTS,"layout map");
     auto* route=static_cast<routes::Snapshot*>(MapViewOfFile(map,FILE_MAP_WRITE,0,0,sizeof(routes::Snapshot)));
     require(route!=nullptr,"route view");
-    *route={0,routes::magic,1,sizeof(routes::Snapshot),1,0,1};
+    *route={0,routes::magic,1,sizeof(routes::Snapshot),1};
+    route->pose_id=1;
     route->slots[0]={"psvrp_swipe_up",routes::Left,routes::Button,0,1,{1}};
     require(!proxy.init(&host,&backend,name.c_str()),"init");
     alignment::Reader reader;

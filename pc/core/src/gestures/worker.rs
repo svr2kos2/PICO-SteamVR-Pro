@@ -69,7 +69,7 @@ impl HandWorker {
                     let mut route = worker_pipeline.lock().unwrap();
                     if reset {
                         route.reset();
-                        routes.publish(0, &[]);
+                        routes.publish(0, &[], [0; 2]);
                         driver.clear();
                     }
                     if let Some(s) = sample {
@@ -79,14 +79,14 @@ impl HandWorker {
                             && !queue.stop
                             && s.received.elapsed() < Duration::from_millis(90)
                         {
-                            routes.publish(s.pose.id, &actions.signals);
+                            routes.publish(s.pose.id, &actions.signals, actions.pinches);
                             driver.publish(&s.hands, &s.pose, &s.gaze);
                             changes
                                 .lock()
                                 .unwrap()
                                 .update(actions.controls, actions.steps);
                         } else {
-                            routes.publish(0, &[]);
+                            routes.publish(0, &[], [0; 2]);
                             driver.clear();
                             route.reset();
                         }

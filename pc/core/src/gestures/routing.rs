@@ -116,6 +116,8 @@ pub(super) struct Graph {
     ports: Vec<Vec<(usize, usize, usize)>>,
     controls: Vec<(usize, usize, usize)>,
     origins: Vec<(usize, usize)>,
+    // Per-hand application buttons remain available when Dashboard routes change.
+    pinches: Vec<(usize, usize, usize, u8)>,
     slots: Vec<Option<usize>>,
 }
 impl Graph {
@@ -128,6 +130,15 @@ impl Graph {
         let mut deps = vec![BTreeSet::new(); loaded.len()];
         let mut taken = BTreeSet::new();
         for (i, (e, m)) in entries.iter().zip(loaded).enumerate() {
+            for (j, output) in m.manifest.outputs.iter().enumerate() {
+                let bit = match (e.id.as_str(), output.id.as_str()) {
+                    ("psvrp.index", "pinch" | "left_pinch") => 1,
+                    ("psvrp.middle", "pinch" | "left_pinch") => 2,
+                    _ => continue,
+                };
+                g.pinches
+                    .push((i, j, usize::from(output.id == "pinch"), bit));
+            }
             for (key, targets) in &e.bindings {
                 let (j, o) = m
                     .manifest
@@ -209,6 +220,12 @@ impl Graph {
     }
     pub fn route(&self, values: &[[Signal; MAX_OUTPUTS]]) -> Frame {
         let mut f = Frame::default();
+        for &(m, o, side, bit) in &self.pinches {
+            let s = values[m][o];
+            if s.active && s.values[0] == 1. {
+                f.pinches[side] |= bit;
+            }
+        }
         for (s, slot) in self.slots.iter().enumerate() {
             if let Some(j) = *slot {
                 let (m, o) = self.origins[j];
@@ -231,6 +248,7 @@ impl Graph {
 }
 
 pub(super) struct Frame {
+    pub pinches: [u8; 2],
     pub signals: [Signal; MAX_ROUTES],
     pub controls: [Option<f32>; 5],
     pub steps: [bool; 6],
@@ -239,6 +257,7 @@ impl Default for Frame {
     fn default() -> Self {
         Self {
             signals: [Signal::default(); MAX_ROUTES],
+            pinches: [0; 2],
             controls: [None; 5],
             steps: [false; 6],
         }

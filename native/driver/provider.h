@@ -310,6 +310,7 @@ public:
         // RunFrame keeps polling while the compositor is asleep. Publish
         // presence edges immediately, even inside the last PostPresent pulse.
         const bool active=sample && pvr1::fresh(*sample,now);
+        routes.buttons(active ? pvr1::Atomic(channel->headset_input).load(std::memory_order_acquire) : 0);
         const bool transition=active ? (!fresh(old,now) || sample->pose.id<old.id) : old.tick!=0;
         if (transition) pair={};
         if (video.aadt() && active) {

@@ -32,14 +32,18 @@ struct Slot {
         const std::string_view key(path,n);
         if (n==sizeof(path) || n<=6 || !key.starts_with("psvrp_") ||
             key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=key.npos ||
-            key=="psvrp_claim" || key=="psvrp_gaze") return false;
+            key=="psvrp_claim" || key=="psvrp_gaze" || key=="psvrp_optical" ||
+            key=="psvrp_held" || key=="psvrp_index_pinch" || key=="psvrp_middle_pinch" ||
+            key=="psvrp_ai" || key=="psvrp_crown" || key=="psvrp_turn" ||
+            key=="psvrp_volume_up" || key=="psvrp_volume_down") return false;
         return device<=Right && kind>=Button && kind<=Pose &&
             (!flags || (kind==Button && device!=Hmd && (flags==Index || flags==Lock)));
     }
     bool pressed() const { return active==1 && values[0]==1; }
 };
 struct Snapshot {
-    uint32_t sequence, signature, version, size, count, reserved;
+    uint32_t sequence, signature, version, size, count;
+    uint8_t pinches[2],reserved[2]; // Capture bits before Dashboard routing.
     uint64_t pose_id;
     Slot slots[capacity];
 

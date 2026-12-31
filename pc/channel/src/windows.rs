@@ -137,6 +137,11 @@ impl Host {
         self.mapping.shared().fusion_sources()
     }
 
+    /// Authorized XHI keys and signed crown motion, independent of hand tracking.
+    pub fn publish_headset_input(&mut self, held: u8, turn: i8) {
+        self.mapping.shared().headset_input(held, turn);
+    }
+
     /// Keep the coverage band opt-in, including when reusing a live encoder.
     pub fn set_overlay(&self, enabled: bool) {
         self.mapping.shared().set_overlay(enabled);

@@ -36,7 +36,7 @@ fn write(dir: &Path, name: &str, value: &Value) -> io::Result<()> {
 fn profiles(from: &Path, resources: &Path, sources: &[Source]) -> io::Result<()> {
     let input = resources.join("input");
     fs::create_dir_all(&input)?;
-    let mut labels = json!({"psvrp_pro_hmd":"PSVRP HMD","psvrp_pro_left":"PSVRP Left","psvrp_pro_right":"PSVRP Right","/pose/psvrp_gaze":"Gaze","/input/psvrp_claim":"Gaze pointer"});
+    let mut labels = json!({"psvrp_pro_hmd":"PSVRP HMD","psvrp_pro_left":"PSVRP Left","psvrp_pro_right":"PSVRP Right","/pose/psvrp_gaze":"Gaze"});
     for (device, (side, bindings)) in [
         ("hmd", "hmd_menu.json"),
         ("left", "menu.json"),
@@ -62,7 +62,32 @@ fn profiles(from: &Path, resources: &Path, sources: &[Source]) -> io::Result<()>
         let map = profile["input_source"]
             .as_object_mut()
             .ok_or_else(|| io::Error::other("missing input_source"))?;
-        map.retain(|path, _| !path.starts_with("/input/psvrp_") || path == "/input/psvrp_claim");
+        if device != 0 {
+            let fixed = [
+                ("claim", "Gaze pointer"),
+                ("optical", "Optical hand active"),
+                ("held", "Physical controller held"),
+                ("index_pinch", "Index pinch"),
+                ("middle_pinch", "Middle pinch"),
+            ];
+            map.retain(|path, _| {
+                path.strip_prefix("/input/psvrp_")
+                    .is_none_or(|name| fixed.iter().any(|(key, _)| *key == name))
+            });
+            for (key, label) in fixed {
+                labels[format!("/input/psvrp_{key}")] = json!(label);
+            }
+        } else {
+            for (key, label) in [
+                ("ai", "AI"),
+                ("crown", "Crown press"),
+                ("volume_up", "Volume up"),
+                ("volume_down", "Volume down"),
+                ("turn", "Crown rotation"),
+            ] {
+                labels[format!("/input/psvrp_{key}")] = json!(label);
+            }
+        }
         for (n, source) in sources
             .iter()
             .filter(|s| s.component.device == device as u32)
@@ -190,10 +215,24 @@ mod tests {
         profiles(&source, &out, &sources)?;
         let dir = out.join("input");
         let hmd = load(&dir, "hmd_profile.json")?;
-        assert_eq!(
-            hmd["input_source"],
-            json!({"/pose/raw":{"type":"pose"}, "/proximity":{"type":"button"}})
-        );
+        assert_eq!(hmd["input_source"]["/pose/raw"]["type"], "pose");
+        assert_eq!(hmd["input_source"]["/proximity"]["type"], "button");
+        for key in ["ai", "crown", "volume_up", "volume_down"] {
+            assert_eq!(
+                hmd["input_source"][format!("/input/psvrp_{key}")]["click"],
+                true
+            );
+        }
+        assert_eq!(hmd["input_source"]["/input/psvrp_turn"]["type"], "joystick");
+        for hand in ["left", "right"] {
+            let profile = load(&dir, &format!("{hand}_profile.json"))?;
+            for key in ["optical", "held", "index_pinch", "middle_pinch"] {
+                assert_eq!(
+                    profile["input_source"][format!("/input/psvrp_{key}")]["click"],
+                    true
+                );
+            }
+        }
         assert!(hmd["input_source"].get("/input/psvrp_pinch").is_none());
         assert_eq!(
             load(&dir, "laser.json")?["bindings"]["/actions/lasermouse"]["sources"],

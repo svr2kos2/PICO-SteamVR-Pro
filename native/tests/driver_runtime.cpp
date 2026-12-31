@@ -146,8 +146,15 @@ struct HandHost final : Host {
             "OpenXR to OpenVR hand basis");
         return VRInputError_None;
     }
+    bool appButtons[8]{};
     EVRInputError CreateBooleanComponent(uint64_t owner,const char* name,uint64_t* handle) override {
         if (owner==20) return Host::CreateBooleanComponent(owner,name,handle);
+        const char* app[]={"/input/psvrp_optical/click","/input/psvrp_held/click",
+                           "/input/psvrp_index_pinch/click","/input/psvrp_middle_pinch/click"};
+        for (unsigned i=0;i<4;++i) if (!strcmp(name,app[i]) && (owner==21 || owner==22)) {
+            *handle=1010+4*(owner-21)+i;
+            return VRInputError_None;
+        }
         if (owner==21 && !strcmp(name,"/input/psvrp_claim/click")) { *handle=7; return VRInputError_None; }
         const char* paths[]={"/input/psvrp_a/click","/input/psvrp_claim/click",
                              "/input/psvrp_left/click","/input/psvrp_right/click",
@@ -160,13 +167,18 @@ struct HandHost final : Host {
         throw std::runtime_error("unexpected button");
     }
     EVRInputError UpdateBooleanComponent(uint64_t handle,bool state,double offsetSeconds) override {
-        if (handle==43) return Host::UpdateBooleanComponent(handle,state,offsetSeconds);
+        if (handle>=1010 && handle<1018) {
+            appButtons[handle-1010]=state;
+            return VRInputError_None;
+        }
+        if (handle==43 || handle>=1000) return Host::UpdateBooleanComponent(handle,state,offsetSeconds);
         require(handle>=1 && handle<=7,"unexpected button handle");
         buttons[handle-1]=state;
         return VRInputError_None;
     }
     EVRInputError CreateScalarComponent(uint64_t owner,const char* path,uint64_t* handle,EVRScalarType type,
                                        EVRScalarUnits units) override {
+        if (owner==20) return Host::CreateScalarComponent(owner,path,handle,type,units);
         require(type==VRScalarType_Absolute && units==(owner==21 ? VRScalarUnits_NormalizedOneSided :
                 VRScalarUnits_NormalizedTwoSided),"axis ABI");
         const char* paths[]={"/input/psvrp_pad/x","/input/psvrp_pad/y","/input/psvrp_t/value",
@@ -179,6 +191,7 @@ struct HandHost final : Host {
         throw std::runtime_error("unexpected axis path");
     }
     EVRInputError UpdateScalarComponent(uint64_t handle,float value,double) override {
+        if (handle>=1000) return Host::UpdateScalarComponent(handle,value,0);
         require(handle>=61 && handle<=65 && std::abs(value)<=1.f,"axis handle or value");
         axes[handle-61]=value;
         return VRInputError_None;
@@ -324,6 +337,7 @@ void checkHands(bool missingProxy=false) {
     frame.rotation[1]=frame.rotation[3]=half;
     frame.sample_ns=1;
     frame.pose_id=sample.pose_id=1;
+    sample.pinches[1]=r::Index;
     for (int i=0;i<2;++i) {
         auto& hand=frame.hands[i];
         hand.valid=0x03ffffff;
@@ -355,12 +369,19 @@ void checkHands(bool missingProxy=false) {
     // No HMD commands are needed for the right laser. A held request on the
     // very first sample must not click, even with a valid ray.
     checkLaser(host,frame);
+    require(host.appButtons[0] && !host.appButtons[1] && host.appButtons[4] && !host.appButtons[5] &&
+            host.appButtons[6] && !host.appButtons[7],"optical and application pinch independent of menu");
     require(!host.buttons[0] && host.buttons[1] && !host.buttons[4] && host.buttons[5] &&
             host.axes[0]==.2f && host.axes[1]==.5f,"initial laser ownership and pad");
 
     pvr::HeadsetRoutes headset;
     headset.configure(&*layout);
     headset.activate(20);
+    headset.buttons(0x8105);
+    require(host.headsetButtons[0] && !host.headsetButtons[1] && host.headsetButtons[2] &&
+            !host.headsetButtons[3] && host.turn[0]==-1 && !host.turn[1],"HMD key order and negative turn");
+    headset.buttons(0);
+    require(!host.headsetButtons[0] && !host.headsetButtons[2] && !host.turn[0],"HMD release");
     headset.update(&frame,&sample);
     // Inverse(+90Y) * target leaves a +90X turn and a (1,2,3) offset.
     require(sameMatrix(host.offset[0],{{{1,0,0,1},{0,0,-1,2},{0,1,0,3}}}),"absolute target relative to HMD");

@@ -20,6 +20,10 @@
     "/input/psvrp_claim": {
       "type": "button"
     },
+    "/input/psvrp_optical": { "type": "button", "click": true },
+    "/input/psvrp_held": { "type": "button", "click": true },
+    "/input/psvrp_index_pinch": { "type": "button", "click": true },
+    "/input/psvrp_middle_pinch": { "type": "button", "click": true },
     "/input/psvrp_scroll_lock": {
       "type": "button"
     },

@@ -217,11 +217,13 @@ impl RouteWriter {
             output: Mapping::named(r"Local\PSVRP_Pro_Routes_1")?,
             layout,
         };
-        result.publish(0, &[]);
+        result.publish(0, &[], [0; 2]);
         Ok(result)
     }
-    pub fn publish(&mut self, pose_id: u64, signals: &[Signal]) {
+    pub fn publish(&mut self, pose_id: u64, signals: &[Signal], pinches: [u8; 2]) {
         let mut data = *self.layout;
+        // PRT1 word 5, independent index/middle bits for left and right.
+        data[5] = u32::from_le_bytes([pinches[0], pinches[1], 0, 0]);
         data[6] = pose_id as u32;
         data[7] = (pose_id >> 32) as u32;
         for (slot, signal) in data[8..].as_chunks_mut::<24>().0.iter_mut().zip(signals) {

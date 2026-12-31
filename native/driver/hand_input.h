@@ -13,6 +13,7 @@ using namespace vr;
 // component belongs to the HMD and is independent of the Dashboard pointer.
 class HeadsetRoutes {
     DeviceRoutes routes;
+    InputComponent keys[4],turn,zero;
 public:
     void configure(const psvrp::routes::Snapshot* layout) { routes.configure(layout); }
     void activate(PropertyContainerHandle_t props) {
@@ -20,6 +21,19 @@ public:
         v->SetStringProperty(props,Prop_ControllerType_String,"psvrp_pro_hmd");
         v->SetStringProperty(props,Prop_InputProfilePath_String,"{psvrp_pro}/input/hmd_profile.json");
         routes.activate(props,psvrp::routes::Hmd);
+        if (!VRDriverInput()) return;
+        constexpr const char* paths[]={"/input/psvrp_ai/click","/input/psvrp_crown/click",
+            "/input/psvrp_volume_up/click","/input/psvrp_volume_down/click"};
+        for (int i=0;i<4;++i) if (!keys[i].button(props,paths[i]))
+            VRDriverLog()->Log("psvrp_pro: headset button unavailable");
+        if (!turn.axis(props,"/input/psvrp_turn/x",VRScalarUnits_NormalizedTwoSided) ||
+            !zero.axis(props,"/input/psvrp_turn/y",VRScalarUnits_NormalizedTwoSided))
+            VRDriverLog()->Log("psvrp_pro: crown rotation unavailable");
+    }
+    void buttons(uint32_t word) {
+        for (int i=0;i<4;++i) keys[i].set((word&(1u<<i))!=0);
+        const auto delta=static_cast<int8_t>(word>>8);
+        turn.set(float(delta)/127.f);
     }
     void update(const psvrp::hands::Snapshot* frame,const psvrp::routes::Snapshot* sample) {
         const bool tracked=frame && sample && frame->pose_id==sample->pose_id &&
@@ -32,7 +46,41 @@ public:
         }
         routes.update(sample,tracked ? &head : nullptr);
     }
-    void deactivate() { routes.deactivate(); }
+    void deactivate() {
+        buttons(0);
+        for (auto& key:keys) key={};
+        turn=zero={};
+        routes.deactivate();
+    }
+};
+
+// Independent application actions. Dashboard arbitration may suppress a
+// click or move it to another side; applications still see the Wasm edges.
+struct AppHand {
+    InputComponent optical,held,index,middle;
+    void activate(PropertyContainerHandle_t props) {
+        auto create=[&](InputComponent& c,const char* name) {
+            if (!c.button(props,name)) VRDriverLog()->Log("psvrp_pro: hand action unavailable");
+        };
+        create(optical,"/input/psvrp_optical/click");
+        create(held,"/input/psvrp_held/click");
+        create(index,"/input/psvrp_index_pinch/click");
+        create(middle,"/input/psvrp_middle_pinch/click");
+    }
+    void update(bool tracked=false,bool grip=false,uint32_t gestures=0) {
+        if (!tracked) {
+            index.set(false);
+            middle.set(false);
+            optical.set(false);
+            held.set(grip);
+        } else {
+            held.set(false);
+            optical.set(true);
+            index.set((gestures&psvrp::routes::Index)!=0);
+            middle.set((gestures&psvrp::routes::Lock)!=0);
+        }
+    }
+    void deactivate() { update(); *this={}; }
 };
 
 // SteamVR treats the laser pose as an offset from its controller.
@@ -155,6 +203,7 @@ class HandController final : public ITrackedDeviceServerDriver {
     VRInputComponentHandle_t skeleton{};
     DeviceRoutes routes;
     DashboardLaser laser;
+    AppHand app;
     DriverPose_t current{};
     uint64_t lastId{};
     bool reported{};
@@ -199,6 +248,7 @@ public:
                 nullptr,0,&skeleton) || !skeleton)
             VRDriverLog()->Log("psvrp_pro: hand skeleton component unavailable");
         laser.activate(props,left?0:1);
+        app.activate(props);
         routes.activate(props,left ? psvrp::routes::Left : psvrp::routes::Right);
         index=id;
         VRDriverLog()->Log(left?"psvrp_pro: left hand activated":"psvrp_pro: right hand activated");
@@ -208,6 +258,7 @@ public:
         std::lock_guard guard(lock);
         routes.deactivate();
         laser.deactivate();
+        app.deactivate();
         skeleton=0;
         index=k_unTrackedDeviceIndexInvalid;
         current={};
@@ -230,6 +281,7 @@ public:
         // (0,0). Release at the last aim this pulse, then invalidate the palm
         // on the next one. Never publish a fabricated pose or hold the click.
         if (hand && !hand->valid && laser.clicking()) {
+            app.update();
             laser.update(nullptr,nullptr,now);
             routes.update(sample,nullptr);
             return false;
@@ -239,6 +291,7 @@ public:
         // in handSkeleton do not apply to this device transform.
         const auto* palm=active ? &hand->joints[0] : nullptr;
         const bool matched=palm && sample && sample->pose_id==id;
+        app.update(active,false,matched ? sample->pinches[left?0:1] : 0);
         if (!repeat && (active || !current.deviceIsConnected || current.poseIsValid)) {
             DriverPose_t pose{};
             pose.qWorldFromDriverRotation.w=pose.qDriverFromHeadRotation.w=pose.qRotation.w=1;

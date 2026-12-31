@@ -56,6 +56,7 @@ class FusedController final : public ITrackedDeviceServerDriver {
     controllers::Device selected;
     bool custom=false;
     pvr::DeviceRoutes routesOut;
+    pvr::AppHand app;
     pvr::DashboardLaser laser;
     pvr::InputComponent primary;
     DashboardScroll scroll;
@@ -134,6 +135,7 @@ class FusedController final : public ITrackedDeviceServerDriver {
             usingPhysical=next;
             if (custom) {
                 routesOut.update(nullptr,nullptr);
+                app.update();
                 routesOut.blockStickUntilOpen();
                 primary.set(false);
                 scroll.update();
@@ -239,6 +241,7 @@ public:
         }
         if (custom) {
             laser.activate(c,side);
+            app.activate(c);
             if (!primary.button(c,"/input/psvrp_primary/click"))
                 VRDriverLog()->Log("PSVRP fusion: Dashboard trigger unavailable");
             scroll.activate(c);
@@ -263,6 +266,7 @@ public:
         observations->fusion(slot,false,false,false);
         if (custom) {
             routesOut.deactivate();
+            app.deactivate();
             primary.set(false);
             primary={};
             releasing=false;
@@ -380,11 +384,14 @@ public:
         if (!custom || id==k_unTrackedDeviceIndexInvalid) return false;
         if (usingPhysical) {
             auto command=control;
+            app.update(false,selection.held() && current.poseIsValid);
             if (!selection.held() || !current.poseIsValid) command={true};
             primary.set(laser.physicalUpdate(command,now));
             return false;
         }
-        const bool matched=!releasing && frame && palm.poseIsValid && sample && lastSample==frame->pose_id;
+        const bool matched=!releasing && frame && palm.poseIsValid && sample &&
+                           lastSample==frame->pose_id && sample->pose_id==lastSample;
+        app.update(!releasing && current.poseIsValid,false,matched ? sample->pinches[side] : 0);
         if (sample && !matched) routesOut.blockStickUntilOpen();
         const auto* optical=matched?frame:nullptr;
         const auto pointer=laser.update(optical,sample,now,control);

@@ -42,6 +42,7 @@ const PROJECTION_MODE: usize = TRAILER + 632;
 const ENCODER_REQUEST: usize = TRAILER + 636;
 const ENCODER_ACTIVE: usize = TRAILER + 640;
 const ENCODER_ERROR: usize = TRAILER + 644;
+const HEADSET_INPUT: usize = TRAILER + 648;
 const AUX: usize = TRAILER + 4096;
 // Preserve the full native-sized mapping expected by the driver, even though
 // the packed path uses only the prefix through the end of the RG8 plane.
@@ -84,6 +85,11 @@ impl<'a> Shared<'a> {
 
     pub(super) fn set_overlay(self, enabled: bool) {
         self.word(OVERLAY_BAND).store(u32::from(enabled), Release);
+    }
+
+    pub(super) fn headset_input(self, held: u8, turn: i8) {
+        let word = u32::from_le_bytes([held & 15, turn as u8, 0, 0]);
+        self.word(HEADSET_INPUT).store(word, Release);
     }
 
     pub(super) fn set_projection_correction(self, calibrated: bool) {
@@ -481,6 +487,7 @@ impl Reader {
     }
 
     pub(super) fn reset(&mut self, mem: Shared<'_>, now: u64) {
+        mem.headset_input(0, 0);
         mem.set_overlay(false);
         mem.write_gaze(0, [0., 0., 0., 1.], 0);
         mem.write_pose(0, [0.0; 8], 0, 0);

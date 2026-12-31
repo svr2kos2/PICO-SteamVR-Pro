@@ -9,6 +9,8 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     bool inputAvailable=true, gazeAdvertised=false, gazeCreated=false;
     bool proximityAdvertised=false, present=false;
     unsigned proximityReports{};
+    bool headsetButtons[4]{};
+    float turn[2]{};
     VREyeTrackingData_t gaze{};
     unsigned gazeReports{};
     unsigned renderReports{}, lastRender{};
@@ -81,18 +83,38 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
         return VRInputError_None;
     }
     EVRInputError CreateBooleanComponent(uint64_t owner,const char* path,uint64_t* handle) override {
+        const char* keys[]={"/input/psvrp_ai/click","/input/psvrp_crown/click",
+                            "/input/psvrp_volume_up/click","/input/psvrp_volume_down/click"};
+        for (unsigned i=0;i<4;++i) if (owner==20 && !strcmp(path,keys[i])) {
+            *handle=1000+i;
+            return VRInputError_None;
+        }
         require(owner==20 && path && !strcmp(path,"/proximity") && handle,"unexpected HMD button");
         *handle=43;
         return VRInputError_None;
     }
     EVRInputError UpdateBooleanComponent(uint64_t handle,bool value,double offset) override {
+        if (handle>=1000 && handle<1004) {
+            headsetButtons[handle-1000]=value;
+            return VRInputError_None;
+        }
         require(proximityAdvertised && handle==43 && offset==0.,"proximity update ABI");
         present=value;
         ++proximityReports;
         return VRInputError_None;
     }
-    EVRInputError CreateScalarComponent(uint64_t,const char*,uint64_t*,EVRScalarType,EVRScalarUnits) override { return VRInputError_InvalidParam; }
-    EVRInputError UpdateScalarComponent(uint64_t,float,double) override { return VRInputError_InvalidParam; }
+    EVRInputError CreateScalarComponent(uint64_t owner,const char* path,uint64_t* h,EVRScalarType,EVRScalarUnits) override {
+        if (owner!=20) return VRInputError_InvalidParam;
+        if (!strcmp(path,"/input/psvrp_turn/x")) *h=1004;
+        else if (!strcmp(path,"/input/psvrp_turn/y")) *h=1005;
+        else return VRInputError_InvalidParam;
+        return VRInputError_None;
+    }
+    EVRInputError UpdateScalarComponent(uint64_t h,float v,double) override {
+        if (h<1004 || h>1005) return VRInputError_InvalidParam;
+        turn[h-1004]=v;
+        return VRInputError_None;
+    }
     EVRInputError CreateHapticComponent(uint64_t,const char*,uint64_t*) override { return VRInputError_InvalidParam; }
     EVRInputError CreateSkeletonComponent(uint64_t,const char*,const char*,const char*,EVRSkeletalTrackingLevel,
             const VRBoneTransform_t*,uint32_t,uint64_t*) override { return VRInputError_InvalidParam; }

@@ -198,6 +198,45 @@ struct Request {
 
 type Adjustment = (Dial, i64, bool);
 
+// XHI is cumulative: DOWN and UP can both fall between reports. Stretch
+// a short tap across several SteamVR frames, never across a lost lease.
+#[derive(Default)]
+struct SteamInput {
+    down: u8,
+    pressed: [Option<Instant>; 4],
+    turn: Option<(Instant, i8)>,
+}
+
+impl SteamInput {
+    fn update(&mut self, prev: Sample, next: Sample, active: u8, now: Instant) {
+        self.down &= next.held();
+        for i in 0..4 {
+            let bit = 1 << i;
+            if active & bit != 0 && next.presses[i] > prev.presses[i] {
+                self.pressed[i] = Some(now);
+                self.down |= next.held() & bit;
+            }
+        }
+        if active & ROTATION != 0 && next.total != prev.total {
+            let delta = next.total.saturating_sub(prev.total).clamp(-127, 127);
+            self.turn = Some((now, delta as i8));
+        }
+    }
+
+    fn read(&self, now: Instant) -> (u8, i8) {
+        let mut held = self.down;
+        for (i, at) in self.pressed.iter().enumerate() {
+            if at.is_some_and(|at| now.duration_since(at) < Duration::from_millis(40)) {
+                held |= 1 << i;
+            }
+        }
+        let turn = self
+            .turn
+            .filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(60));
+        (held, turn.map_or(0, |(_, delta)| delta))
+    }
+}
+
 fn command(serial: u16, action: u8, extended: bool) -> [u8; 8] {
     let mut bytes = *b"XHC1\0\0\0\0";
     if extended {
@@ -217,6 +256,7 @@ pub(super) struct Link {
     failure: Option<u8>,
     armed: bool,
     motion: Option<(Instant, i64, bool)>,
+    steam: SteamInput,
 }
 
 impl Link {
@@ -249,8 +289,16 @@ impl Link {
     }
 
     fn release(&mut self) {
+        self.steam = SteamInput::default();
         self.armed = false;
         self.motion = None;
+    }
+
+    pub(super) fn steam_input(&self, now: Instant) -> (u8, i8) {
+        if self.live(now).is_none() {
+            return (0, 0);
+        }
+        self.steam.read(now)
     }
 
     fn live(&self, now: Instant) -> Option<Sample> {
@@ -357,6 +405,11 @@ impl Link {
             self.release();
             return Ok(());
         };
+        if next.authorized() && prev.authorized() {
+            self.steam.update(prev, next, active, now);
+        } else {
+            self.steam = SteamInput::default();
+        }
         let turns = if active & ROTATION != 0 {
             next.total.saturating_sub(prev.total)
         } else {

@@ -687,6 +687,9 @@ mod tests {
             json!({"type":"button","click":true})
         );
         assert_eq!(sources["/pose/psvrp_gaze"]["type"], "pose");
+        for key in ["optical", "held", "index_pinch", "middle_pinch"] {
+            assert_eq!(sources[format!("/input/psvrp_{key}")]["click"], true);
+        }
         assert_eq!(sources["/input/psvrp_swipe_up"]["type"], "button");
         assert_eq!(sources["/input/psvrp_left_pinch"]["type"], "button");
         assert_eq!(sources["/input/psvrp_left_scroll_lock"]["type"], "button");

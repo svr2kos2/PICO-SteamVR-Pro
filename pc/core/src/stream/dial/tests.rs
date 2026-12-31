@@ -21,6 +21,69 @@ fn packet(seq: u32) -> Sample {
     }
 }
 
+#[test]
+fn steam_keys_require_new_edges_and_expire() {
+    let mut link = Link::default();
+    let at = Instant::now();
+    let mut s = Sample {
+        flags: 0xf17,
+        report: 0x9f03,
+        presses: [1, 0, 0, 0],
+        ..packet(1)
+    };
+    link.receive(s, at).unwrap();
+    s.seq += 1;
+    link.receive(s, at).unwrap();
+    assert_eq!(link.steam_input(at), (0, 0)); // already down on connect
+    s.seq += 1;
+    s.flags = 0xfa7;
+    s.presses = [1, 1, 1, 1]; // volume up completed between two samples
+    s.events = 1;
+    s.total = -198;
+    link.receive(s, at).unwrap();
+    assert_eq!(link.steam_input(at), (14, -127));
+    assert_eq!(link.steam_input(at + Duration::from_millis(65)), (10, 0));
+    assert_eq!(link.steam_input(at + ACTIVE), (0, 0));
+    s.seq += 1;
+    s.epoch += 1;
+    link.receive(s, at + ACTIVE).unwrap();
+    assert_eq!(link.steam_input(at + ACTIVE), (0, 0));
+    s.seq += 1;
+    s.flags = 0xfb7;
+    s.presses[0] += 1;
+    link.receive(s, at + ACTIVE).unwrap();
+    assert_eq!(link.steam_input(at + ACTIVE), (1, 0));
+    link.request(PAUSE, at + ACTIVE).unwrap();
+    assert_eq!(link.steam_input(at + ACTIVE), (0, 0));
+}
+
+#[test]
+fn steam_keys_respect_mask_and_focus() {
+    let mut link = Link::default();
+    link.configure(Some(Capture {
+        settings: 1,
+        home: false,
+    }));
+    let at = Instant::now();
+    let mut s = Sample {
+        flags: 0xf07,
+        report: 0x9f03,
+        ..packet(1)
+    };
+    link.receive(s, at).unwrap();
+    s.seq += 1;
+    s.flags = 0xff7;
+    s.presses = [1; 4];
+    link.receive(s, at).unwrap();
+    assert_eq!(link.steam_input(at), (1, 0));
+    s.seq += 1;
+    s.flags = 0;
+    s.epoch += 1;
+    s.presses = [0; 4];
+    link.receive(s, at).unwrap();
+    assert_eq!(link.steam_input(at), (0, 0));
+}
+
 fn fixture(hex: &str) -> Vec<u8> {
     let hex: String = hex.split_ascii_whitespace().collect();
     (0..hex.len())

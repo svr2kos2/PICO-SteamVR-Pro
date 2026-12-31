@@ -175,7 +175,8 @@ struct Layout {
     u32 encoder_request; // 0 auto, 1 NVENC, 2 AMF
     u32 encoder_active;  // selected backend after successful initialization
     u32 encoder_error;   // activation HRESULT, published on failure
-    byte extensions[4096 - 648];
+    u32 headset_input; // XHI button bits 0..3, signed crown axis in bits 8..15.
+    byte extensions[4096 - 652];
     byte aux[aux_bytes];
 };
 
@@ -220,6 +221,7 @@ static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, re
               offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24 &&
               offsetof(VideoControl, preset)==28 && offsetof(VideoControl, codec)==32);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
+static_assert(offsetof(Layout, headset_input) == trailer + 648);
 
 inline const VideoConfig& video_config(const Layout& slot) noexcept {
     return slot.video.render_width || slot.video.narrow() || slot.video.aadt() ? slot.video : default_video;

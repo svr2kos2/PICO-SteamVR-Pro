@@ -1874,6 +1874,14 @@ fn pump(
                 }
                 if samples.iter().any(Option::is_some) {
                     run.host.set_overlay(shared.environment().protect_overlay);
+                    if caps.dial {
+                        let (held, turn) = shared
+                            .headset()
+                            .as_ref()
+                            .map(|link| link.steam_input(Instant::now()))
+                            .unwrap_or_default();
+                        run.host.publish_headset_input(held, turn);
+                    }
                 }
                 for sample in samples.into_iter().flatten() {
                     last_sample = Instant::now();

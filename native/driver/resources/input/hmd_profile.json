@@ -3,6 +3,11 @@
   "controller_type": "psvrp_pro_hmd",
   "input_bindingui_mode": "hmd",
   "input_source": {
+    "/input/psvrp_ai": { "type": "button", "click": true },
+    "/input/psvrp_crown": { "type": "button", "click": true },
+    "/input/psvrp_volume_up": { "type": "button", "click": true },
+    "/input/psvrp_volume_down": { "type": "button", "click": true },
+    "/input/psvrp_turn": { "type": "joystick" },
     "/proximity": {
       "type": "button"
     },

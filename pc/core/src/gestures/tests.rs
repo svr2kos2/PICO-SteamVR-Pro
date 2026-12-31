@@ -331,6 +331,7 @@ fn left_rebind_clears_live_slot_without_affecting_right_hand() {
     p.recognize(&both(0, 0.05, 0.05), &pose());
     let f = p.recognize(&both(33, 0.012, 0.05), &pose());
     assert!(!f.signals[left].active && f.signals[right].active);
+    assert_eq!(f.pinches, [1, 1]);
     assert_eq!(f.controls[4], Some(1.));
 }
 
