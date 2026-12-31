@@ -115,6 +115,6 @@ rustup target add wasm32-unknown-unknown
 
 完整构建在回环地址分配临时端口，先用模拟位姿请求原生参考帧，再检查 Kotlin 接收到的 HEVC 和解压后的 RG8 平面。音频检查用三次独立连接覆盖音频输出、音频输入和双向模式，仅传输合成静音数据。测试不更改录音设备。详见[协议与复测](protocol/README.md)。
 
-实机已使用 RTX 4080 SUPER 和 B3110 验证 SteamVR 测试场景到头显双眼纹理及 OpenXR 提交。佩戴观感、运动稳定性和游戏交互仍待验收。VRDesk 单独维护，F2R 不在本项目范围内。
+实机已使用 RTX 4080 SUPER 和 B3110 验证 SteamVR 测试场景到头显双眼纹理及 OpenXR 提交。佩戴观感、运动稳定性和游戏交互仍待验收。PSVRP Desk 和 PSVRP Live 单独维护，F2R 不在本项目范围内。
 
 项目许可证与完整分发清单仍待确定。公开发布前须核对[来源和依赖](SOURCES.md)。
