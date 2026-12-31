@@ -90,6 +90,18 @@ impl<'a> Shared<'a> {
         self.word(OVERLAY_BAND).store(u32::from(enabled), Release);
     }
 
+    // Written once before Reader publishes the mapping magic.
+    pub(super) fn advertise_event(self, pid: u32, nonce: u64) {
+        self.word(TRAILER + 668).store(pid, Relaxed);
+        self.word(TRAILER + 672).store(nonce as u32, Relaxed);
+        self.word(TRAILER + 676)
+            .store((nonce >> 32) as u32, Relaxed);
+    }
+
+    pub(super) fn frame_event_ready(self) -> bool {
+        self.word(TRAILER + 680).load(Acquire) == 1
+    }
+
     pub(super) fn lab_control(self, control: u32) {
         self.word(TRAILER + 660).store(control, Release);
     }

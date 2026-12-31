@@ -55,6 +55,9 @@ void probe(Layout& slot, const std::filesystem::path& file) {
 // Deliberately tiny NAL headers and sentinel bytes. This exercises IPC and
 // access-unit classification only. Use --probe for a real encoded picture.
 void interop(Layout& slot) {
+    FrameEvent wake;
+    wake.open(slot);
+    require(Atomic(slot.event_ready).load()==1, "event handshake failed");
     constexpr byte key[] = {0,0,0,1,64,1,2, 0,0,1,66,1,2, 0,0,1,68,1,2, 0,0,1,38,1,0x91};
     constexpr byte delta[] = {0,0,1,2,1,0x92};
     constexpr u64 first = 0x12345678abcdef01ULL;
@@ -81,6 +84,7 @@ void interop(Layout& slot) {
     frame.copy_qpc = 1002;
     frame.submit_qpc = 1003;
     require(try_publish(slot, frame, GetTickCount64()) == Result::published, "first publish");
+    wake.notify(slot);
     // Rust will not poll the first slot before this signal.
     require(try_publish(slot, frame, GetTickCount64()) == Result::busy, "overwrote unacknowledged frame");
     std::cout << "ready" << std::endl;
@@ -90,6 +94,7 @@ void interop(Layout& slot) {
     std::fill(aux.begin(), aux.end(), static_cast<byte>(0x8b));
     const Picture second{next.pose, delta, aux};
     require(try_publish(slot, second, GetTickCount64()) == Result::published, "second publish");
+    wake.notify(slot);
     wait_for([&] { return writable(slot); });
     require(Atomic(slot.header.ack).load() == 4, "wrong second ACK");
     require(slot.aux_cap == aux1, "missing AUX1 capability");
@@ -102,11 +107,14 @@ void interop(Layout& slot) {
     require(try_publish(slot, constant, GetTickCount64()) == Result::invalid, "ignored explicit plane");
     constant.aux = {};
     require(try_publish(slot, constant, GetTickCount64()) == Result::published, "opaque publish");
+    wake.notify(slot);
     wait_for([&] { return writable(slot); });
     require(slot.aux[0] == 0x8b && slot.aux[aux_bytes-1] == 0x8b, "rewrote implicit plane");
     aux.back() = 0x11;
     require(try_publish(slot, second, GetTickCount64()) == Result::published, "changed mask");
+    wake.notify(slot);
     wait_for([&] { return writable(slot); });
+    wake.close(slot);
     require(!slot.opaque_seq && Atomic(slot.header.ack).load() == 8, "stale marker or wrong ACK");
 }
 } // namespace

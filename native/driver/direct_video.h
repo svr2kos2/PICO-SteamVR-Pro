@@ -82,6 +82,7 @@ class DirectVideo {
     int active=-1, pending=-1;
     HRESULT failure=S_OK;
     pvr1::Layout *channel=nullptr;
+    pvr1::FrameEvent wakeHost;
     std::function<PublishedPose()> readPose;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> context;
@@ -296,6 +297,8 @@ class DirectVideo {
             pvr1::Atomic(channel->request_idr).store(1,std::memory_order_release);
         else if (pvr1::try_publish(*channel,packet,GetTickCount64(),config,configId)!=pvr1::Result::published)
             throw E_UNEXPECTED;
+        else if (pvr::lab::enabled(pvr::lab::Scheduling))
+            wakeHost.notify(*channel);
         ++frame;
         for (unsigned i=0;i<streams;++i) encoder[i].release();
     }
@@ -372,6 +375,7 @@ public:
             opaquePlane.resize(pvr1::aux_bytes);
             for (size_t i=0; i<opaquePlane.size(); i+=2) opaquePlane[i]=255;
             quitting=false;
+            wakeHost.open(slot);
             worker=std::thread(&DirectVideo::run,this);
             pvr1::Atomic(slot.encoder_active).store(uint32_t(backend),std::memory_order_release);
         } catch (HRESULT error) {
@@ -402,6 +406,7 @@ public:
         failure=S_OK;
         context.Reset();
         dev.Reset();
+        if (channel) wakeHost.close(*channel);
         channel=nullptr;
         readPose={};
     }

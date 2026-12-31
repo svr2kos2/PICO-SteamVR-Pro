@@ -179,7 +179,10 @@ struct Layout {
     u32 aux_cap;  // Immutable host capability, zero for legacy readers.
     u32 opaque_seq; // Odd sequence for this constant RG8 frame, otherwise zero.
     u32 lab_control; // +660, atomic, low 8 bits flags, bits 8..15 gaze margin in quarter steps
-    byte extensions[4096 - 664];
+    u32 reserved_664; // Keep the published frame event offsets stable.
+    u32 event_pid, event_low, event_high; // immutable host event name, zero = disabled
+    u32 event_ready; // producer receipt, 1 only when a signal handle is open
+    byte extensions[4096 - 684];
     byte aux[aux_bytes];
 };
 
@@ -224,6 +227,7 @@ static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, re
               offsetof(VideoControl, error)==20 && offsetof(VideoControl, frame_config_id)==24 &&
               offsetof(VideoControl, preset)==28 && offsetof(VideoControl, codec)==32);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
+static_assert(offsetof(Layout, event_pid) == trailer + 668 && offsetof(Layout, event_ready) == trailer + 680);
 static_assert(offsetof(Layout, lab_control) == trailer + 660);
 static_assert(offsetof(Layout, headset_input) == trailer + 648);
 static_assert(offsetof(Layout, aux_cap) == trailer + 652 &&

@@ -62,6 +62,7 @@ pub struct Status {
     pub peer: Option<IpAddr>,
     address: Option<IpAddr>,
     error: Option<String>,
+    frame_event_active: bool,
     frames: u64,
     dropped: u64,
     fps: f32,
@@ -357,6 +358,7 @@ impl Shared {
     fn reconnecting(&self, video: Video) {
         self.update(|s| {
             s.phase = "reconnecting";
+            s.frame_event_active = false;
             s.fusion_sources = None;
             s.projection_mode = None;
             s.active_video = Some(video);
@@ -1931,6 +1933,7 @@ fn pump(
             let mut first_frame = true;
             let mut last_sample = Instant::now();
             let mut switch = None;
+            let mut event_requested = false;
             let mut can_change = false;
             let mut check = None;
             while !shared.stopped() && !rx.is_finished() && !tx.is_finished() {
@@ -1953,7 +1956,9 @@ fn pump(
                     shared.update(|s| s.active_video = Some(run.video));
                 }
                 if samples.iter().any(Option::is_some) {
-                    run.host.publish_lab(shared.lab().driver_word());
+                    let settings = shared.lab();
+                    event_requested = settings.flags & lab::SCHEDULING != 0;
+                    run.host.publish_lab(settings.driver_word());
                     run.host.set_overlay(shared.environment().protect_overlay);
                     if caps.dial {
                         let (held, turn) = shared
@@ -2005,6 +2010,10 @@ fn pump(
                     }
                 }
                 if check.is_none_or(|when: Instant| when.elapsed() >= Duration::from_millis(100)) {
+                    let event_active = ready && event_requested && run.host.frame_event_ready();
+                    shared.update(|s| {
+                        s.frame_event_active = event_active;
+                    });
                     let encoder = run
                         .host
                         .encoder_status()
@@ -2132,6 +2141,8 @@ fn pump(
                         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
                         Err(e) => return Err(e),
                     }
+                } else if ready && event_requested {
+                    run.host.wait_frame_hint();
                 } else {
                     thread::sleep(Duration::from_millis(1));
                 }

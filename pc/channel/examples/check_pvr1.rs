@@ -22,6 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let eyes = [-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]);
     host.set_optics(eyes)?;
     assert_eq!(host.applied_optics(), None);
+    assert!(!host.frame_event_ready());
+    assert!(!host.wait_frame_hint()); // absent or legacy producer
     let mut pose = [1.0, -2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 0.064];
     host.publish_pose(ID, pose)?;
     let mut child = Command::new(
@@ -35,6 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
     assert_eq!(line.trim(), "ready");
+    assert!(host.frame_event_ready());
+    assert!(host.wait_frame_hint()); // signal before wait, no lost wakeup
+    assert!(!host.wait_frame_hint()); // automatic reset, unread slot still valid
     let first = host.try_frame()?.ok_or("did not receive IDR")?;
     assert_eq!(host.applied_optics(), Some((child.id(), eyes)));
     assert!(first.keyframe && first.live_depth);
@@ -57,15 +62,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut next = || -> Result<_, Box<dyn std::error::Error>> {
         loop {
-            if let Some(frame) = host.try_frame()? {
-                break Ok(frame);
+            if host.wait_frame_hint() {
+                break Ok(host.try_frame()?.ok_or("wake before slot release")?);
             }
             if start.elapsed() > Duration::from_secs(5) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("did not receive P frame".into());
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
     };
     let second = next()?;
@@ -74,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !child.wait()?.success() {
         return Err("producer failed".into());
     }
+    assert!(!host.frame_event_ready());
     assert_eq!(second.seq, 4);
     assert_eq!((second.pose_id, second.pose), (ID + 1, pose));
     assert!(!second.keyframe && !second.live_depth);
@@ -93,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(&changed.aux[AUX_BYTES - 2..], &[0x8b, 0x11]);
     assert!(host.try_frame()?.is_none());
     println!(
-        "PVR1 OK: XRF1 + Rust pose -> C++ producer -> Rust owned HEVC + RG8; AUX1; ACK 2, 4, 6, 8"
+        "PVR1 OK: XRF1 + Rust pose -> C++ producer -> Rust owned HEVC + RG8; AUX1; frame events; ACK 2, 4, 6, 8"
     );
     Ok(())
 }
