@@ -82,6 +82,16 @@ fn dual_avc_keeps_pose_focus_and_eyes_together() -> io::Result<()> {
     assert!(vrs);
     assert_eq!(decoded, f);
     assert_eq!(enabled[119], 24);
+    let mut pipelined = vec![];
+    f.write_pipelined(&mut pipelined, profile, true)?;
+    assert_eq!(&pipelined[..4], b"XSP1");
+    assert_eq!(&pipelined[4..8], &(left.len() as u32).to_be_bytes());
+    assert_eq!(&pipelined[8..], enabled);
+    let mut bad = Frame::read_legend(&mut buf.as_slice())?;
+    *bad.hevc.last_mut().unwrap() = 0xff;
+    let mut out = vec![];
+    assert!(bad.write_pipelined(&mut out, profile, true).is_err());
+    assert!(out.is_empty());
     enabled[119] ^= 16;
     assert_eq!(enabled, buf);
     for flags in [0, 9, 16, 25, 40] {
@@ -156,11 +166,15 @@ fn only_explicit_psp4_writes_may_set_the_rotation_bit() -> io::Result<()> {
 #[test]
 fn cached_opaque_plane_does_not_hide_mask_changes() -> io::Result<()> {
     let mut f = Frame::read(&mut fixture(FRAME).as_slice())?;
-    f.aux = [255, 0].repeat(AUX_BYTES / 2);
+    f.aux = Frame::opaque_aux();
+    let mut canonical = Vec::new();
+    f.write(&mut canonical)?;
     for value in [0, 0, 23, 0] {
-        f.aux[AUX_BYTES - 1] = value;
+        f.aux.to_mut()[AUX_BYTES - 1] = value;
+        assert_eq!(Frame::opaque_aux()[AUX_BYTES - 1], 0);
         let mut data = Vec::new();
         f.write(&mut data)?;
+        assert_eq!(data == canonical, value == 0);
         assert_eq!(Frame::read(&mut data.as_slice())?, f);
     }
     Ok(())

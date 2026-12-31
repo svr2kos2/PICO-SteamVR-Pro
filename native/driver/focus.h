@@ -49,8 +49,26 @@ inline HeadGaze headGaze(pvr1::Header& header, const Pose& pose, uint32_t now) n
     return {dx,dy,dz,tick,ns};
 }
 
+// Only the ordinary stereo encoder owns this history. The held value is a
+// grid cell, never an older gaze ray, sample timestamp or pose.
+struct FocusHistory {
+    Focus previous{};
+    uint64_t epoch{};
+    uint32_t tick{},render{};
+    float margin{};
+
+    uint32_t snap(const aadt_profile::Profile& tier,float uv,uint32_t held) const noexcept {
+        // Profile::snap applies its pixel bias AFTER rounding the cell number.
+        // Reverse it before testing the original half-cell boundary.
+        if (previous.ns && tier.validFocus(held) &&
+            std::abs(uv*tier.render-float(held-tier.bias)) <= (.5f+margin)*tier.step)
+            return held;
+        return tier.snap(uv);
+    }
+};
+
 inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,
-                          const aadt_profile::Profile& tier={}) noexcept {
+                          const aadt_profile::Profile& tier={},const FocusHistory* history=nullptr) noexcept {
     // Legacy layouts retain their fixed virtual coordinates at every resolution.
     auto origin=[](float uv, float dimension) {
         return uint32_t(std::round((std::clamp(uv,.125f,.875f)-.125f)*dimension/36))*36;
@@ -70,18 +88,27 @@ inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,
         }
         const float u=(local(0)/d-eye.left)/(eye.right-eye.left);
         const float v=(eye.up-local(1)/d)/(eye.up-eye.down);
-        result.eye[side]=tier.valid() ? pvr1::Crop{tier.snap(u),tier.snap(v)}
-                                      : pvr1::Crop{origin(u,3840),origin(v,3552)};
+        if (!tier.valid()) result.eye[side]={origin(u,3840),origin(v,3552)};
+        else if (history) {
+            const auto& held=history->previous.eye[side];
+            result.eye[side]={history->snap(tier,u,held.x),history->snap(tier,v,held.y)};
+        } else result.eye[side]={tier.snap(u),tier.snap(v)};
     }
     return result;
 }
 
 inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
                           const StereoProjection& optics, uint32_t now, bool narrow=false,
-                          const aadt_profile::Profile& tier={}) noexcept {
+                          const aadt_profile::Profile& tier={},FocusHistory* history=nullptr,
+                          float margin=0,uint64_t epoch=0) noexcept {
     const auto ray=headGaze(header,pose,now);
+    const bool enabled=history && tier.valid() && ray.ns && margin>0 && margin<=.5f;
+    if (history && (!enabled || history->epoch!=epoch || history->render!=tier.render ||
+                    history->margin!=margin || ray.ns<history->previous.ns || ray.tick-history->tick>90u))
+        *history={};
     if (ray.ns) {
-        const auto tracked=projectFocus(ray,optics,tier);
+        const auto tracked=projectFocus(ray,optics,tier,enabled?history:nullptr);
+        if (enabled) *history={tracked,epoch,ray.tick,tier.render,margin};
         if (tracked.ns) return tracked;
     }
     // With canted eyes the middle of either texture can miss a head-forward

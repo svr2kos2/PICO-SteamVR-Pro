@@ -17,6 +17,10 @@ pub struct Status {
     phase: String,
     peer: Option<String>,
     stream: Option<Stream>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lab: Option<Lab>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    benchmark: Option<serde_json::Value>,
     video: Video,
     #[serde(default)]
     private_steamvr: bool,
@@ -354,6 +358,10 @@ struct Stream {
     dropped: u64,
     fps: f32,
     encode_us: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_event_active: Option<bool>,
     server_pid: Option<u32>,
 }
 
@@ -440,6 +448,9 @@ enum Request {
     StartStream,
     StopStream,
     SetAudio(Audio),
+    SetLab(Lab),
+    StartBenchmark,
+    StopBenchmark,
     SetVideo(Video),
     SetInputSharing {
         enabled: bool,
@@ -715,6 +726,33 @@ pub async fn restart_core(app: tauri::AppHandle) -> Result<Status, String> {
     .await
     .map_err(|e| e.to_string())??;
     send(pid, Request::Status).await
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Lab {
+    flags: u32,
+    gaze_steps: u8,
+}
+
+#[tauri::command]
+pub async fn benchmark(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    start: bool,
+) -> Result<Status, String> {
+    let request = if start {
+        Request::StartBenchmark
+    } else {
+        Request::StopBenchmark
+    };
+    send(core.pid(false)?, request).await
+}
+
+#[tauri::command]
+pub async fn set_lab(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    settings: Lab,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetLab(settings)).await
 }
 
 #[tauri::command]

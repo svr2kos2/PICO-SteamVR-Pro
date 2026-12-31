@@ -60,12 +60,20 @@ float maskAlpha(vec2 pixel) {
 }
 
 void main() {
-    if (legend) {
+#ifndef PSVRP_OPAQUE
+    if (legend)
+#endif
+    {
         // Keep each sample half a texel away from neighbouring atlas regions.
         float side=float(colorSide);
         vec2 pixel=clamp(ray.xy,vec2(.5),vec2(side-.5));
         vec3 c=clamp(texture(video,crop.xy+(pixel/packing.zw)*crop.zw).rgb,0.,1.);
         vec3 linear=mix(pow((c+.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(.04045)));
+#ifdef PSVRP_OPAQUE
+        // Same YCbCr sample, texel guard and sRGB transfer on both pipelines.
+        // The CPU admits only unity brightness and confirmed opaque coverage.
+        color=vec4(linear,1.);
+#else
         float alpha=settings.z;
         if (settings.w==1.) {
             alpha*=maskAlpha(pixel);
@@ -82,7 +90,9 @@ void main() {
         }
         color=vec4(linear*(alpha*settings.x),alpha);
         return;
+#endif
     }
+#ifndef PSVRP_OPAQUE
     bool detail=settings.x<0.;
     color=vec4(0.,0.,0.,detail?0.:1.);
     if (ray.z>=-.001) return;
@@ -113,4 +123,5 @@ void main() {
         alpha=fade.x*fade.y;
     }
     color=vec4(linear*alpha,alpha);
+#endif
 }

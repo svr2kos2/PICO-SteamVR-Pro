@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lab.h"
 #include "direct_pose.h"
 #include "direct_composite.h"
 #include "direct_video.h"
@@ -119,6 +120,7 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
             }
             return;
         }
+        lab::update(pvr1::Atomic(channel->lab_control).load(std::memory_order_acquire));
         // Rate limiting controls only which complete submissions are encoded.
         const auto tick=clock.count();
         if (channel->header.fps==45 && tick<nextTick) return;
@@ -222,6 +224,7 @@ public:
         sets.clear();
         channel=nullptr;
         syncKey.Reset();
+        lab::update(0);
         syncHandle=nextTick=0;
         composite.reset();
         video.stop();

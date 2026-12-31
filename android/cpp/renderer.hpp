@@ -24,6 +24,7 @@ public:
     ~Renderer();
     XrGraphicsBindingVulkan2KHR init(XrInstance xr,XrSystemId system,bool legend);
     bool peripheralVrsSupported() const;
+    bool opaqueDrawn() const;
     void setup(XrInstance xr,XrSystemId system,XrSession session,Receiver& callback,const VideoLayout& video,
                int retryUs,bool probe);
 #ifdef PSVRP_DEBUG_READBACK

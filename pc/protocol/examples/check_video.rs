@@ -369,7 +369,7 @@ mod tests {
             focus: [[2602; 2]; 2],
             opacity: 256,
             flags: 0,
-            aux: vec![],
+            aux: vec![].into(),
             // Minimal synthetic NAL headers, not a decodable bitstream.
             hevc: [KEY, KEY, &(KEY.len() as u32).to_le_bytes()].concat(),
         }
@@ -379,7 +379,7 @@ mod tests {
     fn acknowledges_only_the_requested_tier_after_a_complete_frame() -> io::Result<()> {
         let samples = Mutex::new(vec![100]);
         let mut frame = first_idr();
-        frame.aux.resize(psvrp_protocol::AUX_BYTES, 0);
+        frame.aux.to_mut().resize(psvrp_protocol::AUX_BYTES, 0);
         let mut bytes = vec![];
         frame.write_legend(&mut bytes)?;
         let initial = AadtProfile::LEGEND_PLUS;

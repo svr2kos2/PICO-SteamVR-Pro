@@ -572,8 +572,13 @@ class StreamActivity : Activity() {
     private fun futureFrame() = client?.hasFutureFrame(currentFrame) == true
     private fun pendingImages() = client?.frames?.pendingCount() ?: 0
 
+    private fun xrTiming(display: Long, wait: Long, picked: Long, arrival: Long, flags: Int) {
+        client?.timings?.submitted(display, wait, picked, arrival, flags)
+    }
+
     private fun latch(ptsUs: Long, meta: FloatArray): ByteArray? {
         val selected = checkNotNull(client).frames.latch(ptsUs)
+        client?.timings?.latched = selected
         selected.publish(meta)
         currentFrame = selected.id
         currentPose = selected.pose.id

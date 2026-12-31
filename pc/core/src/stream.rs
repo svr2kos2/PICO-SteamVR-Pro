@@ -1,8 +1,11 @@
 //! A trusted-LAN listener owned by the desktop core. The panel can stop the
 //! listener without exiting the application. Only validated tracking starts VR.
+mod benchmark;
 mod dial;
 mod floor;
+pub mod lab;
 mod setup;
+pub mod telemetry;
 mod wireless;
 
 use crate::{
@@ -59,10 +62,14 @@ pub struct Status {
     pub peer: Option<IpAddr>,
     address: Option<IpAddr>,
     error: Option<String>,
+    frame_event_active: bool,
     frames: u64,
     dropped: u64,
     fps: f32,
     encode_us: u32,
+    pub telemetry: Option<telemetry::Telemetry>,
+    #[serde(skip)]
+    telemetry_at: Option<Instant>,
     server_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steamvr_running: Option<bool>,
@@ -93,6 +100,15 @@ pub struct Status {
 }
 
 impl Status {
+    fn active_telemetry(&self) -> Option<telemetry::Telemetry> {
+        self.telemetry.filter(|_| {
+            self.phase == "streaming"
+                && self
+                    .telemetry_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(2))
+        })
+    }
+
     fn observe_projection(&mut self, mode: u32) {
         self.projection_mode = match mode {
             1 => Some("native"),
@@ -145,12 +161,25 @@ struct Shared {
     preference_file: Mutex<PathBuf>,
     headset: Mutex<Option<dial::Link>>,
     setup: Arc<setup::Control>,
+    lab: Mutex<lab::Settings>,
     video: Mutex<Video>,
     video_changed: AtomicBool,
     projection_changed: AtomicBool,
     inputs: Mutex<Option<Inputs>>,
 }
 impl Shared {
+    fn lab(&self) -> lab::Settings {
+        *self.lab.lock().unwrap()
+    }
+
+    // Same snapshot used by the panel and optional stream controllers.
+    pub(super) fn telemetry(&self) -> Option<telemetry::Telemetry> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_telemetry()
+    }
+
     fn inputs(&self) -> std::sync::MutexGuard<'_, Option<Inputs>> {
         self.inputs.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -329,6 +358,7 @@ impl Shared {
     fn reconnecting(&self, video: Video) {
         self.update(|s| {
             s.phase = "reconnecting";
+            s.frame_event_active = false;
             s.fusion_sources = None;
             s.projection_mode = None;
             s.active_video = Some(video);
@@ -339,6 +369,7 @@ impl Shared {
 }
 
 pub struct Controller {
+    benchmark: benchmark::Runner,
     pub gestures: Library,
     wireless: wireless::Control,
     fusion_presets: Vec<FusionPreset>,
@@ -350,6 +381,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
+            benchmark: benchmark::Runner::default(),
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
             wireless: wireless::Control::default(),
             fusion_presets: crate::steamvr::fusion_presets()
@@ -572,7 +604,17 @@ impl Controller {
         self.shared.set_sharing(enabled && self.running());
         Ok(())
     }
+    pub fn lab(&self) -> lab::Settings {
+        self.shared.lab()
+    }
+    pub fn set_lab(&self, next: lab::Settings) -> Result<(), String> {
+        self.benchmark.require_idle()?;
+        next.validate()?;
+        *self.shared.lab.lock().unwrap() = next;
+        Ok(())
+    }
     pub fn save_video(&self, video: Video) -> Result<(), String> {
+        self.benchmark.require_idle()?;
         video.layout().map_err(|e| e.to_string())?;
         settings::persist(&video, &self.path)
             .map_err(|_| "无法保存画面设置，请检查配置目录。".to_string())?;
@@ -639,6 +681,7 @@ impl Controller {
         if current.phase != "streaming" {
             current.fusion_sources = None;
         }
+        current.telemetry = current.active_telemetry();
         current.refresh_steamvr(crate::steamvr::is_running);
         current
     }
@@ -663,6 +706,7 @@ impl Controller {
             face: Arc::clone(&self.shared.face),
             preferences: Mutex::new(self.shared.preferences().clone()),
             preference_file: Mutex::new(self.path.with_file_name("settings-v1.json")),
+            lab: Mutex::new(self.lab()),
             video: Mutex::new(self.video()),
             ..Default::default()
         });
@@ -774,6 +818,7 @@ impl Tracking {
 }
 
 enum HeadsetPacket {
+    Timing(telemetry::Sample),
     Floor(floor::Floor),
     Face(Option<face::Frame>),
     Dial(dial::Sample),
@@ -791,6 +836,7 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XTM1" => telemetry::Sample::read(input).map(Self::Timing),
             b"XFL1" => floor::Floor::read(input).map(Self::Floor),
             b"XFC2" => face::Frame::read(input).map(Self::Face),
             b"XAT1" => {
@@ -892,6 +938,7 @@ struct Negotiated {
 
 #[derive(Clone, Copy, Default)]
 struct Capabilities {
+    telemetry: bool,
     floor: bool,
     // None for legacy peers. Some(false) still permits a live capture request.
     face: Option<bool>,
@@ -1090,6 +1137,8 @@ impl Pending {
                             | b"PSPV"
                             | b"PSPW"
                             | b"PSPX"
+                            | b"PSPY"
+                            | b"PSPZ"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1113,8 +1162,10 @@ impl Pending {
                             | b"PSPT"
                             | b"PSPV"
                             | b"PSPX"
+                            | b"PSPZ"
                     );
-                    self.caps.floor = matches!(input, b"PSPW" | b"PSPX");
+                    self.caps.telemetry = matches!(input, b"PSPY" | b"PSPZ");
+                    self.caps.floor = self.caps.telemetry || matches!(input, b"PSPW" | b"PSPX");
                     self.caps.face = (self.caps.floor || matches!(input, b"PSPU" | b"PSPV"))
                         .then_some(face_enabled);
                     let switchable = self.caps.face.is_some()
@@ -1624,6 +1675,7 @@ fn pump(
     let base = run.pose_base;
     let personal = !run.private_steamvr;
     let mut profile = AadtProfile::new(run.video.render_size)?.with_codec(run.video.codec);
+    let host_timing = Mutex::new(telemetry::Host::default());
     let _face_session = shared.face.connect(caps.face.is_some());
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
@@ -1633,8 +1685,39 @@ fn pump(
             let mut for_face = None;
             let mut last_face = 0;
             let mut floor = floor::Floor::default();
+            let mut timing = telemetry::Window::default();
+            let mut tcp_stats = telemetry::TcpStats::default();
+            let invalidate = || {
+                *host_timing.lock().unwrap() = telemetry::Host::default();
+                let mut status = shared.snapshot.lock().unwrap();
+                status.telemetry = None;
+                // Preserve the timestamp for ABBA to skip brief gaps without using stale samples.
+                status.frames
+            };
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Timing(row) => {
+                        if !caps.telemetry {
+                            break;
+                        }
+                        match timing.push(row) {
+                            telemetry::Feedback::Pending => {}
+                            telemetry::Feedback::Discontinuity => {
+                                invalidate();
+                                tcp_stats = telemetry::TcpStats::default();
+                            }
+                            telemetry::Feedback::Complete(mut report) => {
+                                let now = Instant::now();
+                                host_timing.lock().unwrap().finish(&mut report, now);
+                                tcp_stats.sample(&reader, &mut report);
+                                shared.update(|s| {
+                                    s.telemetry = Some(report);
+                                    s.telemetry_at = Some(now);
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Floor(mut next) => {
                         if !caps.floor {
                             break;
@@ -1716,6 +1799,11 @@ fn pump(
                         continue;
                     }
                     HeadsetPacket::Ready(render) => {
+                        // Invalidate feedback before exposing the ACK to the worker.
+                        if caps.telemetry {
+                            timing.resized(invalidate());
+                            tcp_stats = telemetry::TcpStats::default();
+                        }
                         if !caps.dynamic || last.lock().unwrap().ready.replace(render).is_some() {
                             break;
                         }
@@ -1742,9 +1830,11 @@ fn pump(
             }
         });
         let controls = run.controls.clone();
+        let host_metrics = &host_timing;
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
+            let mut last_opaque = false;
             let mut heartbeat = VideoHeartbeat {
                 sent: caps.face,
                 last_write: Instant::now(),
@@ -1819,11 +1909,32 @@ fn pump(
                         continue;
                     }
                 };
-                if let Err(e) = frame.write_aadt(&mut writer, profile, caps.vrs) {
+                let send_start = Instant::now();
+                let experiments = shared.lab();
+                if lab::sync_opaque(&mut writer, caps.telemetry, experiments, &mut last_opaque)
+                    .is_err()
+                {
+                    eprintln!("Vulkan control send failed");
+                    return;
+                }
+                let result = if caps.telemetry && experiments.flags & lab::STEREO != 0 {
+                    frame.write_pipelined(&mut writer, profile, caps.vrs)
+                } else {
+                    frame.write_aadt(&mut writer, profile, caps.vrs)
+                };
+                if let Err(e) = result {
                     eprintln!("Video send failed: {e}");
                     return;
                 }
                 heartbeat.last_write = Instant::now();
+                if caps.telemetry {
+                    host_metrics.lock().unwrap().record(
+                        send_start,
+                        frame.hevc.len(),
+                        frame.encode_us,
+                        heartbeat.last_write.duration_since(send_start),
+                    );
+                }
                 shared.update(|s| {
                     s.phase = "streaming";
                     s.frames = frame.id;
@@ -1851,6 +1962,7 @@ fn pump(
             let mut first_frame = true;
             let mut last_sample = Instant::now();
             let mut switch = None;
+            let mut event_requested = false;
             let mut can_change = false;
             let mut check = None;
             while !shared.stopped() && !rx.is_finished() && !tx.is_finished() {
@@ -1873,6 +1985,9 @@ fn pump(
                     shared.update(|s| s.active_video = Some(run.video));
                 }
                 if samples.iter().any(Option::is_some) {
+                    let settings = shared.lab();
+                    event_requested = settings.flags & lab::SCHEDULING != 0;
+                    run.host.publish_lab(settings.driver_word());
                     run.host.set_overlay(shared.environment().protect_overlay);
                     if caps.dial {
                         let (held, turn) = shared
@@ -1924,6 +2039,10 @@ fn pump(
                     }
                 }
                 if check.is_none_or(|when: Instant| when.elapsed() >= Duration::from_millis(100)) {
+                    let event_active = ready && event_requested && run.host.frame_event_ready();
+                    shared.update(|s| {
+                        s.frame_event_active = event_active;
+                    });
                     let encoder = run
                         .host
                         .encoder_status()
@@ -2051,6 +2170,8 @@ fn pump(
                         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
                         Err(e) => return Err(e),
                     }
+                } else if ready && event_requested {
+                    run.host.wait_frame_hint();
                 } else {
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -2818,7 +2939,7 @@ mod tests {
             focus: [[2602, 2602]; 2],
             opacity: 128,
             flags: 0,
-            aux,
+            aux: aux.into(),
             hevc: [left.as_slice(), &left, &5u32.to_le_bytes()].concat(),
         };
         let mut wire = Vec::new();

@@ -648,6 +648,229 @@ class LiveStreamTest {
     private fun preview(id: UUID) = ByteBuffer.allocate(20).put("XAP1".toByteArray())
         .putLong(id.mostSignificantBits).putLong(id.leastSignificantBits).array()
 
+    private fun xsp(left: Int, body: ByteArray): ByteArray =
+        ByteBuffer.allocate(8).put("XSP1".toByteArray()).putInt(left).array() + body
+
+    private fun pipelinePeer(tail: ByteArray, run: (Stream, Peer) -> Unit) {
+        val first = stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val peer = Peer(resumed + vid4() + spatial(1) + facePolicy(Stream.Version.PSPZ) + eyes +
+            xsp(avcLeft.size, first) + tail)
+        Startup(request) { peer }.use {
+            it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true)
+            val stream = it.accept(Probe.optics, dynamic = true)
+            stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+            assertEquals(1L, stream.readLiveFrame(onLeft = { fail("startup IDR must be atomic") }).id)
+            run(stream, peer)
+        }
+    }
+
+    @Test fun xspEarlyLeftCanDrainBeforeRightArrivesAndSurvivesCodecSwitch() {
+        val largeRight = avcRight + ByteArray(192 * 1024) { 42 }
+        val payload = stereoPayload(avcRight, largeRight)
+        val avc = xsp(avcRight.size, stereoFrame(2, payload))
+        val hevcIdr = xsp(hevcLeft.size, stereoFrame(3, stereoPayload(hevcLeft, hevcRight)))
+        val next = stereoPayload(hevc(1), hevc(0))
+        val hevcPacket = xsp(hevc(1).size, stereoFrame(4, next))
+        val tail = resize(vid4(flags = 3)) + hevcIdr + hevcPacket + stereoFrame(5, next)
+        pipelinePeer(avc + tail) { stream, peer ->
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            val received = stream.readLiveFrame(onLeft = { partial ->
+                // Even after 64 KiB socket read-ahead, right bytes are still on the wire.
+                assertTrue(peer.getInputStream().available() > tail.size)
+                assertArrayEquals(avcRight, partial.video.copyOf(partial.leftBytes))
+                outputs.beginLeft(123, partial)
+                outputs.entering(0, 123, 123_000)
+                outputs.dequeued(0, 123, 200_000)
+                assertEquals(0L, outputs.released(0, 123, 200_001, 200_002))
+                assertEquals(0, frames.pendingCount())
+            })
+            assertArrayEquals(payload, received.video)
+            val metadata = FrameMetadata(received, Probe.optics, receivedNs = 210_000)
+            assertEquals(123L, outputs.finishLeft(received, metadata))
+            outputs.entering(1, 123, 215_000)
+            outputs.dequeued(1, 123, 235_000)
+            assertEquals(1L, outputs.released(1, 123, 235_001, 235_002))
+            assertSame(metadata, frames.latch(123))
+            assertEquals(77, metadata.decodedLeftUs)
+            assertEquals(20, metadata.decodedRightUs)
+            assertEquals(35, metadata.outputSkewUs)
+
+            assertEquals(3L, stream.readLiveFrame(onLeft = { fail("must validate both IDRs") }) { _, layout ->
+                assertEquals(VideoCodec.HEVC, layout.codec)
+            }.id)
+            val second = stream.readLiveFrame(onLeft = { outputs.beginLeft(124, it) })
+            assertArrayEquals(next, second.video)
+            assertEquals(124L, outputs.finishLeft(second, FrameMetadata(second, Probe.optics)))
+            outputs.dequeued(1, 124, 300_000)
+            outputs.dequeued(0, 124, 301_000)
+            assertEquals(4L, frames.latch(124).id)
+            assertEquals(5L, stream.readLiveFrame(onLeft = { fail("plain FRM9") }).id)
+        }
+    }
+
+    @Test fun xspPartialInputDoesNotCountAsANewerCompletePair() {
+        val payload = stereoPayload(avcRight, avcRight)
+        pipelinePeer(stereoFrame(2, payload) + xsp(avcRight.size, stereoFrame(3, payload))) { stream, _ ->
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            val first = FrameMetadata(stream.readLiveFrame(), Probe.optics, receivedNs = 99_000)
+            outputs.queue(100, first)
+            outputs.entering(0, 100, 100_000)
+            outputs.entering(1, 100, 101_000)
+            outputs.dequeued(0, 100, 120_000)
+            stream.readLiveFrame(onLeft = {
+                outputs.beginLeft(125, it)
+                outputs.entering(0, 125, 125_000)
+                outputs.dequeued(1, 100, 145_000)
+                assertEquals(0, first.backlog)
+                assertEquals(25, first.outputSkewUs)
+            })
+            assertEquals(44, first.decodedRightUs)
+        }
+    }
+
+    @Test fun xspRejectsMalformedOrTruncatedPairsAndLegacySenders() {
+        val second = stereoFrame(2)
+        val packet = xsp(avcLeft.size, second)
+        for (bad in listOf(xsp(-1, second), xsp(Int.MAX_VALUE, second), xsp(4, second),
+            xsp(avcLeft.size, stereoFrame(2, stereoPayload(ByteArray(avcLeft.size), avcRight))))) {
+            pipelinePeer(bad) { stream, _ ->
+                assertThrows(IllegalArgumentException::class.java) {
+                    stream.readLiveFrame(onLeft = { fail("bad left must not be queued") })
+                }
+            }
+        }
+        val malformed = packet.copyOf().also { it[it.lastIndex] = 1 }
+        val truncated = packet.copyOf(packet.size - avcRight.size - 4)
+        for (bad in listOf(malformed, truncated)) pipelinePeer(bad) { stream, _ ->
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            var started = false
+            val failure = if (bad === truncated) EOFException::class.java else IllegalArgumentException::class.java
+            assertThrows(failure) {
+                stream.readLiveFrame(onLeft = {
+                    outputs.beginLeft(123, it)
+                    outputs.dequeued(0, 123, 123_000)
+                    started = true
+                })
+            }
+            assertTrue(started)
+            assertEquals(0, frames.pendingCount())
+        }
+        val old = negotiate5(vid4() + eyes + packet).accept(Probe.optics)
+        assertThrows(IllegalArgumentException::class.java) { old.readLiveFrame(onLeft = { fail() }) }
+    }
+
+    @Test(timeout = 5000) fun opaqueControlWaitsForInitialPosePublication() {
+        val command = ByteBuffer.allocate(8).putInt(0x584c4231).putInt(1).array()
+        val input = vid4() + spatial(1) + facePolicy(Stream.Version.PSPZ) + eyes +
+            command + stereoFrame(1, stereoPayload(avcLeft, avcLeft))
+        val peer = Peer(resumed + input)
+        Startup(request) { peer }.use {
+            it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true)
+            val stream = it.accept(Probe.optics)
+            // Hold the sender monitor while the reader handles a fast PC reply.
+            val read = java.util.concurrent.FutureTask { stream.readLiveFrame() }
+            val reader = Thread(read).apply { isDaemon = true }
+            synchronized(stream) {
+                reader.start()
+                val deadline = System.nanoTime() + 2_000_000_000L
+                while (reader.state != Thread.State.BLOCKED && !read.isDone && System.nanoTime() < deadline)
+                    Thread.sleep(1)
+                assertEquals(Thread.State.BLOCKED, reader.state)
+                stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+            }
+            assertNotNull(read.get(2, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun opaqueControlFollowsLatchedPtsAndRejectsLegacyOrInvalidValues() {
+        fun control(value: Int) = ByteBuffer.allocate(8).putInt(0x584c4231).putInt(value).array()
+        fun run(version: Stream.Version, value: Int) {
+            val input = vid4() + spatial(1) + facePolicy(version) + eyes + control(value) +
+                stereoFrame(1, stereoPayload(avcLeft, avcLeft)) + control(0) + stereoFrame(2)
+            val peer = Peer(resumed + input)
+            Startup(request) { peer }.use {
+                it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                    crown = true, setup = true, face = true, floor = true, telemetry = version.telemetry)
+                val stream = it.accept(Probe.optics)
+                stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+                val queue = SurfaceFrames()
+                queue.submit(1, FrameMetadata(stream.readLiveFrame(), Probe.optics))
+                queue.submit(2, FrameMetadata(stream.readLiveFrame(), Probe.optics))
+                val native = FloatArray(38)
+                queue.latch(1).publish(native)
+                assertEquals(1f, native[37], 0f)
+                queue.latch(2).publish(native)
+                assertEquals(0f, native[37], 0f)
+            }
+        }
+        run(Stream.Version.PSPZ, 1)
+        assertThrows(IllegalArgumentException::class.java) { run(Stream.Version.PSPZ, 2) }
+        assertThrows(IllegalArgumentException::class.java) { run(Stream.Version.PSPX, 1) }
+    }
+
+    @Test fun telemetryBindsDisplayToTheSelectedPairAndBoundsQueues() {
+        val version = Stream.Version.PSPZ
+        val input = vid4() + spatial(1) + facePolicy(version) + eyes +
+            stereoFrame(1, stereoPayload(avcLeft, avcLeft)) + stereoFrame(2)
+        val peer = Peer(resumed + input)
+        Startup(request) { peer }.use {
+            it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true)
+            val stream = it.accept(Probe.optics)
+            stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+            val frames = SurfaceFrames()
+            val outputs = StereoOutputs(frames, null)
+            val xr = XrTimings()
+            outputs.queue(100, FrameMetadata(stream.readLiveFrame(), Probe.optics, receivedNs = 90_000))
+            outputs.entering(0, 100, 100_000)
+            outputs.entering(1, 100, 120_000)
+            outputs.dequeued(1, 100, 200_000)
+            outputs.queue(200, FrameMetadata(stream.readLiveFrame(), Probe.optics, receivedNs = 180_000))
+            outputs.entering(0, 200, 200_000)
+            outputs.entering(1, 200, 210_000)
+            outputs.dequeued(0, 100, 250_000)
+            xr.latched = frames.latch(100)
+            repeat(5) { xr.submitted(500_000L + it, 300_000, 400_000, 275_000, 3) }
+            peer.sent.reset()
+            xr.drain(stream::sendTiming)
+            val data = ByteBuffer.wrap(peer.sent.toByteArray())
+            assertEquals(336, data.remaining())
+            assertEquals(0x58544d31, data.int)
+            assertEquals(3, data.int)
+            assertEquals(1L, data.long)
+            assertEquals(500_001L, data.getLong(24))
+            assertEquals(90_000L, data.getLong(56))
+            assertEquals(150, data.getInt(64))
+            assertEquals(80, data.getInt(68))
+            assertEquals(1, data.getInt(72))
+            assertEquals(2, data.getInt(76))
+            assertEquals(50, data.getInt(80))
+        }
+    }
+
+    @Test fun telemetryFallsBackWithoutLeakingReports() {
+        for ((latest, previous) in mapOf(Stream.Version.PSPY to Stream.Version.PSPW,
+                Stream.Version.PSPZ to Stream.Version.PSPX)) {
+            val unsupported = Peer(resumed)
+            val accepted = Peer(resumed + vid4() + spatial(1) + facePolicy(previous) + eyes)
+            val peers = ArrayDeque(listOf(unsupported, accepted))
+            Startup(request) { peers.removeFirst() }.use {
+                val offer = it.negotiate(hevc = latest.dualHevc, anchors = true, resumeId = sessionId,
+                    crown = true, setup = true, face = true, floor = true, telemetry = true)
+                assertEquals(previous, offer.version)
+                assertArrayEquals(resume + sessionId + latest.name.toByteArray(), unsupported.sent.toByteArray())
+                val stream = it.accept(Probe.optics)
+                stream.sendPose(Probe.pose, initial = fixture("xhi2"))
+                assertThrows(IllegalStateException::class.java) { stream.sendTiming(ByteArray(84)) }
+            }
+        }
+    }
+
     @Test fun previewCommandFollowsCatalogAndReturnsToTheSameSession() {
         val target = UUID.randomUUID()
         val catalog = AnchorCatalog(UUID.randomUUID(), mapOf(target to AnchorProfile())).bytes()
@@ -657,7 +880,7 @@ class LiveStreamTest {
             val id = Startup(request) { active }.use { startup ->
                 val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
                     crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
-                    floor = version.floor)
+                    floor = version.floor, telemetry = version.telemetry)
                 assertEquals(version, negotiated.version)
                 val stream = startup.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
@@ -671,7 +894,7 @@ class LiveStreamTest {
             Startup(request) { back }.use {
                 it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
                     crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
-                    floor = version.floor)
+                    floor = version.floor, telemetry = version.telemetry)
                 assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
             }
         }
@@ -1624,7 +1847,7 @@ class LiveStreamTest {
                     assertEquals(x in first..last && (x - first) % step == 0, profile.validFocus(x))
                 }
                 val stream = offer.accept(Probe.optics, peripheralVrs = true)
-                val metadata = FloatArray(37)
+                val metadata = FloatArray(38)
                 FrameMetadata(stream.readLiveFrame(), requireNotNull(stream.optics)).publish(metadata)
                 assertArrayEquals(floatArrayOf(first.toFloat(), last.toFloat(), last.toFloat(), first.toFloat(),
                     0f, 1f, .5f, 1f), metadata.copyOfRange(29, 37), 0f)
@@ -1789,7 +2012,7 @@ class LiveStreamTest {
             val optics = requireNotNull(stream.optics)
             queue.submit(1, FrameMetadata(stream.readFrame(), optics))
             queue.submit(2, FrameMetadata(stream.readFrame(), optics))
-            val dest = FloatArray(37)
+            val dest = FloatArray(38)
             queue.latch(1).publish(dest)
             assertEquals(.5f, dest[35], 0f)
             queue.latch(2).publish(dest)
@@ -1850,7 +2073,7 @@ class LiveStreamTest {
         for (pts in 1L..3L) {
             queue.submit(pts, FrameMetadata(stream.readLiveFrame(), requireNotNull(stream.optics)))
         }
-        val native = FloatArray(37)
+        val native = FloatArray(38)
         for (pts in 1L..3L) {
             queue.latch(pts).publish(native)
             assertEquals(1f, native[34], 0f)
@@ -1896,7 +2119,7 @@ class LiveStreamTest {
         assertEquals(avcRight.size, f.rightBytes)
         assertArrayEquals(avcLeft, f.video.copyOfRange(0, f.leftBytes))
         assertArrayEquals(avcRight, f.video.copyOfRange(f.leftBytes, f.leftBytes + f.rightBytes))
-        val native = FloatArray(37)
+        val native = FloatArray(38)
         FrameMetadata(f, requireNotNull(stream.optics)).publish(native)
         assertArrayEquals(floatArrayOf(1527f, 3652f, 2577f, 2602f, 0f, 1f), native.copyOfRange(29, 35), 0f)
         assertEquals(2L, stream.readFrame().id)
@@ -2114,7 +2337,7 @@ class LiveStreamTest {
             val queue = SurfaceFrames()
             queue.submit(210, FrameMetadata(stream.readFrame(plane), applied))
             queue.submit(220, FrameMetadata(stream.readFrame(plane), applied))
-            val native = FloatArray(37)
+            val native = FloatArray(38)
             val enabled = queue.latch(210)
             enabled.publish(native)
             assertEquals(if (base == 2) 1f else 0f, native[33], 0f)
@@ -2150,7 +2373,7 @@ class LiveStreamTest {
         assertEquals(0, queue.pendingCount())
         assertEquals(2L, chosen.id)
         assertEquals(42L, chosen.pose.id)
-        val native = FloatArray(37)
+        val native = FloatArray(38)
         chosen.publish(native)
         assertEquals(.125f, native[0], 0f)
         assertEquals(-1.15f, native[7], 0f)
@@ -2200,7 +2423,7 @@ class LiveStreamTest {
         ByteBuffer.wrap(packet).putInt(88, 900).putInt(92, 1080)
         val stream = open(packed + eyes + packet)
         val received: Frame = stream.readFrame()
-        val native = FloatArray(37)
+        val native = FloatArray(38)
         FrameMetadata(received, requireNotNull(stream.optics)).publish(native)
         assertArrayEquals(floatArrayOf(1440f, 1332f, 900f, 1080f, 0f, 0f), native.copyOfRange(29, 35), 0f)
     }

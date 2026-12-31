@@ -23,6 +23,13 @@ unsafe extern "system" {
         name: *const u16,
     ) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn CreateEventW(
+        attrs: *const c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn WaitForSingleObject(object: *mut c_void, timeout: u32) -> u32;
     fn MapViewOfFile(
         handle: *mut c_void,
         access: u32,
@@ -105,18 +112,60 @@ impl Drop for Mapping {
     }
 }
 
+struct FrameEvent(NonNull<c_void>);
+impl FrameEvent {
+    fn create(shared: Shared<'_>) -> Option<Self> {
+        let pid = std::process::id();
+        let mut counter = 0;
+        // SAFETY: valid writable pointer. The suffix is an identity, not a secret.
+        if unsafe { QueryPerformanceCounter(&mut counter) } == 0 {
+            return None;
+        }
+        let name: Vec<_> = format!(r"Local\PSVRP_Pro_Frame_{pid:08X}_{counter:016X}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: default security descriptor, auto-reset, initially nonsignalled,
+        // and a NUL-terminated event name. Never attach to an old event.
+        let (handle, error) = unsafe {
+            let raw = CreateEventW(ptr::null(), 0, 0, name.as_ptr());
+            (raw, GetLastError())
+        };
+        let event = Self(NonNull::new(handle)?);
+        if error == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        shared.advertise_event(pid, counter as u64);
+        Some(event)
+    }
+}
+impl Drop for FrameEvent {
+    fn drop(&mut self) {
+        // SAFETY: exclusive owner. The driver owns a separate handle.
+        unsafe {
+            CloseHandle(self.0.as_ptr());
+        }
+    }
+}
+
 /// Exclusive consumer of one named channel. Create on the stream worker thread.
 pub struct Host {
     mapping: Mapping,
     reader: Reader,
+    event: Option<FrameEvent>,
 }
 
 impl Host {
     pub fn create(name: &str, config: Config) -> io::Result<Self> {
         let mapping = Mapping::create(name)?;
+        let event = FrameEvent::create(mapping.shared());
         let reader = Reader::new(mapping.shared(), config, tick())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Ok(Self { mapping, reader })
+        Ok(Self {
+            mapping,
+            reader,
+            event,
+        })
     }
 
     /// Set signed L/R/U/D tangents, translation and xyzw for each eye.
@@ -138,6 +187,10 @@ impl Host {
     }
 
     /// Authorized XHI keys and signed crown motion, independent of hand tracking.
+    pub fn publish_lab(&mut self, control: u32) {
+        self.mapping.shared().lab_control(control);
+    }
+
     pub fn publish_headset_input(&mut self, held: u8, turn: i8) {
         self.mapping.shared().headset_input(held, turn);
     }
@@ -191,6 +244,28 @@ impl Host {
         self.reader.poll(self.mapping.shared(), tick)
     }
 
+    /// Both peers have a handle. The event is a hint, never proof of a frame.
+    pub fn frame_event_ready(&self) -> bool {
+        self.event.is_some() && self.mapping.shared().frame_event_ready()
+    }
+
+    /// Called only after an empty poll. Preserve the 1 ms timeout so pose,
+    /// controls and watchdogs keep moving even when there is no video.
+    pub fn wait_frame_hint(&mut self) -> bool {
+        if let Some(event) = &self.event
+            && self.mapping.shared().frame_event_ready()
+        {
+            // SAFETY: valid live handle under exclusive borrow of the host.
+            match unsafe { WaitForSingleObject(event.0.as_ptr(), 1) } {
+                0 => return true,
+                258 => return false, // WAIT_TIMEOUT
+                _ => self.event = None,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        false
+    }
+
     /// Submit one VID4 change. Continue draining the old stream while pending.
     pub fn request_video(
         &mut self,
@@ -232,6 +307,27 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_event_cannot_wake_new_mapping() {
+        let name = format!(r"Local\PSVRP_Pro_Event_Test_{}", std::process::id());
+        let old = Host::create(&name, Config::default())
+            .unwrap()
+            .event
+            .unwrap();
+        let current = Host::create(&name, Config::default()).unwrap();
+        let new = current.event.as_ref().unwrap();
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetEvent(object: *mut c_void) -> i32;
+        }
+        // SAFETY: both handles remain open throughout these nonblocking waits.
+        unsafe {
+            assert_ne!(SetEvent(old.0.as_ptr()), 0);
+            assert_eq!(WaitForSingleObject(new.0.as_ptr(), 0), 258);
+            assert_eq!(WaitForSingleObject(old.0.as_ptr(), 0), 0);
+        }
+    }
 
     #[test]
     fn exclusive_and_reusable_after_drop() {

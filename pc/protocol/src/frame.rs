@@ -18,12 +18,17 @@ fn compress(plane: &[u8]) -> io::Result<Vec<u8>> {
     z.finish()
 }
 
-/// Full VR sends the same opaque RG8 plane every frame. Compare all bytes
-/// before reusing its zlib payload. Depth and mask updates still round-trip.
-fn auxiliary(plane: &[u8]) -> io::Result<Cow<'static, [u8]>> {
+fn opaque_plane() -> &'static [u8] {
     static OPAQUE: OnceLock<Vec<u8>> = OnceLock::new();
+    OPAQUE.get_or_init(|| [255, 0].repeat(AUX_BYTES / 2))
+}
+
+/// Skip the full comparison only for the immutable canonical plane. Any
+/// borrowed foreign buffer, owned mask or depth update still compares all bytes.
+fn auxiliary(plane: &[u8]) -> io::Result<Cow<'static, [u8]>> {
     static WIRE: OnceLock<Vec<u8>> = OnceLock::new();
-    if OPAQUE.get_or_init(|| [255, 0].repeat(AUX_BYTES / 2)) == plane {
+    let opaque = opaque_plane();
+    if std::ptr::eq(plane, opaque) || plane == opaque {
         if let Some(bytes) = WIRE.get() {
             return Ok(Cow::Borrowed(bytes));
         }
@@ -44,11 +49,17 @@ pub struct Frame {
     pub opacity: u32,
     /// Bit 0: live depth, bit 1: uniform projection, bit 2: focus box.
     pub flags: u32,
-    pub aux: Vec<u8>,
+    pub aux: Cow<'static, [u8]>,
     pub hevc: Vec<u8>,
 }
 
 impl Frame {
+    /// The immutable RG8 plane used by opaque direct-mode video. Never
+    /// references the shared slot. Mutation requires a private copy.
+    pub fn opaque_aux() -> Cow<'static, [u8]> {
+        Cow::Borrowed(opaque_plane())
+    }
+
     fn validate_metadata(&self, profile: Option<AadtProfile>) -> io::Result<()> {
         self.pose.validate()?;
         ensure(
@@ -112,6 +123,22 @@ impl Frame {
     pub fn write_legend(&self, out: &mut impl Write) -> io::Result<()> {
         self.write_aadt(out, AadtProfile::LEGEND_PLUS, false)
     }
+    /// PSPY/Z only. Prefix a complete FRM9 with the same left length as the
+    /// trailing VID4 split. A failure after publishing the prefix ends this TCP
+    /// stream; no other record may be interleaved in a pair.
+    pub fn write_pipelined(
+        &self,
+        out: &mut impl Write,
+        profile: AadtProfile,
+        vrs_supported: bool,
+    ) -> io::Result<()> {
+        let (left, _) = super::legend::split_pair(&self.hevc)?;
+        let mut prefix = *b"XSP1\0\0\0\0";
+        prefix[4..].copy_from_slice(&(left.len() as u32).to_be_bytes());
+        out.write_all(&prefix)?;
+        self.write_aadt(out, profile, vrs_supported)
+    }
+
     /// Use peripheral VRS on every frame negotiated with XRV1 or XRD1.
     pub fn write_aadt(
         &self,
@@ -213,7 +240,7 @@ impl Frame {
             focus: [[u32_at(80), u32_at(84)], [u32_at(88), u32_at(92)]],
             opacity: u32_at(96),
             flags: u32_at(116),
-            aux: Vec::new(),
+            aux: Cow::default(),
             hevc: Vec::new(),
         };
         let vrs = frame.flags & PERIPHERAL_VRS != 0;
@@ -229,10 +256,10 @@ impl Frame {
         let mut compressed = vec![0; aux_len];
         input.read_exact(&mut compressed)?;
         // One extra output byte detects expansion past the agreed image size.
-        frame.aux.resize(AUX_BYTES + 1, 0);
+        let mut plane = vec![0; AUX_BYTES + 1];
         let mut z = Decompress::new(true);
         let status = z
-            .decompress(&compressed, &mut frame.aux, FlushDecompress::Finish)
+            .decompress(&compressed, &mut plane, FlushDecompress::Finish)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         ensure(
             status == Status::StreamEnd
@@ -240,7 +267,8 @@ impl Frame {
                 && z.total_out() == AUX_BYTES as u64,
             "incomplete or oversized RG8 plane",
         )?;
-        frame.aux.truncate(AUX_BYTES);
+        plane.truncate(AUX_BYTES);
+        frame.aux = plane.into();
         frame.hevc.resize(video_len, 0);
         input.read_exact(&mut frame.hevc)?;
         frame.validate_payload(profile)?;

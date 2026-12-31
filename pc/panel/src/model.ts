@@ -514,7 +514,45 @@ const fusionLabels = {
 };
 type FusionState = keyof typeof fusionLabels;
 
+export type Lab = { flags: number; gaze_steps: number };
+
+export type Telemetry = {
+  revision: number;
+  samples: number;
+  phase_samples: number;
+  opaque_pct?: number;
+  actual_mbps: number;
+  tcp_rtt_ms: number | null;
+  tcp_retrans_bytes: number | null;
+  tcp_in_flight: number | null;
+  receive_to_pred_p95_ms: number;
+  pose_to_pred_p95_ms: number;
+  send_p95_ms: number;
+  encode_p95_ms: number;
+  fresh_fps: number;
+  xr_fps: number;
+  reuse_pct: number;
+  pose_jitter_pct: number;
+  decode_left_ms: number;
+  decode_right_ms: number;
+  decode_p95_ms: number;
+  pair_gap_p95_ms: number;
+  backlog: number;
+  received_gap_p95_ms: number;
+  receive_to_pred_ms: number;
+  pick_to_pred_ms: number;
+  pose_to_pred_ms: number;
+  phase_us: number;
+  phase_spread_us: number;
+};
+
 export type Snapshot = Audio & {
+  lab?: Lab;
+  benchmark?: {
+    running: boolean; stage: string; remaining_s: number; samples: number;
+    report: string | null; error: string | null;
+    results?: Record<string, { A: number; B: number; B_minus_A: number }> | null;
+  };
   phase: string;
   peer: string | null;
   video: Video;
@@ -558,6 +596,8 @@ export type Snapshot = Audio & {
     dropped: number;
     fps: number;
     encode_us: number;
+    frame_event_active?: boolean;
+    telemetry?: Telemetry | null;
     server_pid: number | null;
   } | null;
   devices: Device[];

@@ -60,3 +60,4 @@ compile_shader(stream.vert stream.vert)
 # Keep the baseline module free of FragmentShadingRateKHR capabilities.
 compile_shader(stream.vert stream.vrs.vert -DPSVRP_PERIPHERAL_VRS)
 compile_shader(stream.frag stream.frag)
+compile_shader(stream.frag stream.opaque.frag -DPSVRP_OPAQUE)

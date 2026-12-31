@@ -63,6 +63,10 @@ try {
           window.testState.phase = "idle";
           window.testState.stream = null;
           window.testState.peer = null;
+        } else if (command === "set_lab") {
+          window.testState.lab = args.settings;
+        } else if (command === "benchmark") {
+          window.testState.benchmark.running = args.start;
         } else if (command === "set_video") {
           window.videoChanges.push(args.settings);
           if (window.rejectVideo) throw "无法保存画面设置。";
@@ -477,6 +481,64 @@ try {
   await text("参考视场 105°").waitFor();
   assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|AADT/).count(), 0);
   await text("自动保存，下次串流生效").waitFor();
+  await page.evaluate(() => {
+    window.testState.lab = {flags: 0, gaze_steps: 0};
+    window.testState.benchmark = {running: false, stage: "基线", remaining_s: 0, samples: 0};
+  });
+  await refreshStatus.click();
+  const lab = page.locator("details.lab");
+  await lab.locator("summary").click();
+  await lab.getByRole("checkbox", {name: /常量辅助图/}).check();
+  await lab.getByLabel("眼动中心滞回").selectOption("1");
+  assert.equal(await lab.getByLabel("码率控制").count(), 0);
+  assert.equal(await lab.getByText("刷新相位同步").count(), 0);
+  assert.equal(await lab.getByLabel("视频传输").locator("option").count(), 2);
+  await page.getByRole("slider", { name: "目标码率" }).waitFor();
+  await lab.getByLabel("视频传输").selectOption("16");
+  assert.equal(await page.evaluate(() => window.testState.lab.flags), 17);
+  assert.equal(await page.evaluate(() => window.testState.lab.gaze_steps), 1);
+  assert(await lab.getByText("开始对照").isDisabled());
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    window.testState.stream.telemetry = {
+      samples:90, phase_samples:86, actual_mbps:552, fresh_fps:89, xr_fps:90,
+      reuse_pct:1, pose_jitter_pct:2, encode_p95_ms:8, send_p95_ms:5, received_gap_p95_ms:15,
+      decode_left_ms:7, decode_right_ms:8, pair_gap_p95_ms:2, decode_p95_ms:10, backlog:0,
+      receive_to_pred_ms:36, receive_to_pred_p95_ms:48, pose_to_pred_ms:70, pick_to_pred_ms:24,
+      phase_us:-500, phase_spread_us:600, opaque_pct:0, tcp_rtt_ms:3, tcp_in_flight:1024,
+    };
+  });
+  await refreshStatus.click();
+  await lab.getByText("-0.50 ms", { exact:true }).first().waitFor();
+  // An uncommitted edit must prevent ABBA from sampling the previous tier.
+  const pendingQuality = page.locator("#quality");
+  const originalTier = await pendingQuality.inputValue();
+  await pendingQuality.evaluate(el => {
+    el.value = "3";
+    el.dispatchEvent(new Event("input", {bubbles: true}));
+  });
+  assert(await lab.getByText("开始对照").isDisabled());
+  await pendingQuality.evaluate((el, tier) => {
+    el.value = tier;
+    el.dispatchEvent(new Event("input", {bubbles: true}));
+    el.dispatchEvent(new Event("change", {bubbles: true}));
+  }, originalTier);
+  await lab.getByText("开始对照").click();
+  assert(await lab.getByLabel("视频传输").isDisabled());
+  await lab.getByText("停止对照").click();
+  await page.evaluate(() => {
+    window.testState.phase = "listening";
+    delete window.testState.stream.telemetry;
+    window.testState.benchmark.results = {fresh_fps:{A:85,B:90,B_minus_A:5}};
+  });
+  await refreshStatus.click();
+  await lab.getByText("+5.00").waitFor();
+  await lab.getByRole("button", { name: "恢复基线", exact: true }).click();
+  assert.equal(await page.evaluate(() => window.testState.lab.flags), 0);
+  assert.equal(await page.evaluate(() => window.videoChanges.length), 0);
+  await lab.locator("summary").click();
+  await page.evaluate(() => { delete window.testState.lab; delete window.testState.benchmark; });
+  await refreshStatus.click();
   await checkHelp(page, "画面指标", /当前会话的实际参数.*PPD/);
   await checkHelp(page, "画质档位", /部分游戏会沿用原渲染尺寸/);
   await checkHelp(page, "目标码率", /左右眼平分总码率/);

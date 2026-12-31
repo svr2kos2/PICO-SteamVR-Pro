@@ -1,5 +1,6 @@
 #pragma once
 #include "direct_pose.h"
+#include "lab.h"
 #include "direct_composite.h"
 #include <d3d10.h>
 #include <dxgi1_2.h>
@@ -81,10 +82,11 @@ class DirectVideo {
     int active=-1, pending=-1;
     HRESULT failure=S_OK;
     pvr1::Layout *channel=nullptr;
+    pvr1::FrameEvent wakeHost;
     std::function<PublishedPose()> readPose;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> context;
-    std::vector<uint8_t> aux;
+    std::vector<uint8_t> opaquePlane;
     std::unique_ptr<Encoder[]> encoder;
     std::vector<uint8_t> joined;
     unsigned streams=1;
@@ -273,7 +275,13 @@ class DirectVideo {
             payload=joined;
         }
         const auto us=std::chrono::duration_cast<std::chrono::microseconds>(Steady::now()-sample.start).count();
-        pvr1::Picture packet{sample.source.packet(),payload,aux};
+        // This producer owns the constant RG8 plane; inverse overlay
+        // coverage is separately encoded in the video alpha band.
+        pvr1::Picture packet{sample.source.packet(),payload,{}};
+        if (channel->aux_cap==pvr1::aux1 && pvr::lab::enabled(pvr::lab::BufferPool))
+            packet.opaque_aux=true;
+        else
+            packet.aux=opaquePlane;
         packet.left=sample.focus.eye[0];
         packet.right=sample.focus.eye[1];
         packet.focus_ns=sample.focus.ns;
@@ -289,6 +297,8 @@ class DirectVideo {
             pvr1::Atomic(channel->request_idr).store(1,std::memory_order_release);
         else if (pvr1::try_publish(*channel,packet,GetTickCount64(),config,configId)!=pvr1::Result::published)
             throw E_UNEXPECTED;
+        else if (pvr::lab::enabled(pvr::lab::Scheduling))
+            wakeHost.notify(*channel);
         ++frame;
         for (unsigned i=0;i<streams;++i) encoder[i].release();
     }
@@ -362,9 +372,10 @@ public:
             openAdapter(static_cast<Backend>(pvr1::Atomic(slot.encoder_request).load()));
             renderSide.store(config.aadt()?config.render_width:0);
             // A constant valid RG8 plane avoids GPU readback in opaque mode.
-            aux.resize(pvr1::aux_bytes);
-            for (size_t i=0; i<aux.size(); i+=2) aux[i]=255;
+            opaquePlane.resize(pvr1::aux_bytes);
+            for (size_t i=0; i<opaquePlane.size(); i+=2) opaquePlane[i]=255;
             quitting=false;
+            wakeHost.open(slot);
             worker=std::thread(&DirectVideo::run,this);
             pvr1::Atomic(slot.encoder_active).store(uint32_t(backend),std::memory_order_release);
         } catch (HRESULT error) {
@@ -395,6 +406,7 @@ public:
         failure=S_OK;
         context.Reset();
         dev.Reset();
+        if (channel) wakeHost.close(*channel);
         channel=nullptr;
         readPose={};
     }
@@ -421,7 +433,7 @@ public:
         // A game may keep its swapchains across live VID4 switches. Snap
         // its render-time gaze only after selecting this slot's active tier.
         const bool quad=!layers.empty() && layers.front().quad;
-        const Focus focus=quad ? layers.front().renderedFocus(config.tier()) : composite.snapshot(channel->header,source);
+        const Focus focus=composite.snapshot(channel->header,source,source.epoch,layers.empty()?nullptr:&layers.front());
         slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad,
                      layers.size()==1 && layers.front().systemOnly};
         // The band is part of each encoder surface. Clear each reused slot

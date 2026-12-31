@@ -60,8 +60,8 @@ internal class Startup(
     }
 
     private fun withoutPreview(version: Stream.Version) = when (version) {
-        Stream.Version.PSPX, Stream.Version.PSPV, Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
-        Stream.Version.PSPW, Stream.Version.PSPU, Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
+        Stream.Version.PSPZ, Stream.Version.PSPX, Stream.Version.PSPV, Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
+        Stream.Version.PSPY, Stream.Version.PSPW, Stream.Version.PSPU, Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
         Stream.Version.PSPR, Stream.Version.PSPN -> Stream.Version.PSPH
         Stream.Version.PSPQ, Stream.Version.PSPM -> Stream.Version.PSPG
         else -> version
@@ -80,11 +80,12 @@ internal class Startup(
     fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false,
                   anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null,
                   crown: Boolean = false, setup: Boolean = false, liveAnchors: Boolean = anchors,
-                  face: Boolean = false, floor: Boolean = false): Stream.Offer {
+                  face: Boolean = false, floor: Boolean = false, telemetry: Boolean = false): Stream.Offer {
         requestSession = resumable || resumeId != null
         requestedId = resumeId?.copyOf()
         val preview = anchors && requestSession
         val first = when {
+            preview && liveAnchors && setup && face && floor && telemetry -> if (hevc) Stream.Version.PSPZ else Stream.Version.PSPY
             preview && liveAnchors && setup && face && floor -> if (hevc) Stream.Version.PSPX else Stream.Version.PSPW
             preview && liveAnchors && setup && face -> if (hevc) Stream.Version.PSPV else Stream.Version.PSPU
             preview && liveAnchors && setup -> if (hevc) Stream.Version.PSPT else Stream.Version.PSPS
@@ -112,6 +113,8 @@ internal class Startup(
             } catch (e: Connection.NoReply) {
                 val tried = if (requestSession) version else withoutPreview(version)
                 version = when (tried) {
+                    Stream.Version.PSPZ -> Stream.Version.PSPX
+                    Stream.Version.PSPY -> Stream.Version.PSPW
                     Stream.Version.PSPX -> Stream.Version.PSPV
                     Stream.Version.PSPW -> Stream.Version.PSPU
                     Stream.Version.PSPV -> Stream.Version.PSPT
@@ -189,6 +192,7 @@ internal class Startup(
             val next = connect(checkNotNull(original.version), retry = true)
             require(next.config == original.config && next.layout == original.layout &&
                 next.version?.floor == original.version?.floor &&
+                next.version?.telemetry == original.version?.telemetry &&
                 next.switchableAnchors == original.switchableAnchors &&
                 (original.switchableAnchors || next.anchors == original.anchors)) {
                 "电脑端画面、眼动或空间对齐设置已更改，请重新连接"

@@ -169,6 +169,9 @@ struct ImageSignal {
         s.ready.notify_one();
     }
 };
+constexpr uint32_t opaqueFragment[] =
+#include "stream.opaque.frag.h"
+;
 constexpr uint32_t streamFragment[] =
 #include "stream.frag.h"
 ;
@@ -277,7 +280,8 @@ struct Renderer::State {
     VkCommandPool pool{};
     VkRenderPass pass{};
     VkPipelineLayout streamLayout{};
-    VkPipeline stream{};
+    VkPipeline stream{},opaque{};
+    bool usedOpaque{};
     VkDescriptorPool descriptors{};
     VkDescriptorSetLayout setLayout{};
     VkSamplerYcbcrConversion conversion{};
@@ -328,7 +332,7 @@ struct Renderer::State {
             if ((mask & (1u<<i)) && (m.memoryTypes[i].propertyFlags & flags)==flags) return i;
         throw std::runtime_error("No compatible memory type");
     }
-    void pipeline(VkPipelineLayout& layout,VkPipeline& pipe);
+    void pipeline(VkPipelineLayout& layout,VkPipeline& pipe,bool fast=false);
     XrResult createSurface(Surface& surface,XrSession session,projection::Size size,bool probe,const char* name);
     void setupStream(VkAndroidHardwareBufferFormatPropertiesANDROID& fmt);
     std::shared_ptr<Texture> import(AHardwareBuffer* buffer);
@@ -361,6 +365,7 @@ struct Renderer::State {
             pairs.clear();
             if (rightReader) AImageReader_delete(rightReader);
             if (reader) AImageReader_delete(reader);
+            vkDestroyPipeline(device,opaque,nullptr);
             vkDestroyPipeline(device,stream,nullptr);
             vkDestroyPipelineLayout(device,streamLayout,nullptr);
             vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
@@ -384,6 +389,8 @@ void Renderer::close(XrSession session) {
     if (d) vkDestroyDevice(d,nullptr);
     if (i) vkDestroyInstance(i,nullptr);
 }
+
+bool Renderer::opaqueDrawn() const { return state && state->usedOpaque; }
 
 bool Renderer::peripheralVrsSupported() const {
     return state && state->setRate;
@@ -473,13 +480,13 @@ XrGraphicsBindingVulkan2KHR Renderer::init(XrInstance xr,XrSystemId system,bool 
     return binding;
 }
 
-void Renderer::State::pipeline(VkPipelineLayout& layout,VkPipeline& pipe) {
+void Renderer::State::pipeline(VkPipelineLayout& layout,VkPipeline& pipe,bool fast) {
     VkPushConstantRange range{bothStages,0,sizeof(Push)};
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     li.pushConstantRangeCount=1;
     li.pPushConstantRanges=&range;
     li.setLayoutCount=1; li.pSetLayouts=&setLayout;
-    CHECK(vkCreatePipelineLayout(device,&li,nullptr,&layout));
+    if (!fast) CHECK(vkCreatePipelineLayout(device,&li,nullptr,&layout));
     VkPipelineShaderStageCreateInfo stages[2]{};
     auto shader=[&](int n,auto& words) {
         VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -492,7 +499,7 @@ void Renderer::State::pipeline(VkPipelineLayout& layout,VkPipeline& pipe) {
     };
     if (setRate) shader(0,vrsVertex);
     else shader(0,streamVertex);
-    try { shader(1,streamFragment); }
+    try { if (fast) shader(1,opaqueFragment); else shader(1,streamFragment); }
     catch (...) { vkDestroyShaderModule(device,stages[0].module,nullptr); throw; }
     // One negotiated mapping per session, shared by both projection layers.
     const auto profile=aadt_profile::profile(video.renderWidth);
@@ -773,6 +780,15 @@ void Renderer::State::setupStream(VkAndroidHardwareBufferFormatPropertiesANDROID
         vkDestroyPipeline(device,std::exchange(stream,VK_NULL_HANDLE),nullptr);
         vkDestroyPipelineLayout(device,std::exchange(streamLayout,VK_NULL_HANDLE),nullptr);
         pipeline(streamLayout,stream);
+    }
+    // Build once on import, not at an A/B transition. A failure disables only
+    // the optional pipeline. Both variants bind the same layout and VRS state.
+    if (video.legend) {
+        try { pipeline(streamLayout,opaque,true); }
+        catch (const std::runtime_error& e) {
+            vkDestroyPipeline(device,std::exchange(opaque,VK_NULL_HANDLE),nullptr);
+            WARN("VID4 opaque path unavailable: %s",e.what());
+        }
     }
 }
 
@@ -1075,6 +1091,7 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
     auto* frame=f.reading.get();
     require(frame,"Missing decoder image");
     const bool vrs=s.video.legend && s.setRate && frame->meta.peripheralVrs>.5f;
+    s.usedOpaque=s.opaque && mix.canUseOpaque(frame->meta,s.video,frame->hasMask);
     const auto layout=s.streamLayout;
     const uint32_t sourceCount=s.video.legend?2:1;
     VkImageMemoryBarrier access[2]{};
@@ -1095,7 +1112,7 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
         barrier.oldLayout=VK_IMAGE_LAYOUT_GENERAL; barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
     }
-    vkUpdateDescriptorSets(s.device,sourceCount*2,writes,0,nullptr);
+    vkUpdateDescriptorSets(s.device,s.usedOpaque?sourceCount:sourceCount*2,writes,0,nullptr);
     ProjectedEye eyes[2]{};
     XrFovf detail[2]{};
     bool dual=s.dual;
@@ -1156,7 +1173,7 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
             ri.renderPass=s.pass; ri.framebuffer=surface.targets.at(surface.acquired*2+i).fb;
             ri.renderArea=rect;
             vkCmdBeginRenderPass(f.cmd,&ri,VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s.stream);
+            vkCmdBindPipeline(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s.usedOpaque?s.opaque:s.stream);
             vkCmdPushConstants(f.cmd,layout,bothStages,0,sizeof(data),&data);
             if (s.setRate) {
                 // KEEP forces 1x1. REPLACE selects the per-triangle rate from
