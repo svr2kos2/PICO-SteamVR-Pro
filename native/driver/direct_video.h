@@ -421,7 +421,7 @@ public:
         // A game may keep its swapchains across live VID4 switches. Snap
         // its render-time gaze only after selecting this slot's active tier.
         const bool quad=!layers.empty() && layers.front().quad;
-        const Focus focus=quad ? layers.front().renderedFocus(config.tier()) : composite.snapshot(channel->header,source);
+        const Focus focus=composite.snapshot(channel->header,source,source.epoch,layers.empty()?nullptr:&layers.front());
         slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad,
                      layers.size()==1 && layers.front().systemOnly};
         // The band is part of each encoder surface. Clear each reused slot

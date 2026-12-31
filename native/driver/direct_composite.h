@@ -1,6 +1,7 @@
 #pragma once
 
 #include "focus.h"
+#include "lab.h"
 #include "geometry.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -66,6 +67,7 @@ class DirectComposite {
     StereoProjection projection{};
     pvr1::VideoConfig video=pvr1::default_video;
     aadt_profile::Profile tier{};
+    FocusHistory history{};
 
     // Resolve MSAA, make non-SRV inputs sampleable or build a mip chain
     // for AADT. Never retain a producer's texture.
@@ -160,7 +162,10 @@ class DirectComposite {
     }
 
 public:
-    void selectProjection(const StereoProjection& next) noexcept { projection=next; }
+    void selectProjection(const StereoProjection& next) noexcept {
+        projection=next;
+        history={};
+    }
 
     // All VID4 variants share the shaders, grid topology and source scratch
     // textures. Called under DirectVideo's context lock, before taking gaze.
@@ -170,9 +175,20 @@ public:
         tier=next.tier();
     }
 
-    Focus snapshot(pvr1::Header& header,const Pose& pose) const {
-        return video.dynamic() && video.eyeTracking()
-            ? captureFocus(header,pose,projection,GetTickCount(),video.narrow(),tier) : Focus{};
+    Focus snapshot(pvr1::Header& header,const Pose& pose,uint64_t epoch=0,
+                   const DirectLayer* base=nullptr) {
+        // Never move a submitted detail frustum, even on the first frame
+        // after a tier switch. Enter ordinary stereo again with fresh history.
+        if (base && base->quad) {
+            history={};
+            return base->renderedFocus(tier);
+        }
+        if (!video.dynamic() || !video.eyeTracking()) {
+            history={};
+            return {};
+        }
+        const auto margin=tier.valid() && !(base && base->systemOnly) ? lab::gazeMargin() : 0.f;
+        return captureFocus(header,pose,projection,GetTickCount(),video.narrow(),tier,&history,margin,epoch);
     }
 
     DirectUV mapping(const DirectLayer &first,const DirectLayer &layer,int eye,
