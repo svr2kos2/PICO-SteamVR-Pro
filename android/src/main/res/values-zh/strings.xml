@@ -62,4 +62,5 @@
     <string name="privacy">数据与权限</string>
     <string name="hide_manual">收起手动连接</string>
     <string name="optional_anchors">空间锚点 · 可选</string>
+    <string name="retry_app">请重新打开 PSVRP，再次选择电脑。</string>
 </resources>

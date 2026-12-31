@@ -62,4 +62,5 @@
     <string name="privacy">データと権限</string>
     <string name="hide_manual">手動接続を閉じる</string>
     <string name="optional_anchors">空間アンカー · 任意</string>
+    <string name="retry_app">PSVRP を開き直し、PC を再選択してください。</string>
 </resources>

@@ -62,4 +62,5 @@
     <string name="privacy">데이터 및 권한</string>
     <string name="hide_manual">수동 연결 접기</string>
     <string name="optional_anchors">공간 앵커 · 선택</string>
+    <string name="retry_app">PSVRP를 다시 열고 PC를 선택하세요.</string>
 </resources>

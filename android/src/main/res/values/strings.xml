@@ -64,4 +64,5 @@
     <string name="privacy">Data and permissions</string>
     <string name="hide_manual">Hide manual connection</string>
     <string name="optional_anchors">Spatial anchors · Optional</string>
+    <string name="retry_app">Reopen PSVRP and select the PC again.</string>
 </resources>
