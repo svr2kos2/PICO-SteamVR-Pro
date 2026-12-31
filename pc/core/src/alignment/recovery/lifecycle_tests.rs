@@ -18,6 +18,7 @@ struct FakeDriver {
     locked: bool,
     outside: Rigid,
     station: bool,
+    verified: bool,
     universe: u64,
 }
 impl FakeDriver {
@@ -28,6 +29,7 @@ impl FakeDriver {
             locked: false,
             outside: ID,
             station: true,
+            verified: true,
             universe: 42,
         }
     }
@@ -37,6 +39,8 @@ impl FakeDriver {
             .compose(self.correction.unwrap_or(ID))
             .compose(self.raw);
         serde_json::from_value(json!({
+           "external":self.outside != ID,
+           "total":(self.station && self.verified).then_some(self.outside.compose(self.correction.unwrap_or(ID))),
            "ok":true,"devices":1,"universe":self.universe,"head":ID,
            "marker":self.locked,"applied":self.correction.is_some(),"effective":self.correction,
            "online_stations":u32::from(self.station),
@@ -107,13 +111,10 @@ fn pump(worker: &mut Recovery<'_>, d: &mut FakeDriver, n: usize) {
 fn begin(worker: &mut Recovery<'_>, d: &mut FakeDriver) -> u32 {
     let c = worker.control;
     let state = c.status(true);
-    assert!(state.can_manual && state.can_import, "{}", state.phase);
-    c.edit_calibration(
-        Edit::Start {
-            serial: "left".into(),
-        },
-        || panic!("implicit profile read"),
-    )
+    assert!(state.can_manual, "{}", state.phase);
+    c.manual_calibration(Edit::Start {
+        serial: "left".into(),
+    })
     .unwrap();
     pump(worker, d, 5);
     assert!(d.locked);
@@ -176,21 +177,47 @@ fn floor_change_preserves_committed_calibration_without_spatial_permission() {
 }
 
 #[test]
-fn floor_change_does_not_rotate_or_double_apply_external_offset() {
+fn external_takeover_releases_preview_and_pin_and_waits_for_verified_recovery() {
     let c = Control::default();
     let mut worker = fixture(&c);
     let mut d = FakeDriver::new();
+    let r = snapshot(1);
+    let key = r.visible[0].0;
+    let mut profile = entry(key);
+    let old = translation(0., 2., 0.);
+    profile.stations = [(rooms::serial(1), old)].into();
+    catalog::install_for_test(&c, &r, profile);
+    c.report(r);
+    d.verified = false;
+    pump(&mut worker, &mut d, 2);
+    assert!(d.correction.is_none() && !c.status(true).can_add);
+    d.verified = true;
+    pump(&mut worker, &mut d, 2);
+    assert!(d.correction.unwrap().close(old));
+    let id = begin(&mut worker, &mut d);
+    edit(&mut worker, &mut d, [100., 0., 0.], id);
     let k = std::f64::consts::FRAC_1_SQRT_2;
     d.outside = Rigid::pose([1., -2., 0., k, 0., 0., k]).unwrap();
     pump(&mut worker, &mut d, 1);
-    let initial = translation(1., 0.5, 1.);
-    c.edit_calibration(Edit::Import, || Some(initial)).unwrap();
-    pump(&mut worker, &mut d, 6);
+    assert!(!d.locked && d.correction.is_none() && !c.status(true).can_add);
     c.floor_update(1, -0.25);
     pump(&mut worker, &mut d, 3);
-    let wanted = translation(1., 0.25, 1.);
-    assert!(d.outside.compose(d.correction.unwrap()).close(wanted));
-    assert!(c.status(true).current.unwrap().transform.close(wanted));
+    let s = c.status(true);
+    assert!(s.external_active && s.manual.is_none() && !s.can_manual);
+    assert!(s.current.unwrap().transform.close(d.outside));
+    assert!(
+        c.manual_calibration(Edit::Start {
+            serial: "left".into()
+        })
+        .is_err()
+    );
+    d.verified = false;
+    pump(&mut worker, &mut d, 2);
+    assert!(d.correction.is_none() && !c.status(true).can_add);
+    d.outside = ID;
+    d.verified = true;
+    pump(&mut worker, &mut d, 3);
+    assert!(d.correction.is_some() && c.status(true).can_manual);
 }
 
 #[test]
@@ -270,7 +297,7 @@ fn fit_without_permission_or_stations_survives_cancel_and_old_anchors() {
 }
 
 #[test]
-fn explicit_import_and_anchor_writes_keep_the_confirmed_transform_live() {
+fn manual_fit_and_anchor_writes_keep_the_confirmed_transform_live() {
     let c = Control::default();
     let mut worker = fixture(&c);
     let mut d = FakeDriver::new();
@@ -280,14 +307,11 @@ fn explicit_import_and_anchor_writes_keep_the_confirmed_transform_live() {
     c.report(r.clone());
     pump(&mut worker, &mut d, 1);
     let expected = translation(2., 0.2, 1.5);
-    d.outside = translation(-1., 0., 0.);
-    assert!(c.edit_calibration(Edit::Import, || None).is_err());
-    c.edit_calibration(Edit::Import, || Some(expected)).unwrap();
-    pump(&mut worker, &mut d, 6);
+    fit(&mut worker, &mut d, [2000., 200., 1500.]);
     assert!(!d.locked);
     let current = c.status(true).current.unwrap();
-    assert_eq!(current.source, "imported");
-    assert!(current.external && current.transform.close(expected));
+    assert_eq!(current.source, "manual");
+    assert!(!current.external && current.transform.close(expected));
     let proxy = d.correction.unwrap();
     assert!(d.outside.compose(proxy).close(expected));
     c.action(Action::Add, None, None).unwrap();
@@ -320,7 +344,7 @@ fn explicit_import_and_anchor_writes_keep_the_confirmed_transform_live() {
                 .close(expected)
         );
         assert_eq!(d.correction, Some(proxy));
-        assert_eq!(state.status.current.unwrap().source, "imported");
+        assert_eq!(state.status.current.unwrap().source, "manual");
     }
     c.action(Action::Add, None, None).unwrap();
     pump(&mut worker, &mut d, 1);
@@ -331,6 +355,54 @@ fn explicit_import_and_anchor_writes_keep_the_confirmed_transform_live() {
     c.switch(false);
     pump(&mut worker, &mut d, 1);
     assert!(d.correction.is_none() && c.status(false).current.is_none());
+}
+
+#[test]
+fn external_anchor_creation_and_update_use_current_verified_total_once() {
+    let c = Control::default();
+    let mut worker = fixture(&c);
+    let mut d = FakeDriver::new();
+    let mut r = snapshot(0);
+    let key = snapshot(1).visible[0].0;
+    catalog::install_for_test(&c, &r, entry(key));
+    c.report(r.clone());
+    d.outside = translation(-1., 0., 0.);
+    pump(&mut worker, &mut d, 2);
+    c.action(Action::Add, None, None).unwrap();
+    pump(&mut worker, &mut d, 1);
+    let request = c.take_request().unwrap();
+    r.request = u32::from_be_bytes(request[4..].try_into().unwrap());
+    r.result = 2;
+    r.created = key.anchor;
+    r.visible.push((key, translation(1., 0., 0.)));
+    r.state = 1;
+    c.report(r.clone());
+    d.verified = false;
+    pump(&mut worker, &mut d, 1);
+    assert!(c.take_request().is_none());
+    d.verified = true;
+    for revision in [1u32, 2] {
+        d.outside = Rigid::pose([revision as f64, 0.2, 1.5, 0., 0.6, 0., 0.8]).unwrap();
+        if revision == 2 {
+            c.action(Action::Update, Some(&key.target()), None).unwrap();
+        }
+        pump(&mut worker, &mut d, 1);
+        let packet = c.take_request().unwrap();
+        assert_eq!(&packet[..4], b"XAW1");
+        let bytes = [&packet[4..8], &1u32.to_be_bytes(), &revision.to_be_bytes()].concat();
+        c.ack(Ack::read(&mut bytes.as_slice()).unwrap());
+        pump(&mut worker, &mut d, 2);
+        let state = c.state.lock().unwrap();
+        let stored = state.catalog.find(key).unwrap();
+        assert!(
+            r.visible[0]
+                .1
+                .compose(stored.stations[&rooms::serial(1)])
+                .close(d.outside)
+        );
+        assert!(d.correction.is_none() && !state.status.applied);
+        assert_eq!(state.status.current.unwrap().source, "external");
+    }
 }
 
 #[test]

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     Start { serial: String },
-    Import,
     Offset { id: u32, offset_mm: [f64; 3] },
     Center { id: u32 },
     Sample { id: u32 },
@@ -37,9 +36,6 @@ pub(super) struct Calibration {
     ready: bool,
     fitted: bool,
     measuring: bool,
-    external: bool,
-    #[serde(default)]
-    importing: bool,
     points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fit: Option<Fit>,

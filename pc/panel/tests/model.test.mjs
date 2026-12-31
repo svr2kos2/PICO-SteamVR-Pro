@@ -25,16 +25,14 @@ test("face capture, output and avatar support are independent", () => {
 
 test("session alignment and anchor synchronization report independent states", () => {
   const state = { enabled: true, applied: true, catalog_ready: false, phase: "error" };
-  for (const source of ["manual", "imported"]) {
-    for (const phase of ["syncing", "waiting", "error"]) {
-      const applied = { ...state, phase, current: { source } };
-      assert.equal(alignmentPhase(applied), "active");
-      assert.equal(alignmentPhase({ ...applied, applied: false }), phase);
-      assert.equal(alignmentPhase({ ...applied, manual: { importing: true } }), "importing");
-      assert.equal(alignmentPhase({ ...applied, manual: { fitted: true } }), "manual");
-      assert.equal(alignmentPhase({ ...applied, enabled: false }), "disabled");
-    }
+  for (const phase of ["syncing", "waiting", "error"]) {
+    const applied = { ...state, phase, current: { source: "manual" } };
+    assert.equal(alignmentPhase(applied), "active");
+    assert.equal(alignmentPhase({ ...applied, applied: false }), phase);
+    assert.equal(alignmentPhase({ ...applied, manual: { fitted: true } }), "manual");
+    assert.equal(alignmentPhase({ ...applied, enabled: false }), "disabled");
   }
+  assert.equal(alignmentPhase({ ...state, phase: "external", applied: false, current: { source: "external" } }), "external");
   assert.equal(alignmentPhase({ ...state, current: null }), "error");
   assert.equal(alignmentPhase({ ...state, current: { source: "identity" } }), "error");
   assert.equal(alignmentPhase({ ...state, phase: "blocked", current: { source: "manual" } }), "blocked");

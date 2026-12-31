@@ -580,6 +580,19 @@ void exercise() {
     require(permit && GetLastError()!=ERROR_ALREADY_EXISTS,"permit");
     alignment::Sender sender;
     sender.connect(GetCurrentProcessId());
+    const alignment::Matrix outside{{{0,0,1,.25},{0,1,0,.5},{-1,0,0,.75}}};
+    sender.monitor(0,outside);
+    proxy.RunFrame();
+    proxy.pulse(&frame,route,now,1);
+    const auto optical=host.devices[2]->GetPose();
+    const auto restored=alignment::worldPose(optical,outside,alignment::rotation(outside));
+    require(host.poses[2].vecWorldFromDriverTranslation[0]==.75 && restored.vecPosition[0]==.5 &&
+            std::abs(restored.qWorldFromDriverRotation.w-1)<1e-10 &&
+            restored.vecWorldFromDriverTranslation[0]==0 && restored.vecWorldFromDriverTranslation[2]==0,
+            "external hook displaced optical palm");
+    sender.monitor(0,alignment::identity);
+    proxy.RunFrame();
+    proxy.pulse(&frame,route,now,1);
     // A visual survey begins while optical tracking still owns both slots.
     // There is no room correction, button press or simulated pickup yet.
     sender.pinPhysical(2);
@@ -650,6 +663,23 @@ void exercise() {
     frame.pose_id=route->pose_id=3;
     require(proxy.pulse(&frame,route,stale,0)==0x0101 && !host.values[r.button] && !reader.physical(2),
             "missing disconnect pinned a physical button");
+    // The palm is at .5. The real controller is at 2 + .25 locally, then
+    // the external hook subtracts 1.75. No press is needed to pick it up.
+    auto external=alignment::identity;
+    external[0][3]=-1.75;
+    sender.monitor(0,external);
+    proxy.RunFrame();
+    frame.tick_ms=GetTickCount64();
+    frame.pose_id=route->pose_id=4;
+    proxy.pulse(&frame,route,frame.tick_ms,0);
+    backend.server->TrackedDevicePoseUpdated(2,hand,sizeof(hand));
+    proxy.pulse(&frame,route,frame.tick_ms+60,0);
+    require(reader.selected(2) && host.poses[2].vecWorldFromDriverTranslation[0]==.25 &&
+            !host.values[r.button],"pickup ignored total or applied external twice");
+    r.input->UpdateBooleanComponent(r.button,true,0);
+    r.input->UpdateBooleanComponent(r.button,false,0);
+    proxy.pulse(&frame,route,frame.tick_ms+125,0);
+    require(reader.selected(2),"button release lost aligned grip");
     host.devices[1]->Deactivate();
     sender.reset();
     CloseHandle(permit);

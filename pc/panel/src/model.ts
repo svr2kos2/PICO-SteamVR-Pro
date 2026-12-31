@@ -275,15 +275,17 @@ export function captureStatus(input: HeadsetInput | null | undefined, streaming:
 }
 
 export const alignmentPhases = {
+  external: "外部校准生效",
   disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
   creating: "正在创建锚点", applying: "正在应用变换",
   conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
   previewing: "正在请求预览",
-  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", manual: "手动校准中", importing: "正在导入",
+  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", manual: "手动校准中",
 } as const;
 
 export const transformSources = {
-  identity: "单位变换", anchor: "空间锚点", manual: "手动校准", imported: "Space Calibrator",
+  external: "外部校准",
+  identity: "单位变换", anchor: "空间锚点", manual: "手动校准",
 } as const;
 
 export type SpatialAnchor = {
@@ -313,7 +315,6 @@ export type ManualTarget = { serial: string; tracker: boolean; role: string; val
 export type ManualCalibration = {
   id: number;
   serial: string;
-  importing?: boolean;
   measuring?: boolean;
   fitted?: boolean;
   offset_mm: XYZ;
@@ -324,7 +325,6 @@ export type ManualCalibration = {
 };
 
 export type ManualChange =
-  | { action: "import" }
   | { action: "start"; serial: string }
   | { action: "offset"; id: number; offset_mm: XYZ }
   | { action: "remove"; id: number; index: number }
@@ -425,6 +425,7 @@ export type AnchorDetails = {
 
 export type Alignment = {
   enabled: boolean;
+  external_active?: boolean;
   catalog_ready: boolean;
   cached: boolean;
   phase: keyof typeof alignmentPhases;
@@ -440,7 +441,6 @@ export type Alignment = {
   applied: boolean;
   can_add: boolean;
   current?: { source: keyof typeof transformSources; transform: Matrix3x4; external?: boolean } | null;
-  can_import?: boolean;
   can_cancel: boolean;
   targets?: ManualTarget[];
   can_manual?: boolean;
@@ -453,12 +453,11 @@ export type Alignment = {
 
 export function alignmentPhase(alignment: Alignment) {
   if (!alignment.enabled) return "disabled";
-  if (alignment.manual?.importing) return "importing";
   if (alignment.manual) return "manual";
   if (alignment.applied && alignment.phase === "conflict") return "active";
   // A local correction stays active even when the anchor catalog is unavailable.
   if (alignment.applied && !alignment.catalog_ready &&
-      (alignment.current?.source === "manual" || alignment.current?.source === "imported") &&
+      alignment.current?.source === "manual" &&
       ["syncing", "waiting", "error"].includes(alignment.phase)) return "active";
   return alignment.phase;
 }

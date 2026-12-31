@@ -174,6 +174,43 @@ void testManualTargets() {
     };
     Poses poses{};
     const auto standing=trackedPose(turn).mDeviceToAbsoluteTracking;
+    {
+        Roster references;
+        references.head=raw;
+        references.addStation(4,"a",sample);
+        references.addStation(5,"b",sample);
+        poses[0]=trackedPose(compose(turn,raw));
+        auto local=identity;
+        local[0][3]=1;
+        const auto total=compose(turn,local);
+        poses[4]=poses[5]=trackedPose(compose(turn,compose(total,raw)));
+        references.readDisplays(poses,standing,standing,1);
+        Reply sampleReply;
+        sampleReply.describe(references);
+        sampleReply.applied=true;
+        sampleReply.effective=local;
+        Monitor monitor;
+        check(references.total && closePose(*references.total,total) && !monitor.observe(sampleReply,false,1) &&
+              !monitor.observe(sampleReply,true,101) && monitor.observe(sampleReply,true,201) &&
+              closePose(monitor.outside,turn),"external transform order or replay gating");
+        poses[4]=trackedPose(compose(turn,compose(local,raw)));
+        references.readDisplays(poses,standing,standing,1);
+        sampleReply.describe(references);
+        check(!references.total && !monitor.observe(sampleReply,true,301) && closePose(monitor.outside,turn),
+              "mixed stations cleared external transform");
+        poses[5]=poses[4];
+        references.readDisplays(poses,standing,standing,1);
+        sampleReply.describe(references);
+        check(!monitor.observe(sampleReply,true,401) && monitor.observe(sampleReply,true,501) &&
+              monitor.outside==identity,"mistook internal correction for external");
+        sampleReply.applied=false;
+        sampleReply.effective.reset();
+        sampleReply.total=turn;
+        check(!monitor.observe(sampleReply,true,601),"one frame took ownership");
+        sampleReply.total=total;
+        check(!monitor.observe(sampleReply,true,701) && monitor.outside==total,
+              "moving offset must affect fusion but not authorize a save");
+    }
     const auto display=compose(turn,raw);
     poses[0]=trackedPose(compose(turn,raw));
     poses[3]=poses[7]=trackedPose(compose(turn,display));

@@ -15,7 +15,6 @@ mod preview;
 mod recovery;
 mod rooms;
 mod selection;
-mod space_cal;
 mod stations;
 mod sync;
 pub(crate) use sync::Policy;
@@ -99,12 +98,12 @@ struct Current {
 #[derive(Default, Serialize, Clone)]
 pub struct Status {
     enabled: bool,
+    external_active: bool,
     phase: &'static str,
     message: String,
     devices: u32,
     targets: Vec<manual::Target>,
     can_manual: bool,
-    can_import: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<Current>,
     #[serde(skip)]
@@ -182,7 +181,7 @@ impl Status {
 #[derive(Default)]
 struct State {
     sync: sync::SpatialSync,
-    // A committed manual/imported correction belongs to this LOCAL space.
+    // A committed manual correction belongs to this LOCAL space.
     // Anchor visibility, catalog edits and writes cannot preempt it.
     pinned: bool,
     catalog: Catalog,

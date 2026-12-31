@@ -79,6 +79,7 @@ struct Roster {
     size_t onlineStations=0;
     std::vector<StationState> stationStates;
     uint64_t stationMask{};
+    std::optional<Matrix> total;
     std::optional<Matrix> head;
     std::vector<CalibrationTarget> targets;
 
@@ -121,6 +122,7 @@ struct Roster {
     // A moving Standing reference or an unverified HMD invalidates only
     // the display readback. Neither affects the raw pose or the lease.
     void readDisplays(const Poses& runtime,const HmdMatrix34_t& before,const HmdMatrix34_t& after,uint64_t elapsed) {
+        total.reset();
         for (auto& t:targets) t.display.reset();
         if (!head || elapsed>32) return;
         Matrix picoFromStanding;
@@ -130,6 +132,20 @@ struct Roster {
             Frame{standing,*head,{}}.validate(tracked(runtime[0]));
             picoFromStanding=inverse(standing);
         } catch (const std::runtime_error&) { return; }
+        // Every located physical base must agree on the same rigid map.
+        // A mixed frame during device discovery or recalibration is unknown.
+        try {
+            for (const auto& s:stations) {
+                auto display=compose(picoFromStanding,tracked(runtime[s.slot]));
+                auto measured=compose(display,inverse(s.pose));
+                requireRigid(measured);
+                if (total && !closePose(*total,measured,.002,.08)) {
+                    total.reset();
+                    break;
+                }
+                total=measured;
+            }
+        } catch (const std::runtime_error&) { total.reset(); }
         for (auto& t:targets) {
             if (!t.pose || !t.physicalDisplay) continue;
             try {
@@ -302,7 +318,7 @@ public:
                 }
                 const auto id=system.GetUint64TrackedDeviceProperty(i,Prop_CurrentUniverseId_Uint64,&error);
                 if (error==TrackedProp_Success) result.noteUniverse(id);
-                result.addStation(i,serial,reader.read(i).value_or(Sample{}),effective[i]);
+                result.addStation(i,serial,samples[i].value_or(Sample{}),effective[i]);
                 continue;
             }
             if (!connected) continue;
@@ -320,7 +336,7 @@ public:
             const bool selected=!optical[i] && (!fused || reader.selected(i));
             result.addDevice(i,serial,type,role,selected,samples[i],effective[i],now,fused);
         }
-        result.readDisplays(effective,before,after,GetTickCount64()-start);
+        result.readDisplays(effective,before,after,now-start);
         // An origin can be read without a resolved physical room. A station
         // alone cannot authorize a write to a still-unidentified controller.
         if (unresolved) result.universe=0;

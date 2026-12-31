@@ -9,6 +9,8 @@ namespace psvrp::alignment {
 
 struct Reply {
     bool applied=false;
+    uint64_t stationMask=0;
+    std::optional<Matrix> total;
     uint64_t universe=0;
     size_t devices=0;
     size_t onlineStations=0;
@@ -28,7 +30,39 @@ struct Reply {
         targets=r.targets;
         for (auto& t:targets) if (t.fused && t.slot!=confirmedSlot) t.display.reset();
         stations=r.stations;
+        stationMask=r.stationMask;
+        total=r.total;
         stationStates=r.stationStates;
+    }
+};
+
+// Only compare frames after the proxy has refreshed the same physical
+// references. A missing readback cannot prove that a downstream hook left.
+struct Monitor {
+    Matrix outside=identity;
+    std::optional<Matrix> previous;
+    uint64_t mask=0,at=0;
+
+    bool observe(const Reply& r,bool replayed,uint64_t now) {
+        if (!replayed || !r.error.empty() || !r.total || (r.applied && !r.effective)) {
+            previous.reset();
+            return false;
+        }
+        // D = E * A * P. A includes the currently acknowledged level trim.
+        auto e=compose(*r.total,inverse(r.effective.value_or(identity)));
+        try { requireRigid(e); }
+        catch (const std::runtime_error&) { previous.reset(); return false; }
+        if (closePose(e,identity,.001,.05)) e=identity;
+        // Two nonzero readbacks establish ownership even during continuous
+        // adjustment. Follow the latest for fusion, require stability to save.
+        const bool sameSource=previous && mask==r.stationMask && now-at<leaseMs &&
+            (*previous==identity)==(e==identity);
+        const bool confirmed=sameSource && closePose(*previous,e,.002,.08);
+        previous=e;
+        mask=r.stationMask;
+        at=now;
+        if (sameSource) outside=e;
+        return confirmed;
     }
 };
 

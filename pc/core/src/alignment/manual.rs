@@ -11,7 +11,6 @@ const MAX_POINTS: usize = 128;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
     Start { serial: String },
-    Import,
     Offset { id: u32, offset_mm: Position },
     Center { id: u32 },
     Sample { id: u32 },
@@ -67,8 +66,6 @@ pub(super) struct Calibration {
     offset_mm: Position,
     ready: bool,
     fitted: bool,
-    pub external: bool,
-    importing: bool,
     pub measuring: bool,
     points: Vec<Point>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,8 +75,6 @@ pub(super) struct Calibration {
     start: Start,
     #[serde(skip)]
     measurement: coarse::Measurement,
-    #[serde(skip)]
-    outside: Rigid,
     #[serde(skip)]
     pending: Option<(Pending, Instant)>,
 }
@@ -120,14 +115,12 @@ impl State {
             && !self.catalog.writing()
             && !self.preview_pending();
         s.can_manual &= available;
-        s.can_import = s.can_manual;
         if !available {
             s.targets.clear();
             return;
         }
         let Some(m) = &self.manual else { return };
         s.can_manual = false;
-        s.can_import = false;
         s.can_pause = false;
         s.can_resume = false;
         s.can_add = false;
@@ -140,23 +133,10 @@ impl State {
 
 impl Control {
     pub fn manual_calibration(&self, change: Change) -> Result<(), String> {
-        // Only this explicit operation may read the Windows profile. Resolve
-        // the physical target under the same lock as a user-started survey.
-        self.edit_calibration(change, space_cal::read_saved)
-    }
-
-    pub(super) fn edit_calibration(
-        &self,
-        change: Change,
-        read: impl FnOnce() -> Option<Rigid>,
-    ) -> Result<(), String> {
-        let import = matches!(change, Change::Import);
-        let profile = if import {
-            Some(read().ok_or("没有匹配的 Space Calibrator 静态档案，请检查参考设备和缩放设置。")?)
-        } else {
-            None
-        };
         let mut s = self.state.lock().unwrap();
+        if s.status.external_active {
+            return Err("检测到外部变换，已暂停手动校准。".into());
+        }
         if !s.live(s.epoch)
             || s.action.is_some()
             || s.creating.is_some()
@@ -166,22 +146,8 @@ impl Control {
         {
             return Err(CHANGED.into());
         }
-        if matches!(change, Change::Start { .. } | Change::Import) {
-            let serial = if let Change::Start { serial } = change {
-                serial
-            } else {
-                s.status
-                    .targets
-                    .iter()
-                    .find(|t| t.valid)
-                    .ok_or("请先连接并放稳一台 Lighthouse 设备。")?
-                    .serial
-                    .clone()
-            };
-            let mut start = s.status.manual_start.ok_or(CHANGED)?;
-            if let Some(base) = profile {
-                start.base = base;
-            }
+        if let Change::Start { serial } = change {
+            let start = s.status.manual_start.ok_or(CHANGED)?;
             if s.manual.is_some()
                 || !s.status.can_manual
                 || serial.is_empty()
@@ -202,9 +168,6 @@ impl Control {
                 ready: false,
                 fitted: false,
                 measuring: true,
-                importing: import,
-                external: false,
-                outside: rooms::ID,
                 measurement: coarse::Measurement::default(),
                 points: vec![],
                 fit: None,
@@ -228,11 +191,11 @@ impl Control {
             s.status.set("waiting", "正在恢复当前变换。");
             return Ok(());
         }
-        if m.importing || m.fitted {
+        if m.fitted {
             return Err("正在确认变换。".into());
         }
         if m.measuring {
-            return Err("请先放稳设备，等待读取当前粗校。".into());
+            return Err("请先放稳设备，等待核对当前变换。".into());
         }
         if m.pending.is_some() {
             return Err("正在读取设备位姿，请稍候。".into());
@@ -265,15 +228,8 @@ impl Control {
 
 pub(super) enum Step {
     Wait,
-    Apply {
-        desired: Rigid,
-        command: Rigid,
-    },
-    Commit {
-        effective: Rigid,
-        outside: Rigid,
-        imported: bool,
-    },
+    Apply { desired: Rigid, command: Rigid },
+    Commit { effective: Rigid },
 }
 
 impl Calibration {
@@ -290,9 +246,7 @@ impl Calibration {
         Ok(())
     }
     fn desired(&self) -> Rigid {
-        // The external driver acts after our proxy. User edits are in PICO
-        // axes, so remove the live external transform only at dispatch.
-        let total = if self.fitted {
+        if self.fitted {
             self.fit.as_ref().unwrap().transform
         } else {
             let mut m = self.start.base;
@@ -300,8 +254,7 @@ impl Calibration {
                 m.0[4 * i + 3] += self.offset_mm[i] * 0.001;
             }
             m
-        };
-        self.outside.inverse().compose(total)
+        }
     }
     fn solve(&mut self) {
         self.fit = None;
@@ -395,14 +348,11 @@ impl Calibration {
             let Some(outside) = self.measurement.observe(current.compose(raw), display) else {
                 return Ok(Step::Wait);
             };
-            self.outside = outside;
-            self.external = outside != rooms::ID;
-            // Start from the effective current pose. An explicit import
-            // supplies the desired total instead. Deduct any live external
-            // correction only at dispatch so it is never applied twice.
-            if !self.importing {
-                self.start.base = outside.compose(current);
+            // Also guard surveys without stations and per-device offsets.
+            if outside != rooms::ID {
+                return Err("设备上检测到外部变换，已停止手动校准。");
             }
+            self.start.base = current;
             self.measuring = false;
         }
         let desired = self.desired();
@@ -432,10 +382,9 @@ impl Calibration {
                 command: desired.compose(trim),
             });
         }
-        let total = self.outside.compose(effective.unwrap());
+        let total = effective.unwrap();
         let (distance, angle) = total.compose(raw).distance(display);
-        const MISMATCH: &str =
-            "画面与预期偏移不一致。请放稳设备，保持外部粗校不变。若已切换外部偏移，请重新开始。";
+        const MISMATCH: &str = "画面与预期偏移不一致。请放稳设备并检查是否有外部变换。";
         if distance > 0.005 || angle > 0.4 {
             self.message = MISMATCH.into();
             return Ok(Step::Wait);
@@ -443,15 +392,11 @@ impl Calibration {
         if self.message == MISMATCH {
             self.message.clear();
         }
-        if self.fitted || self.importing {
+        if self.fitted {
             // Only a confirmed proxy command *and* its SteamVR readback end
             // the edit. The committed value requires neither a UUID nor a
             // currently visible station.
-            return Ok(Step::Commit {
-                effective: total,
-                outside: self.outside,
-                imported: self.importing,
-            });
+            return Ok(Step::Commit { effective: total });
         }
         self.ready = true;
         let Some((op, time)) = request else {
@@ -477,8 +422,7 @@ impl Calibration {
                 }
             }
             Pending::Sample => {
-                // Read the actual confirmed model position. Estimation noise
-                // in an external rotation must not become a calibrated tilt.
+                // Read the actual confirmed model position.
                 let target_m = point(display, [0.; 3]);
                 self.points.push(Point {
                     source_m,
@@ -548,7 +492,7 @@ mod tests {
             poll(&c, &room, &reply, None);
         }
         let m = c.status(true).manual.unwrap();
-        assert!(!m.measuring && !m.external);
+        assert!(!m.measuring);
         (c, id, room, reply)
     }
 
@@ -563,113 +507,24 @@ mod tests {
     }
 
     #[test]
-    fn fine_tuning_leaves_live_coarse_in_place_and_persists_the_whole_fit() {
-        // A four-metre external correction with a quarter turn.
-        let previous = ID;
-        let coarse = Rigid([0., 0., 1., 4., 0., 1., 0., 0.5, -1., 0., 0., -1.]);
-        let (c, id, room, mut r) = create(previous);
-        r.targets[1].display = Some(coarse.compose(previous));
-        assert!(c.manual_calibration(Change::Sample { id }).is_err());
-        for _ in 0..3 {
-            assert!(matches!(poll(&c, &room, &r, None), Step::Wait));
-        }
-        let Step::Apply {
-            mut desired,
-            command,
-        } = poll(&c, &room, &r, None)
-        else {
-            panic!()
-        };
-        assert!(command.close(ID));
-        let m = c.status(true).manual.unwrap();
-        assert!(m.external && !m.measuring && m.offset_mm == [0.; 3]);
-        let a = 0.005_f64;
-        let fine = Rigid::pose([0.008, 0., 0.002, a.sin(), 0., 0., a.cos()]).unwrap();
-        let actual = fine.compose(coarse);
-        for p in [[1., 0., 1.], [-1., 0., 1.], [0., 1., -1.], [0., 0., 1.]] {
-            let raw = at(p);
-            r.targets[1].pose = Some(raw);
-            r.effective = Some(desired);
-            r.targets[1].display = Some(coarse.compose(desired).compose(raw));
-            let goal = point(actual, p);
-            let start = point(coarse, p);
-            let offset_mm = std::array::from_fn(|i| 1000. * (goal[i] - start[i]));
-            assert!(offset_mm.iter().all(|x| x.abs() < 50.));
-            c.manual_calibration(Change::Offset { id, offset_mm })
-                .unwrap();
-            let Step::Apply { command, .. } = poll(&c, &room, &r, Some(desired)) else {
-                panic!()
-            };
-            desired = command;
-            r.effective = Some(command);
-            let observed = coarse.compose(command).compose(raw);
-            assert!(observed.distance(at(goal)).0 < 1e-9);
-            r.targets[1].display = Some(observed);
-            poll(&c, &room, &r, Some(desired));
-            c.manual_calibration(Change::Sample { id }).unwrap();
-            poll(&c, &room, &r, Some(desired));
-        }
-        let result = c.status(true).manual.unwrap().fit.unwrap();
-        assert!(result.transform.close(actual));
-        c.manual_calibration(Change::Apply { id }).unwrap();
-        let Step::Apply { command, .. } = poll(&c, &room, &r, Some(desired)) else {
-            panic!()
-        };
-        assert!(coarse.compose(command).close(actual));
-        r.effective = Some(command);
-        let raw = r.targets[1].pose.unwrap();
-        r.targets[1].display = Some(actual.compose(raw));
-        // Never commit if the external offset disappeared before readback.
-        r.targets[1].display = Some(command.compose(raw));
-        assert!(matches!(poll(&c, &room, &r, Some(command)), Step::Wait));
-        assert!(!c.status(true).can_add);
-        r.targets[1].display = Some(actual.compose(raw));
-        let Step::Commit {
-            effective,
-            outside,
-            imported: false,
-        } = poll(&c, &room, &r, Some(command))
-        else {
-            panic!()
-        };
-        assert!(outside.close(coarse));
-        assert!(effective.close(actual));
+    fn rejects_removed_import_command() {
+        assert!(serde_json::from_str::<Change>(r#"{"action":"import"}"#).is_err());
     }
 
     #[test]
-    fn saved_profile_is_a_total_transform_whether_live_or_inactive() {
+    fn selected_device_offset_blocks_fine_tuning_without_stations() {
         let saved = Rigid::pose([3., 0., -1., 0., 0.6, 0., 0.8]).unwrap();
-        for outside in [ID, saved, at([4., 0., 0.])] {
-            let (c, _, room, mut r) = create(ID);
-            {
-                let mut s = c.state.lock().unwrap();
-                let m = s.manual.as_mut().unwrap();
-                m.importing = true;
-                m.start.base = saved;
-            }
-            r.applied = false;
-            r.effective = None;
-            r.targets[1].display = Some(outside);
-            for _ in 0..3 {
-                poll(&c, &room, &r, None);
-            }
-            let Step::Apply { command, .. } = poll(&c, &room, &r, None) else {
-                panic!()
-            };
-            assert!(outside.compose(command).close(saved));
-            r.applied = true;
-            r.effective = Some(command);
-            r.targets[1].display = Some(saved);
-            let Step::Commit {
-                effective,
-                imported: true,
-                ..
-            } = poll(&c, &room, &r, Some(command))
-            else {
-                panic!()
-            };
-            assert!(effective.close(saved));
+        let (c, _, room, mut r) = create(ID);
+        r.targets[1].display = Some(saved);
+        let mut state = c.state.lock().unwrap();
+        let m = state.manual.as_mut().unwrap();
+        for _ in 0..3 {
+            assert!(matches!(
+                m.step(&r, &room, None, Instant::now()),
+                Ok(Step::Wait)
+            ));
         }
+        assert!(m.step(&r, &room, None, Instant::now()).is_err());
     }
 
     #[test]
@@ -723,15 +578,9 @@ mod tests {
         assert!(c.take_request().is_none());
         reply.effective = Some(command);
         reply.targets[1].display = Some(command.compose(reply.targets[1].pose.unwrap()));
-        let Step::Commit {
-            effective,
-            outside,
-            imported: false,
-        } = poll(&c, &room, &reply, Some(desired))
-        else {
+        let Step::Commit { effective } = poll(&c, &room, &reply, Some(desired)) else {
             panic!()
         };
-        assert_eq!(outside, ID);
         assert_eq!(effective, command);
         let profile = Profile::capture(key, String::new(), [0.; 3], &room, effective);
         let recovered =

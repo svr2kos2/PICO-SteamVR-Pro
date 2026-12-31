@@ -32,7 +32,8 @@ std::string_view message(std::string_view text) {
     return text;
 }
 
-std::string json(const Reply& result,const std::vector<openhouse::Base>& bases,bool marker) {
+std::string json(const Reply& result,const std::vector<openhouse::Base>& bases,bool marker,
+                 const Monitor& monitor,bool verified) {
     std::ostringstream line;
     line<<std::boolalpha<<std::setprecision(17)
         <<"{\"ok\":"<<result.error.empty()<<",\"universe\":"<<result.universe
@@ -46,6 +47,11 @@ std::string json(const Reply& result,const std::vector<openhouse::Base>& bases,b
         for (auto& row:pose) for (double v:row) { line<<sep<<v; sep=","; }
         line<<']';
     };
+    line<<",\"external\":"<<(monitor.outside!=identity);
+    if (verified) {
+        line<<",\"total\":";
+        writeMatrix(*result.total);
+    }
     if (result.delta) {
         line<<",\"delta\":";
         writeMatrix(*result.delta);
@@ -129,13 +135,23 @@ int main(int argc,char** argv) try {
     sender.connect(pid);
     Session session(observer,sender,[&] { return captureOrigin(*system,ready,pid); });
     ManualMarker marker{vr::VROverlay()};
+    Monitor monitor;
     std::string line;
     while (std::getline(std::cin,line)) {
         marker.route(line);
+        const auto stamp=sender.feedbackStamp();
         const auto result=session.execute(line);
+        // A reset can clear the proxy lease while SteamVR still holds the
+        // old pose. Never interpret a command's own readback as an offset.
+        const bool verified=monitor.observe(result,
+            (line=="status" || line.starts_with("manual ")) &&
+            stamp==sender.feedbackStamp() && !(stamp&1) &&
+            sender.replayed(result.stationMask,result.applied),GetTickCount64());
+        // Monitoring and fusion stay live even with alignment switched off.
+        sender.monitor(result.stationMask,monitor.outside);
         const bool visible=marker.update(result);
         if (!result.error.empty()) std::cerr<<"Alignment: "<<result.error<<'\n';
-        if (!(std::cout<<json(result,openhouse::readRoom(pid,result.universe),visible)<<std::endl)) break;
+        if (!(std::cout<<json(result,openhouse::readRoom(pid,result.universe),visible,monitor,verified)<<std::endl)) break;
     }
     return 0;
 } catch (const std::exception& error) {

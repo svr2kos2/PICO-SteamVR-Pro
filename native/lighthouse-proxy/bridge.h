@@ -141,6 +141,7 @@ public:
                 slot.refresh=true;
                 flush(id,slot);
             }
+            correction.replayComplete();
             provider->RunFrame();
             origin.poll(host,log);
         }

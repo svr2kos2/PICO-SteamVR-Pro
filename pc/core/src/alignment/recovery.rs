@@ -7,44 +7,31 @@ struct Pending {
     id: u32,
     deadline: Instant,
     space: Space,
-    transform: Rigid,
+    external: bool,
 }
 
-/// The driver receives only the correction it owns. The session and anchor
-/// store use the entire transform, including any measured external offset.
+// All local sources share one driver correction. An external transform
+// is observed separately and never enters this lease.
 #[derive(Clone, Copy)]
 enum Basis {
     Anchor(Key),
-    Local { imported: bool, outside: Rigid },
+    Manual,
 }
 impl Basis {
-    // The external tool, if active, runs *after* our driver. Rebase the
-    // whole result E*T to Y*E*T, then express it in the driver's frame.
-    fn lift(self, dy: f64) -> Rigid {
-        let mut shift = rooms::ID;
-        shift.0[7] = dy;
-        match self {
-            Self::Anchor(_) => shift,
-            Self::Local { outside, .. } => outside.inverse().compose(shift).compose(outside),
-        }
-    }
     fn key(self) -> Option<Key> {
         match self {
             Self::Anchor(key) => Some(key),
-            Self::Local { .. } => None,
+            Self::Manual => None,
         }
     }
     fn current(self, effective: Rigid) -> Current {
-        let (source, outside) = match self {
-            Self::Anchor(_) => ("anchor", rooms::ID),
-            Self::Local { imported, outside } => {
-                (if imported { "imported" } else { "manual" }, outside)
-            }
-        };
         Current {
-            source,
-            transform: outside.compose(effective),
-            external: outside != rooms::ID,
+            source: match self {
+                Self::Anchor(_) => "anchor",
+                Self::Manual => "manual",
+            },
+            transform: effective,
+            external: false,
         }
     }
 }
@@ -206,7 +193,7 @@ pub(super) fn worker(control: &Control, stop: &AtomicBool, source: Source) -> io
             thread::park_timeout(Duration::from_secs(1));
         } else {
             let manual = control.state.lock().unwrap().manual.is_some();
-            thread::park_timeout(Duration::from_millis(if manual { 50 } else { 175 }));
+            thread::park_timeout(Duration::from_millis(if manual { 50 } else { 100 }));
         }
     }
     Ok(())
@@ -297,13 +284,9 @@ impl Recovery<'_> {
             self.reset(agent, a == Action::Pause)?;
         }
         let lift = if dy != 0. {
-            // A pending snapshot and the anchor it will be paired with
-            // must move together. Never write Y into stored anchor data.
-            if let Some(pending) = &mut self.mode.pending {
-                pending.transform.0[7] += dy;
-            }
             self.mode.active.as_mut().map(|active| {
-                let shift = active.basis.lift(dy);
+                let mut shift = rooms::ID;
+                shift.0[7] = dy;
                 active.delta = shift.compose(active.delta);
                 active.pending_fit = None;
                 if let Some(preview) = &mut self.mode.preview {
@@ -320,7 +303,7 @@ impl Recovery<'_> {
             self.cancel_create();
         }
         // A lost anchor can invalidate an anchor-based correction, never
-        // an independent manual/imported correction or an in-progress edit.
+        // an independent manual correction or an in-progress edit.
         if report.is_none()
             && manual.is_none()
             && self
@@ -344,11 +327,39 @@ impl Recovery<'_> {
             "database"
         });
         stations::describe(&mut s, &reply, observed.as_ref().ok());
+        s.external_active = reply.external;
         if !enabled || !self.control.state.lock().unwrap().live(epoch) {
             self.publish(s);
             return Ok(());
         }
         s.devices = reply.devices;
+        let total = reply.total.filter(|m| m.valid());
+        // Never expose E*A as a usable snapshot while relinquishing A.
+        // Reset also cancels any preview, local pin and physical hand lock.
+        if reply.external
+            && (reply.applied
+                || manual.is_some()
+                || self.mode.active.is_some()
+                || self.mode.preview.is_some())
+        {
+            self.reset(agent, self.mode.paused)?;
+            s.set("external", "正在撤销本地变换，等待 SteamVR 确认。");
+            self.publish(s);
+            return Ok(());
+        }
+        if matches!(action, Some((Action::Add | Action::Update, _)))
+            && self.control.state.lock().unwrap().status.external_active != reply.external
+            || self
+                .mode
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.external != reply.external)
+        {
+            self.cancel_create();
+            s.set("error", "校准来源已切换，未保存锚点。");
+            self.publish(s);
+            return Ok(());
+        }
         if !reply.applied
             && let Some(active) = self.mode.active.as_mut()
             && active.basis.key().is_none()
@@ -373,7 +384,10 @@ impl Recovery<'_> {
                 if !active.same_room(room) {
                     self.reset(agent, false)?;
                     s.set("waiting", "Lighthouse 房间已变化，正在重新核对。");
-                } else if reply.ok && reply.devices > 0 {
+                } else if reply.ok
+                    && reply.devices > 0
+                    && (room.live_count() == 0 || total.is_some())
+                {
                     let correction = active.delta;
                     if !self.send_correction(agent, room, correction)? {
                         return Ok(());
@@ -461,7 +475,18 @@ impl Recovery<'_> {
                 external: false,
             }),
         };
-        s.can_manual = s.manual_start.is_some();
+        if reply.external {
+            s.current = total.map(|transform| Current {
+                source: "external",
+                transform,
+                external: true,
+            });
+        } else if let (Some(current), Some(measured)) = (&mut s.current, total) {
+            current.transform = measured;
+        }
+        s.can_manual = !reply.external
+            && s.manual_start.is_some()
+            && (space.live_count() == 0 || total.is_some());
         let mut leveled = space.clone();
         if let Some(active) = &self.mode.active {
             let trim = active.trim(&reply);
@@ -483,16 +508,28 @@ impl Recovery<'_> {
 
         if let Some(r) = &report {
             if self.mode.pending.is_some() {
-                return self.finish_create(s, &space, r);
+                return self.finish_create(s, &space, r, total);
             }
+            s.can_add = total.is_some() && space.live_count() > 0;
             if let Some((Action::Add | Action::Update, key)) = action {
                 return self.capture(s, space, r, key);
             }
-            s.can_add = space.live_count() > 0;
-            s.can_pause = !self.mode.paused;
-            s.can_resume = self.mode.paused;
+            s.can_pause = !reply.external && !self.mode.paused;
+            s.can_resume = !reply.external && self.mode.paused;
         }
-        if let Some(active) = &self.mode.active
+        if reply.external {
+            s.set(
+                "external",
+                if total.is_some() {
+                    ""
+                } else {
+                    "正在等待基站回读一致，暂时无法保存锚点。"
+                },
+            );
+        } else if self.mode.active.is_none() && space.live_count() > 0 && total.is_none() {
+            s.current = None;
+            s.set("waiting", "正在核对 SteamVR 实际变换。");
+        } else if let Some(active) = &self.mode.active
             && active.basis.key().is_none()
         {
             // Keep station/anchor diagnostics above, but never let an old
@@ -655,14 +692,14 @@ impl Recovery<'_> {
                     },
                 );
             }
-            Ok(manual::Step::Commit {
-                effective,
-                outside,
-                imported,
-            }) => {
+            Ok(manual::Step::Commit { effective }) => {
                 // Renew the lease and release the controller lock *before*
                 // advertising a committed transform or accepting another edit.
                 let released = agent.request("status")?;
+                if released.external {
+                    self.reset(agent, self.mode.paused)?;
+                    return Ok(());
+                }
                 if !released.ok || !released.applied || released.universe != space.universe {
                     return Err(io::Error::other("失去对齐许可，无法确认当前变换。"));
                 }
@@ -671,7 +708,7 @@ impl Recovery<'_> {
                     drop(state);
                     return self.restore_preview(agent, space, &released);
                 }
-                let basis = Basis::Local { imported, outside };
+                let basis = Basis::Manual;
                 let proxy = reply
                     .effective
                     .expect("commit requires confirmed correction");
@@ -692,7 +729,7 @@ impl Recovery<'_> {
                     ..basis.current(proxy)
                 });
                 s.applied = true;
-                s.can_add = space.live_count() > 0;
+                s.can_add = released.total.is_some_and(Rigid::valid) && space.live_count() > 0;
                 s.can_manual = s.manual_start.is_some();
                 s.set("active", "");
                 state.status = s;
@@ -720,7 +757,7 @@ impl Recovery<'_> {
     ) -> io::Result<()> {
         let Some(current) = s
             .current
-            .filter(|c| c.transform.valid() && space.live_count() > 0)
+            .filter(|c| s.can_add && c.transform.valid() && space.live_count() > 0)
         else {
             s.set("waiting", "等待驱动确认变换和基站位姿。");
             self.publish(s);
@@ -740,19 +777,26 @@ impl Recovery<'_> {
             id,
             deadline: Instant::now() + Duration::from_secs(25),
             space,
-            transform: current.transform,
+            external: current.external,
         });
         s.set("creating", "正在创建锚点。");
+        s.can_add = false;
         s.can_cancel = true;
         s.can_manual = false;
         state.status = s;
         Ok(())
     }
 
-    fn finish_create(&mut self, mut s: Status, space: &Space, r: &Report) -> io::Result<()> {
+    fn finish_create(
+        &mut self,
+        mut s: Status,
+        space: &Space,
+        r: &Report,
+        total: Option<Rigid>,
+    ) -> io::Result<()> {
         let pending = self.mode.pending.as_ref().unwrap();
-        // Snapshot the entire transform and the corresponding live bases
-        // together. The anchor may take several frames to localize.
+        // The headset may take several frames to localize. Pair the latest
+        // verified transform with the raw bases from that very same poll.
         if !pending.space.same_driver(space)
             || !pending.space.same_frame(space)
             || Instant::now() > pending.deadline
@@ -768,8 +812,12 @@ impl Recovery<'_> {
                 headset: r.headset,
                 anchor: r.created,
             };
-            let p = self.mode.pending.take().unwrap();
-            return self.save(p.space, r, key, p.transform);
+            if let Some(transform) = total.filter(|_| space.live_count() > 0) {
+                self.mode.pending = None;
+                return self.save(space.clone(), r, key, transform);
+            }
+            s.set("creating", "正在等待 SteamVR 确认当前变换。");
+            s.can_cancel = true;
         } else {
             s.set("creating", "正在等待头显定位新锚点。");
             s.can_cancel = true;

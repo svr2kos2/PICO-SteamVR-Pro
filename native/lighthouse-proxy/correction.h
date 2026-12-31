@@ -51,6 +51,9 @@ struct Command {
     // The low six bits name one slot. New requests get a fresh generation
     // so delayed callbacks cannot acknowledge a replacement selection.
     uint64_t pin,pinTick,shown;
+    // Independent of the application permit. Only the fused source selector
+    // and optical submission consume this measurement, never real devices.
+    uint64_t survey,surveyTick,refresh,replayed,outside[3][4];
 };
 inline bool freshPin(uint64_t tick,uint64_t now) {
     return now>=tick && now-tick<manualLeaseMs;
@@ -89,7 +92,7 @@ protected:
     }
     bool map(uint32_t pid,bool create) {
         wchar_t name[80]{};
-        swprintf_s(name,L"Local\\PSVRP_Pro_AlignControl_4_%u",pid);
+        swprintf_s(name,L"Local\\PSVRP_Pro_AlignControl_5_%u",pid);
         if (create) {
             file=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Command),name);
             if (file && GetLastError()==ERROR_ALREADY_EXISTS) unmap(); // never adopt old commands
@@ -133,6 +136,23 @@ public:
             detail::store(cmd->stations,0);
         }
         permit.close();
+    }
+    uint64_t feedbackStamp() const { return detail::load(cmd->feedback); }
+    bool replayed(uint64_t stations,bool applied) const {
+        using detail::load;
+        const auto survey=load(cmd->survey);
+        return stations && survey && survey==load(cmd->replayed) && stations==load(cmd->refresh) &&
+            (applied ? accepted() && stations==load(cmd->stations) : !load(cmd->accepted));
+    }
+    void monitor(uint64_t stations,const Matrix& outside) {
+        using namespace detail;
+        requireRigid(outside);
+        const auto next=(load(cmd->survey)&~uint64_t{1})+2;
+        store(cmd->survey,next-1);
+        store(cmd->refresh,stations&~uint64_t{1});
+        writeMatrix(cmd->outside,outside);
+        store(cmd->surveyTick,GetTickCount64());
+        store(cmd->survey,next);
     }
     // This lease can select a source, never authorize an offset. Only
     // manual polls extend it. An apply leaves the current selection alone.
@@ -270,6 +290,22 @@ inline std::optional<Matrix> levelChange(const Matrix& reference,const vr::Drive
     return trim;
 }
 
+inline vr::DriverPose_t worldPose(const vr::DriverPose_t& pose,const Matrix& matrix,const vr::HmdQuaternion_t& a) {
+    // Compose only the world transform. The driver's local velocities,
+    // IMU pose, device-local offsets, and timestamps must remain intact.
+    auto out=pose;
+    const auto& b=pose.qWorldFromDriverRotation;
+    out.qWorldFromDriverRotation={
+        a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z, a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+        a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x, a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w};
+    for (int i=0;i<3;++i) {
+        out.vecWorldFromDriverTranslation[i]=matrix[i][3];
+        for (int j=0;j<3;++j)
+            out.vecWorldFromDriverTranslation[i]+=matrix[i][j]*pose.vecWorldFromDriverTranslation[j];
+    }
+    return out;
+}
+
 class Receiver final : private detail::ControlMap {
     detail::Permit permit;
     struct State {
@@ -282,6 +318,32 @@ class Receiver final : private detail::ControlMap {
     HANDLE agent=nullptr;
     uint64_t seen=0,lastTick=0;
     bool openhouse=false;
+    uint64_t survey=0,surveyTick=0;
+    Matrix outside=identity;
+    uint64_t monitor(uint64_t now) noexcept {
+        using namespace detail;
+        const auto next=load(cmd->survey);
+        if (next && !(next&1) && next!=survey) {
+            const auto tick=load(cmd->surveyTick),mask=load(cmd->refresh);
+            const auto m=readMatrix(cmd->outside);
+            if (next==load(cmd->survey) && tick<=now+32 && now<tick+leaseMs) {
+                try { requireRigid(m); } catch (...) { return 0; }
+                survey=next;
+                surveyTick=tick;
+                AcquireSRWLockExclusive(&lock);
+                outside=m;
+                ReleaseSRWLockExclusive(&lock);
+                return mask&~uint64_t{1};
+            }
+        }
+        if (surveyTick && now>=surveyTick+leaseMs) {
+            surveyTick=0;
+            AcquireSRWLockExclusive(&lock);
+            outside=identity;
+            ReleaseSRWLockExclusive(&lock);
+        }
+        return 0;
+    }
     std::atomic<uint32_t> watched{};
     std::atomic<uint64_t> pending{};
 
@@ -328,7 +390,8 @@ public:
         if (!map(server,true)) return false;
         openhouse=GetEnvironmentVariableW(L"PSVRP_OPENHOUSE_ROOM",value,2)==1 && *value==L'1';
         pending.store(0);
-        seen=lastTick=0;
+        seen=lastTick=survey=surveyTick=0;
+        outside=identity;
         detail::store(cmd->server,server);
         return true;
     }
@@ -429,7 +492,17 @@ public:
     uint64_t poll(uint64_t now,Inspect inspect) noexcept {
         if (!cmd) return 0;
         update(now,inspect);
-        return pending.exchange(0);
+        return pending.exchange(0)|monitor(now);
+    }
+    void replayComplete() noexcept {
+        if (cmd && survey && detail::load(cmd->replayed)!=survey)
+            detail::store(cmd->replayed,survey);
+    }
+    Matrix external() noexcept {
+        AcquireSRWLockShared(&lock);
+        const auto result=outside;
+        ReleaseSRWLockShared(&lock);
+        return result;
     }
     uint64_t poll(uint64_t now=GetTickCount64()) noexcept {
         return poll(now,[](uint32_t,auto accept) { accept(nullptr); });
@@ -449,18 +522,7 @@ public:
         const auto a=current.q;
         ReleaseSRWLockShared(&lock);
         if (!selected) return false;
-        // Compose only the world transform. The driver's local velocities,
-        // IMU pose, device-local offsets, and timestamps must remain intact.
-        out=pose;
-        const auto& b=pose.qWorldFromDriverRotation;
-        out.qWorldFromDriverRotation={
-            a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z, a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
-            a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x, a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w};
-        for (int i=0;i<3;++i) {
-            out.vecWorldFromDriverTranslation[i]=matrix[i][3];
-            for (int j=0;j<3;++j)
-                out.vecWorldFromDriverTranslation[i]+=matrix[i][j]*pose.vecWorldFromDriverTranslation[j];
-        }
+        out=worldPose(pose,matrix,a);
         return true;
     }
 };

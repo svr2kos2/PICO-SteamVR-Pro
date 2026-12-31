@@ -16,15 +16,13 @@
   let serial = $state("");
   let ending = $state<number | null>(null);
   const confirming = $derived(ending !== null && ending === session?.id);
-  const disabled = $derived(busy || confirming || session?.measuring);
+  const disabled = $derived(busy || alignment.external_active || alignment.current?.external || confirming || session?.measuring);
   const device = $derived(targets.find(t => t.serial === (session?.serial ?? serial)));
   const setupHelp = "从当前变换开始，无需锚点。手追接管时也能选择已定位的实体手柄。校准期间会锁定所选实体手柄，应用或取消后自动解除。微调会临时移动全部 Lighthouse 设备。";
   const sampleHelp = "打开透视，保持设备静止，调整偏移让模型或十字标记对准实物。至少选 3 个分散且不共线的位置。应用或取消后会自动解除手柄锁定。";
 
-  // An import uses a device chosen by the core. Keep the user's own choice
-  // across imports, temporary tracking loss, and completed calibrations.
   $effect(() => {
-    if (session && !session.importing) serial = session.serial;
+    if (session) serial = session.serial;
   });
 
   function deviceName(t: ManualTarget) {
@@ -54,9 +52,9 @@
 <section class="manual" aria-labelledby="manual-title">
   <div class={["line", { setup: !session }]}>
     <div class="card-title">
-      {#if session?.importing || session?.fitted}
+      {#if session?.fitted}
         <span class="tile"><LoaderCircle class="spin" size={16}/></span>
-        <h3 id="manual-title" role="status">{session.importing ? "正在导入 Space Calibrator，请放稳设备" : "正在确认拟合"}</h3>
+        <h3 id="manual-title" role="status">正在确认拟合</h3>
       {:else}
         <span class="tile"><Crosshair size={16}/></span>
         <h3 id="manual-title">手动多点校准</h3>
@@ -83,20 +81,22 @@
         <button class="secondary" disabled={busy} onclick={() => send({ action: "end", id: session.id })}>确认放弃</button>
       {:else}
         <button class="secondary" disabled={busy} title="恢复之前的变换并解除实体手柄锁定"
-          onclick={() => !session.fitted && !session.importing && session.points.length
+          onclick={() => !session.fitted && session.points.length
             ? ending = session.id : send({ action: "end", id: session.id })}>
-          {session.importing ? "取消导入" : "取消校准"}
+          取消校准
         </button>
       {/if}
     {/if}
   </div>
   {#if !session}
-    {#if device && !device.valid}
+    {#if alignment.external_active || alignment.current?.external}
+      <p>撤销外部变换后可重新开始校准</p>
+    {:else if device && !device.valid}
       <p>请保持头显和实体设备可追踪</p>
     {:else if !alignment.can_manual && device}
       <p>等待确认房间和当前变换</p>
     {/if}
-  {:else if session.importing || session.fitted}
+  {:else if session.fitted}
     {#if error || session.message}
       <p class="warning" role="alert">{error || session.message}</p>
     {:else if !device?.valid}

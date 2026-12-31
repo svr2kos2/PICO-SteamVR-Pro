@@ -536,6 +536,19 @@ void testStaticStation() {
     writer.reset();
     bridge.RunFrame();
     check(host.updates==15,"replayed an out-of-range station");
+    writer.monitor(station,identity);
+    bridge.RunFrame();
+    check(host.updates==15,"monitor resurrected a lost station");
+    raw.result=TrackingResult_Running_OK;
+    emit();
+    const auto sequence=reader.read(slot)->sequence;
+    writer.monitor(station,turn);
+    check(!writer.replayed(station,false),"premature replay acknowledgement");
+    bridge.RunFrame();
+    bridge.RunFrame();
+    expect(17,1,-.75);
+    check(writer.replayed(station,false) && reader.read(slot)->sequence==sequence,
+          "monitor replay changed raw observation");
     bridge.Cleanup();
 }
 

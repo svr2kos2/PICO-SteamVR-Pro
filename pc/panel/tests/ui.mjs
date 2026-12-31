@@ -1057,7 +1057,7 @@ async function checkAlignment(page, text) {
       private_steamvr: true, phase: "listening",
       alignment: {
         enabled: false, catalog_ready: false, cached: false, phase: "disabled", message: "", devices: 0,
-        saved: 1, applied: false, can_add: false, can_cancel: false, current: null, can_import: false,
+        saved: 1, applied: false, can_add: false, can_cancel: false, current: null,
         position_error_mm: null, angle_error_deg: null,
         station_universe: null, station_status_known: false, online_stations: 0, valid_stations: 0, stations: [],
         anchors: [{
@@ -1150,7 +1150,7 @@ async function checkAlignment(page, text) {
   assert.equal(await page.getByText(/保存锚点需要至少一台基站/).count(), 0);
   assert(await text("单位变换").isVisible());
   assert(await text("使用当前变换").isVisible());
-  assert(await text("导入 Space Calibrator").isDisabled());
+  assert.equal(await text("导入 Space Calibrator").count(), 0);
   await checkHelp(page, "空间锚点", /添加、绑定或更新锚点.*当前变换.*保存到头显/);
   assert(await page.getByText(/等待 Lighthouse 设备上线并识别当前房间/).isVisible());
   assert.equal(await page.getByText(/当前基站在线|基站移动/).count(), 0);
@@ -1440,7 +1440,7 @@ async function checkManualCalibration(page, text) {
     window.manualChanges = [];
     window.testState.phase = "streaming";
     Object.assign(window.testState.alignment, {
-      enabled: true, catalog_ready: false, cached: false, phase: "syncing", can_manual: true, can_import: true,
+      enabled: true, catalog_ready: false, cached: false, phase: "syncing", can_manual: true,
       current: { source: "identity", transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] },
       position_error_mm: null, angle_error_deg: null, applied: false,
       message: "", valid_stations: 0, can_add: false, can_cancel: false,
@@ -1458,7 +1458,6 @@ async function checkManualCalibration(page, text) {
     await text("刷新状态").click();
   };
   const choose = page.getByLabel("Lighthouse 采样设备");
-  const importButton = text("导入 Space Calibrator");
   const start = text("开始校准");
   const sample = text("采样");
   const alignment = page.getByRole("region", { name: "空间对齐", exact: true });
@@ -1467,10 +1466,10 @@ async function checkManualCalibration(page, text) {
   assert.equal(await alignment.locator(".settings-card").count(), 0);
   assert.equal(await page.getByRole("combobox", { name: "起点" }).count(), 0);
   const current = page.getByRole("region", { name: "当前变换", exact: true });
-  await checkHelp(page, "当前变换", /Lighthouse 到 PICO.*调平.*静态档案并立即应用/);
+  await checkHelp(page, "当前变换", /Lighthouse 到 PICO.*调平.*基站回读/);
   await checkHelp(page, "手动多点校准", /从当前变换开始.*无需锚点.*手追接管.*实体手柄.*自动解除/);
   assert(await current.getByText("单位变换").isVisible());
-  assert(await importButton.isEnabled());
+  assert.equal(await text("导入 Space Calibrator").count(), 0);
   assert(await text("添加锚点").isDisabled());
   assert(await start.isDisabled());
   await choose.selectOption("LHR-INDEX");
@@ -1479,33 +1478,17 @@ async function checkManualCalibration(page, text) {
   await choose.selectOption(serial);
   assert(await start.isEnabled());
   const manual = { id, serial, offset_mm: [0, 0, 0], ready: true, fitted: false, points: [], message: "" };
-  // Both commands work before permission or catalog sync. An automatic
-  // device choice on import must not replace the user's explicit selection.
+  // The current transform and manual calibration work without catalog sync.
   await page.evaluate(() => { window.testState.alignment.targets[0].valid = true; });
-  const importing = { ...manual, id: 15, importing: true, serial: "LHR-INDEX", ready: false };
-  await reply({ manual: importing, can_manual: false, can_import: false });
-  await importButton.click();
-  assert(await text("正在导入 Space Calibrator，请放稳设备").isVisible());
-  assert(await text("取消导入").isEnabled());
-  assert(await importButton.isDisabled());
-  assert.equal(await sample.count(), 0);
-  assert.equal(await text("归零").count(), 0);
-  await reply({ manual: null, can_manual: true, can_import: true });
-  await text("取消导入").click();
-  assert(await current.getByText("单位变换").isVisible());
-  assert.equal(await choose.inputValue(), serial);
-  await reply({ manual: { ...importing, id: 16 }, can_manual: false, can_import: false });
-  await importButton.click();
-  const imported = { source: "imported", transform: [1, 0, 0, 1.234567, 0, 1, 0, -0.02, 0, 0, 1, -0.1] };
-  await refresh({ manual: null, phase: "active", applied: true, current: imported, can_manual: true, can_import: true });
-  assert(await text("Space Calibrator").isVisible());
+  const previous = { source: "manual", transform: [1, 0, 0, 1.234567, 0, 1, 0, -0.02, 0, 0, 1, -0.1] };
+  await refresh({ phase: "active", applied: true, current: previous });
   assert(await text("已对齐").isVisible());
   assert.equal(await choose.inputValue(), serial);
   assert(await current.getByText(/X1.235/).isVisible());
   await current.locator("summary").click();
   assert.match(await current.locator("pre").innerText(), /1\.234567/);
   await current.locator("summary").click();
-  await reply({ phase: "manual", can_manual: false, can_import: false,
+  await reply({ phase: "manual", can_manual: false,
     manual: { ...manual, measuring: true, ready: false } });
   await start.click();
   assert.equal(await choose.count(), 0);
@@ -1521,7 +1504,6 @@ async function checkManualCalibration(page, text) {
   assert.match(await text("归零").getAttribute("title"), /回到起点/);
   await checkHelp(page, "手动多点校准", /对准实物.*不共线/);
   assert(await text("添加锚点").isDisabled());
-  assert(await importButton.isDisabled());
   const x = page.getByLabel("X 轴偏移（毫米）");
   await reply({ manual: { ...manual, offset_mm: [100, 0, 0], ready: false } });
   await page.getByRole("button", { name: "X 轴加100 毫米" }).click();
@@ -1575,14 +1557,21 @@ async function checkManualCalibration(page, text) {
   assert.equal(await sample.count(), 0);
   assert.equal(await text("继续调整").count(), 0);
   assert(await text("添加锚点").isDisabled());
-  const fitted = { source: "manual", transform: manual.fit.transform, external: true };
-  await refresh({ manual: null, current: fitted, phase: "active", can_manual: true, can_import: true });
+  const fitted = { source: "manual", transform: manual.fit.transform, external: false };
+  await refresh({ manual: null, current: fitted, phase: "active", can_manual: true });
   assert.equal(await choose.inputValue(), serial);
   assert(await start.isEnabled());
   assert(await current.getByText("手动校准").isVisible());
   assert(await current.getByText(/偏航90.00°/).isVisible());
-  assert(await current.getByText(/保持外部偏移不变.*恢复前请先撤销/).isVisible());
-  await checkHelp(page, "外部偏移", /锚点会记录完整结果.*避免重复应用/);
+  await refresh({ phase: "external", external_active: true, applied: false, catalog_ready: true,
+    current: { ...fitted, source: "external", external: true }, can_manual: false, can_add: true });
+  assert(await current.getByText("外部校准", { exact: true }).isVisible());
+  assert(await page.getByText(/已暂停自动对齐和手动校准/).isVisible());
+  assert(await start.isDisabled() && await choose.isDisabled());
+  assert(await text("添加锚点").isEnabled());
+  await checkHelp(page, "外部偏移", /实测变换.*自动对齐会恢复/);
+  await refresh({ phase: "active", external_active: false, applied: true, catalog_ready: false,
+    current: fitted, can_manual: true, can_add: false });
   assert(await text("添加锚点").isDisabled());
   await refresh({ phase: "error", message: "锚点档案无法同步" });
   assert(await text("已对齐").isVisible());
@@ -1606,7 +1595,7 @@ async function checkManualCalibration(page, text) {
   await text("更新锚点").click();
   assert(await page.getByRole("dialog").getByText(/将保存当前变换/).isVisible());
   // A confirmation must not silently save a different source.
-  await page.evaluate(value => { window.testState.alignment.current = value; }, imported);
+  await page.evaluate(value => { window.testState.alignment.current = value; }, { ...previous, source: "external", external: true });
   await text("确认更新").waitFor({ state: "detached", timeout: 2500 });
   await refresh({ current: fitted });
   await text("更新锚点").click();
@@ -1620,7 +1609,7 @@ async function checkManualCalibration(page, text) {
   // A tracked physical controller is usable even while hand input is active.
   await choose.selectOption("LHR-INDEX");
   const second = { ...manual, id: id + 1, serial: "LHR-INDEX" };
-  await reply({ manual: second, phase: "manual", can_manual: false, can_import: false });
+  await reply({ manual: second, phase: "manual", can_manual: false });
   await start.click();
   assert(await text("添加锚点").isDisabled());
   assert(await text("解除绑定").isDisabled());
@@ -1630,7 +1619,7 @@ async function checkManualCalibration(page, text) {
   await page.getByRole("button", { name: "删除采样点 2" }).click();
   await text("取消校准").click();
   assert(await sample.isDisabled());
-  await reply({ manual: null, phase: "active", can_manual: true, can_import: true });
+  await reply({ manual: null, phase: "active", can_manual: true });
   await text("确认放弃").click();
   await choose.waitFor();
   assert.equal(await choose.inputValue(), second.serial);
@@ -1646,7 +1635,6 @@ async function checkManualCalibration(page, text) {
   assert.equal(await sample.count(), 0);
   assert.equal(await text("手动多点校准").count(), 0);
   assert.deepEqual(await page.evaluate(() => window.manualChanges), [
-    { action: "import" }, { action: "end", id: 15 }, { action: "import" },
     { action: "start", serial }, { action: "offset", id, offset_mm: [100, 0, 0] },
     { action: "offset", id, offset_mm: [105.5, 0, 0] }, { action: "offset", id, offset_mm: [105.5, -10, 0] },
     { action: "offset", id, offset_mm: [105.5, -10, 1] }, { action: "offset", id, offset_mm: [0, 0, 0] }, { action: "center", id },

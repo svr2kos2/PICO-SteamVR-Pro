@@ -128,7 +128,13 @@ class FusedController final : public ITrackedDeviceServerDriver {
         const bool tracked=physical.deviceIsConnected && physical.poseIsValid &&
                            physical.result==TrackingResult_Running_OK && now<=realAt+48;
         pin=correction->physicalPin(id,tracked);
-        const bool next=selection.update(hand.grip,physical,palm,force || input->pressed(side),now,pinchEdge) || pin;
+        // Both sources share the same Lighthouse slot. Downstream hooks
+        // transform either one. Compare in PICO space, submit physical as-is
+        // and cancel only that downstream transform on the optical path.
+        const auto outside=correction->external();
+        const auto displayed=outside==alignment::identity ? physical :
+            alignment::worldPose(physical,outside,alignment::rotation(outside));
+        const bool next=selection.update(hand.grip,displayed,palm,force || input->pressed(side),now,pinchEdge) || pin;
         if (next && !selection.separating()) openAt=0;
         const bool change=next!=usingPhysical;
         if (change) {
@@ -155,6 +161,10 @@ class FusedController final : public ITrackedDeviceServerDriver {
         if (!usingPhysical && palm.poseIsValid && (newHand || change) && !input->optical(side,bones))
             palm=FusionSelection::palm(nullptr);
         current=usingPhysical ? physical : palm;
+        if (!usingPhysical && current.poseIsValid && outside!=alignment::identity) {
+            const auto undo=alignment::inverse(outside);
+            current=alignment::worldPose(palm,undo,alignment::rotation(undo));
+        }
         current.deviceIsConnected=true;
         send(lock);
     }

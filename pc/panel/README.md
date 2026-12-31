@@ -138,13 +138,13 @@ VRChat 的默认绑定用「左手掌摇杆」移动（`Move`），用「右手�
 
 个人环境下启动 SteamVR 时会加载 Lighthouse 代理。识别到 OpenHouse 时始终使用 [PSVRP 独立房间](../../docs/alignment.md#openhouse-独立房间)，沿用个人设置和绑定。原版 Lighthouse 不切换地图。
 
-「当前变换」显示本次串流已确认的 Lighthouse 到 PICO 变换及其来源。平移以米显示，旋转按偏航、俯仰、滚转（Y、X、Z）显示，展开「矩阵」可查看原始数值。PSVRP 根据可用锚点恢复校准，没有可用锚点时初始为单位变换。手动应用或导入后，最新结果优先，退出校准仍然生效。关闭再打开开关、重连或检测到定位参考重置后，程序重新按可用锚点恢复。未授权空间数据时，电脑只能依据连接和房间变化判断，头显重新居中后请[核对当前变换](../../docs/alignment.md#校准来源)。
+「当前变换」显示本次串流已确认的 Lighthouse 到 PICO 变换及其来源。平移以米显示，旋转按偏航、俯仰、滚转（Y、X、Z）显示，展开「矩阵」可查看原始数值。无外部变换时，PSVRP 根据可用锚点恢复校准，没有可用锚点时初始为单位变换。应用手动拟合后，最新结果优先，退出校准仍然生效。关闭再打开开关、重连或检测到定位参考重置后，程序重新按可用锚点恢复。未授权空间数据时，电脑只能依据连接和房间变化判断，头显重新居中后请[核对当前变换](../../docs/alignment.md#校准来源)。
 
-1. 打开至少一只实体 Lighthouse 手柄或 Tracker，等电脑识别当前房间并取得设备的有效位姿。**即使没有锚点或未授权空间数据，也能手动校准或导入档案。**
-2. 使用下方的[手动多点校准](#手动多点校准)，或放稳设备后点「导入 Space Calibrator」。程序只在点选导入时读取[匹配静态档案](../../docs/alignment.md#静态档案匹配条件)，并自动选择一台已定位的实体设备核对外部偏移。无需启动校准器。请确认档案适用于当前房间和地图。导入后仍可手动微调。
+1. 打开至少一只实体 Lighthouse 手柄或 Tracker，等电脑识别当前房间并取得设备的有效位姿。**即使没有锚点或未授权空间数据，也能手动校准。**
+2. 使用下方的[手动多点校准](#手动多点校准)，或在外部校准工具中完成对齐。在透视画面里核对手柄位置。
 3. 如果要在之后恢复当前对齐，请允许头显访问空间数据，等同步完成且**至少一台基站的驱动位姿有效**，再点「添加锚点」，或在已定位的锚点旁点「绑定对齐」「更新锚点」。头显保存校准中心和各有效基站相对于锚点的位置与朝向。建议等所有常用基站都有效后再保存。
 
-**外部偏移**　手动校准或导入时若检测到外部工具已施加偏移，本次连接中请保持偏移不变。程序只在下发给驱动时扣除这部分偏移，保存锚点使用完整结果，无需切换空间对齐开关。下次按锚点恢复前，请先[撤销外部偏移](../../docs/alignment.md#外部偏移)，避免叠加。
+**外部偏移**　检测到[外部变换](../../docs/alignment.md#外部偏移)后，面板会提示自动对齐和手动校准已暂停。此时仍可将实际生效的变换保存到锚点。撤销外部变换且基站回读确认后，自动对齐恢复。
 
 自动恢复时，PSVRP 按序列号匹配每枚可见且已绑定锚点的共同基站，用基站的位置和完整三轴旋转恢复对齐。新旧锚点都保留偏航、俯仰和滚转。基站布局、倾斜或锚点间偏差超限时，面板会提醒核对，已生效的对齐会继续。从锚点列表进入「详细信息」可查看基站偏差。
 
@@ -259,7 +259,7 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 `set_face` 提交完整的 `face.settings` 字段，与 `op` 同级。输出为 `vrchat`、`paused` 或 `external`。倍率用 0–300 的整数百分比，偏移用 −300 至 300 的整数（0.1°），平滑用 0–100 的整数毫秒。常规状态只返回设置、采集状态和输出状态。仅当正在追踪且「校准与预览」展开并可见时，面板独立请求 `face_preview`，每次完成后约 60 ms 再请求。响应的 `status` 包含校准后 102 字节的 `blob` 数组、`pitch` 和 `yaw` 角度。无有效样本时数组为空。
 
-`set_alignment` 接受布尔参数 `enabled`。开关显示 `alignment.enabled`。开启时可用 `alignment.current` 查看当前对齐，缺少此字段或值为 `null` 时暂无读数。`source` 的取值为 `identity`（单位变换）、`anchor`（锚点恢复）、`manual`（手动拟合）或 `imported`（静态档案导入）。`transform` 是按行排列的 3 × 4 Lighthouse 到 PICO 变换矩阵，平移以米计，包含调平补偿。`external` 为真时，本次连接需保持已检测到的外部偏移。
+`set_alignment` 接受布尔参数 `enabled`。开关显示 `alignment.enabled`。开启时可用 `alignment.current` 查看当前对齐，缺少此字段或值为 `null` 时暂无读数。`source` 的取值为 `identity`（单位变换）、`anchor`（锚点恢复）、`manual`（手动拟合）或 `external`（外部校准）。`transform` 是按行排列的 3 × 4 Lighthouse 到 PICO 变换矩阵，平移以米计，包含调平补偿。`alignment.external_active` 表示已检测到外部变换。基站回读尚未稳定时，`alignment.current` 可以为空。
 
 面板通过 `alignment_action` 发送 `add`、`cancel`、`update`、`forget`、`delete`、`preview` 或 `rename`。后五者使用 `alignment.anchors` 中的 `target` 定位记录，短标识 `anchor` 仅用于展示。`add` 使用当前变换新建锚点，`update` 使用当前变换绑定或更新锚点，两者都需先退出手动校准。`forget` 解除绑定，`delete` 要求锚点可见且 `can_delete` 为真。`rename` 另传 `name`，去除首尾空白后限 1 到 64 个字符，不能含控制字符。
 
@@ -267,10 +267,9 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 编辑锚点要求连接处于串流状态，`alignment.catalog_ready` 为真且 `alignment.cached` 为假。`phase` 为 `syncing` 时暂停修改。只读缓存也支持查看详情。点「详细信息」只发送一次 `alignment_details`，传入 32 位十六进制 `target`。面板核对响应中的 `alignment.details.target`，在弹窗内保留这次详情。常规状态轮询不请求锚点详情。
 
-`manual_calibration` 接收一个 `change` 对象，返回完整状态。`alignment.can_manual` 和 `alignment.can_import` 分别决定是否可开始手动校准或导入，均不依赖 `alignment.catalog_ready`。两者都要求已识别房间且有已定位的实体设备。
+`manual_calibration` 接收一个 `change` 对象，返回完整状态。`alignment.can_manual` 决定是否可开始手动校准，不依赖 `alignment.catalog_ready`。需要已识别房间、有已定位的实体设备且没有外部变换。
 
 - 手动校准发送 `{"op":"manual_calibration","change":{"action":"start","serial":"LHR-12345678"}}`。从 `alignment.targets` 选择有效设备，每台设备列出序列号 `serial`、是否为 Tracker 的 `tracker`、手柄侧别 `role` 和位姿有效性 `valid`。
-- 导入 Space Calibrator 发送 `{"op":"manual_calibration","change":{"action":"import"}}`，设备由核心选择。
 - 开始后，以下每个 `change` 都须携带本轮 `alignment.manual.id`。
 
 | `change.action` | 附加字段和行为 |
@@ -282,7 +281,7 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 | `apply` | 提交拟合变换，驱动确认后自动退出。 |
 | `end` | 取消本轮操作并恢复先前对齐。 |
 
-`alignment.phase` 为 `manual` 时，从 `alignment.manual` 读取所选设备 `serial`、偏移 `offset_mm` 和提示 `message`。`measuring` 表示正在核对外部偏移，`external` 为真表示检测到外部偏移。`importing` 表示正在导入，`fitted` 表示等待驱动和 SteamVR 确认拟合结果。准备、导入和确认期间均可用 `end` 取消。`ready` 表示设备有有效位姿且驱动已确认预览，移到眼前、采样和应用拟合需等待此标志。
+`alignment.phase` 为 `manual` 时，从 `alignment.manual` 读取所选设备 `serial`、偏移 `offset_mm` 和提示 `message`。`measuring` 表示正在核对外部偏移，`fitted` 表示等待驱动和 SteamVR 确认拟合结果。准备和确认期间均可用 `end` 取消。`ready` 表示设备有有效位姿且驱动已确认预览，移到眼前、采样和应用拟合需等待此标志。
 
 `points` 中的 `source_m` 与 `target_m` 分别是本轮 Lighthouse 空间和目视对齐后 PICO 空间中的 XYZ 位置，单位为米。拟合成功后，`fit.transform` 返回按行排列的 3 × 4 刚体变换，平移以米计。每个点的 `error_mm`、整体的 `fit.rms_mm` 和 `fit.max_mm` 都以毫米计。位置不够分散时没有 `fit`，请查看 `message`。
 

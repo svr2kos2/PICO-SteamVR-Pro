@@ -66,6 +66,8 @@ pub(super) struct Reply {
     pub online_stations: Option<usize>,
     pub applied: bool,
     pub effective: Option<Rigid>,
+    pub external: bool,
+    pub total: Option<Rigid>,
     pub level_serial: Option<String>,
     pub stations: Vec<super::rooms::Station>,
     pub station_states: Vec<super::stations::Device>,

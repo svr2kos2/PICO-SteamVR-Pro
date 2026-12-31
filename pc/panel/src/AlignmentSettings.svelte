@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Axis3d, CircleAlert, FileInput, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pencil, Plus, Trash2, View } from "@lucide/svelte";
+  import { Axis3d, CircleAlert, LoaderCircle, LocateFixed, MapPin, MapPinCheck, Pencil, Plus, Trash2, View } from "@lucide/svelte";
   import { alignmentPhase, alignmentPhases, transformSources, type Alignment, type AlignmentChange, type AnchorDetails, type SpatialAnchor } from "./model";
   import AnchorDialog from "./AnchorDialog.svelte";
   import AnchorDetailsDialog from "./AnchorDetailsDialog.svelte";
@@ -29,7 +29,8 @@
   const current = $derived(alignment.current);
   const catalogNote = $derived(phase === "active" && !alignment.catalog_ready &&
     alignment.phase !== phase && alignment.phase !== "conflict" ? alignment.message : "");
-  const warning = $derived(["blocked", "error", "conflict"].includes(phase));
+  const external = $derived(alignment.external_active || current?.external);
+  const warning = $derived(external || ["blocked", "error", "conflict"].includes(phase));
   const visible = $derived(anchors.filter(a => a.visible).length);
   const manageable = $derived(ready && !working);
   const manual = $derived(alignment.manual);
@@ -48,7 +49,7 @@
     const storage = "添加、绑定或更新锚点时，将当前变换和位姿有效的基站记录保存到头显。下次定位到锚点后可自动恢复对齐。";
     if (cached) return { text: "", help: "当前显示上次同步到这台电脑的锚点。连接头显并完成同步后可编辑。" };
     if (!live) return { text: alignment.enabled && !privateMode ? "连接头显后同步" : "开启空间对齐后可用", help: storage };
-    if (!ready) return { text: catalogNote || (syncing ? "" : "等待头显同步锚点"), help: "同步完成前也可以校准或导入。旧版头显客户端请更新后重连。" };
+    if (!ready) return { text: catalogNote || (syncing ? "" : "等待头显同步锚点"), help: "旧版头显客户端请更新后重连。" };
     if (manual) return { text: "本次操作结束后可保存", help: storage };
     if (manageable && !canAdd && !alignment.valid_stations) {
       return { text: "保存锚点需要至少一台基站的有效位姿", help: "请打开手柄或 Tracker，放到基站能看到的位置。" };
@@ -93,7 +94,7 @@
     <div>
       <div class="title-line">
         <h2 id="alignment-label">空间对齐</h2>
-        <Help label="空间对齐" text="开启后可手动多点校准或导入变换。头显锚点可自动恢复对齐，未授权锚点也能校准。关闭后撤销偏移并停止同步，独立的 OpenHouse 地图保持不变。旧版头显应用需更新后才能实时切换。"/>
+        <Help label="空间对齐" text="开启后可手动多点校准。头显锚点可自动恢复对齐，未授权锚点也能校准。关闭后撤销偏移并停止同步，独立的 OpenHouse 地图保持不变。旧版头显应用需更新后才能实时切换。"/>
         {#if alignment.enabled && !privateMode}
           <span class={["badge", { online: alignment.applied, warning }]} role="status">
             {#if warning}<CircleAlert size={16}/>
@@ -110,8 +111,14 @@
         {#if privateMode}
           <p>私有 SteamVR 实例不支持空间对齐</p>
         {:else if !alignment.enabled}
+          {#if external}<p>检测到外部变换，手柄融合继续使用实测变换。</p>{/if}
           {#if alignment.message}<p class="warning">{alignment.message}</p>{/if}
         {:else}
+          {#if external}
+            <p class="title-line">检测到外部变换，已暂停自动对齐和手动校准。
+              <Help label="外部偏移" text="可用实测变换添加、绑定或更新锚点。撤销外部变换并经基站确认后，自动对齐会恢复。仅关闭校准工具窗口可能仍会保留偏移。"/>
+            </p>
+          {/if}
           {#if locked}
             <p>当前操作结束后可切换</p>
           {/if}
@@ -148,7 +155,7 @@
           <div class="card-title">
             <span class="tile"><Axis3d size={17}/></span>
             <h3 id="transform-title">当前变换</h3>
-            <Help label="当前变换" text="本次会话从 Lighthouse 到 PICO 的变换，已计入调平补偿。旋转按偏航、俯仰、滚转（Y、X、Z）显示。导入会读取 Space Calibrator 已保存的静态档案并立即应用，不修改锚点。"/>
+            <Help label="当前变换" text="本次会话从 Lighthouse 到 PICO 的变换，已计入调平补偿。旋转按偏航、俯仰、滚转（Y、X、Z）显示。保存锚点时使用经基站回读确认的实际变换。"/>
           </div>
           {#if current}
             <span class="tag" title={activeAnchor?.name || undefined}>{transformSources[current.source]}{activeAnchor ? " · " + (activeAnchor.name || activeAnchor.anchor) : ""}</span>
@@ -156,19 +163,9 @@
             <span class="counts">等待定位</span>
           {/if}
         </div>
-        <button class="secondary" disabled={busy || !!manual || !alignment.can_import}
-          title="读取静态档案并应用到本次会话。请放稳已定位的手柄或 Tracker，以核对外部偏移。"
-          onclick={() => edit({ command: "manual_calibration", args: { change: { action: "import" } } })}>
-          <FileInput size={16}/>导入 Space Calibrator
-        </button>
       </div>
       {#if current}
         <div class="matrix"><PoseRow source="当前变换" matrix={current.transform} components/></div>
-        {#if current.external}
-          <p class="warning title-line">本次保持外部偏移不变，下次按锚点恢复前请先撤销。
-            <Help label="外部偏移" text="当前变换已包含外部工具施加的偏移。保存锚点会记录完整结果，下次使用锚点前请撤销外部偏移，避免重复应用。"/>
-          </p>
-        {/if}
       {/if}
     </section>
     {#if manual || alignment.can_manual !== undefined}
