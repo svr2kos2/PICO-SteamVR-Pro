@@ -3,8 +3,13 @@
 use serde::Serialize;
 use std::{
     io::{self, Read},
+    net::TcpStream,
+    os::windows::io::AsRawSocket,
+    ptr,
     time::{Duration, Instant},
 };
+
+use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Telemetry {
@@ -15,6 +20,11 @@ pub struct Telemetry {
     pub opaque_pct: f32,
     pub actual_mbps: f32,
     pub send_p95_ms: f32,
+    /// Windows TCP snapshot. Excludes separate audio sockets.
+    pub tcp_rtt_ms: Option<f32>,
+    /// Bytes retransmitted since the preceding successful reporting interval.
+    pub tcp_retrans_bytes: Option<u32>,
+    pub tcp_in_flight: Option<u32>,
     pub encode_p95_ms: f32,
     pub fresh_fps: f32,
     pub xr_fps: f32,
@@ -29,6 +39,8 @@ pub struct Telemetry {
     pub backlog: f32,
     pub received_gap_p95_ms: f32,
     pub receive_to_pred_ms: f32,
+    pub receive_to_pred_p95_ms: f32,
+    pub pose_to_pred_p95_ms: f32,
     pub pick_to_pred_ms: f32,
     pub pose_to_pred_ms: f32,
     /// Median signed pair arrival vs xrWaitFrame, wrapped to ±half a 90 Hz period.
@@ -96,6 +108,49 @@ impl Sample {
 
 const MAX_SAMPLES: usize = 192;
 const PERIOD_NS: u64 = 11_111_111;
+
+/// Owned by the TCP receiver, reset on every connection including resumes.
+#[derive(Default)]
+pub(super) struct TcpStats {
+    last_retrans: Option<u32>,
+}
+
+impl TcpStats {
+    pub(super) fn sample(&mut self, socket: &TcpStream, report: &mut Telemetry) {
+        let version = 0u32;
+        let mut info = TCP_INFO_v0::default();
+        let mut returned = 0u32;
+        let size = size_of::<TCP_INFO_v0>() as u32;
+        // SAFETY: synchronous ioctl on a borrowed live socket. Input and output
+        // point to distinct stack values of the advertised types and sizes.
+        let rc = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as _,
+                SIO_TCP_INFO,
+                ptr::from_ref(&version).cast(),
+                size_of::<u32>() as u32,
+                ptr::from_mut(&mut info).cast(),
+                size,
+                &mut returned,
+                ptr::null_mut(),
+                None,
+            )
+        };
+        self.apply((rc == 0 && returned == size).then_some(info), report);
+    }
+
+    fn apply(&mut self, info: Option<TCP_INFO_v0>, report: &mut Telemetry) {
+        report.tcp_rtt_ms = info.map(|i| i.RttUs as f32 / 1000.);
+        report.tcp_in_flight = info.map(|i| i.BytesInFlight);
+        let retrans = info.map(|i| i.BytesRetrans);
+        // BytesRetrans is a per-connection ULONG. Do not bridge an unavailable
+        // interval or treat the first cumulative counter as an interval delta.
+        report.tcp_retrans_bytes = retrans
+            .zip(self.last_retrans)
+            .map(|(now, prev)| now.wrapping_sub(prev));
+        self.last_retrans = retrans;
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Host {
@@ -171,13 +226,32 @@ pub(super) struct Window {
     revision: u64,
     start: Option<Sample>,
     rows: Vec<Sample>,
+    discard_through: u64,
+}
+
+pub(super) enum Feedback {
+    Pending,
+    Discontinuity,
+    Complete(Telemetry),
 }
 
 impl Window {
-    pub(super) fn push(&mut self, row: Sample) -> Option<Telemetry> {
+    /// RDY1 and XTM1 share a socket but have different writers. A delayed
+    /// report from the old decoder must never seed the new interval.
+    pub(super) fn resized(&mut self, last_sent: u64) {
+        self.discard_through = last_sent;
+        self.start = None;
+        self.rows.clear();
+        self.revision += 1;
+    }
+
+    pub(super) fn push(&mut self, row: Sample) -> Feedback {
+        if row.id <= self.discard_through {
+            return Feedback::Pending;
+        }
         let Some(first) = self.start else {
             self.start = Some(row);
-            return None;
+            return Feedback::Pending;
         };
         let prev = self.rows.last().unwrap_or(&first);
         if row.sequence != prev.sequence.wrapping_add(1)
@@ -188,12 +262,14 @@ impl Window {
         {
             self.start = Some(row);
             self.rows.clear();
-            return None;
+            // A skipped revision also disarms controllers that missed the gap.
+            self.revision += 1;
+            return Feedback::Discontinuity;
         }
         self.rows.push(row);
         let elapsed = row.display - first.display;
         if elapsed < 995_000_000 {
-            return None;
+            return Feedback::Pending;
         }
         self.revision += 1;
         let mut result = Telemetry {
@@ -262,6 +338,8 @@ impl Window {
         result.pair_gap_p95_ms = percentile(&mut skew, 95);
         result.backlog = percentile(&mut backlog, 95);
         result.received_gap_p95_ms = percentile(&mut gaps, 95);
+        result.receive_to_pred_p95_ms = percentile(&mut received, 95);
+        result.pose_to_pred_p95_ms = percentile(&mut pose, 95);
         result.receive_to_pred_ms = percentile(&mut received, 50);
         result.pose_to_pred_ms = percentile(&mut pose, 50);
         result.pick_to_pred_ms = percentile(&mut picked, 50);
@@ -271,7 +349,7 @@ impl Window {
         (result.phase_us, result.phase_spread_us) = phase(&mut phases);
         self.start = Some(row);
         self.rows.clear();
-        Some(result)
+        Feedback::Complete(result)
     }
 }
 
@@ -351,7 +429,7 @@ mod tests {
     #[test]
     fn every_submission_counts_but_only_fresh_pairs_affect_decode() {
         let mut w = Window::default();
-        let mut t = None;
+        let mut t = Feedback::Pending;
         for i in 0..=90 {
             let mut r = sample(i);
             if i % 3 == 2 {
@@ -369,7 +447,7 @@ mod tests {
             }
             t = w.push(r);
         }
-        let t = t.unwrap();
+        let Feedback::Complete(t) = t else { panic!() };
         assert_eq!(t.opaque_pct, 50.);
         assert_eq!((t.revision, t.samples, t.phase_samples), (1, 90, 59));
         assert!((t.fresh_fps - 60.).abs() < 0.01 && (t.xr_fps - 90.).abs() < 0.01);
@@ -385,11 +463,84 @@ mod tests {
             (33., 20.5, 77.)
         );
         assert!((t.phase_us + 500.).abs() < 0.1 && t.phase_spread_us < 0.1);
-        assert!(w.push(sample(92)).is_none());
+        assert!(matches!(w.push(sample(92)), Feedback::Discontinuity));
         for i in 93..182 {
-            assert!(w.push(sample(i)).is_none());
+            assert!(matches!(w.push(sample(i)), Feedback::Pending));
         }
-        assert_eq!(w.push(sample(182)).unwrap().revision, 2);
+        assert!(matches!(
+            w.push(sample(182)),
+            Feedback::Complete(Telemetry { revision: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn decoder_change_excludes_old_reports_even_when_their_sequence_is_contiguous() {
+        let mut w = Window::default();
+        for i in 0..90 {
+            assert!(matches!(w.push(sample(i)), Feedback::Pending));
+        }
+        w.resized(sample(94).id);
+        for i in 90..185 {
+            assert!(matches!(w.push(sample(i)), Feedback::Pending));
+        }
+        assert!(matches!(
+            w.push(sample(185)),
+            Feedback::Complete(Telemetry {
+                revision: 2,
+                samples: 90,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tcp_counters_wrap_and_restart_after_an_unavailable_interval() {
+        let mut stats = TcpStats::default();
+        let mut report = Telemetry::default();
+        let info = |bytes| {
+            Some(TCP_INFO_v0 {
+                BytesRetrans: bytes,
+                RttUs: 1250,
+                BytesInFlight: 4096,
+                ..Default::default()
+            })
+        };
+        stats.apply(info(u32::MAX - 1), &mut report);
+        assert_eq!(report.tcp_retrans_bytes, None);
+        assert_eq!(report.tcp_rtt_ms, Some(1.25));
+        assert_eq!(report.tcp_in_flight, Some(4096));
+        stats.apply(info(3), &mut report);
+        assert_eq!(report.tcp_retrans_bytes, Some(5));
+        stats.apply(None, &mut report);
+        assert!(report.tcp_rtt_ms.is_none() && report.tcp_in_flight.is_none());
+        assert_eq!(report.tcp_retrans_bytes, None);
+        stats.apply(info(12), &mut report);
+        assert_eq!(report.tcp_retrans_bytes, None);
+        stats.apply(info(12), &mut report);
+        assert_eq!(report.tcp_retrans_bytes, Some(0));
+    }
+
+    #[test]
+    fn tcp_info_on_win10_loopback() -> io::Result<()> {
+        use std::{
+            io::Write,
+            net::{Ipv4Addr, TcpListener},
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut peer = TcpStream::connect(listener.local_addr()?)?;
+        let (mut sender, _) = listener.accept()?;
+        let reader = sender.try_clone()?;
+        let mut stats = TcpStats::default();
+        let mut report = Telemetry::default();
+        for i in 0..2 {
+            sender.write_all(b"ping")?;
+            peer.read_exact(&mut [0; 4])?;
+            stats.sample(&reader, &mut report);
+            assert!(report.tcp_rtt_ms.is_some_and(f32::is_finite));
+            assert!(report.tcp_in_flight.is_some());
+            assert_eq!(report.tcp_retrans_bytes.is_some(), i != 0);
+        }
+        Ok(())
     }
 
     #[test]

@@ -6,25 +6,23 @@
     core: Snapshot; settings: Lab; busy: boolean;
     experiment: (command: string, args: Record<string, unknown>) => Promise<void>;
   } = $props();
-  const baseline: Lab = { flags: 0, gaze_steps: 0, phase_target_us: 0, abr: 0 };
+  const baseline: Lab = { flags: 0, gaze_steps: 0 };
   const features = [
     [1, "常量辅助图", "跳过全不透明蒙版的复制"],
     [2, "事件唤醒", "编码完成后立即通知核心"],
-    [4, "刷新相位同步", "用双眼到达时机微调 PC 节奏"],
     [8, "Vulkan 快速合成", "减少不透明画面的合成开销"],
   ] as const;
-  const udpNames: Record<string, string> = { off:"关闭", unsupported:"版本不支持", probing:"探测中", active:"已启用", fallback:"已回退 TCP" };
   const bench = $derived(core.benchmark);
   const stream = $derived(core.stream);
   const t = $derived(stream?.telemetry);
   const total = $derived(features.filter(([bit]) => settings.flags & bit).length + Number(!!settings.gaze_steps)
-    + Number(!!settings.abr) + Number(!!(settings.flags & 48)));
+    + Number(!!(settings.flags & 16)));
   let error = $state("");
   let expanded = $state(false);
   async function run(command: string, args: Record<string, unknown>) {
     error = "";
     try { await experiment(command, args); }
-    catch (e) { error = typeof e === "string" ? e : "操作失败，请检查实验版核心。"; }
+    catch (e) { error = typeof e === "string" ? e : "操作失败，请检查串流核心。"; }
   }
   function update(change: Partial<Lab>) {
     void run("set_lab", { settings: { ...settings, ...change } });
@@ -45,27 +43,30 @@
           ["视频载荷", t.actual_mbps.toFixed(1) + " Mbps"],
           ["提交 / 新帧", t.xr_fps.toFixed(1) + " / " + t.fresh_fps.toFixed(1)],
           ["复用 / 姿态异常", t.reuse_pct.toFixed(1) + "% / " + t.pose_jitter_pct.toFixed(1) + "%"],
-          ["解码积压 P95", t.backlog.toFixed(0) + " 对"],
+          ["解码积压 P95", !t.fresh_fps ? "—" : t.backlog.toFixed(0) + " 对"],
           ["合成编码 P95", t.encode_p95_ms.toFixed(2) + " ms"],
+          ["TCP 往返", t.tcp_rtt_ms == null ? "—" : t.tcp_rtt_ms.toFixed(2) + " ms"],
+          ["TCP 重传", t.tcp_retrans_bytes == null ? "—" : (t.tcp_retrans_bytes / 1024).toFixed(1) + " KiB"],
+          ["TCP 在途数据", t.tcp_in_flight == null ? "—" : (t.tcp_in_flight / 1024).toFixed(1) + " KiB"],
+          ["收齐至预计显示 P95", !t.fresh_fps ? "—" : t.receive_to_pred_p95_ms.toFixed(1) + " ms"],
           ["发送耗时 P95", t.send_p95_ms.toFixed(2) + " ms"],
-          ["收齐间隔 P95", t.received_gap_p95_ms.toFixed(2) + " ms"],
-          ["首眼入队至左右出队", t.decode_left_ms.toFixed(1) + " / " + t.decode_right_ms.toFixed(1) + " ms"],
-          ["双眼出队差 P95", t.pair_gap_p95_ms.toFixed(2) + " ms"],
-          ["双眼解码 P95", t.decode_p95_ms.toFixed(2) + " ms"],
-          ["收齐至预计显示", t.receive_to_pred_ms.toFixed(1) + " ms"],
-          ["取图至预计显示", t.pick_to_pred_ms.toFixed(1) + " ms"],
-          ["源姿态至预计显示", t.pose_to_pred_ms.toFixed(1) + " ms"],
+          ["收齐间隔 P95", !t.fresh_fps ? "—" : t.received_gap_p95_ms.toFixed(2) + " ms"],
+          ["左 / 右解码中位", !t.fresh_fps ? "—" : t.decode_left_ms.toFixed(1) + " / " + t.decode_right_ms.toFixed(1) + " ms"],
+          ["双眼出队差 P95", !t.fresh_fps ? "—" : t.pair_gap_p95_ms.toFixed(2) + " ms"],
+          ["双眼解码 P95", !t.fresh_fps ? "—" : t.decode_p95_ms.toFixed(2) + " ms"],
+          ["收齐至预计显示", !t.fresh_fps ? "—" : t.receive_to_pred_ms.toFixed(1) + " ms"],
+          ["取图至预计显示", !t.fresh_fps ? "—" : t.pick_to_pred_ms.toFixed(1) + " ms"],
+          ["源姿态至预计显示", !t.fresh_fps ? "—" : t.pose_to_pred_ms.toFixed(1) + " ms"],
           ["到帧相位", t.phase_samples ? (t.phase_us / 1000).toFixed(2) + " ms" : "—"],
           ["相位偏差 P90", t.phase_samples ? (t.phase_spread_us / 1000).toFixed(2) + " ms" : "—"],
           ["Vulkan 快速合成", t.opaque_pct == null ? "—" : t.opaque_pct.toFixed(1) + "%"],
-          ["请求偏移", ((stream?.phase_shift_us ?? 0) / 1000).toFixed(2) + " ms"],
         ] as item}
           <div><dt>{item[0]}</dt><dd>{item[1]}</dd></div>
         {/each}
       </dl>
       <p>最近 {t.samples} 次提交 · 有效相位 {t.phase_samples} 次。正相位表示双眼在唤醒后到达。预计显示时间由 OpenXR 提供。</p>
     {:else}
-      <p>等待实验版头显回传统计。旧客户端仅使用兼容路径，无法测试新传输和头显功能。</p>
+      <p>等待头显回传统计。旧客户端仅使用兼容路径，无法测试新传输和头显功能。</p>
     {/if}
     {#if bench}
       <div class="test">
@@ -78,6 +79,21 @@
         <button type="button" disabled={busy || (!bench.running && (!total || !t || core.phase !== "streaming"))}
           onclick={() => run("benchmark", { start: !bench.running })}>{bench.running ? "停止对照" : "开始对照"}</button>
       </div>
+    {/if}
+    {#if bench?.results}
+      <table aria-label="对照结果">
+        <thead><tr><th>每秒统计的中位数</th><th>基线 A</th><th>实验 B</th><th>B − A</th></tr></thead>
+        <tbody>
+          {#each [["fresh_fps","新帧/秒"],["reuse_pct","复用率 %"],["pose_jitter_pct","姿态异常率 %"],
+            ["receive_to_pred_ms","收齐至预计显示 ms"],["receive_to_pred_p95_ms","收齐至预计显示 P95 ms"],
+            ["pose_to_pred_ms","源姿态至预计显示 ms"],["actual_mbps","视频载荷 Mbps"]] as [key,label]}
+            {#if bench.results[key]}
+              <tr><td>{label}</td><td>{bench.results[key].A.toFixed(2)}</td><td>{bench.results[key].B.toFixed(2)}</td>
+                <td>{bench.results[key].B_minus_A > 0 ? "+" : ""}{bench.results[key].B_minus_A.toFixed(2)}</td></tr>
+            {/if}
+          {/each}
+        </tbody>
+      </table>
     {/if}
     <fieldset disabled={busy || bench?.running}>
       <div class="options">
@@ -95,28 +111,15 @@
             <option value={0}>关闭</option><option value={1}>0.25 格</option><option value={2}>0.5 格</option>
           </select>
         </label>
-        <label>目标相位
-          <select value={settings.phase_target_us} disabled={!(settings.flags & 4)}
-            onchange={e => update({phase_target_us: +e.currentTarget.value})}>
-            {#each [-2000,-1500,-1000,-500,0,500,1000,1500,2000] as value}
-              <option {value}>{value / 1000} ms</option>
-            {/each}
-          </select>
-        </label>
-        <label>码率控制
-          <select value={settings.abr} onchange={e => update({abr: +e.currentTarget.value})}>
-            <option value={0}>固定</option><option value={1}>自适应</option><option value={2}>低延迟优先</option>
-          </select>
-        </label>
         <label>视频传输
-          <select value={settings.flags & 48} onchange={e => update({flags: (settings.flags & ~48) | +e.currentTarget.value})}>
-            <option value={0}>TCP 整帧</option><option value={16}>TCP 双眼流水线</option><option value={32}>UDP 实验</option>
+          <select value={settings.flags & 16} onchange={e => update({flags: (settings.flags & ~16) | +e.currentTarget.value})}>
+            <option value={0}>TCP 整帧</option><option value={16}>TCP 双眼流水线</option>
           </select>
         </label>
       </div>
-      {#if settings.flags & 32}<p>UDP 状态 · {udpNames[stream?.udp_state ?? "off"] ?? "未知"}</p>{/if}
+      {#if settings.flags & 2}<p>事件唤醒 · {stream?.frame_event_active ? "已启用" : "等待驱动或使用轮询"}</p>{/if}
       <div class="bottom">
-        <p>仅本次核心进程有效。自适应模式以画面设置中的码率为上限。</p>
+        <p>仅本次核心进程有效。重启核心后恢复基线。</p>
         <button type="button" onclick={() => update(baseline)}><RotateCcw size={14}/>恢复基线</button>
       </div>
     </fieldset>
@@ -127,6 +130,10 @@
 <style>
   .lab {margin-bottom: var(--card-gap)}
   summary {display:flex; align-items:center; gap:10px; min-height:48px; cursor:pointer; font-weight:600}
+  table {font-size:13px; width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; margin-top:12px}
+  td,th {text-align:right; padding:6px 9px; border-bottom:1px solid var(--border)}
+  th {background:#f4f7fd}
+  td:first-child, th:first-child {text-align:left}
   .test {display:flex; align-items:center; justify-content:space-between; gap:14px; margin-top:14px}
   .test button:enabled {background:var(--blue); color:white}
   .test button:disabled {opacity:.6}

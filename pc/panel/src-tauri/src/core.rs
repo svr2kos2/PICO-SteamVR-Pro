@@ -359,11 +359,9 @@ struct Stream {
     fps: f32,
     encode_us: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    phase_shift_us: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     telemetry: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    udp_state: Option<String>,
+    frame_event_active: Option<bool>,
     server_pid: Option<u32>,
 }
 
@@ -734,8 +732,6 @@ pub async fn restart_core(app: tauri::AppHandle) -> Result<Status, String> {
 pub struct Lab {
     flags: u32,
     gaze_steps: u8,
-    phase_target_us: i32,
-    abr: u8,
 }
 
 #[tauri::command]

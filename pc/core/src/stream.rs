@@ -1686,19 +1686,35 @@ fn pump(
             let mut last_face = 0;
             let mut floor = floor::Floor::default();
             let mut timing = telemetry::Window::default();
+            let mut tcp_stats = telemetry::TcpStats::default();
+            let invalidate = || {
+                *host_timing.lock().unwrap() = telemetry::Host::default();
+                let mut status = shared.snapshot.lock().unwrap();
+                status.telemetry = None;
+                // Preserve the timestamp for ABBA to skip brief gaps without using stale samples.
+                status.frames
+            };
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
                     HeadsetPacket::Timing(row) => {
                         if !caps.telemetry {
                             break;
                         }
-                        if let Some(mut report) = timing.push(row) {
-                            let now = Instant::now();
-                            host_timing.lock().unwrap().finish(&mut report, now);
-                            shared.update(|s| {
-                                s.telemetry = Some(report);
-                                s.telemetry_at = Some(now);
-                            });
+                        match timing.push(row) {
+                            telemetry::Feedback::Pending => {}
+                            telemetry::Feedback::Discontinuity => {
+                                invalidate();
+                                tcp_stats = telemetry::TcpStats::default();
+                            }
+                            telemetry::Feedback::Complete(mut report) => {
+                                let now = Instant::now();
+                                host_timing.lock().unwrap().finish(&mut report, now);
+                                tcp_stats.sample(&reader, &mut report);
+                                shared.update(|s| {
+                                    s.telemetry = Some(report);
+                                    s.telemetry_at = Some(now);
+                                });
+                            }
                         }
                         continue;
                     }
@@ -1783,6 +1799,11 @@ fn pump(
                         continue;
                     }
                     HeadsetPacket::Ready(render) => {
+                        // Invalidate feedback before exposing the ACK to the worker.
+                        if caps.telemetry {
+                            timing.resized(invalidate());
+                            tcp_stats = telemetry::TcpStats::default();
+                        }
                         if !caps.dynamic || last.lock().unwrap().ready.replace(render).is_some() {
                             break;
                         }
@@ -1890,7 +1911,9 @@ fn pump(
                 };
                 let send_start = Instant::now();
                 let experiments = shared.lab();
-                if lab::sync_opaque(&mut writer, caps.telemetry, experiments, &mut last_opaque).is_err() {
+                if lab::sync_opaque(&mut writer, caps.telemetry, experiments, &mut last_opaque)
+                    .is_err()
+                {
                     eprintln!("Vulkan control send failed");
                     return;
                 }

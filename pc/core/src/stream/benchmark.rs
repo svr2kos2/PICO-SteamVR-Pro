@@ -22,6 +22,7 @@ pub struct Progress {
     remaining_s: u32,
     samples: u32,
     report: Option<String>,
+    results: Option<Value>,
     error: Option<String>,
 }
 
@@ -44,6 +45,7 @@ struct Run {
 struct Row {
     stage: usize,
     elapsed_ms: u64,
+    target_mbps: Option<u16>,
     data: Telemetry,
 }
 
@@ -88,10 +90,10 @@ impl Runner {
         self.require_idle()?;
         let revision = shared
             .telemetry()
-            .ok_or("需要串流中的实验版头显回传统计。")?
+            .ok_or("请先连接支持统计回传的头显客户端并开始串流。")?
             .revision;
         let selected = shared.lab();
-        if selected.flags == 0 && selected.gaze_steps == 0 && selected.abr == 0 {
+        if selected.flags == 0 && selected.gaze_steps == 0 {
             return Err("请先选择要与基线对比的实验。".into());
         }
         let video = shared.video();
@@ -129,11 +131,20 @@ impl Runner {
         let Some(run) = self.active.as_mut() else {
             return;
         };
-        let Some(data) = shared.telemetry() else {
+        let (feedback, recovering) = {
+            let s = shared.snapshot.lock().unwrap();
+            (
+                s.active_telemetry(),
+                s.phase == "streaming"
+                    && s.telemetry_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2)),
+            )
+        };
+        if feedback.is_none() && !recovering {
             self.stop(shared, Some("串流断开或头显统计过期，对照测试已停止。"));
             return;
-        };
-        if data.revision < run.revision {
+        }
+        if feedback.is_some_and(|data| data.revision < run.revision) {
             self.stop(shared, Some("头显统计已重置，对照测试已停止。"));
             return;
         }
@@ -142,7 +153,8 @@ impl Runner {
         if seconds >= u64::from(TOTAL) {
             let done = self.stop(shared, None).unwrap();
             match done.save(root) {
-                Ok(path) => {
+                Ok((path, results)) => {
+                    self.progress.results = Some(results);
                     self.progress.stage = "已完成";
                     self.progress.report = Some(path.to_string_lossy().into_owned());
                 }
@@ -167,6 +179,8 @@ impl Runner {
                 lab::Settings::default()
             };
         }
+        // Keep the experiment clock and toggles running during a short gap.
+        let Some(data) = feedback else { return };
         if data.revision == run.revision {
             return;
         }
@@ -174,9 +188,29 @@ impl Runner {
         // Consume revisions even while settling so a straddling 1 s window
         // cannot be recorded on the next timer tick.
         if stage > 0 && now.duration_since(run.switched) >= SETTLE {
+            let (unavailable, target_mbps, video_error) = {
+                let s = shared.snapshot.lock().unwrap();
+                (
+                    run.selected.flags & lab::SCHEDULING != 0 && !s.frame_event_active,
+                    s.active_video.map(|v| v.mbps),
+                    s.video_error.is_some(),
+                )
+            };
+            if video_error {
+                self.stop(shared, Some("驱动未能应用画面设置，已停止对照。"));
+                return;
+            }
+            if condition(stage) == "B" && unavailable {
+                self.stop(
+                    shared,
+                    Some("事件唤醒未生效，已停止对照以避免记录回退路径。"),
+                );
+                return;
+            }
             run.rows.push(Row {
                 stage,
                 elapsed_ms: elapsed.as_millis() as u64,
+                target_mbps,
                 data,
             });
             self.progress.samples += 1;
@@ -184,12 +218,32 @@ impl Runner {
     }
 }
 
+fn fresh_only(key: &str) -> bool {
+    key.starts_with("decode_")
+        || key.starts_with("pair_gap")
+        || key.contains("_to_pred")
+        || matches!(key, "received_gap_p95_ms" | "backlog")
+}
+
 impl Run {
-    fn save(&self, root: &Path) -> io::Result<PathBuf> {
+    fn save(&self, root: &Path) -> io::Result<(PathBuf, Value)> {
         let counts =
             [1, 2, 3, 4].map(|stage| self.rows.iter().filter(|r| r.stage == stage).count());
         if counts.iter().any(|&n| n < 20) {
             return Err(io::Error::other("至少一段的有效统计不足 20 组。"));
+        }
+        if self.selected.flags & lab::VULKAN != 0
+            && [2, 3].into_iter().any(|stage| {
+                self.rows
+                    .iter()
+                    .filter(|r| r.stage == stage && r.data.opaque_pct > 0.)
+                    .count()
+                    < 20
+            })
+        {
+            return Err(io::Error::other(
+                "B1、B2 各需至少 20 组使用 Vulkan 快速合成的统计，请检查透视、亮度和蒙版。",
+            ));
         }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -198,8 +252,8 @@ impl Run {
         let dir = root.join(format!("{stamp}-{}", std::process::id()));
         fs::create_dir_all(root)?;
         fs::create_dir(&dir)?;
-        let mut csv = String::from("elapsed_ms,block,condition");
-        // All telemetry members are numeric. Use serde's stable key order to
+        let mut csv = String::from("elapsed_ms,block,condition,target_mbps");
+        // Empty fields represent missing observations. Use serde's stable key order to
         // keep the exported schema synchronized with the headset metrics.
         let mut first = true;
         for row in &self.rows {
@@ -215,14 +269,17 @@ impl Run {
                 first = false;
             }
             csv.push_str(&format!(
-                "{},{},{}",
+                "{},{},{},{}",
                 row.elapsed_ms,
                 row.stage,
-                condition(row.stage)
+                condition(row.stage),
+                row.target_mbps.map(|v| v.to_string()).unwrap_or_default()
             ));
-            for value in values.values() {
+            for (key, value) in &values {
                 csv.push(',');
-                csv.push_str(&value.to_string());
+                if !value.is_null() && (row.data.fresh_fps > 0. || !fresh_only(key)) {
+                    csv.push_str(&value.to_string());
+                }
             }
             csv.push('\n');
         }
@@ -232,22 +289,37 @@ impl Run {
             ("fresh_fps", |d| d.fresh_fps),
             ("reuse_pct", |d| d.reuse_pct),
             ("pose_jitter_pct", |d| d.pose_jitter_pct),
+            ("opaque_pct", |d| d.opaque_pct),
             ("actual_mbps", |d| d.actual_mbps),
             ("send_p95_ms", |d| d.send_p95_ms),
             ("encode_p95_ms", |d| d.encode_p95_ms),
             ("decode_p95_ms", |d| d.decode_p95_ms),
             ("pair_gap_p95_ms", |d| d.pair_gap_p95_ms),
             ("received_gap_p95_ms", |d| d.received_gap_p95_ms),
+            ("receive_to_pred_p95_ms", |d| d.receive_to_pred_p95_ms),
+            ("pose_to_pred_p95_ms", |d| d.pose_to_pred_p95_ms),
+            ("backlog", |d| d.backlog),
             ("receive_to_pred_ms", |d| d.receive_to_pred_ms),
             ("pose_to_pred_ms", |d| d.pose_to_pred_ms),
             ("pick_to_pred_ms", |d| d.pick_to_pred_ms),
         ];
+        let fresh_counts = [1, 2, 3, 4].map(|stage| {
+            self.rows
+                .iter()
+                .filter(|r| r.stage == stage && r.data.fresh_fps > 0.)
+                .count()
+        });
         for &(key, value) in fields {
+            if fresh_only(key) && fresh_counts.iter().any(|&n| n < 20) {
+                continue;
+            }
             let [a, b] = ["A", "B"].map(|group| {
                 let mut v: Vec<_> = self
                     .rows
                     .iter()
-                    .filter(|r| condition(r.stage) == group)
+                    .filter(|r| {
+                        condition(r.stage) == group && (!fresh_only(key) || r.data.fresh_fps > 0.)
+                    })
                     .map(|r| value(&r.data))
                     .collect();
                 v.sort_unstable_by(f32::total_cmp);
@@ -261,11 +333,12 @@ impl Run {
             serde_json::to_vec_pretty(&json!({
                 "completed_unix_ms": stamp, "order": "ABBA", "warmup_s": WARMUP,
                 "block_s": BLOCK, "settle_s": SETTLE.as_secs(), "windows_per_block": counts,
+                "windows_with_fresh_frames": fresh_counts,
                 "video_preferences": self.video, "A": lab::Settings::default(), "B": self.selected,
                 "median_of_one_second_windows": comparisons
             }))?,
         )?;
-        Ok(summary)
+        Ok((summary, Value::Object(comparisons)))
     }
 }
 
@@ -290,8 +363,7 @@ mod tests {
     fn active() -> (Shared, lab::Settings) {
         let shared = Shared::default();
         let selected = lab::Settings {
-            flags: lab::PHASE,
-            phase_target_us: -500,
+            flags: lab::BUFFER,
             ..Default::default()
         };
         *shared.lab.lock().unwrap() = selected;
@@ -376,6 +448,140 @@ mod tests {
             assert_eq!(runner.progress.error.is_none(), reason == "abort");
             assert!(runner.progress.report.is_none());
         }
+    }
+
+    #[test]
+    fn feedback_gap_skips_a_sample_without_delaying_the_switch() {
+        let (shared, selected) = active();
+        let start = Instant::now();
+        let mut runner = Runner::default();
+        runner.start(&shared, start).unwrap();
+        shared.update(|v| v.telemetry = None);
+        assert!(shared.telemetry().is_none());
+        runner.tick(&shared, start + Duration::from_secs(45), Path::new("."));
+        assert_eq!(shared.lab(), selected);
+        assert!(runner.progress.running && runner.progress.samples == 0);
+        for s in 46..=104 {
+            feedback(&shared, 100 + s);
+            runner.tick(&shared, start + Duration::from_secs(s), Path::new("."));
+        }
+        let run = runner.active.as_ref().unwrap();
+        assert_eq!(run.rows.len(), 56);
+        shared.update(|v| {
+            v.telemetry = None;
+            v.telemetry_at = Some(Instant::now() - Duration::from_secs(3));
+        });
+        runner.tick(&shared, start + Duration::from_secs(105), Path::new("."));
+        assert!(!runner.progress.running && runner.progress.error.is_some());
+        assert_eq!(shared.lab(), selected);
+    }
+
+    #[test]
+    fn stalled_decoder_does_not_improve_latency() {
+        let (shared, _) = active();
+        let root = std::env::temp_dir().join(format!("psvrp-stalled-abba-{}", std::process::id()));
+        let mut runner = Runner::default();
+        let start = Instant::now();
+        runner.start(&shared, start).unwrap();
+        for s in 0..=135 {
+            feedback(&shared, 100 + s);
+            if (50..95).contains(&s) {
+                shared.update(|v| {
+                    let row = v.telemetry.as_mut().unwrap();
+                    row.fresh_fps = 0.;
+                    row.reuse_pct = 100.;
+                });
+            }
+            runner.tick(&shared, start + Duration::from_secs(s), &root);
+        }
+        let rows = runner.progress.results.unwrap();
+        assert!(rows["fresh_fps"]["B_minus_A"].as_f64().unwrap() < 0.);
+        assert!(rows.get("decode_p95_ms").is_none());
+        assert!(rows.get("pose_to_pred_ms").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vulkan_requires_coverage_on_both_legs() {
+        for missing in [2, 3] {
+            let (shared, _) = active();
+            *shared.lab.lock().unwrap() = lab::Settings {
+                flags: lab::VULKAN,
+                ..Default::default()
+            };
+            let mut runner = Runner::default();
+            let start = Instant::now();
+            runner.start(&shared, start).unwrap();
+            for s in 0..=135 {
+                feedback(&shared, 100 + s);
+                if (45..105).contains(&s) && (if s < 75 { 2 } else { 3 }) != missing {
+                    shared.update(|v| v.telemetry.as_mut().unwrap().opaque_pct = 100.);
+                }
+                runner.tick(
+                    &shared,
+                    start + Duration::from_secs(s),
+                    &std::env::temp_dir(),
+                );
+            }
+            assert!(runner.progress.report.is_none());
+            assert!(runner.progress.error.as_deref().unwrap().contains("Vulkan"));
+        }
+    }
+
+    #[test]
+    fn event_fallback_never_masquerades_as_an_experiment() {
+        let (shared, _) = active();
+        let selected = lab::Settings {
+            flags: lab::SCHEDULING,
+            ..Default::default()
+        };
+        *shared.lab.lock().unwrap() = selected;
+        let mut runner = Runner::default();
+        let start = Instant::now();
+        runner.start(&shared, start).unwrap();
+        for s in [45, 48] {
+            feedback(&shared, 100 + s);
+            shared.update(|snapshot| snapshot.frame_event_active = false);
+            runner.tick(&shared, start + Duration::from_secs(s), Path::new("."));
+        }
+        assert_eq!(shared.lab(), selected);
+        assert!(!runner.progress.running && runner.progress.report.is_none());
+        assert!(
+            runner
+                .progress
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("事件唤醒")
+        );
+    }
+
+    #[test]
+    fn rejected_video_settings_cancel_comparison() {
+        let (shared, _) = active();
+        let selected = lab::Settings {
+            flags: lab::STEREO,
+            ..Default::default()
+        };
+        *shared.lab.lock().unwrap() = selected;
+        let start = Instant::now();
+        let mut runner = Runner::default();
+        runner.start(&shared, start).unwrap();
+        for s in [45, 49] {
+            feedback(&shared, 100 + s);
+            shared.update(|v| v.video_error = Some("driver refused target".into()));
+            runner.tick(&shared, start + Duration::from_secs(s), Path::new("."));
+        }
+        assert_eq!(shared.lab(), selected);
+        assert!(
+            runner
+                .progress
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("画面设置")
+        );
+        assert!(!runner.progress.running && runner.progress.report.is_none());
     }
 
     #[test]

@@ -443,6 +443,20 @@ mod tests {
         }
         let r = exchange(&name, b"{\"op\":\"status\"}\n").await?;
         assert_eq!(r["status"]["benchmark"]["running"], false);
+        let base = r["status"]["lab"].clone();
+        for flags in [1, 4, 32, 48, 64, 0] {
+            let cmd = json!({"op":"set_lab","flags":flags,"gaze_steps":1});
+            let reply = exchange(&name, format!("{cmd}\n").as_bytes()).await?;
+            assert_eq!(reply["ok"], flags == 1 || flags == 0);
+            if flags == 1 {
+                assert_eq!(reply["status"]["lab"]["flags"], 1);
+                assert_eq!(reply["status"]["video"], r["status"]["video"]);
+            }
+        }
+        let mut reset = base.clone();
+        reset["op"] = "set_lab".into();
+        let reply = exchange(&name, format!("{reset}\n").as_bytes()).await?;
+        assert_eq!(reply["status"]["lab"], base);
         let start = exchange(&name, b"{\"op\":\"start_benchmark\"}\n").await?;
         assert_eq!(start["ok"], false);
         assert!(start["error"].as_str().unwrap().contains("串流"));

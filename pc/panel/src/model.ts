@@ -514,7 +514,7 @@ const fusionLabels = {
 };
 type FusionState = keyof typeof fusionLabels;
 
-export type Lab = { flags: number; gaze_steps: number; phase_target_us: number; abr: number };
+export type Lab = { flags: number; gaze_steps: number };
 
 export type Telemetry = {
   revision: number;
@@ -522,6 +522,11 @@ export type Telemetry = {
   phase_samples: number;
   opaque_pct?: number;
   actual_mbps: number;
+  tcp_rtt_ms: number | null;
+  tcp_retrans_bytes: number | null;
+  tcp_in_flight: number | null;
+  receive_to_pred_p95_ms: number;
+  pose_to_pred_p95_ms: number;
   send_p95_ms: number;
   encode_p95_ms: number;
   fresh_fps: number;
@@ -546,6 +551,7 @@ export type Snapshot = Audio & {
   benchmark?: {
     running: boolean; stage: string; remaining_s: number; samples: number;
     report: string | null; error: string | null;
+    results?: Record<string, { A: number; B: number; B_minus_A: number }> | null;
   };
   phase: string;
   peer: string | null;
@@ -590,8 +596,7 @@ export type Snapshot = Audio & {
     dropped: number;
     fps: number;
     encode_us: number;
-    phase_shift_us?: number;
-    udp_state?: string;
+    frame_event_active?: boolean;
     telemetry?: Telemetry | null;
     server_pid: number | null;
   } | null;
@@ -709,7 +714,7 @@ export function applyingVideo(core: Snapshot): boolean {
   // An AVC fallback or an option deferred to the next session must not
   // keep the fast status poll running.
   const codec = stream.hevc_supported ? target.codec : "avc";
-  return (!core.lab?.abr && target.mbps !== active.mbps) || target.preset !== active.preset ||
+  return target.mbps !== active.mbps || target.preset !== active.preset ||
     (stream.dynamic_supported && (target.render_size !== active.render_size || codec !== active.codec));
 }
 

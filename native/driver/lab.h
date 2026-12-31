@@ -3,7 +3,7 @@
 #include <cstdint>
 
 namespace pvr::lab {
-enum Flag : uint32_t { BufferPool=1, Scheduling=2, Phase=4 };
+enum Flag : uint32_t { BufferPool=1, Scheduling=2 };
 inline std::atomic<uint32_t> control{};
 // Snapshot on Present. Workers never retain a pointer to the mapping.
 inline void update(uint32_t word) noexcept { control.store(word,std::memory_order_release); }

@@ -1148,6 +1148,7 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
 void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::filesystem::path& output,bool quad) {
     auto &slot=*mapping.slot;
     auto &h=slot.header;
+    slot.aux_cap=pvr1::aux1;
     if (host.hmd->Activate(0)!=VRInitError_None) {
         std::fprintf(stderr,"Backend %u activation failed: 0x%08x\n",slot.encoder_request,slot.encoder_error);
         throw std::runtime_error("driver activation");
@@ -1208,6 +1209,10 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         },"no matching tracked pose");
         require(host.present==host.inputAvailable,"proximity should track a fresh pose");
         for (auto& eye:scene.layer) eye.mHmdPose.m[0][3]=x;
+        // Exercise the same live control changes as the core between ACKs.
+        // Keep the original gaze and quad checks active with hysteresis on.
+        const bool compact=video.aadt() && (id==2 || id==3);
+        pvr1::Atomic(slot.lab_control).store(compact ? 1u|(1u<<8) : 0u);
         if (id==request) pvr1::Atomic(slot.request_idr).store(1);
         const bool inset=quad && id<=2;
         if(inset || (quad && video.aadt() && id==3)) submitQuad(*direct,scene,*link.data,id,quadFrame);
@@ -1221,6 +1226,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         direct->PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no encoded frame");
         require(!slot.video_control.frame_config_id,"startup frame config ID");
+        require(slot.opaque_seq==(compact ? 2*id-1 : 0u),"AUX1 on/off sequence");
         if (testAmf) pairTimes.push_back(h.encode_us);
         require(h.width==video.video_width && h.height==video.video_height && h.length && h.length<=pvr1::max_hevc,"video metadata");
         require(h.pose_id==id && h.frame_pose[0]==x && h.frame_pose[7]==.064f,"pose/frame pairing");

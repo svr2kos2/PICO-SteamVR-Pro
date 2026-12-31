@@ -1,5 +1,7 @@
 # 原版 SteamVR 串流与追踪
 
+画面设置支持[串流实验室与自动对照](stream-lab.md)，可在同一会话内逐项测试。
+
 ## 连接
 
 1. 在同一可信局域网内使用已安装并初始化 SteamVR 的 Windows x64 电脑与 PICO。需要能并发编码两路所选格式的 NVIDIA（NVENC API 13）或 AMD（实验性 AMF）显卡。头显需安装本项目的[主 APK](../android/README.md)（`moe.svr.psvrp.headset`）。它可与 Lab 应用及不同包名的旧版并存，旧版的权限和空间锚点档案不会自动迁移。
