@@ -38,6 +38,12 @@ internal class StereoOutputs(private val frames: SurfaceFrames, private val timi
         val item = checkNotNull(pending[pts]) { "Unknown stereo PTS eye=$eye pts=$pts" }
         if (item.output[1 - eye] == 0L) frames.submit(pts, item.frame)
         item.output[eye] = nowNs
+        if (item.frame.receivedNs > 0L && item.output[1 - eye] != 0L) {
+            fun delay(i: Int) = (item.output[i] / 1_000 - pts).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+            item.frame.decodedLeftUs = delay(0)
+            item.frame.decodedRightUs = delay(1)
+            item.frame.backlog = if (queued == pts) 0 else pending.tailMap(pts, false).size
+        }
         last[eye] = pts
         counts[eye]++
         // Both drains have moved past these PTSs. One codec skipped an input.

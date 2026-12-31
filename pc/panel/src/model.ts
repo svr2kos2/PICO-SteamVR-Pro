@@ -514,6 +514,30 @@ const fusionLabels = {
 };
 type FusionState = keyof typeof fusionLabels;
 
+export type Telemetry = {
+  revision: number;
+  samples: number;
+  phase_samples: number;
+  actual_mbps: number;
+  send_p95_ms: number;
+  encode_p95_ms: number;
+  fresh_fps: number;
+  xr_fps: number;
+  reuse_pct: number;
+  pose_jitter_pct: number;
+  decode_left_ms: number;
+  decode_right_ms: number;
+  decode_p95_ms: number;
+  pair_gap_p95_ms: number;
+  backlog: number;
+  received_gap_p95_ms: number;
+  receive_to_pred_ms: number;
+  pick_to_pred_ms: number;
+  pose_to_pred_ms: number;
+  phase_us: number;
+  phase_spread_us: number;
+};
+
 export type Snapshot = Audio & {
   phase: string;
   peer: string | null;
@@ -558,6 +582,7 @@ export type Snapshot = Audio & {
     dropped: number;
     fps: number;
     encode_us: number;
+    telemetry?: Telemetry | null;
     server_pid: number | null;
   } | null;
   devices: Device[];

@@ -3,6 +3,7 @@
 mod dial;
 mod floor;
 mod setup;
+pub mod telemetry;
 mod wireless;
 
 use crate::{
@@ -63,6 +64,9 @@ pub struct Status {
     dropped: u64,
     fps: f32,
     encode_us: u32,
+    pub telemetry: Option<telemetry::Telemetry>,
+    #[serde(skip)]
+    telemetry_at: Option<Instant>,
     server_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steamvr_running: Option<bool>,
@@ -93,6 +97,15 @@ pub struct Status {
 }
 
 impl Status {
+    fn active_telemetry(&self) -> Option<telemetry::Telemetry> {
+        self.telemetry.filter(|_| {
+            self.phase == "streaming"
+                && self
+                    .telemetry_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(2))
+        })
+    }
+
     fn observe_projection(&mut self, mode: u32) {
         self.projection_mode = match mode {
             1 => Some("native"),
@@ -151,6 +164,14 @@ struct Shared {
     inputs: Mutex<Option<Inputs>>,
 }
 impl Shared {
+    // Same snapshot used by the panel and optional stream controllers.
+    pub(super) fn telemetry(&self) -> Option<telemetry::Telemetry> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_telemetry()
+    }
+
     fn inputs(&self) -> std::sync::MutexGuard<'_, Option<Inputs>> {
         self.inputs.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -639,6 +660,7 @@ impl Controller {
         if current.phase != "streaming" {
             current.fusion_sources = None;
         }
+        current.telemetry = current.active_telemetry();
         current.refresh_steamvr(crate::steamvr::is_running);
         current
     }
@@ -774,6 +796,7 @@ impl Tracking {
 }
 
 enum HeadsetPacket {
+    Timing(telemetry::Sample),
     Floor(floor::Floor),
     Face(Option<face::Frame>),
     Dial(dial::Sample),
@@ -791,6 +814,7 @@ impl HeadsetPacket {
         let mut packet = [0; 80];
         input.read_exact(&mut packet[..4])?;
         match &packet[..4] {
+            b"XTM1" => telemetry::Sample::read(input).map(Self::Timing),
             b"XFL1" => floor::Floor::read(input).map(Self::Floor),
             b"XFC2" => face::Frame::read(input).map(Self::Face),
             b"XAT1" => {
@@ -892,6 +916,7 @@ struct Negotiated {
 
 #[derive(Clone, Copy, Default)]
 struct Capabilities {
+    telemetry: bool,
     floor: bool,
     // None for legacy peers. Some(false) still permits a live capture request.
     face: Option<bool>,
@@ -1090,6 +1115,8 @@ impl Pending {
                             | b"PSPV"
                             | b"PSPW"
                             | b"PSPX"
+                            | b"PSPY"
+                            | b"PSPZ"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1113,8 +1140,10 @@ impl Pending {
                             | b"PSPT"
                             | b"PSPV"
                             | b"PSPX"
+                            | b"PSPZ"
                     );
-                    self.caps.floor = matches!(input, b"PSPW" | b"PSPX");
+                    self.caps.telemetry = matches!(input, b"PSPY" | b"PSPZ");
+                    self.caps.floor = self.caps.telemetry || matches!(input, b"PSPW" | b"PSPX");
                     self.caps.face = (self.caps.floor || matches!(input, b"PSPU" | b"PSPV"))
                         .then_some(face_enabled);
                     let switchable = self.caps.face.is_some()
@@ -1624,6 +1653,7 @@ fn pump(
     let base = run.pose_base;
     let personal = !run.private_steamvr;
     let mut profile = AadtProfile::new(run.video.render_size)?.with_codec(run.video.codec);
+    let host_timing = Mutex::new(telemetry::Host::default());
     let _face_session = shared.face.connect(caps.face.is_some());
     thread::scope(|scope| {
         let rx = scope.spawn(|| {
@@ -1633,8 +1663,23 @@ fn pump(
             let mut for_face = None;
             let mut last_face = 0;
             let mut floor = floor::Floor::default();
+            let mut timing = telemetry::Window::default();
             while let Ok(packet) = HeadsetPacket::read(&mut reader) {
                 let sample = match packet {
+                    HeadsetPacket::Timing(row) => {
+                        if !caps.telemetry {
+                            break;
+                        }
+                        if let Some(mut report) = timing.push(row) {
+                            let now = Instant::now();
+                            host_timing.lock().unwrap().finish(&mut report, now);
+                            shared.update(|s| {
+                                s.telemetry = Some(report);
+                                s.telemetry_at = Some(now);
+                            });
+                        }
+                        continue;
+                    }
                     HeadsetPacket::Floor(mut next) => {
                         if !caps.floor {
                             break;
@@ -1742,6 +1787,7 @@ fn pump(
             }
         });
         let controls = run.controls.clone();
+        let host_metrics = &host_timing;
         let tx = scope.spawn(move || {
             let mut sampled = None;
             let mut last_id = 0;
@@ -1819,11 +1865,20 @@ fn pump(
                         continue;
                     }
                 };
+                let send_start = Instant::now();
                 if let Err(e) = frame.write_aadt(&mut writer, profile, caps.vrs) {
                     eprintln!("Video send failed: {e}");
                     return;
                 }
                 heartbeat.last_write = Instant::now();
+                if caps.telemetry {
+                    host_metrics.lock().unwrap().record(
+                        send_start,
+                        frame.hevc.len(),
+                        frame.encode_us,
+                        heartbeat.last_write.duration_since(send_start),
+                    );
+                }
                 shared.update(|s| {
                     s.phase = "streaming";
                     s.frames = frame.id;

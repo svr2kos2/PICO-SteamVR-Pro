@@ -241,7 +241,8 @@ internal class Stream private constructor(
     enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
                        val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
-                       val liveAnchors: Boolean = false, val face: Boolean = false, val floor: Boolean = false) {
+                       val liveAnchors: Boolean = false, val face: Boolean = false, val floor: Boolean = false,
+                       val telemetry: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -261,7 +262,9 @@ internal class Stream private constructor(
         PSPU(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
         PSPV(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
         PSPW(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
-        PSPX(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true);
+        PSPX(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
+        PSPY(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
+        PSPZ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true);
 
         val requiresVid4 get() = dualHevc || hands
     }
@@ -320,6 +323,13 @@ internal class Stream private constructor(
     }
 
     private var lastHandsActive: Boolean? = null
+
+    @Synchronized fun sendTiming(packet: ByteArray) {
+        check(version?.telemetry == true && lastPose != 0L)
+        require(packet.size == 80 && ByteBuffer.wrap(packet).int == 0x58544d31)
+        output.write(packet)
+        output.flush()
+    }
 
     @Synchronized fun sendFloor(generation: Int, source: Int, shiftY: Float) {
         check(version?.floor == true && lastPose != 0L)
