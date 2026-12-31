@@ -2,6 +2,9 @@
 
 mod core;
 mod lifecycle;
+mod language;
+
+use language::{system_language, tray_labels};
 
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
@@ -37,35 +40,6 @@ struct TrayItems {
     detach: MenuItem<tauri::Wry>,
     show: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
-}
-
-fn tray_labels(language: &str) -> [&'static str; 3] {
-    match language {
-        "zh" => ["打开控制面板", "仅退出控制面板", "退出 PSVRP"],
-        "ja" => ["操作パネルを開く", "パネルのみ終了", "PSVRP を終了"],
-        "ko" => ["제어판 열기", "제어판만 종료", "PSVRP 종료"],
-        _ => ["Open control panel", "Exit panel only", "Quit PSVRP"],
-    }
-}
-
-#[cfg(windows)]
-fn system_language() -> &'static str {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetUserDefaultUILanguage() -> u16;
-    }
-    // The low ten bits of LANGID identify the primary language.
-    match unsafe { GetUserDefaultUILanguage() } & 0x3ff {
-        4 => "zh",
-        17 => "ja",
-        18 => "ko",
-        _ => "en",
-    }
-}
-
-#[cfg(not(windows))]
-fn system_language() -> &'static str {
-    "en"
 }
 
 #[tauri::command]

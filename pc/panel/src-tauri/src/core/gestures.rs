@@ -122,12 +122,7 @@ fn pick_module(owner: usize, language: &str) -> Result<Option<String>, String> {
         CommDlgExtendedError, GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER,
         OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    let (label, title) = match language {
-        "zh" => ("WebAssembly 手势模块", "导入手势模块"),
-        "ja" => ("WebAssembly ジェスチャー", "モジュールを追加"),
-        "ko" => ("WebAssembly 제스처", "모듈 가져오기"),
-        _ => ("WebAssembly gestures", "Import gesture module"),
-    };
+    let (label, title) = crate::language::picker_labels(language);
     let filter = format!("{label} (*.wasm)\0*.wasm\0\0")
         .encode_utf16()
         .collect::<Vec<_>>();
