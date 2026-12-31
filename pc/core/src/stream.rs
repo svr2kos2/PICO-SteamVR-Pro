@@ -2818,7 +2818,7 @@ mod tests {
             focus: [[2602, 2602]; 2],
             opacity: 128,
             flags: 0,
-            aux,
+            aux: aux.into(),
             hevc: [left.as_slice(), &left, &5u32.to_le_bytes()].concat(),
         };
         let mut wire = Vec::new();

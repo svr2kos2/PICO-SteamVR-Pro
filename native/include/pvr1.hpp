@@ -176,7 +176,9 @@ struct Layout {
     u32 encoder_active;  // selected backend after successful initialization
     u32 encoder_error;   // activation HRESULT, published on failure
     u32 headset_input; // XHI button bits 0..3, signed crown axis in bits 8..15.
-    byte extensions[4096 - 652];
+    u32 aux_cap;  // Immutable host capability, zero for legacy readers.
+    u32 opaque_seq; // Odd sequence for this constant RG8 frame, otherwise zero.
+    byte extensions[4096 - 660];
     byte aux[aux_bytes];
 };
 
@@ -222,6 +224,10 @@ static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, re
               offsetof(VideoControl, preset)==28 && offsetof(VideoControl, codec)==32);
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
 static_assert(offsetof(Layout, headset_input) == trailer + 648);
+static_assert(offsetof(Layout, aux_cap) == trailer + 652 &&
+              offsetof(Layout, opaque_seq) == trailer + 656);
+
+inline constexpr u32 aux1 = 0x31585541; // AUX1, implicit RG8 {255, 0}
 
 inline const VideoConfig& video_config(const Layout& slot) noexcept {
     return slot.video.render_width || slot.video.narrow() || slot.video.aadt() ? slot.video : default_video;
@@ -322,6 +328,7 @@ struct Picture {
     u32 encode_us{};
     u64 published_qpc{}, copy_qpc{}, submit_qpc{};
     u32 quad_mode{};
+    bool opaque_aux{}; // Mutually exclusive with an explicit plane and depth.
 };
 
 enum class Result { published, busy, invalid };
@@ -353,7 +360,9 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
         if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !annex_pair(frame.hevc)
             || frame.focus_flags || frame.live_depth) return Result::invalid;
     } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
-    if (frame.hevc.empty() || frame.hevc.size() > max_hevc || frame.aux.size() != aux_bytes
+    if (frame.opaque_aux ? (!frame.aux.empty() || frame.live_depth || slot.aux_cap != aux1)
+                         : frame.aux.size() != aux_bytes) return Result::invalid;
+    if (frame.hevc.empty() || frame.hevc.size() > max_hevc
         || !valid_pose(frame.pose.values)
         || frame.pose.id == 0 || frame.pose.id > INT64_MAX || frame.encode_us > INT32_MAX
         || (frame.focus_flags & 1u && frame.focus_ns) || frame.focus_ns > INT64_MAX
@@ -381,7 +390,9 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
     slot.focus_flags = frame.focus_flags;
     slot.live_depth = frame.live_depth ? 1 : 0;
     std::memcpy(slot.hevc, frame.hevc.data(), frame.hevc.size());
-    std::memcpy(slot.aux, frame.aux.data(), aux_bytes);
+    // Tie the marker to the publication including wrap through frame_seq == 0.
+    slot.opaque_seq = frame.opaque_aux ? seq + 1u : 0u;
+    if (!frame.opaque_aux) std::memcpy(slot.aux, frame.aux.data(), aux_bytes);
     Atomic(h.frame_seq).store(seq + 2u, std::memory_order_release);
     return Result::published;
 }

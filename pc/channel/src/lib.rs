@@ -103,5 +103,5 @@ pub struct Frame {
     pub keyframe: bool,
     pub hevc: Vec<u8>,
     /// Raw 1920 x 888 RG8, before wire compression.
-    pub aux: Vec<u8>,
+    pub aux: std::borrow::Cow<'static, [u8]>,
 }

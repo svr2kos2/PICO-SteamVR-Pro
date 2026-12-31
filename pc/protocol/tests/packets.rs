@@ -156,11 +156,15 @@ fn only_explicit_psp4_writes_may_set_the_rotation_bit() -> io::Result<()> {
 #[test]
 fn cached_opaque_plane_does_not_hide_mask_changes() -> io::Result<()> {
     let mut f = Frame::read(&mut fixture(FRAME).as_slice())?;
-    f.aux = [255, 0].repeat(AUX_BYTES / 2);
+    f.aux = Frame::opaque_aux();
+    let mut canonical = Vec::new();
+    f.write(&mut canonical)?;
     for value in [0, 0, 23, 0] {
-        f.aux[AUX_BYTES - 1] = value;
+        f.aux.to_mut()[AUX_BYTES - 1] = value;
+        assert_eq!(Frame::opaque_aux()[AUX_BYTES - 1], 0);
         let mut data = Vec::new();
         f.write(&mut data)?;
+        assert_eq!(data == canonical, value == 0);
         assert_eq!(Frame::read(&mut data.as_slice())?, f);
     }
     Ok(())
