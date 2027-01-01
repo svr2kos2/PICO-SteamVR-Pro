@@ -185,10 +185,10 @@
 <style>
   .dial { padding-block: 15px }
   h2 { font-size: 16px }
-  p.warning { color: #965208 }
+  p.warning { color: var(--warning) }
   .mapping { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr)); gap: 10px 20px; margin-top: 12px }
   label { display: flex; align-items: center; gap: 12px }
-  select { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid #c9d2e2; border-radius: 9px; background: white }
+  select { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid var(--control-border); border-radius: 9px; background: var(--surface) }
   .capture { margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--border) }
   .row { flex-wrap: wrap; row-gap: 6px }
   .link { margin-left: auto; padding: 2px 0; font-size: 13px }
@@ -196,7 +196,7 @@
   .options button { font-size: 13px; font-weight: 500; gap: 6px; padding: 4px 0 }
   .options button[aria-checked=true] { color: var(--blue) }
   .options button:disabled, .link:disabled, select:disabled, .primary:disabled { opacity: .58 }
-  .adb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 10px; padding: 10px 14px; border-radius: 9px; background: #fff7e5 }
+  .adb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 10px; padding: 10px 14px; border-radius: 9px; background: var(--warning-bg) }
   .adb-bar p { margin: 0; flex: 1; min-width: 180px }
   .adb-bar .primary { flex-shrink: 0; padding: 7px 13px; border-radius: 9px }
   .home-setting { margin-top: 13px; padding: 12px 0 0; border-top: 1px solid var(--border) }
@@ -204,6 +204,6 @@
   .home-setting > div { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 16px }
   .home-setting #home-note { margin: 0 }
   .notice { margin: 12px 0 0 }
-  p[role=alert] { color: #ae3e29 }
+  p[role=alert] { color: var(--danger) }
   @media (max-height: 700px) { .dial { padding-block: 12px } }
 </style>

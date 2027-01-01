@@ -173,7 +173,7 @@
   .route { gap: 12px; position: relative }
   select {
     appearance: none; padding: 7px 32px 7px 12px; font-size: 13px;
-    background: white; border: 1px solid #c9d2e2; border-radius: 9px;
+    background: var(--surface); border: 1px solid var(--control-border); border-radius: 9px;
   }
   .route :global(svg) { position: absolute; right: 11px; pointer-events: none }
   .switch { margin-left: auto }
@@ -191,7 +191,7 @@
   .row { flex-wrap: wrap }
   .slider {
     display: grid; grid-template-columns: 56px minmax(60px, 1fr) 56px; align-items: center;
-    gap: 8px; padding: 5px 0; color: #425575;
+    gap: 8px; padding: 5px 0; color: var(--detail);
   }
   .slider span { text-align: right; font-variant-numeric: tabular-nums }
   input { width: 100%; margin: 0; accent-color: var(--blue); cursor: pointer }

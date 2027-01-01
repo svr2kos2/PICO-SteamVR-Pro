@@ -1,12 +1,13 @@
 <script lang="ts">
   import Diagnostic from "./Diagnostic.svelte";
   import { msg, locale, preference, setLanguage, diagnostic } from "./i18n.ts";
+  import { dashboard, installDashboard, panelVisible } from "./dashboard";
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowLeft, ArrowRight, Box, CircleAlert, Check, LayoutDashboard,
-    Hand, Languages, Minus, Monitor, Scan, Server, Settings, Share2, SlidersHorizontal, Wifi, X,
+    Hand, Languages, Minus, Monitor, Scan, Server, Settings, Share2, SlidersHorizontal, SunMoon, Wifi, X,
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
@@ -37,7 +38,7 @@
   });
   type StreamUpdate = Pick<Snapshot, "phase" | "peer"> &
     Pick<NonNullable<Snapshot["stream"]>, "fps" | "encode_us" | "frames" | "dropped" | "telemetry">;
-  let visible = $state(document.visibilityState === "visible");
+  let visible = $state(panelVisible());
   let subscribed = $state(false);
   let syncRequested = $state(false);
   const watchEnabled = $derived(visible && core !== null);
@@ -90,6 +91,15 @@
   let ticket = 0;
   let dirty = $derived(!!core && changed(core, audio));
   const version = __APP_VERSION__;
+  const savedTheme = localStorage.getItem("psvrp.theme");
+  let theme = $state(savedTheme === "light" || savedTheme === "dark" ? savedTheme : "");
+  $effect(() => {
+    // An empty override lets WebView follow Windows, including changes while open.
+    document.documentElement.style.colorScheme = theme;
+    if (theme) localStorage.setItem("psvrp.theme", theme);
+    else localStorage.removeItem("psvrp.theme");
+  });
+
   let language = $state(preference);
   function updateLanguage() {
     setLanguage(language);
@@ -98,8 +108,23 @@
 
   onMount(() => {
     updateLanguage();
+    function syncPreferences(event: StorageEvent) {
+      if (event.key === "psvrp.theme") {
+        theme = event.newValue === "light" || event.newValue === "dark" ? event.newValue : "";
+      }
+      if (event.key === "psvrp.language") {
+        language = event.newValue ?? "";
+        updateLanguage();
+      }
+    }
+    window.addEventListener("storage", syncPreferences);
     window.addEventListener("languagechange", updateLanguage);
-    return () => window.removeEventListener("languagechange", updateLanguage);
+    const cleanup = dashboard ? installDashboard() : undefined;
+    return () => {
+      cleanup?.();
+      window.removeEventListener("storage", syncPreferences);
+      window.removeEventListener("languagechange", updateLanguage);
+    };
   });
 
   function applySnapshot(value: Snapshot, reset = false) {
@@ -427,7 +452,7 @@
   onMount(() => {
     if (visible) void refresh();
     const visibilityChanged = () => {
-      visible = document.visibilityState === "visible";
+      visible = panelVisible();
       if (visible) void refresh();
       else history = [];
     };
@@ -505,7 +530,7 @@
 </script>
 
 <header>
-  <div class="bar" data-tauri-drag-region="deep">
+  <div class="bar" data-tauri-drag-region={dashboard ? undefined : "deep"}>
     <div class="back-slot" inert={!origin} aria-hidden={!origin}>
       <button class="back" aria-label={msg("back")} data-tooltip={msg("back_input")} onclick={goBack}>
         <ArrowLeft size={20} />
@@ -515,14 +540,16 @@
       <img src={mark} alt="" draggable="false" width="30" height="30" />
       PICO SteamVR Pro
     </div>
-    <div class="window-controls">
-      <button aria-label={msg("minimize")} data-tooltip={msg("minimize")} onclick={() => getCurrentWindow().minimize()}>
-        <Minus size={17} strokeWidth={1.6} />
-      </button>
-      <button class="close" aria-label={msg("disable")} data-tooltip={msg("close_tray")} onclick={() => getCurrentWindow().close()}>
-        <X size={17} strokeWidth={1.6} />
-      </button>
-    </div>
+    {#if !dashboard}
+      <div class="window-controls">
+        <button aria-label={msg("minimize")} data-tooltip={msg("minimize")} onclick={() => getCurrentWindow().minimize()}>
+          <Minus size={17} strokeWidth={1.6} />
+        </button>
+        <button class="close" aria-label={msg("disable")} data-tooltip={msg("close_tray")} onclick={() => getCurrentWindow().close()}>
+          <X size={17} strokeWidth={1.6} />
+        </button>
+      </div>
+    {/if}
   </div>
 </header>
 
@@ -621,16 +648,27 @@
     </section>
   {:else if page === "settings"}
     <section class="settings general" aria-label={msg("general_settings")}>
-      <div class="settings-card">
+      <div class="settings-card appearance">
         <div class="option">
           <span class="tile"><Languages size={18}/></span>
           <label for="language">{msg("language")}</label>
           <select id="language" value={language} onchange={e => { language = e.currentTarget.value; updateLanguage(); }}>
-            <option value="">{msg("system_language")}</option>
+            <option value="">{msg("system")}</option>
             <option value="zh">简体中文</option>
             <option value="en">English</option>
             <option value="ja">日本語</option>
             <option value="ko">한국어</option>
+          </select>
+        </div>
+      </div>
+      <div class="settings-card appearance">
+        <div class="option">
+          <span class="tile"><SunMoon size={18}/></span>
+          <label for="theme">{msg("theme")}</label>
+          <select id="theme" bind:value={theme}>
+            <option value="">{msg("system")}</option>
+            <option value="light">{msg("theme_light")}</option>
+            <option value="dark">{msg("theme_dark")}</option>
           </select>
         </div>
       </div>

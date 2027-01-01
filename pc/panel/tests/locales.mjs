@@ -8,15 +8,25 @@ const server = await preview({ preview: { host: "127.0.0.1", port: 4188 } });
 const browser = await chromium.launch(process.env.CHROMIUM
   ? { executablePath: process.env.CHROMIUM } : { channel: "msedge" });
 try {
-  const page = await browser.newPage({ locale: "ja-JP" });
+  const context = await browser.newContext({ locale: "ja-JP" });
+  const page = await context.newPage();
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.setDefaultTimeout(5000);
-  await page.addInitScript(() => {
+  await context.addInitScript(() => {
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {},
       invoke: async (command, args) => {
-      if (["watch_stream", "watch_inputs", "unwatch_stream", "unwatch_inputs"].includes(command)) return;
+      if (command === "watch_stream" || command === "unwatch_stream") {
+        window.watching = command === "watch_stream";
+        return;
+      }
+      if (["watch_inputs", "unwatch_inputs"].includes(command)) return;
+      if (command === "dashboard_keyboard") { window.keyboard = args.value; return; }
+      if (command === "set_video") {
+        window.savedVideo = args.settings;
+        command = "status";
+      }
       if (command === "tray_language") { window.tray = args.language; return; }
       if (["restart_core", "start_stream", "stop_stream"].includes(command)) {
         sessionStorage.unexpected = command;
@@ -34,7 +44,7 @@ try {
       if (command !== "status") throw Error(command);
       const phase = sessionStorage.phase || "listening";
       if (phase === "offline") throw Error();
-      const video = { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40,
+      const video = window.savedVideo ?? { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40,
         inner: 100, codec: "av1_444_10", preset: 1, render_size: 3120, mbps: 600 };
       return {
         phase, video, peer: phase === "streaming" ? "192.168.1.3" : null,
@@ -83,6 +93,7 @@ try {
       .map(el => [el.tagName, el.textContent.slice(0, 40), el.scrollWidth - el.clientWidth]));
     if (over.length) errors.push([language, state, width, over]);
     if (process.env.SCREENSHOTS) await page.screenshot({
+      animations: "disabled",
       path: process.env.SCREENSHOTS + "/" + [language, state, width].join("-") + ".png", fullPage: !["edit", "comparison"].includes(state),
     });
   };
@@ -90,6 +101,39 @@ try {
   const pages = ["overview", "video", "audio", "input", "environment", "settings"];
   const open = key => nav.nth(pages.indexOf(key)).click();
   assert.equal(await page.locator("html").getAttribute("lang"), "ja");
+  const theme = page.locator("#theme");
+  const palette = () => page.evaluate(() => ["html", "main", ".appearance", "#theme"].map(selector => {
+    const style = getComputedStyle(document.querySelector(selector));
+    return [style.backgroundColor, style.color, style.borderTopColor];
+  }));
+  await open("settings");
+  assert.equal(await page.locator(".settings-card:has(#language):has(#theme)").count(), 0);
+  assert.equal(await theme.inputValue(), "");
+  await page.emulateMedia({ colorScheme: "light" });
+  const light = await palette();
+  await page.emulateMedia({ colorScheme: "dark" });
+  const dark = await palette();
+  const neutral = /^rgb\((\d+), \1, \1\)$/;
+  for (const [i, [bg, fg, border]] of dark.entries()) {
+    assert.notEqual(bg, light[i][0]);
+    assert.notEqual(fg, light[i][1]);
+    assert.match(bg, neutral);
+    if (i > 0) assert.match(border, neutral);
+  }
+  const pageGray = Number(dark[1][0].match(neutral)[1]);
+  const cardGray = Number(dark[2][0].match(neutral)[1]);
+  assert(cardGray > pageGray && cardGray - pageGray <= 8);
+  const accent = await page.locator("nav button[aria-current]").evaluate(el => getComputedStyle(el).color);
+  assert.doesNotMatch(accent, neutral);
+  await theme.selectOption("light");
+  assert.deepEqual(await palette(), light);
+  await page.emulateMedia({ colorScheme: "light" });
+  await theme.selectOption("dark");
+  assert.deepEqual(await palette(), dark);
+  await page.reload();
+  await open("settings");
+  assert.equal(await theme.inputValue(), "dark");
+  assert.deepEqual(await palette(), dark);
   await open("audio");
   await page.locator("#output").selectOption("speaker-1");
   await open("settings");
@@ -98,6 +142,7 @@ try {
     await select.selectOption(language);
     assert.equal(await page.evaluate(() => window.sameDocument), true);
     assert.equal(await select.inputValue(), language);
+    assert.equal(await theme.locator("option:checked").innerText(), translate(language, "theme_dark"));
     assert.equal(await page.evaluate(() => window.tray), language);
     for (const [i,key] of pages.entries()) {
       assert.equal((await nav.nth(i).textContent()).trim(), translate(language, key));
@@ -108,9 +153,13 @@ try {
     await open("settings");
   }
   await select.selectOption("");
+  await theme.selectOption("");
+  assert.equal(await page.evaluate(() => localStorage.getItem("psvrp.theme")), null);
+  assert.deepEqual(await palette(), light);
   assert.equal(await page.evaluate(() => localStorage.getItem("psvrp.language")), null);
   assert.equal(await page.locator("html").getAttribute("lang"), "ja");
   for (const language of languages) {
+    await page.emulateMedia({ colorScheme: language === "zh" || language === "ko" ? "dark" : "light" });
     await open("settings");
     await select.selectOption(language);
     for (const [phase, key] of Object.entries({ listening: "waiting_for_headset", streaming: "streaming",
@@ -136,6 +185,51 @@ try {
       }
     }
   }
+  // Both panels share preferences. Closing the SteamVR tab suspends only
+  // its own feeds and preserves the last page and any pending edits.
+  await open("settings");
+  await select.selectOption("zh");
+  const vr = await context.newPage();
+  vr.setDefaultTimeout(5000);
+  vr.on("pageerror", e => errors.push(e.message));
+  await vr.addInitScript(() => { window.__PSVRP_DASHBOARD__ = true; });
+  await vr.goto(server.resolvedUrls.local[0]);
+  await vr.locator("nav button").last().click();
+  assert.equal(await vr.locator(".window-controls").count(), 0);
+  await vr.locator("#theme").click();
+  await vr.locator(".dashboard-options button").nth(2).click();
+  await page.waitForFunction(() => document.querySelector("#theme").value === "dark");
+  await select.selectOption("en");
+  await vr.waitForFunction(() => document.documentElement.lang === "en");
+  await vr.waitForFunction(() => window.watching);
+  const show = shown => vr.evaluate(detail => window.dispatchEvent(new CustomEvent("dashboard-visible", { detail })), shown);
+  await show(false);
+  await vr.waitForFunction(() => !window.watching);
+  await show(true);
+  await vr.waitForFunction(() => window.watching);
+  assert.equal(await vr.locator("#theme").inputValue(), "dark");
+  await vr.locator("nav button").nth(1).click();
+  const selected = await vr.locator(".choices input:checked + span").first().evaluate(el => {
+    const style = getComputedStyle(el);
+    return [style.backgroundColor, style.borderTopColor];
+  });
+  assert.doesNotMatch(selected[0], neutral);
+  assert.equal(selected[1], "rgba(0, 0, 0, 0)");
+  const slider = await vr.locator("#rate").boundingBox();
+  const previous = await vr.locator("#rate").inputValue();
+  await vr.mouse.move(slider.x + slider.width * .6, slider.y + slider.height / 2);
+  await vr.mouse.down();
+  await vr.mouse.move(slider.x + slider.width * .35, slider.y + slider.height / 2, { steps: 6 });
+  await vr.mouse.up();
+  assert.notEqual(await vr.locator("#rate").inputValue(), previous);
+  await vr.waitForFunction(() => window.savedVideo?.mbps === document.querySelector("#rate").valueAsNumber);
+  await vr.setViewportSize({ width: 640, height: 480 });
+  await vr.locator("nav button").nth(3).click();
+  await vr.mouse.move(510, 310);
+  await vr.mouse.wheel(0, 320);
+  await vr.waitForFunction(() => document.querySelector("main").scrollTop > 0);
+  await vr.close();
+  await theme.selectOption("");
   for (const language of languages) {
     const t = (key, ...args) => translate(language, key, ...args);
     const showAlignment = async alignment => {

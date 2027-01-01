@@ -1,5 +1,6 @@
 <script lang="ts">
   import Diagnostic from "./Diagnostic.svelte";
+  import { dashboard } from "./dashboard";
   import { displayModule, targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
   import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
@@ -138,10 +139,12 @@
     <button class="link" disabled={busy} onclick={() => confirming = "reset"}>
       <RotateCcw size={15}/>{msg("restore_defaults")}
     </button>
-    <button class="primary" disabled={busy} onclick={() => {
-      confirming = null;
-      edit({ command: "import_gesture" });
-    }}><FileUp size={16}/>{msg("import_module")}</button>
+    {#if !dashboard}
+      <button class="primary" disabled={busy} onclick={() => {
+        confirming = null;
+        edit({ command: "import_gesture" });
+      }}><FileUp size={16}/>{msg("import_module")}</button>
+    {/if}
   {/if}
 </div>
 
@@ -248,9 +251,9 @@
   .preset { position: relative; width: min(210px, 36%); min-width: 0 }
   .preset select {
     appearance: none; width: 100%; padding: 7px 34px 7px 12px; font-size: 13px;
-    background: white; border: 1px solid #c9d2e2; border-radius: 9px; text-overflow: ellipsis;
+    background: var(--surface); border: 1px solid var(--control-border); border-radius: 9px; text-overflow: ellipsis;
   }
-  .preset select:disabled { background: #f5f7fa; color: var(--secondary) }
+  .preset select:disabled { background: var(--inset-bg); color: var(--secondary) }
   .preset :global(svg) { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none }
   .fusion-sources { gap: 6px 14px; margin-top: 6px; flex-wrap: wrap; font-size: 13px }
   .fusion-sources .badge { white-space: normal }
@@ -261,12 +264,12 @@
   .toolbar button:disabled, .remove:disabled, .targets:disabled { opacity: .55 }
   .module + .module { margin-top: 12px }
   .module-top { gap: 8px; margin-bottom: 5px }
-  .source { background: #f0f3fa; padding: 2px 7px; border-radius: 5px }
+  .source { background: var(--subtle); padding: 2px 7px; border-radius: 5px }
   .module-top h3, .identifier, .name { overflow-wrap: anywhere; min-width: 0 }
   .source, .kind { font-size: 12px; color: var(--secondary); flex-shrink: 0 }
   .identifier { font-size: 12px; color: var(--secondary) }
   .remove { margin-left: auto; flex-shrink: 0; font-size: 13px; color: var(--secondary); gap: 5px }
-  .remove:hover, .danger { color: #ae3e29 }
+  .remove:hover, .danger { color: var(--danger) }
   .remove + .switch { margin-left: 8px }
   .module .notice { margin: 10px 0 0 }
   .confirm span { margin-right: auto }
@@ -280,13 +283,13 @@
   :is(.output, .input-port) + :is(.output, .input-port) { border-top: 1px solid var(--border) }
   .badge { font-variant-numeric: tabular-nums }
   .targets {
-    border: 1px solid #c9d2e2; border-radius: 9px; position: relative;
+    border: 1px solid var(--control-border); border-radius: 9px; position: relative;
     min-height: 34px; padding: 5px 32px 5px 6px; font-size: 13px;
     flex-wrap: wrap; justify-content: flex-start; gap: 4px; text-align: left;
   }
-  .targets span { padding: 2px 7px; color: #264d9a; background: #edf3ff; border-radius: 5px; overflow-wrap: anywhere }
+  .targets span { padding: 2px 7px; color: var(--blue-strong); background: var(--blue-bg); border-radius: 5px; overflow-wrap: anywhere }
   .targets .empty { color: var(--secondary); background: transparent }
-  .targets:hover:not(:disabled) { border-color: #7596e9 }
+  .targets:hover:not(:disabled) { border-color: light-dark(#7596e9, var(--hover-border)) }
   .targets :global(svg) { position: absolute; right: 10px; color: var(--secondary) }
   @media (max-width: 720px) {
     .fusion-sources { gap: 6px 9px }

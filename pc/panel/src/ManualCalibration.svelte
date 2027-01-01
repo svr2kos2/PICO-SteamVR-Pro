@@ -225,8 +225,8 @@
   .line { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap }
   .line > :first-child, .device { margin-right: auto }
   .device, .summary span, .sample span, thead, td div:first-child { color: var(--secondary) }
-  p.warning { color: #965208 }
-  select, input { border: 1px solid #c9d2e2; border-radius: 8px; color: inherit; background: white; min-width: 0; font: inherit }
+  p.warning { color: var(--warning) }
+  select, input { border: 1px solid var(--control-border); border-radius: 8px; color: inherit; background: var(--surface); min-width: 0; font: inherit }
   select { max-width: 100%; padding: 8px; text-overflow: ellipsis }
   .setup > select { flex: 1; width: 100%; max-width: 310px }
   button { min-height: 34px; padding: 7px 14px; border-radius: 9px; gap: 5px; white-space: nowrap }
@@ -243,12 +243,12 @@
   .summary { min-height: 34px }
   .points { overflow: auto; max-height: 184px }
   table { border-collapse: collapse; width: 100%; font-size: 12px; text-align: left }
-  thead { position: sticky; top: 0; background: white }
+  thead { position: sticky; top: 0; background: var(--surface) }
   th, td { padding: 5px 4px; line-height: 1.5; font-weight: 500 }
   tbody tr { border-top: 1px solid var(--border) }
   td button { padding: 6px; color: var(--secondary) }
-  td button:hover:enabled { color: #ad4037; background: #fff0ed }
-  .result { margin: 12px 0; background: #f5f8ff; border-radius: 9px; overflow: auto }
+  td button:hover:enabled { color: var(--danger); background: var(--danger-bg) }
+  .result { margin: 12px 0; background: var(--inset-bg); border-radius: 9px; overflow: auto }
   .result + .line p { flex: 1; margin-top: 0 }
   @media (max-width: 915px) {
     .workspace { grid-template-columns: 1fr }

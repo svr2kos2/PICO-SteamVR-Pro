@@ -126,7 +126,6 @@
     width: min(92vw, 500px); max-height: calc(100vh - 38px); box-shadow: 0 16px 54px #12244f35;
   }
   dialog[open] { display: flex; flex-direction: column }
-  dialog::backdrop { background: #10265066 }
   .heading { padding: 19px 23px 14px; border-bottom: 1px solid var(--border) }
   p { overflow-wrap: anywhere; color: var(--secondary); line-height: 1.5; font-size: 13px; margin-top: 5px }
   .heading p, .notice { max-height: 14vh; overflow: auto }
@@ -136,9 +135,9 @@
   fieldset + fieldset { margin-top: 12px }
   legend { font-weight: 600; margin-bottom: 5px; color: var(--secondary); font-size: 13px }
   label { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer }
-  label:has(input:checked) { background: #edf3ff; color: #1744b1 }
+  label:has(input:checked) { background: var(--blue-bg); color: var(--blue-strong) }
   label:has(input:disabled) { color: var(--secondary); cursor: default }
-  label:hover:has(input:enabled) { background: #e5efff }
+  label:hover:has(input:enabled) { background: light-dark(#e5efff, #304d74) }
   label span { min-width: 0; overflow-wrap: anywhere }
   input { width: 16px; height: 16px; margin: 0; flex-shrink: 0; cursor: inherit; accent-color: var(--blue) }
   small { color: var(--secondary); display: block; font-size: 12px }

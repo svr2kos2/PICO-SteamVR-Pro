@@ -6,7 +6,7 @@ $previewFiles = [ordered]@{
 $previewDirs = @('psvrp_pro','psvrp_pro\bin','psvrp_pro\bin\win64','psvrp_pro\resources','psvrp_pro\resources\settings')
 $previewDirs += 'psvrp_pro\openxr'
 $previewDirs += 'psvrp_lighthouse','psvrp_lighthouse\bin','psvrp_lighthouse\bin\win64','psvrp_lighthouse\resources','psvrp_lighthouse\resources\settings'
-foreach ($name in 'alignment-agent.exe','openvr_api.dll','OpenVR-LICENSE.txt','driver.vrdrivermanifest','resources\settings\default.vrsettings','bin\win64\driver_psvrp_lighthouse.dll') {
+foreach ($name in 'alignment-agent.exe','psvrp-dashboard.exe','openvr_api.dll','OpenVR-LICENSE.txt','driver.vrdrivermanifest','resources\settings\default.vrsettings','bin\win64\driver_psvrp_lighthouse.dll') {
     $previewFiles["psvrp_lighthouse\$name"]="target\native\psvrp_lighthouse\$name"
 }
 $previewDirs += 'psvrp_pro\resources\input','psvrp_pro\resources\rendermodels','psvrp_pro\resources\rendermodels\psvrp_pro_hidden'

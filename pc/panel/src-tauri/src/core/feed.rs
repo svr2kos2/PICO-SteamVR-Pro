@@ -1,4 +1,4 @@
-//! One stream subscription and an optional live input inspector.
+//! Independent subscriptions for the desktop and the SteamVR panel.
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, sync::Mutex, time::Duration};
 use tauri::{async_runtime::JoinHandle, ipc::Channel};
@@ -6,6 +6,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 
 #[derive(Deserialize, Serialize)]
 pub struct Update {
+    #[serde(skip_serializing)]
+    dashboard: Option<(u32, u128)>,
     phase: String,
     peer: Option<IpAddr>,
     fps: f32,
@@ -37,6 +39,22 @@ pub struct InputUpdate {
 
 #[derive(Default)]
 struct Subscription(Mutex<Option<JoinHandle<()>>>);
+
+#[derive(Default)]
+pub struct Feeds {
+    desktop: Feed,
+    dashboard: Feed,
+}
+
+impl Feeds {
+    pub fn get(&self, label: &str) -> &Feed {
+        if label == "dashboard" {
+            &self.dashboard
+        } else {
+            &self.desktop
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Feed {
@@ -120,25 +138,45 @@ async fn read_update<T: super::Payload>(reader: &mut (impl AsyncBufRead + Unpin)
 }
 
 #[cfg(windows)]
-async fn forward<T: super::Payload + Serialize>(
+async fn subscribe(
     pid: u32,
     command: super::Request,
-    channel: &Channel<Option<T>>,
-) -> Result<(), ()> {
-    let mut reader = tokio::time::timeout(Duration::from_millis(1800), async {
+) -> Result<BufReader<tokio::net::windows::named_pipe::NamedPipeClient>, ()> {
+    tokio::time::timeout(Duration::from_millis(1800), async {
         let name = format!("{}.{pid}", super::pipe::NAME);
         let mut pipe = super::pipe::open(&name, Some(pid)).await.map_err(|_| ())?;
         let mut request = serde_json::to_vec(&command).map_err(|_| ())?;
         request.push(b'\n');
         pipe.write_all(&request).await.map_err(|_| ())?;
         let mut reader = BufReader::new(pipe);
-        channel
-            .send(Some(read_update(&mut reader).await?))
-            .map_err(|_| ())?;
+        // Keep the initial response deadline even when no further events arrive.
+        if reader.fill_buf().await.map_err(|_| ())?.is_empty() {
+            return Err(());
+        }
         Ok::<_, ()>(reader)
     })
     .await
-    .map_err(|_| ())??;
+    .map_err(|_| ())?
+}
+
+#[cfg(windows)]
+pub async fn dashboard_session(pid: u32) -> Result<(u32, u128), ()> {
+    let mut reader = subscribe(pid, super::Request::WatchStream).await?;
+    loop {
+        let update = read_update::<Update>(&mut reader).await?;
+        if let Some(session) = update.dashboard {
+            return Ok(session);
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn forward<T: super::Payload + Serialize>(
+    pid: u32,
+    command: super::Request,
+    channel: &Channel<Option<T>>,
+) -> Result<(), ()> {
+    let mut reader = subscribe(pid, command).await?;
     // An idle service may stay silent indefinitely. Closing the pipe ends the read.
     loop {
         channel
@@ -149,32 +187,38 @@ async fn forward<T: super::Payload + Serialize>(
 
 #[tauri::command]
 pub fn watch_stream(
-    feed: tauri::State<'_, Feed>,
+    window: tauri::Window,
+    feeds: tauri::State<'_, Feeds>,
     core: tauri::State<'_, crate::lifecycle::Core>,
     channel: Channel<Option<Update>>,
 ) -> Result<(), String> {
-    feed.stream
+    feeds
+        .get(window.label())
+        .stream
         .start(&core, super::Request::WatchStream, channel)
 }
 
 #[tauri::command]
-pub fn unwatch_stream(feed: tauri::State<'_, Feed>) {
-    feed.stream.stop();
+pub fn unwatch_stream(window: tauri::Window, feeds: tauri::State<'_, Feeds>) {
+    feeds.get(window.label()).stream.stop();
 }
 
 #[tauri::command]
 pub fn watch_inputs(
-    feed: tauri::State<'_, Feed>,
+    window: tauri::Window,
+    feeds: tauri::State<'_, Feeds>,
     core: tauri::State<'_, crate::lifecycle::Core>,
     channel: Channel<Option<InputUpdate>>,
 ) -> Result<(), String> {
-    feed.inputs
+    feeds
+        .get(window.label())
+        .inputs
         .start(&core, super::Request::WatchInputs, channel)
 }
 
 #[tauri::command]
-pub fn unwatch_inputs(feed: tauri::State<'_, Feed>) {
-    feed.inputs.stop();
+pub fn unwatch_inputs(window: tauri::Window, feeds: tauri::State<'_, Feeds>) {
+    feeds.get(window.label()).inputs.stop();
 }
 
 #[cfg(test)]

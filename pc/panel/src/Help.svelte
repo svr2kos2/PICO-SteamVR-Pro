@@ -77,6 +77,6 @@
 
 <style>
   .help, button { display: inline-flex; width: 20px; height: 20px; flex: none; vertical-align: middle }
-  button { padding: 0; cursor: help; border-radius: 50%; color: var(--help-color, #75849d) }
-  button:hover, button:focus-visible { color: var(--blue); background: #eaf1ff }
+  button { padding: 0; cursor: help; border-radius: 50%; color: var(--help-color, var(--muted)) }
+  button:hover, button:focus-visible { color: var(--blue); background: var(--blue-bg) }
 </style>

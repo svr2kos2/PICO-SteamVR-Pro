@@ -97,14 +97,13 @@
     width: min(410px, calc(100vw - 56px)); box-shadow: 0 20px 65px #10265030;
     overflow-wrap: anywhere;
   }
-  dialog::backdrop { background: #10265066 }
   h2 { font-size: 16px }
   p { line-height: 1.65; margin-top: 12px }
   .identity, input + p { font-size: 13px; margin-top: 7px; color: var(--secondary) }
   label { display: block; margin: 18px 0 7px; font-weight: 600 }
-  input { border: 1px solid #c9d2e2; border-radius: 8px; padding: 10px; width: 100%; color: inherit; font: inherit }
+  input { border: 1px solid var(--control-border); border-radius: 8px; padding: 10px; width: 100%; color: inherit; font: inherit }
   input:focus { outline: solid 2px #6ca6ff; outline-offset: 1px }
-  p.invalid { color: #a43832 }
+  p.invalid { color: var(--danger) }
   .notice { margin: 15px 0 0 }
   .actions button { min-height: 36px; font-size: 13px; padding: 8px 15px }
   .deleting { background: #ba3d36 }

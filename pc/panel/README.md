@@ -2,6 +2,12 @@
 
 Windows 桌面控制面板（Tauri 2 + Svelte + TypeScript）。驱动可用时自动监听局域网 `9944` 端口。启动参数与配置文件路径见[桌面包说明](../../packaging/README.md)。
 
+## 在 SteamVR 主菜单中使用
+
+串流启动后，打开 SteamVR 主菜单，选择 **PICO SteamVR Pro** 图标。用 SteamVR 指针点击、拖动滑杆或滚动页面。点击文本框可调出 SteamVR 键盘。导入本地 Wasm 文件请在桌面操作。
+
+桌面和 VR 使用相同的设置、语言和主题，各自保留当前页面。切到其他菜单时 VR 面板暂停刷新。关闭桌面窗口、保留托盘即可继续使用 VR 面板。仅退出面板并保留独立核心时，主菜单入口也会退出。
+
 ## 页面说明
 
 ### 概览
@@ -49,6 +55,7 @@ Windows 桌面控制面板（Tauri 2 + Svelte + TypeScript）。驱动可用时�
 
 ![设置](../../docs/settings.png)
 
+- **主题**：默认跟随 Windows，可固定为浅色或深色。切换立即生效，控制面板会在本机记住选择。
 - **使用私有 SteamVR 实例**：默认关闭，下次启动 SteamVR 生效。见[SteamVR 环境](../../docs/streaming.md#steamvr-环境)。
 - **共享输入数据**：默认关闭，立即生效，通过 `PIN1` / `PHN1` 暴露只读共享内存。见[输入共享内存](../../docs/inputs.md)。
 

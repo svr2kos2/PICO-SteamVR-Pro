@@ -316,31 +316,31 @@
   .line, .metadata { flex-wrap: wrap; gap: 6px 12px }
   .transform .line { min-width: 0 }
   .transform .tag { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
-  .matrix { margin-top: 10px; border-radius: 9px; background: #f5f8ff; font-variant-numeric: tabular-nums; overflow: auto }
+  .matrix { margin-top: 10px; border-radius: 9px; background: var(--inset-bg); font-variant-numeric: tabular-nums; overflow: auto }
   .metadata, .counts, .difference { font-size: 13px; color: var(--secondary); font-variant-numeric: tabular-nums }
-  .difference b { color: #273a5b; margin-left: 4px; white-space: nowrap }
-  .badge { color: #314460; font-weight: 600; font-size: 14px }
-  .badge.warning, p.warning, .warning :is(p, b), p.row-warning { color: #965208 }
+  .difference b { color: var(--strong); margin-left: 4px; white-space: nowrap }
+  .badge { color: var(--strong); font-weight: 600; font-size: 14px }
+  .badge.warning, p.warning, .warning :is(p, b), p.row-warning { color: var(--warning) }
   .primary, .secondary { padding: 7px 14px; border-radius: 9px; min-height: 35px; font-size: 13px; white-space: nowrap }
   button:disabled { opacity: .5 }
   p.hint { margin: 6px 0 0 }
   ul { padding: 0; margin: 12px 0 0; list-style: none }
   li { border-top: 1px solid var(--border); padding: 12px 0 }
   li:last-child { padding-bottom: 0 }
-  .pin { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: #f0f3f9; color: #637089; flex-shrink: 0 }
+  .pin { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: var(--subtle); color: var(--secondary); flex-shrink: 0 }
   .description { flex: 1 }
   strong { font-weight: 600 }
-  .tag { border-radius: 5px; font-size: 12px; color: var(--blue); background: #eaf1ff; padding: 2px 7px }
-  .pending-location { color: #546683; background: #f0f3f9 }
-  .selected { background: #e5f7f1; color: #08664b }
+  .tag { border-radius: 5px; font-size: 12px; color: var(--blue); background: var(--blue-bg); padding: 2px 7px }
+  .pending-location { color: var(--detail); background: var(--subtle) }
+  .selected { background: var(--success-bg); color: var(--success) }
   .metadata { margin-top: 5px; font-size: 12px }
   .metadata span + span { border-left: 1px solid var(--border); padding-left: 12px }
   .tools { gap: 4px; flex-wrap: wrap }
   .tools button { min-width: 33px; min-height: 33px; padding: 5px 7px; font-size: 13px; border-radius: 8px; gap: 5px }
   .icon, .local { color: var(--secondary) }
-  .icon:hover:not(:disabled), .local:hover:not(:disabled) { background: #eef3ff; color: var(--blue) }
-  .remove { color: #ad4037 }
-  .remove:hover:not(:disabled) { background: #fff0ed }
+  .icon:hover:not(:disabled), .local:hover:not(:disabled) { background: var(--blue-bg); color: var(--blue) }
+  .remove { color: var(--danger) }
+  .remove:hover:not(:disabled) { background: var(--danger-bg) }
   p.row-warning, p.row-summary { margin-left: 50px; overflow-wrap: anywhere }
   p.row-summary { font-size: 13px; font-variant-numeric: tabular-nums }
   p.row-warning { display: flex; align-items: center; gap: 7px }

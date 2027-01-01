@@ -117,7 +117,6 @@
 <style>
   dialog { margin: auto; width: min(380px, 90vw); border: 0; border-radius: 16px; color: inherit;
     padding: 24px; box-shadow: 0 16px 50px #10265030 }
-  dialog::backdrop { background: #10265066 }
   dialog h2 { font-size: 19px }
   dialog p { margin: 10px 0 22px; line-height: 1.65 }
   dialog .actions { display: flex; justify-content: flex-end; gap: 10px }
@@ -126,30 +125,30 @@
   .session {
     display: grid; align-items: center; grid-template-columns: auto 1fr auto auto;
     gap: 16px; padding: 8px 5px 0; margin-bottom: clamp(18px, 3.8vh, 34px);
-    --status-color: var(--blue); --tint: #e1eaff;
+    --status-color: var(--blue); --tint: var(--blue-bg);
   }
-  .live { --status-color: #00876b; --tint: #d6f3eb }
+  .live { --status-color: var(--success); --tint: var(--success-bg) }
   .device {
     width: 58px; height: 58px; position: relative; display: grid; place-items: center;
     background: var(--tint); color: var(--status-color); border-radius: 18px;
   }
-  .inactive { background: #e5eaf2; color: var(--secondary) }
+  .inactive { background: var(--subtle); color: var(--secondary) }
   i {
     position: absolute; width: 17px; height: 17px; right: -2px; bottom: -2px;
-    border: 3px solid #f4f6fb; border-radius: 50%; background: currentColor;
+    border: 3px solid var(--page); border-radius: 50%; background: currentColor;
   }
   .state { min-width: 0; overflow-wrap: anywhere }
   h1 { font-size: 24px; line-height: 1.3 }
-  p, .connection { font-size: 14px; color: #52637e; line-height: 1.5 }
+  p, .connection { font-size: 14px; color: var(--detail); line-height: 1.5 }
   p { margin-top: 4px }
-  .warning { color: #975009 }
+  .warning { color: var(--warning) }
   .connection { margin-right: clamp(0px, 4cqi - 16px, 28px); display: grid; gap: 5px }
   .connection div { display: flex; gap: 7px; align-items: center }
   .connection span { margin-left: 6px }
-  strong { font-weight: 600; color: #223657; user-select: all; font-variant-numeric: tabular-nums }
+  strong { font-weight: 600; color: var(--strong); user-select: all; font-variant-numeric: tabular-nums }
   button { grid-column: -2; padding: 0 15px; height: 38px; border-radius: 10px; font-weight: 500 }
-  button:not(.primary, .notice) { border: 1px solid #ced8e8; color: #435676; background: white }
-  button:not(.primary, .notice):hover:enabled { color: #af3035; background: #fff7f7; border-color: #eac2c2 }
+  button:not(.primary, .notice) { border: 1px solid var(--control-border); color: var(--detail); background: var(--surface) }
+  button:not(.primary, .notice):hover:enabled { color: var(--danger); background: var(--danger-bg); border-color: light-dark(#eac2c2, transparent) }
   button:disabled { opacity: .6 }
   @container page (max-width: 710px) {
     .session { grid-template-columns: auto 1fr auto; gap: 9px 12px; padding: 3px 0 0 }
@@ -172,7 +171,7 @@
   }
   .session:not(.live) .device {
     width: 88px; height: 88px; border-radius: 50%; margin-bottom: 22px;
-    box-shadow: 0 0 0 12px #eaf0ff, 0 0 0 13px #dce7fb;
+    box-shadow: 0 0 0 12px light-dark(#eaf0ff, #192b45), 0 0 0 13px light-dark(#dce7fb, #263957);
   }
   .session:not(.live) i { right: 3px; bottom: 3px }
   .session:not(.live) h1 { font-size: clamp(24px, 4cqi, 30px) }
@@ -181,5 +180,5 @@
   .connection:empty { display: none }
   .session:not(.live) button { margin-top: 8px }
   .setup-issue { height: auto; padding: 10px 14px; max-width: min(100%, 480px); margin: 0; text-align: left }
-  .setup-issue:hover { border-color: #d19d48 }
+  .setup-issue:hover { border-color: light-dark(#d19d48, var(--hover-border)) }
 </style>

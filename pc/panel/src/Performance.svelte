@@ -9,10 +9,10 @@
     history: Sample[];
   } = $props();
   const metrics = $derived([
-    { key: "fps", label: msg("frame_rate"), unit: "fps", range: 6, color: "#245cdf" },
-    { key: "bitrate", label: msg("measured_rate"), unit: "Mbps", range: 40, color: "#008474" },
-    { key: "encode", label: msg("encode_time"), unit: "ms", range: 1, color: "#7955ca" },
-    { key: "decode", label: msg("decode_p95"), unit: "ms", range: 1, color: "#bb631e" },
+    { key: "fps", label: msg("frame_rate"), unit: "fps", range: 6, color: "var(--blue)" },
+    { key: "bitrate", label: msg("measured_rate"), unit: "Mbps", range: 40, color: "light-dark(#008474, #58dac6)" },
+    { key: "encode", label: msg("encode_time"), unit: "ms", range: 1, color: "light-dark(#7955ca, #c3a1ff)" },
+    { key: "decode", label: msg("decode_p95"), unit: "ms", range: 1, color: "light-dark(#bb631e, #ffb572)" },
   ] as const);
   const current = $derived(sample(stream));
   const t = $derived(stream.telemetry);
@@ -36,7 +36,7 @@
           {:else}—{/if}
         </dd>
         <svg aria-hidden="true" viewBox="0 0 150 32" preserveAspectRatio="none">
-          <path d="M0 31H150" stroke="#e4eaf4" vector-effect="non-scaling-stroke" />
+          <path d="M0 31H150" stroke="var(--divider)" vector-effect="non-scaling-stroke" />
           <path d={trend(history, metric.key, metric.range)} stroke={metric.color} stroke-width="1.9"
             fill="none" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
         </svg>
@@ -65,7 +65,7 @@
   button:hover .action { text-decoration: underline }
   button[aria-expanded=true] .action :global(svg) { transform: rotate(180deg) }
   dl { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); margin: 0; gap: 4% }
-  dt, small { color: #586883; font-size: 13px; font-weight: 400 }
+  dt, small { color: var(--detail); font-size: 13px; font-weight: 400 }
   dd { font-size: 24px; margin: 4px 0 0; font-weight: 600; line-height: 1.25 }
   small { font-size: 14px }
   dl svg { display: block; width: 100%; height: 32px; margin-top: 8px }

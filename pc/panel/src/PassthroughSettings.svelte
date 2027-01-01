@@ -94,8 +94,8 @@
 
 <style>
   section { scroll-margin-top: 16px }
-  .option + .option { border-top: 1px solid #e8ecf4 }
+  .option + .option { border-top: 1px solid var(--divider) }
   .sub { margin-left: 44px; padding-block: 12px }
   .sub h3 { font-size: 14px }
-  p.warning { color: #965208; overflow-wrap: anywhere }
+  p.warning { color: var(--warning); overflow-wrap: anywhere }
 </style>

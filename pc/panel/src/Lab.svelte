@@ -114,18 +114,18 @@
     display:grid; grid-template-columns:auto auto 1fr auto; justify-items:start;
     gap:4px 10px; min-height:50px; padding-block:8px; font-weight:600; scroll-margin-top:14px;
   }
-  .lab-toggle:hover, .lab-toggle[aria-expanded=true] {border-color:#b5caf9; background:#f8faff}
+  .lab-toggle:hover, .lab-toggle[aria-expanded=true] {border-color:var(--hover-border); background:var(--hover)}
   b, .bottom button {color:var(--blue)}
   .lab-toggle span, em, dt {font-size:12px; font-style:normal; color:var(--secondary); font-weight:400}
   .lab-toggle span {grid-column:1 / 4; font-variant-numeric:tabular-nums}
-  small {background:#eaf1ff; color:#2154bf; padding:3px 9px; border-radius:9px}
+  small {background:var(--blue-bg); color:var(--blue-strong); padding:3px 9px; border-radius:9px}
   b {grid-column:4; grid-row:1; font-size:18px}
   .lab-toggle:has(span) b {grid-row:1 / 3}
   @container page (max-width:780px) {
     .lab-toggle {padding-inline:14px; column-gap:7px}
   }
   dl, .options {display:grid; grid-template-columns: repeat(auto-fit,minmax(168px,1fr)); gap:14px}
-  dl {padding:16px; margin:0; background:#f4f7fd; border-radius:10px}
+  dl {padding:16px; margin:0; background:var(--inset); border-radius:10px}
   dd {font-variant-numeric:tabular-nums; font-size:16px; font-weight:600; margin:4px 0 0}
   fieldset {border:none; padding:0; min-width:0; margin:0}
   .options {border-top:1px solid var(--border); padding-top:16px; margin:16px 0}
@@ -133,8 +133,8 @@
   .toggle {cursor:pointer}
   .toggle input {width:17px; height:17px; accent-color:var(--blue); margin:0; flex-shrink:0}
   em {display:block; margin-top:3px}
-  select {display:block; width:100%; margin-top:6px; background:white; border:1px solid #ced6e5; border-radius:7px; padding:7px}
+  select {display:block; width:100%; margin-top:6px; background: var(--surface); border:1px solid var(--control-border); border-radius:7px; padding:7px}
   .bottom {justify-content:space-between; padding-bottom:16px}
-  .bottom button {white-space:nowrap; padding:7px 10px; background:#edf3ff; border-radius:8px}
-  .lab p[role=alert] {color:#b12630; margin-bottom:12px}
+  .bottom button {white-space:nowrap; padding:7px 10px; background:var(--blue-bg); border-radius:8px}
+  .lab p[role=alert] {color:var(--danger); margin-bottom:12px}
 </style>

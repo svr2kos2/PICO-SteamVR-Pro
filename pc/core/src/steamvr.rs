@@ -171,6 +171,7 @@ impl<'a> Proxy<'a> {
 struct Launch {
     bin: PathBuf,
     directory: PathBuf,
+    nonce: u128,
     environment: Vec<u16>,
     alignment: Option<(PathBuf, PathBuf)>,
     index_fusion: [FusionState; 2],
@@ -378,6 +379,7 @@ impl Launch {
         Ok(Self {
             bin: runtime.join(r"bin\win64"),
             directory,
+            nonce,
             environment,
             alignment,
             index_fusion: fusion.states,
@@ -602,6 +604,10 @@ impl Runtime {
 
     pub fn server_pid(&self) -> io::Result<Option<u32>> {
         Ok(self.server.alive()?.then_some(self.server.id))
+    }
+
+    pub fn session_nonce(&self) -> u128 {
+        self.launch.nonce
     }
 
     pub fn check(&mut self) -> io::Result<()> {

@@ -56,6 +56,12 @@ npm.cmd --prefix pc/panel run test:ui
 
 `check_locales.py` 校验头显端四语键名与格式参数；后两项用无头浏览器跑面板 UI 与四语回归。
 
+构建桌面端后，可单独验证 SteamVR 面板的指针事件、隐藏 WebView2、纹理像素和下拉选择。测试使用临时 WebView2 配置，模拟 OpenVR 事件，不启动 SteamVR。
+
+```powershell
+cargo test --offline --locked --manifest-path pc/panel/src-tauri/Cargo.toml --features tauri/custom-protocol hidden_dashboard -- --ignored
+```
+
 ## 目录结构
 
 | 目录 | 职责 |

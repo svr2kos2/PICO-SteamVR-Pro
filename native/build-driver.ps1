@@ -112,7 +112,7 @@ foreach ($part in 'bin\win64','resources\settings') {
     [IO.Directory]::CreateDirectory((Join-Path $proxy $part)) | Out-Null
 }
 Copy-Item -LiteralPath "$release\driver_psvrp_lighthouse.dll" -Destination "$proxy\bin\win64" -Force
-Copy-Item -LiteralPath "$release\alignment-agent.exe","$clientSdk\openvr_api.dll","$clientSdk\LICENSE" -Destination $proxy -Force
+Copy-Item -LiteralPath "$release\alignment-agent.exe","$release\psvrp-dashboard.exe","$clientSdk\openvr_api.dll","$clientSdk\LICENSE" -Destination $proxy -Force
 Copy-Item -LiteralPath "$PSScriptRoot\lighthouse-proxy\driver.vrdrivermanifest" -Destination $proxy -Force
 Copy-Item -LiteralPath "$PSScriptRoot\lighthouse-proxy\default.vrsettings" -Destination "$proxy\resources\settings" -Force
 Copy-Item -LiteralPath "$sdk\OpenVR-LICENSE.txt" -Destination $proxy -Force

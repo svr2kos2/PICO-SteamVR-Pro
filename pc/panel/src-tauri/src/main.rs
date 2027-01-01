@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
+#[cfg(windows)]
+mod dashboard;
 mod language;
 mod lifecycle;
 
@@ -102,6 +104,8 @@ fn main() -> tauri::Result<()> {
         }))
         .invoke_handler(tauri::generate_handler![
             tray_language,
+            #[cfg(windows)]
+            dashboard::dashboard_keyboard,
             core::feed::watch_stream,
             core::feed::unwatch_stream,
             core::feed::watch_inputs,
@@ -139,10 +143,13 @@ fn main() -> tauri::Result<()> {
             core::gestures::reset_gestures,
             core::restart_core
         ])
-        .manage(core::feed::Feed::default())
+        .manage(core::feed::Feeds::default())
         .on_window_event(|window, event| {
-            if window.label() == "panel" && matches!(event, tauri::WindowEvent::Destroyed) {
-                window.state::<core::feed::Feed>().stop();
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window
+                    .state::<core::feed::Feeds>()
+                    .get(window.label())
+                    .stop();
             }
         })
         .setup(|app| {
@@ -181,6 +188,8 @@ fn main() -> tauri::Result<()> {
                 None::<&str>,
             )?;
             app.manage(core);
+            #[cfg(windows)]
+            dashboard::start(app.handle());
             let menu = MenuBuilder::new(app)
                 .item(&show)
                 .separator()

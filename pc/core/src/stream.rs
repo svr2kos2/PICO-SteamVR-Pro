@@ -72,6 +72,8 @@ pub struct Status {
     #[serde(skip)]
     telemetry_at: Option<Instant>,
     server_pid: Option<u32>,
+    #[serde(skip)]
+    session_nonce: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steamvr_running: Option<bool>,
     private_steamvr: Option<bool>,
@@ -173,6 +175,8 @@ impl Status {
 /// tracking or video thread. The full settings snapshot stays on demand.
 #[derive(Clone, Copy, Serialize)]
 pub struct StreamUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dashboard: Option<(u32, u128)>,
     phase: &'static str,
     peer: Option<IpAddr>,
     fps: f32,
@@ -185,6 +189,7 @@ pub struct StreamUpdate {
 impl From<&Status> for StreamUpdate {
     fn from(s: &Status) -> Self {
         Self {
+            dashboard: s.server_pid.zip(s.session_nonce),
             phase: if s.phase.is_empty() { "idle" } else { s.phase },
             peer: s.peer,
             fps: s.fps,
@@ -282,9 +287,9 @@ impl Shared {
 
     fn update(&self, f: impl FnOnce(&mut Status)) {
         let mut s = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        let before = (s.phase, s.peer);
+        let before = (s.phase, s.peer, s.server_pid);
         f(&mut s);
-        if before != (s.phase, s.peer) {
+        if before != (s.phase, s.peer, s.server_pid) {
             self.publish(&s);
         }
     }
@@ -2342,7 +2347,10 @@ fn pump(
                         }
                         run.runtime.enable_views(&run.video)?;
                         ready = true;
-                        shared.update(|s| s.server_pid = Some(pid));
+                        shared.update(|s| {
+                            s.server_pid = Some(pid);
+                            s.session_nonce = Some(run.runtime.session_nonce());
+                        });
                     }
                     if ready {
                         let mode = run.host.projection_mode();
@@ -2491,6 +2499,12 @@ mod tests {
             s.peer = Some(Ipv4Addr::LOCALHOST.into());
         });
         assert_eq!(rx.borrow_and_update().phase, "connected");
+        core.shared.update(|s| {
+            s.server_pid = Some(42);
+            s.session_nonce = Some(123);
+        });
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow_and_update().dashboard, Some((42, 123)));
         core.shared.update(|s| s.phase = "streaming");
         assert_eq!(rx.borrow_and_update().phase, "streaming");
         core.shared.update(|s| s.fps = 90.0);
@@ -2499,6 +2513,7 @@ mod tests {
         assert_eq!(rx.borrow_and_update().fps, 90.0);
         core.shared.reconnecting(Video::default());
         assert_eq!(rx.borrow_and_update().phase, "reconnecting");
+        assert_eq!(rx.borrow().dashboard, Some((42, 123)));
         core.publish_performance();
         assert!(!rx.has_changed().unwrap());
     }

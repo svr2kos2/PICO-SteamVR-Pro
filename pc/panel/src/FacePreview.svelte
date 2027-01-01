@@ -2,6 +2,7 @@
   import { msg } from "./i18n.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { panelVisible } from "./dashboard";
   import type { FaceReport, FaceSample } from "./model";
 
   let { live, report }: { live: boolean; report: FaceReport } = $props();
@@ -12,7 +13,7 @@
 
   onMount(() => {
     let inView = false;
-    const update = () => visible = inView && document.visibilityState === "visible";
+    const update = () => visible = inView && panelVisible();
     const observer = new IntersectionObserver(([entry]) => {
       inView = entry.isIntersecting;
       update();
@@ -71,7 +72,7 @@
 
 <figure bind:this={container} aria-label={msg("live_face_preview")}>
   <svg viewBox="0 0 210 202" role="img" aria-label={msg("local_mirror")} class={{ inactive: !sample }}>
-    <ellipse cx="105" cy="102" rx="94" ry="94" fill="#e2f5f4"/>
+    <ellipse cx="105" cy="102" rx="94" ry="94" fill="light-dark(#e2f5f4, #215057)"/>
     <path d="M33 90 Q34 23 105 23 Q176 23 177 90 Q181 160 125 178 Q105 184 85 178 Q29 160 33 90Z"
       fill="white" stroke="#4b8491" stroke-width="3"/>
     {#each sides as i}
@@ -120,12 +121,12 @@
 
 <style>
   figure {
-    margin: 0; border-radius: 12px; background: #f3f9fa;
+    margin: 0; border-radius: 12px; background: light-dark(#f3f9fa, #1a1a1a);
     text-align: center; padding: 14px 6px; align-content: center; align-self: stretch;
   }
   svg { width: min(100%, 190px); margin: 0 auto 11px }
   .inactive { opacity: .42; filter: grayscale(.75) }
-  strong { color: #295970; font-size: 13px }
+  strong { color: light-dark(#295970, #abdfeb); font-size: 13px }
   figcaption { min-height: 64px; color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums }
   span { display: block; margin-top: 5px }
 </style>

@@ -134,10 +134,10 @@
   tbody { border-top: 1px solid var(--border) }
   tbody th { font-weight: 600; user-select: text }
   tbody tr:first-child { height: 40px }
-  .origin { margin-left: 5px; border-radius: 5px; font-size: 12px; color: #08664b; background: #e5f7f1; padding: 2px 6px; white-space: nowrap }
+  .origin { margin-left: 5px; border-radius: 5px; font-size: 12px; color: var(--success); background: var(--success-bg); padding: 2px 6px; white-space: nowrap }
   .link { font-size: 13px; gap: 4px }
   .link[aria-expanded="true"] :global(svg) { transform: rotate(180deg) }
-  .poses { padding: 0; background: #f7f9fd; text-align: left }
+  .poses { padding: 0; background: var(--inset-bg); text-align: left }
   .poses p { margin: 0; padding: 8px 14px 2px; font-size: 12px }
   @media (max-height: 600px) {
     tbody tr:first-child { height: 35px }

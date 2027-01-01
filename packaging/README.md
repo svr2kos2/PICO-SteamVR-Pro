@@ -9,7 +9,7 @@
 - `PSVRP.exe`：托盘和控制面板主程序（单实例）。
 - `psvrp-core.exe`：串流核心进程，由主程序托管启动。
 - `psvrp_pro\`：OpenVR 头显驱动、OpenXR 四视图层、默认配置和许可文件。
-- `psvrp_lighthouse\`：Lighthouse 代理与对齐助手。
+- `psvrp_lighthouse\`：Lighthouse 代理、对齐助手和使用同一 OpenVR 库的主菜单进程 `psvrp-dashboard.exe`。即使不启用空间对齐也请保留此目录。
 
 双击 `PSVRP.exe` 即可打开面板。驱动可用时默认自动监听局域网 `9944` 端口（可在「概览」手动启停）。
 

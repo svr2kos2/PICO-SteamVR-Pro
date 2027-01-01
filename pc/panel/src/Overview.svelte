@@ -173,7 +173,7 @@
           {#if opacity}
             <span class="ring" role="progressbar" aria-label={msg("full_opacity")} aria-valuenow={opacity}>
               <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke-width="3" aria-hidden="true">
-                <circle cx="10" cy="10" r="8.5" stroke="#e6ecf6"/>
+                <circle cx="10" cy="10" r="8.5" stroke="var(--divider)"/>
                 <circle cx="10" cy="10" r="8.5" stroke="var(--blue)" pathLength="100"
                   stroke-dasharray="100" stroke-dashoffset={100 - opacity} transform="rotate(-90 10 10)"/>
               </svg>
@@ -222,33 +222,33 @@
     font-variant-numeric: tabular-nums;
   }
   .performance, .devices, .summary {
-    background: white; border: 1px solid var(--border); border-radius: 16px; min-width: 0;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px; min-width: 0;
   }
   button {
     width: 100%; text-align: left; justify-content: start; font-weight: 500; padding: 0 var(--inset);
-    min-width: 0; overflow-wrap: anywhere; color: #455b7d; gap: 14px;
+    min-width: 0; overflow-wrap: anywhere; color: var(--detail); gap: 14px;
   }
   button:focus-visible { outline-offset: -3px }
-  button:hover { background: #f8faff; color: var(--blue) }
+  button:hover { background: var(--hover); color: var(--blue) }
   .devices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
   #overview-input { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0,1fr); gap: 0; border-radius: 16px 16px 0 0 }
   .hands { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)) minmax(0,1.1fr); padding-block: 7px; min-height: 44px }
   .hand, .sensor, .sound, .feedback, .meter, .aligned { display: flex; align-items: center; gap: 8px }
   .hand { gap: 10px; padding-right: 8px }
   .hand + .hand, .headset { border-left: 1px solid var(--border); padding-left: var(--inset) }
-  .source { flex: none; color: #8998b0 }
-  .source.tracked { color: #007c65 }
+  .source { flex: none; color: var(--muted) }
+  .source.tracked { color: var(--success) }
   .sensor.waiting { color: var(--blue) }
   .waiting .dot { background: currentColor }
-  .sensor.stopped { color: #8998b0 }
+  .sensor.stopped { color: var(--muted) }
   .hand:first-child .source :global(svg) { transform: scaleX(-1) }
   .feedback { flex-wrap: wrap; gap: 6px }
-  kbd, .gesture { color: #1648ba; font: inherit; border-radius: 6px; padding: 3px 9px; background: #e9f0ff }
-  kbd { border: 1px solid #cbdafa }
+  kbd, .gesture { color: var(--blue-strong); font: inherit; border-radius: 6px; padding: 3px 9px; background: var(--blue-bg) }
+  kbd { border: 1px solid light-dark(#9db7f4, transparent) }
   .released { animation: release 360ms ease-out forwards }
   @keyframes release { to { opacity: 0 } }
   .sensors, #overview-environment {
-    border-top: 1px solid #e6ebf4; min-height: 44px; padding-block: 6px;
+    border-top: 1px solid var(--divider); min-height: 44px; padding-block: 6px;
   }
   .headset {
     display: flex; align-items: center; gap: 8px;
@@ -256,8 +256,8 @@
   .headset .feedback:not(:has(> *)) { display: none }
   .dial { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px;
     transition: background .3s, color .3s }
-  .dial.turning { background: #e9f0ff; color: var(--blue); transition-duration: 0s }
-  .dial.pressed { background: var(--blue); color: white; transition-duration: 0s }
+  .dial.turning { background: var(--blue-bg); color: var(--blue); transition-duration: 0s }
+  .dial.pressed { background: var(--primary); color: white; transition-duration: 0s }
   .dial.reverse svg { transform: scaleX(-1) }
   .direction { opacity: 0; transition: opacity .3s }
   .turning .scale { opacity: 0 }
@@ -271,17 +271,17 @@
   #overview-environment { border-radius: 0 0 0 16px }
   .headset .feedback { gap: 4px }
   .headset kbd { padding: 2px 6px; font-size: 13px; white-space: nowrap }
-  .sensors { border-radius: 0 0 16px 0; border-left: 1px solid #e6ebf4 }
+  .sensors { border-radius: 0 0 16px 0; border-left: 1px solid var(--divider) }
   .sensor, .sound { font-size: 13px; gap: 6px; white-space: nowrap }
   .meter, .aligned { white-space: nowrap }
   .aligned.external { color: var(--blue) }
-  .ring { display: inline-flex; align-items: center; gap: 6px; color: #21395f; font-size: 13px; font-weight: 600 }
+  .ring { display: inline-flex; align-items: center; gap: 6px; color: var(--strong); font-size: 13px; font-weight: 600 }
   .ring span { min-width: 3em; text-align: left }
   .summary { display: flex }
   .summary button { min-height: var(--strip); flex-wrap: wrap; border-radius: 16px 0 0 16px; padding-block: 6px }
   .summary button:last-child { border-left: 1px solid var(--border); width: auto; min-width: 30%; border-radius: 0 16px 16px 0 }
-  .summary button > :global(svg:last-of-type) { margin-left: auto; color: #8191ad }
-  .warning { color: #975009 }
+  .summary button > :global(svg:last-of-type) { margin-left: auto; color: var(--muted) }
+  .warning { color: var(--warning) }
   .issue { width: 100% }
   @container page (max-width: 710px) {
     .overview { --inset: 14px }

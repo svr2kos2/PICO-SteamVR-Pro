@@ -158,12 +158,11 @@
     font-variant-numeric: tabular-nums;
   }
   dialog[open] { display: flex; flex-direction: column }
-  dialog::backdrop { background: #10265066 }
   .heading, .name, .serial, .loading, h3 { display: flex; align-items: center; gap: 10px }
   h2 { font-size: 16px }
   .heading { justify-content: space-between; padding: 12px 16px 12px 20px; border-bottom: 1px solid var(--border) }
   .close { color: var(--secondary); padding: 7px; border-radius: 8px }
-  .close:hover { color: var(--blue); background: #eef3ff }
+  .close:hover { color: var(--blue); background: var(--blue-bg) }
   .scroll { overflow: auto; padding: 16px 20px 20px; overscroll-behavior: contain }
   .name { justify-content: space-between; flex-wrap: wrap; font-size: 16px }
   .loading, .notice, dl { margin: 13px 0 0 }
@@ -182,13 +181,13 @@
   .checks li + li { border-top: 1px solid var(--border) }
   .comparison, .offsets, .limit { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px }
   .offsets { margin-left: auto; color: var(--secondary); font-size: 13px; column-gap: 18px }
-  .offsets b { font-weight: 600; color: #273a5b; white-space: nowrap }
-  .exceeded { background: #fff7e9 }
-  .exceeded :is(.limit, b, p) { color: #904908 }
+  .offsets b { font-weight: 600; color: var(--strong); white-space: nowrap }
+  .exceeded { background: var(--warning-bg) }
+  .exceeded :is(.limit, b, p) { color: var(--warning) }
   .limit { font-size: 13px; font-weight: 600; gap: 4px }
   @media (max-width: 560px) {
     .offsets { margin-left: 0; width: 100% }
   }
-  .serial { padding: 10px 14px; border-bottom: 1px solid var(--border); background: #f5f7fb }
-  .serial span { font-size: 12px; color: #08664b; background: #e0f5ed; border-radius: 5px; padding: 1px 6px; white-space: nowrap }
+  .serial { padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--inset-bg) }
+  .serial span { font-size: 12px; color: var(--success); background: var(--success-bg); border-radius: 5px; padding: 1px 6px; white-space: nowrap }
 </style>

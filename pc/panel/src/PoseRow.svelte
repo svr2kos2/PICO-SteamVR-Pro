@@ -48,7 +48,7 @@
     display: grid; padding: 10px 14px; grid-template-columns: minmax(116px, 1fr) 3fr auto;
     align-items: center; gap: 7px; cursor: pointer; list-style: none; font-size: 13px;
   }
-  summary:hover { background: #f8faff }
+  summary:hover { background: var(--hover) }
   summary:focus-visible { outline: 2px solid #6ca6ff; outline-offset: -2px }
   .source { font-weight: 600 }
   .readings { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px 8px }
@@ -62,5 +62,5 @@
   .singular { grid-column: 1 / -1; font-size: 12px; color: var(--secondary) }
   .expand { color: var(--blue); gap: 4px }
   details[open] .expand :global(svg) { transform: rotate(180deg) }
-  pre { margin: 0; padding: 12px 14px; background: #f5f7fb; font: 13px/1.65 Consolas, monospace; overflow: auto; user-select: text }
+  pre { margin: 0; padding: 12px 14px; background: var(--inset-bg); font: 13px/1.65 Consolas, monospace; overflow: auto; user-select: text }
 </style>

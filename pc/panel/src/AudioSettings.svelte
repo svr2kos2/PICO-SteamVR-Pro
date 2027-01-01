@@ -127,23 +127,23 @@
     display: flex; flex-direction: column; gap: 6px;
     overflow-wrap: anywhere;
   }
-  .option { border-bottom: 1px solid #e8ecf4; margin-bottom: 10px }
+  .option { border-bottom: 1px solid var(--divider); margin-bottom: 10px }
   .option p { margin-top: 1px }
   label { font-size: 13px; font-weight: 550; line-height: 20px }
   p + .title-line { margin-top: 8px }
   .select-wrap { position: relative }
   select {
-    width: 100%; appearance: none; border: 1px solid #c9d2e2; background: white;
+    width: 100%; appearance: none; border: 1px solid var(--control-border); background: var(--surface);
     border-radius: 9px; padding: 8px 34px 8px 11px; line-height: 1.5; text-overflow: ellipsis;
   }
-  select:hover:enabled { border-color: #9db7f4 }
+  select:hover:enabled { border-color: var(--hover-border) }
   .select-wrap :global(svg) { position: absolute; top: 50%; transform: translateY(-50%); right: 12px; pointer-events: none }
-  select:disabled { background: #f5f7fa; color: var(--secondary) }
+  select:disabled { background: var(--inset-bg); color: var(--secondary) }
   .settings-card > p { margin: 0; font-size: 12px }
-  .settings-card .warning { color: #915017 }
+  .settings-card .warning { color: var(--warning) }
   .current {
     display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center;
-    border-top: 1px solid #e8ecf4; margin-top: auto; padding: 12px 0;
+    border-top: 1px solid var(--divider); margin-top: auto; padding: 12px 0;
   }
   .select-wrap:has(#mic-source) { margin-bottom: 10px }
   .current p { font-size: 12px; margin: 0 }

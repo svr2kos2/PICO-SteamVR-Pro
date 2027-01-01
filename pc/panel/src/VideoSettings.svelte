@@ -247,7 +247,7 @@
 <style>
   .metrics {
     --help-color: #c2d6f8;
-    background: linear-gradient(110deg, #102042, #1c3a70 68%, #2956a3);
+    background: linear-gradient(110deg, light-dark(#102042, #202020), light-dark(#1c3a70, #232323) 68%, light-dark(#2956a3, #272727));
     color: white; padding: 16px clamp(20px, 2.6vw, 32px) 18px; border-radius: 17px;
     font-variant-numeric: tabular-nums;
   }
@@ -256,12 +256,12 @@
   }
   .headline { justify-content: space-between; margin-bottom: 13px; flex-wrap: wrap }
   .headline .title-line { font-weight: 600 }
-  .gaze { color: #c2d6f8; font-size: 13px }
+  .gaze { color: var(--help-color); font-size: 13px }
   .stats { display: grid; grid-template-columns: 1fr 1fr 1fr }
   .stats > div + div { border-left: 1px solid #ffffff2b; padding-left: clamp(16px,3vw,38px) }
-  .stats span { display: block; color: #c2d6f8; font-size: 13px; margin-bottom: 4px }
+  .stats span { display: block; color: var(--help-color); font-size: 13px; margin-bottom: 4px }
   .stats strong { font-size: clamp(18px, 2.3vw, 25px); font-weight: 600; line-height: 1.2 }
-  .stats small { color: #c2d6f8; margin-left: 10px; font-size: 12px; white-space: nowrap }
+  .stats small { color: var(--help-color); margin-left: 10px; font-size: 12px; white-space: nowrap }
   .controls {
     --control-height: 54px; --row-gap: 14px;
   }
@@ -293,7 +293,7 @@
   .heading { justify-content: space-between; margin-bottom: var(--row-gap); flex-wrap: wrap }
   .heading .tile { width: 30px; height: 30px }
   .shading { font-size: 12px; color: var(--secondary) }
-  .shading span { color: #334662; margin-left: 4px }
+  .shading span { color: var(--strong); margin-left: 4px }
   .line { justify-content: space-between; gap: 10px }
   .line strong { font-weight: 600; color: var(--blue); font-variant-numeric: tabular-nums }
   input[type="range"] {
@@ -309,7 +309,7 @@
   .controls p { margin-top: 6px; font-size: 12px }
   fieldset { margin: 0; padding: 0; border: none; min-width: 0 }
   .levels, fieldset:first-of-type {
-    padding-bottom: var(--row-gap); border-bottom: 1px solid #e8ecf4; margin-bottom: var(--row-gap);
+    padding-bottom: var(--row-gap); border-bottom: 1px solid var(--divider); margin-bottom: var(--row-gap);
   }
   legend { padding: 0 }
   .slider, .choices { display: flex; margin-top: 7px }
@@ -322,11 +322,11 @@
   }
   .choices span {
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-    border: 1px solid #d4ddea; border-radius: 10px; min-height: var(--control-height); font-weight: 600;
+    border: 1px solid var(--control-border); border-radius: 10px; min-height: var(--control-height); font-weight: 600;
   }
   .choices small { font-size: 12px; font-weight: 400; color: var(--secondary) }
-  .choices input:hover + span { background: #f4f7ff; border-color: #9db7f4 }
-  .choices input:checked + span { background: #edf3ff; border-color: var(--blue); color: var(--blue) }
+  .choices input:hover + span { background: var(--hover); border-color: var(--hover-border) }
+  .choices input:checked + span { background: var(--blue-bg); border-color: light-dark(var(--blue), transparent); color: var(--blue) }
   .choices input:checked + span small { color: inherit }
   .levels { box-sizing: content-box; container-type: inline-size }
   .levels input { width: calc(87.5% + 16px); margin-inline: auto }
@@ -342,8 +342,8 @@
     .precision select:not(:lang(zh)) { width: auto; max-width: 100% }
   }
   .heading select {
-    font: inherit; font-size: 13px; color: inherit; background: white;
-    border: 1px solid #d4ddea; border-radius: 8px; padding: 5px 7px; cursor: pointer;
+    font: inherit; font-size: 13px; color: inherit; background: var(--surface);
+    border: 1px solid var(--control-border); border-radius: 8px; padding: 5px 7px; cursor: pointer;
   }
   datalist option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary) }
   datalist option.current { font-weight: 600; color: var(--blue) }
@@ -352,10 +352,10 @@
     datalist { display: flex; justify-content: space-between }
     datalist option:not(:first-child,:last-child) { display: none }
   }
-  p.invalid { color: #ae3e29; margin-top: 8px; overflow-wrap: anywhere }
+  p.invalid { color: var(--danger); margin-top: 8px; overflow-wrap: anywhere }
   .next {
     display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap;
-    color: #54637e; margin-top: 14px; font-size: 13px;
+    color: var(--detail); margin-top: 14px; font-size: 13px;
   }
   .next strong { font-weight: 550; color: var(--blue) }
   @media (max-width: 820px) {
