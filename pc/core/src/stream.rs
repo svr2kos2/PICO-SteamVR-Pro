@@ -60,6 +60,8 @@ pub struct Status {
     pub phase: &'static str,
     pub peer: Option<IpAddr>,
     address: Option<IpAddr>,
+    listen_port: Option<u16>,
+    peer_port: Option<u16>,
     error: Option<String>,
     frame_event_active: bool,
     frames: u64,
@@ -401,6 +403,7 @@ impl Shared {
             *s = Status {
                 phase: "listening",
                 address: s.address,
+                listen_port: s.listen_port,
                 error,
                 ..Status::default()
             }
@@ -410,6 +413,7 @@ impl Shared {
     fn connected(
         &self,
         peer: IpAddr,
+        peer_port: Option<u16>,
         video: Video,
         optics: Optics,
         caps: Capabilities,
@@ -432,7 +436,9 @@ impl Shared {
             *s = Status {
                 phase: "connected",
                 address: s.address,
+                listen_port: s.listen_port,
                 peer: Some(peer),
+                peer_port,
                 rotation_supported: true,
                 passthrough_supported: caps.controls,
                 vrs_supported: caps.vrs,
@@ -455,6 +461,7 @@ impl Shared {
     fn reconnecting(&self, video: Video) {
         self.update(|s| {
             s.phase = "reconnecting";
+            s.peer_port = None;
             s.frame_event_active = false;
             s.fusion_sources = None;
             s.projection_mode = None;
@@ -836,6 +843,8 @@ impl Controller {
                 "idle"
             };
             current.peer = None;
+            current.listen_port = None;
+            current.peer_port = None;
             current.private_steamvr = None;
             current.index_fusion = None;
             current.fusion_preset = None;
@@ -916,6 +925,7 @@ impl Controller {
         let mut initial = state.snapshot.lock().unwrap();
         initial.phase = "listening";
         initial.address = preferred_ip();
+        initial.listen_port = Some(PORT);
         let worker = thread::Builder::new()
             .name("steamvr-stream".into())
             .spawn(move || {
@@ -1764,6 +1774,7 @@ fn serve(
         } = negotiated;
         let prefs = shared.connected(
             peer.ip,
+            client.socket.peer_addr().ok().map(|addr| addr.port()),
             video,
             optics,
             client.caps,
@@ -2716,6 +2727,7 @@ mod tests {
             let t = (degrees.to_radians() / 2.).tan();
             shared.connected(
                 Ipv4Addr::LOCALHOST.into(),
+                None,
                 Video::default(),
                 Optics([-0.032, 0.032].map(|x| [-t, t, 1., -1., x, 0., 0., 0., 0., 0., 1.])),
                 Capabilities::default(),
@@ -2742,6 +2754,7 @@ mod tests {
         let connect = |retained| {
             shared.connected(
                 Ipv4Addr::LOCALHOST.into(),
+                None,
                 Video::default(),
                 Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.])),
                 Capabilities::default(),
@@ -2816,6 +2829,7 @@ mod tests {
         let connect = |retained| {
             shared.connected(
                 Ipv4Addr::LOCALHOST.into(),
+                None,
                 video,
                 Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.])),
                 Capabilities::default(),

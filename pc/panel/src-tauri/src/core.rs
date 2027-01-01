@@ -327,6 +327,8 @@ struct HeadsetInput {
 #[derive(Debug, Serialize, Deserialize)]
 struct Stream {
     address: Option<String>,
+    listen_port: Option<u16>,
+    peer_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steamvr_running: Option<bool>,
     private_steamvr: Option<bool>,

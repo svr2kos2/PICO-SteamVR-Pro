@@ -22,6 +22,29 @@ fn pair(ip: IpAddr) -> io::Result<(TcpStream, Pending)> {
     Ok((client, Pending::new(listener.accept()?.0, ip)?))
 }
 
+#[test]
+fn status_keeps_the_listener_port_and_drops_the_peer_port_on_standby() {
+    let shared = Shared::default();
+    shared.update(|s| s.listen_port = Some(PORT));
+    shared.connected(
+        OLD,
+        Some(51001),
+        Video::default(),
+        optics(),
+        Capabilities::default(),
+        None,
+    );
+    let ports = || {
+        let s = shared.snapshot.lock().unwrap();
+        (s.listen_port, s.peer_port)
+    };
+    assert_eq!(ports(), (Some(PORT), Some(51001)));
+    shared.reconnecting(Video::default());
+    assert_eq!(ports(), (Some(PORT), None));
+    shared.listening(None);
+    assert_eq!(ports(), (Some(PORT), None));
+}
+
 fn drive(
     pending: &mut Pending,
     previous: Option<Peer>,
@@ -218,7 +241,7 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 assert_eq!(caps.multi, policy.is_some());
                 let shared = Shared::default();
                 shared.preferences().private_steamvr = policy.is_some();
-                let launched = shared.connected(OLD, Video::default(), optics(), caps, None);
+                let launched = shared.connected(OLD, None, Video::default(), optics(), caps, None);
                 assert_eq!(launched.private_steamvr, policy.is_none());
                 assert_eq!(shared.preferences().private_steamvr, policy.is_some());
                 assert_eq!(

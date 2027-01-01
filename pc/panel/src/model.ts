@@ -600,6 +600,8 @@ export type Snapshot = Audio & {
   headset_setup?: HeadsetSetup;
   stream?: {
     address: string | null;
+    listen_port?: number | null;
+    peer_port?: number | null;
     private_steamvr?: boolean | null;
     steamvr_running?: boolean | null;
     index_fusion?: [FusionState, FusionState] | null;

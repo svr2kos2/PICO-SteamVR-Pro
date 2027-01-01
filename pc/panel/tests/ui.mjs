@@ -92,7 +92,7 @@ try {
         if (command === "start_stream") {
           window.testState.phase = "listening";
           window.testState.stream = {
-            address: "192.168.1.2", error: null, active_video: null, vrs_supported: false,
+            address: "192.168.1.2", listen_port: 9944, error: null, active_video: null, vrs_supported: false,
             dynamic_supported: false, hevc_supported: false, video_error: null,
           };
         } else if (command === "stop_stream") {
@@ -387,7 +387,7 @@ try {
       share_inputs: false, sharing_error: null,
       video: { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600 },
       stream: {
-        address: "192.168.1.2", error: null, active_video: null, gaze_active: false, hfov_deg: null,
+        address: "192.168.1.2", listen_port: 9944, error: null, active_video: null, gaze_active: false, hfov_deg: null,
         dynamic_supported: false, hevc_supported: false, video_error: null,
       },
       downlink: true, uplink: false,
@@ -466,7 +466,7 @@ try {
   await text("概览").click();
   await text("等待头显连接").waitFor();
   await text("本机地址").waitFor();
-  await text("192.168.1.2").waitFor();
+  await text("192.168.1.2:9944").waitFor();
   assert.match(await page.locator("main").innerText(), /Wi-Fi/);
   assert.equal(await page.locator("main footer, .panel-version").count(), 0);
   assert.equal(await page.getByText(/上次检测/).count(), 0);
@@ -476,10 +476,11 @@ try {
     window.beforeFeed = structuredClone(s);
     s.phase = "streaming";
     s.peer = "192.168.1.3";
-    Object.assign(s.stream, { fps: 80, encode_us: 2100, hands_active: [false, false] });
+    Object.assign(s.stream, { peer_port: 51001, fps: 80, encode_us: 2100, hands_active: [false, false] });
     window.pushStream({ phase: s.phase, peer: s.peer });
   });
   await text("80.0 fps").waitFor({ timeout: 900 });
+  await text("192.168.1.3:51001").waitFor();
   const performance = page.getByRole("region", { name: "串流性能" });
   assert.equal(await performance.getByText("—", { exact: true }).count(), 2);
   await page.evaluate(() => window.pushStream({
@@ -1080,6 +1081,7 @@ try {
   });
   await pollStatus(page);
   await text("头显待机").waitFor();
+  await text("192.168.1.2:9944").waitFor();
   await page.getByRole("dialog", { name: "停止串流？" }).waitFor({ state: "hidden" });
   assert(await text("等待头显重新连接").isVisible());
   assert.equal(await page.getByText(/休眠唤醒后|30 秒|头显驱动已就绪|192\.168\.1\.3|发送帧率|编码耗时/).count(), 0);

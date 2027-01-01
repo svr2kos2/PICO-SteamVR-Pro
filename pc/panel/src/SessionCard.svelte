@@ -20,8 +20,10 @@
   const session = $derived(core ? phases[core.phase] : null);
   const error = $derived(streamError || core?.stream?.error);
   const connected = $derived(phase === "connected" || phase === "streaming");
-  const address = $derived(connected ? core?.peer :
+  const ip = $derived(connected ? core?.peer :
     phase === "listening" || phase === "reconnecting" ? core?.stream?.address : null);
+  const port = $derived(connected ? core?.stream?.peer_port : core?.stream?.listen_port);
+  const address = $derived(ip && port ? ip + ":" + port : ip);
   const environment = $derived((steamVr.active ?? steamVr.saved) ? "私有实例" : "个人环境");
   let confirmation: HTMLDialogElement;
   const stopTarget = $derived(!canStart && phase && phase !== "listening" && phase !== "stopping"
