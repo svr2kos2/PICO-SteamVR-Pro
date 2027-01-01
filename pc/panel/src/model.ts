@@ -497,9 +497,15 @@ export type AlignmentChange =
   };
 
 export const codecs = [
-  { value: "avc", name: "AVC", detail: "H.264" },
-  { value: "hevc", name: "HEVC", detail: "H.265" },
-  { value: "av1", name: "AV1", detail: "NVENC" },
+  { value: "avc", family: "avc", ten: false, planar: false, name: "AVC", detail: "H.264" },
+  { value: "hevc", family: "hevc", ten: false, planar: false, name: "HEVC", detail: "H.265" },
+  { value: "av1", family: "av1", ten: false, planar: false, name: "AV1", detail: "NVENC" },
+  { value: "hevc10", family: "hevc", ten: true, planar: false, name: "HEVC 10-bit", detail: "4:2:0" },
+  { value: "av1_10", family: "av1", ten: true, planar: false, name: "AV1 10-bit", detail: "4:2:0" },
+  { value: "hevc444_8", family: "hevc", ten: false, planar: true, name: "HEVC 8-bit 全色度", detail: "分区打包" },
+  { value: "hevc444", family: "hevc", ten: true, planar: true, name: "HEVC 10-bit 全色度", detail: "分区打包" },
+  { value: "av1_444_8", family: "av1", ten: false, planar: true, name: "AV1 8-bit 全色度", detail: "分区打包" },
+  { value: "av1_444_10", family: "av1", ten: true, planar: true, name: "AV1 10-bit 全色度", detail: "分区打包" },
 ] as const;
 
 export const encoderPresets = [
@@ -613,6 +619,8 @@ export type Snapshot = Audio & {
     dynamic_supported: boolean;
     hevc_supported: boolean;
     av1_supported?: boolean;
+    ten_bit_supported?: boolean;
+    expanded_planar_supported?: boolean;
     video_error: string | null;
     error: string | null;
     frames: number;
@@ -718,6 +726,7 @@ export function validVideo(v: Video): boolean {
     && (v.encoder === undefined || ["auto", "nvenc", "amf"].includes(v.encoder))
     && v.scale === 200 && v.inner === 100
     && codecs.some(codec => codec.value === v.codec)
+    && (!codecMode(v.codec).planar || v.render_size <= 3120)
     && encoderPresets.some(preset => preset.value === v.preset)
     && qualityLevels.some(level => level.size === v.render_size && level.outer === v.outer)
     && validBitrate(v.mbps);
@@ -729,6 +738,24 @@ export function videoChanged(a: Video, b: Video): boolean {
     a.codec !== b.codec || a.preset !== b.preset || a.quad_views !== b.quad_views;
 }
 
+export function codecMode(codec: Video["codec"]) {
+  return codecs.find(c => c.value === codec)!;
+}
+
+export function codecFor(family: typeof codecs[number]["family"], ten: boolean, planar: boolean): Video["codec"] {
+  if (family === "avc") return "avc";
+  return codecs.find(c => c.family === family && c.ten === ten && c.planar === planar)!.value;
+}
+
+export function sessionCodec(codec: Video["codec"], stream: NonNullable<Snapshot["stream"]>) {
+  if (!stream.hevc_supported) return "avc";
+  const amd = stream.active_video?.encoder === "amf";
+  const { family, ten, planar } = codecMode(codec);
+  if (family === "av1" && (amd || !stream.av1_supported)) return "hevc";
+  if (amd || !stream.ten_bit_supported) return family;
+  return codecFor(family, ten, planar && (codec === "hevc444" || !!stream.expanded_planar_supported));
+}
+
 export function applyingVideo(core: Snapshot): boolean {
   const stream = core.stream;
   const active = stream?.active_video;
@@ -736,8 +763,7 @@ export function applyingVideo(core: Snapshot): boolean {
   const target = core.video;
   // An AVC fallback or an option deferred to the next session must not
   // keep the fast status poll running.
-  const codec = !stream.hevc_supported ? "avc" :
-    target.codec === "av1" && (!stream.av1_supported || active.encoder === "amf") ? "hevc" : target.codec;
+  const codec = sessionCodec(target.codec, stream);
   return target.mbps !== active.mbps || target.preset !== active.preset ||
     (stream.dynamic_supported && (target.render_size !== active.render_size || codec !== active.codec));
 }

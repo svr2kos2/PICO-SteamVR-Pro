@@ -96,14 +96,14 @@ struct Bridge final : Receiver {
         auto dims=static_cast<jintArray>(env->CallObjectMethod(activity,resize));
         check();
         if (!dims) return false;
-        require(env->GetArrayLength(dims)==3,"Invalid VID4 resize request");
-        jint n[3];
-        env->GetIntArrayRegion(dims,0,3,n);
+        require(env->GetArrayLength(dims)==4,"Invalid VID4 resize request");
+        jint n[4];
+        env->GetIntArrayRegion(dims,0,4,n);
         env->DeleteLocalRef(dims);
         check();
         const auto profile=aadt_profile::profile(n[2]);
-        require(profile.validCanvas(n[0],n[1]),"Unknown VID4 resize profile");
-        video={n[0],n[1],n[2],n[2],1.f,profile.outer*.001f,false,true};
+        require(profile.validCanvas(n[0],n[1]) || profile.planarCanvas(n[0],n[1]),"Unknown VID4 resize profile");
+        video={n[0],n[1],n[2],n[2],1.f,profile.outer*.001f,false,true,n[3]!=0};
         return true;
     }
     void start(ANativeWindow* window,ANativeWindow* right) override {
@@ -337,6 +337,9 @@ struct Client {
         };
         bool gazeExtension=false,handExtension=false,interaction=false,passExtension=false;
         for (const auto& ext:list) {
+            if (strstr(ext.extensionName,"color") || strstr(ext.extensionName,"hdr") ||
+                strstr(ext.extensionName,"HDR") || strstr(ext.extensionName,"gamut"))
+                INFO("XR color extension %s",ext.extensionName);
             if (controls && !strcmp(ext.extensionName,XR_FB_PASSTHROUGH_EXTENSION_NAME))
                 passExtension=true;
             if (controls && !strcmp(ext.extensionName,XR_FB_COMPOSITION_LAYER_ALPHA_BLEND_EXTENSION_NAME))
@@ -901,12 +904,12 @@ static_assert(armFlagStatus("1",'1')==2 && armFlagStatus("0",'1')==1);
 extern "C" JNIEXPORT void JNICALL
 Java_moe_svr_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,jint predictionMs,jboolean probe,
         jboolean gaze,jboolean hands,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,jboolean narrowAtlas,
-        jboolean legend,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers,
+        jboolean legend,jboolean tenBit,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers,
         jboolean controls,jboolean face) {
     try {
         Client client(env,activity);
         const VideoLayout video{width,height,renderWidth,renderHeight,inner*.001f,outer*.001f,
-                                narrowAtlas==JNI_TRUE,legend==JNI_TRUE};
+                                narrowAtlas==JNI_TRUE,legend==JNI_TRUE,tenBit==JNI_TRUE};
         client.init(probe,gaze,hands,video,controls,face);
         std::unique_ptr<FILE,decltype(&std::fclose)> trace(nullptr,&std::fclose);
         const auto normal=pacing::defaultMode(video.narrowAtlas || video.legend,fps);

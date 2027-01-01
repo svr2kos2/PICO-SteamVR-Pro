@@ -206,8 +206,8 @@ private fun checkAv1(video: ByteArray, start: Int, limit: Int, requireKey: Boole
 }
 
 private fun checkUnit(video: ByteArray, codec: VideoCodec, start: Int, limit: Int, requireIdr: Boolean) {
-    if (codec == VideoCodec.AV1) return checkAv1(video, start, limit, requireIdr)
-    val hevc = codec == VideoCodec.HEVC
+    if (codec.av1) return checkAv1(video, start, limit, requireIdr)
+    val hevc = codec != VideoCodec.AVC
     val header = if (hevc) 2 else 1
     var prefix = start
     var sets = 0
@@ -294,7 +294,8 @@ internal class Stream private constructor(
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
                        val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
                        val liveAnchors: Boolean = false, val face: Boolean = false, val floor: Boolean = false,
-                       val telemetry: Boolean = false, val dualAv1: Boolean = false) {
+                       val telemetry: Boolean = false, val dualAv1: Boolean = false,
+                       val tenBit: Boolean = false, val expandedPlanar: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -318,7 +319,11 @@ internal class Stream private constructor(
         PSPY(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
         PSPZ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
         PSQ9(dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
-        PSQ1(dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true);
+        PSQ1(dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
+        PSR9(tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
+        PSR1(tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
+        PSS9(expandedPlanar = true, tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
+        PSS1(expandedPlanar = true, tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true);
 
         val requiresVid4 get() = dualHevc || hands
     }

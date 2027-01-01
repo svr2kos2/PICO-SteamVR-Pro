@@ -274,6 +274,7 @@ impl Video {
         };
         if !(20..=1000).contains(&self.mbps)
             || !matches!(self.preset, 1 | 3 | 5)
+            || (self.codec.planar() && (self.render_size > 3120 || *SQUARE))
             || *self != expected
         {
             return Err(io::Error::new(

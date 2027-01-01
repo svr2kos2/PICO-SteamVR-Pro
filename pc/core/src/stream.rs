@@ -87,6 +87,8 @@ pub struct Status {
     dynamic_supported: bool,
     hevc_supported: bool,
     av1_supported: bool,
+    ten_bit_supported: bool,
+    expanded_planar_supported: bool,
     video_error: Option<String>,
     hfov_deg: Option<f32>,
     projection_mode: Option<&'static str>,
@@ -398,6 +400,8 @@ impl Shared {
                 dynamic_supported: caps.dynamic,
                 hevc_supported: caps.hevc,
                 av1_supported: caps.av1,
+                ten_bit_supported: caps.ten_bit,
+                expanded_planar_supported: caps.expanded_planar,
                 hfov_deg: Some(horizontal_fov(optics)),
                 private_steamvr: Some(prefs.private_steamvr),
                 index_fusion: retained_mode.and(s.index_fusion),
@@ -801,6 +805,8 @@ impl Controller {
             current.dynamic_supported = false;
             current.hevc_supported = false;
             current.av1_supported = false;
+            current.ten_bit_supported = false;
+            current.expanded_planar_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -810,6 +816,8 @@ impl Controller {
             current.dynamic_supported = false;
             current.hevc_supported = false;
             current.av1_supported = false;
+            current.ten_bit_supported = false;
+            current.expanded_planar_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -1109,6 +1117,8 @@ struct Capabilities {
     anchor_preview: bool,
     hevc: bool,
     av1: bool,
+    ten_bit: bool,
+    expanded_planar: bool,
     vrs: bool,
     dynamic: bool,
     hands: bool,
@@ -1119,6 +1129,16 @@ struct Capabilities {
 
 impl Capabilities {
     fn compatible_video(self, mut desired: Video) -> Video {
+        if !self.expanded_planar && desired.codec != Codec::Hevc444 {
+            desired.codec = desired.codec.without_packing();
+        }
+        if !self.ten_bit || desired.encoder == settings::Encoder::Amf {
+            desired.codec = match desired.codec.without_packing() {
+                Codec::Av1Ten => Codec::Av1,
+                Codec::Hevc10 => Codec::Hevc,
+                other => other,
+            };
+        }
         if desired.codec == Codec::Av1 && (!self.av1 || desired.encoder == settings::Encoder::Amf) {
             desired.codec = Codec::Hevc;
         }
@@ -1305,6 +1325,10 @@ impl Pending {
                             | b"PSPZ"
                             | b"PSQ1"
                             | b"PSQ9"
+                            | b"PSR1"
+                            | b"PSR9"
+                            | b"PSS1"
+                            | b"PSS9"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1331,11 +1355,20 @@ impl Pending {
                             | b"PSPZ"
                             | b"PSQ1"
                             | b"PSQ9"
+                            | b"PSR1"
+                            | b"PSR9"
+                            | b"PSS1"
+                            | b"PSS9"
                     );
-                    self.caps.av1 = matches!(input, b"PSQ1" | b"PSQ9");
+                    self.caps.expanded_planar = matches!(input, b"PSS1" | b"PSS9");
+                    self.caps.ten_bit =
+                        self.caps.expanded_planar || matches!(input, b"PSR1" | b"PSR9");
+                    self.caps.av1 = self.caps.ten_bit || matches!(input, b"PSQ1" | b"PSQ9");
                     self.caps.telemetry = self.caps.av1 || matches!(input, b"PSPY" | b"PSPZ");
-                    self.caps.floor =
-                        matches!(input, b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1");
+                    self.caps.floor = matches!(
+                        input,
+                        b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1" | b"PSR1" | b"PSS1"
+                    );
                     self.caps.face = (self.caps.floor || matches!(input, b"PSPU" | b"PSPV"))
                         .then_some(face_enabled);
                     let switchable = self.caps.face.is_some()
@@ -1366,7 +1399,7 @@ impl Pending {
                     self.caps.anchors = self.caps.multi || matches!(input, b"PSPA" | b"PSPB");
                     self.caps.controls = negotiated
                         || self.caps.anchors
-                        || matches!(input, b"PSP8" | b"PSP9" | b"PSQ9");
+                        || matches!(input, b"PSP8" | b"PSP9" | b"PSQ9" | b"PSR9" | b"PSS9");
                     self.caps.hands = self.caps.controls || matches!(input, b"PSP6" | b"PSP7");
                     // A reconnect must match the encoder still running in the
                     // driver. Keep its codec even across standby.
@@ -1766,6 +1799,8 @@ fn serve(
             s.dynamic_supported = false;
             s.hevc_supported = false;
             s.av1_supported = false;
+            s.ten_bit_supported = false;
+            s.expanded_planar_supported = false;
         });
         drop(sound);
         if let Some(writer) = shared.inputs().as_mut() {
@@ -2856,6 +2891,29 @@ mod tests {
             ..av1
         };
         assert_eq!(caps.compatible_video(amf).codec, Codec::Hevc);
+        for (codec, base) in [
+            (Codec::Av1Ten, Codec::Av1),
+            (Codec::Hevc10, Codec::Hevc),
+            (Codec::Hevc444, Codec::Hevc),
+        ] {
+            let request = Video { codec, ..next };
+            caps.ten_bit = false;
+            assert_eq!(caps.live_target(old, request).codec, base);
+            caps.ten_bit = true;
+            assert_eq!(caps.live_target(old, request), request);
+            assert_eq!(caps.live_target(amf, request).codec, Codec::Hevc);
+        }
+        for codec in [Codec::HevcPlanar8, Codec::Av1Planar8, Codec::Av1Planar10] {
+            let request = Video { codec, ..next };
+            caps.expanded_planar = false;
+            assert_eq!(
+                caps.live_target(old, request).codec,
+                codec.without_packing()
+            );
+            caps.expanded_planar = true;
+            assert_eq!(caps.live_target(old, request), request);
+            assert_eq!(caps.live_target(amf, request).codec, Codec::Hevc);
+        }
     }
 
     #[test]

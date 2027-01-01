@@ -194,8 +194,8 @@ fn main() -> io::Result<()> {
     let mut dump = if let Some(path) = output {
         let ext = match layout.codec {
             Codec::Avc => "h264",
-            Codec::Hevc => "h265",
-            Codec::Av1 => "obu",
+            Codec::Hevc | Codec::Hevc10 | Codec::Hevc444 | Codec::HevcPlanar8 => "h265",
+            Codec::Av1 | Codec::Av1Ten | Codec::Av1Planar8 | Codec::Av1Planar10 => "obu",
         };
         if path.extension().is_some_and(|e| e != ext) {
             return Err(invalid(format!("negotiated stream requires .{ext}")));

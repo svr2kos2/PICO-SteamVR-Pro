@@ -10,6 +10,36 @@ pub enum Codec {
     Avc = 0,
     Hevc = 1,
     Av1 = 2,
+    Hevc10 = 3,
+    #[serde(rename = "av1_10")]
+    Av1Ten = 4,
+    /// Three full-resolution component tiles in the luma plane of HEVC Main10.
+    Hevc444 = 5,
+    #[serde(rename = "hevc444_8")]
+    HevcPlanar8 = 6,
+    #[serde(rename = "av1_444_8")]
+    Av1Planar8 = 7,
+    #[serde(rename = "av1_444_10")]
+    Av1Planar10 = 8,
+}
+
+impl Codec {
+    pub fn planar(self) -> bool {
+        matches!(
+            self,
+            Self::Hevc444 | Self::HevcPlanar8 | Self::Av1Planar8 | Self::Av1Planar10
+        )
+    }
+
+    pub fn without_packing(self) -> Self {
+        match self {
+            Self::Hevc444 => Self::Hevc10,
+            Self::HevcPlanar8 => Self::Hevc,
+            Self::Av1Planar8 => Self::Av1,
+            Self::Av1Planar10 => Self::Av1Ten,
+            codec => codec,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +93,11 @@ impl AadtProfile {
             // Full-width colour, one third height for alpha and 256 spare rows.
             (color + color.div_ceil(3) + 256).next_multiple_of(64)
         };
-        [width, height]
+        if self.codec.planar() {
+            [3 * width, height]
+        } else {
+            [width, height]
+        }
     }
 
     pub fn valid_focus(self, eye: [u32; 2]) -> bool {

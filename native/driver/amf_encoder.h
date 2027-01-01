@@ -166,7 +166,7 @@ public:
         slots[1]=second;
         fps=hz;
         paired=video.aadt();
-        if (video.av1()) throw HRESULT(DXGI_ERROR_UNSUPPORTED);
+        if (video.av1() || video.tenBit() || video.planar()) throw HRESULT(DXGI_ERROR_UNSUPPORTED);
         avc=video.avc();
         module=LoadLibraryExW(AMF_DLL_NAME,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module) throw HRESULT_FROM_WIN32(GetLastError());

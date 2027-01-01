@@ -51,6 +51,7 @@ public:
     void start(ID3D11Device *device, ID3D11Texture2D *first, ID3D11Texture2D *second,
                uint32_t fps, uint32_t mbps, const pvr1::VideoConfig& video) {
         const bool avc=video.avc();
+        const auto depth=video.tenBit()?NV_ENC_BIT_DEPTH_10:NV_ENC_BIT_DEPTH_8;
         const GUID presetId = video.preset == 5 ? NV_ENC_PRESET_P5_GUID :
                               video.preset == 3 ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P1_GUID;
         D3D11_TEXTURE2D_DESC desc{};
@@ -77,7 +78,8 @@ public:
         check(nv.nvEncGetEncodePresetConfigEx(session, codec,
                                               presetId, tune, &preset));
         auto &cfg = preset.presetCfg;
-        cfg.profileGUID = video.av1() ? NV_ENC_AV1_PROFILE_MAIN_GUID : avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        cfg.profileGUID = video.av1() ? NV_ENC_AV1_PROFILE_MAIN_GUID : avc ? NV_ENC_H264_PROFILE_HIGH_GUID :
+                          video.tenBit()?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID;
         cfg.gopLength = video.aadt() ? aadtGop : fps;
         cfg.frameIntervalP = 1;
         auto &rc = cfg.rcParams;
@@ -91,7 +93,7 @@ public:
             c.repeatSPSPPS = 1;
             c.enableFillerDataInsertion = 0;
             c.chromaFormatIDC = 1;
-            c.inputBitDepth = c.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+            c.inputBitDepth = c.outputBitDepth = depth;
         };
         auto &params=cfg.encodeCodecConfig;
         if (avc) {
@@ -107,7 +109,7 @@ public:
             c.outputAnnexBFormat=0; // Low-overhead OBUs with internal sizes.
             c.enableBitstreamPadding=0;
             c.chromaFormatIDC=1;
-            c.inputBitDepth=c.outputBitDepth=NV_ENC_BIT_DEPTH_8;
+            c.inputBitDepth=c.outputBitDepth=depth;
             c.colorPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
             c.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             c.matrixCoefficients=NV_ENC_VUI_MATRIX_COEFFS_BT709;
@@ -147,6 +149,7 @@ public:
             int(codedH)>capability(NV_ENC_CAPS_HEIGHT_MAX) ||
             int(codedW)<capability(NV_ENC_CAPS_WIDTH_MIN) ||
             int(codedH)<capability(NV_ENC_CAPS_HEIGHT_MIN)) throw HRESULT(DXGI_ERROR_UNSUPPORTED);
+        if (video.tenBit() && !capability(NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)) throw HRESULT(DXGI_ERROR_UNSUPPORTED);
         const int async=capability(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT);
         init.enableEncodeAsync=async!=0;
         check(nv.nvEncInitializeEncoder(session, &init));
@@ -169,7 +172,7 @@ public:
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
         reg.width = codedW;
         reg.height = codedH;
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR; // little-endian R8G8B8A8
+        reg.bufferFormat = video.tenBit()?NV_ENC_BUFFER_FORMAT_ABGR10:NV_ENC_BUFFER_FORMAT_ABGR;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         for (int i=0;i<2;++i) {
             reg.resourceToRegister = i ? second : first;
@@ -177,6 +180,13 @@ public:
             check(nv.nvEncRegisterResource(session, &reg));
             registered[i] = reg.registeredResource;
         }
+    }
+    bool supportsTenBit(GUID codec) const {
+        NV_ENC_CAPS_PARAM q{};
+        q.version=NV_ENC_CAPS_PARAM_VER;
+        q.capsToQuery=NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+        int value=0;
+        return nv.nvEncGetEncodeCaps(session,codec,&q,&value)==NV_ENC_SUCCESS && value;
     }
     bool supportsAv1() const {
         GUID ids[16]{};

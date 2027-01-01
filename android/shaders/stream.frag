@@ -67,7 +67,17 @@ void main() {
         // Keep each sample half a texel away from neighbouring atlas regions.
         float side=float(colorSide);
         vec2 pixel=clamp(ray.xy,vec2(.5),vec2(side-.5));
-        vec3 c=clamp(texture(video,crop.xy+(pixel/packing.zw)*crop.zw).rgb,0.,1.);
+        // VID4 permits a landscape canvas only for the three-tile profiles.
+        // Each neutral tile has a full-resolution component in its luma plane.
+        vec2 src=crop.xy+(pixel/packing.zw)*crop.zw;
+        vec3 c=texture(video,src).rgb;
+        if (packing.z>packing.w) {
+            vec2 stepX=vec2(crop.z/3.,0.);
+            float cb=texture(video,src+stepX).g-.5;
+            float cr=texture(video,src+2.*stepX).g-.5;
+            c=c.g+vec3(1.5748*cr,-.187324*cb-.468124*cr,1.8556*cb);
+        }
+        c=clamp(c,0.,1.);
         vec3 linear=mix(pow((c+.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(.04045)));
 #ifdef PSVRP_OPAQUE
         // Same YCbCr sample, texel guard and sRGB transfer on both pipelines.
@@ -77,7 +87,7 @@ void main() {
         float alpha=settings.z;
         if (settings.w==1.) {
             alpha*=maskAlpha(pixel);
-        } else if (packing.w>packing.z && settings.w!=3.) {
+        } else if (packing.w!=packing.z && settings.w!=3.) {
             float rows=float((colorSide+2u)/3u);
             vec2 mask=vec2(pixel.x,side+clamp(pixel.y*(rows/side),.5,rows-.5));
             float band=clamp(texture(video,crop.xy+(mask/packing.zw)*crop.zw).r,0.,1.);

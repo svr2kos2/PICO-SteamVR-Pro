@@ -87,8 +87,11 @@ struct VideoConfig {
     constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
     constexpr bool narrow() const noexcept { return (input_flags & 4u) != 0; }
     constexpr bool aadt() const noexcept { return (input_flags & 8u) != 0; }
-    constexpr bool avc() const noexcept { return aadt() && !(input_flags & 48u); }
-    constexpr bool av1() const noexcept { return aadt() && (input_flags & 32u); }
+    constexpr u32 codec() const noexcept { return aadt() ? input_flags>>4 : 1; }
+    constexpr bool avc() const noexcept { return codec()==0; }
+    constexpr bool av1() const noexcept { return codec()==2 || codec()==4 || codec()==7 || codec()==8; }
+    constexpr bool tenBit() const noexcept { return (codec()>=3 && codec()<=5) || codec()==8; }
+    constexpr bool planar() const noexcept { return codec()>=5; }
     constexpr aadt_profile::Profile tier() const noexcept {
         return aadt() ? aadt_profile::profile(render_width) : aadt_profile::Profile{};
     }
@@ -97,8 +100,8 @@ struct VideoConfig {
         if (preset != 1 && preset != 3 && preset != 5) return false;
         if (aadt()) {
             const auto p=tier();
-            return (input_flags == 11 || input_flags == 27 || input_flags == 43) && render_height == render_width
-                && p.validCanvas(video_width,video_height)
+            return (input_flags & 15u)==11 && codec()<=8 && render_height == render_width
+                && (planar()?p.planarCanvas(video_width,video_height):p.validCanvas(video_width,video_height))
                 && inner_permille == 1000 && outer_permille == p.outer;
         }
         // Explicitly negotiated layout. The density fields identify the base
@@ -127,18 +130,19 @@ inline constexpr VideoConfig default_video{1920,1776,3840,1776,1000,1000,1,0};
 // VID4 single-flight request, separate from the immutable startup layout.
 // Publish the request/reply IDs last. frame_config_id belongs to frame_seq.
 struct VideoControl {
-    u32 capability; // bit 0: render size and rate, bit 1: preset and codec, bit 2: AV1
+    u32 capability; // bit 0: render size and rate, bit 1: preset and codec, bit 2: AV1, bits 3/4: HEVC/AV1 10-bit, bit 5: expanded planar modes
     u32 request_id, render_size, mbps;
     u32 reply_id, error;
     u32 frame_config_id;
-    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1/AV1=2. Both zero retain current settings.
+    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1/AV1=2/HEVC10=3/AV110=4/planar HEVC10=5/HEVC8=6/AV1-8=7/AV1-10=8. Both zero retain current settings.
 
     constexpr std::optional<VideoConfig> requested(const VideoConfig& current) const noexcept {
         const auto tier=aadt_profile::profile(render_size);
-        if (!current.aadt() || !tier.valid() || mbps<20 || mbps>1000 || codec>2) return {};
+        if (!current.aadt() || !tier.valid() || mbps<20 || mbps>1000 || codec>8) return {};
         const bool legacy=!preset && !codec;
         const bool square=current.video_height==current.video_width;
-        const VideoConfig next{render_size,render_size,tier.width,square?tier.width:tier.height,
+        const bool planar=legacy?current.planar():codec>=5;
+        const VideoConfig next{render_size,render_size,planar?3*tier.width:tier.width,square?tier.width:tier.height,
                                1000,tier.outer,legacy?current.preset:preset,
                                legacy?current.input_flags:(11u | (codec<<4))};
         if (!next.valid()) return {};

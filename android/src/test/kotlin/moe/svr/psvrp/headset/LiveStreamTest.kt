@@ -795,7 +795,7 @@ class LiveStreamTest {
             val peer = Peer(resumed + input)
             Startup(request) { peer }.use {
                 it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
-                    crown = true, setup = true, face = true, floor = true, telemetry = version.telemetry, av1 = version.dualAv1)
+                    crown = true, setup = true, face = true, floor = true, telemetry = version.telemetry, av1 = version.dualAv1, tenBit = version.tenBit, expandedPlanar = version.expandedPlanar)
                 val stream = it.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = fixture("xhi2"))
                 val queue = SurfaceFrames()
@@ -850,6 +850,37 @@ class LiveStreamTest {
             assertEquals(1, data.getInt(72))
             assertEquals(2, data.getInt(76))
             assertEquals(50, data.getInt(80))
+        }
+    }
+
+    @Test fun tenBitAndPlanarOffersRequireMatchingCapabilityAndGeometry() {
+        fun offer(bytes: ByteArray, high: Boolean = true, expanded: Boolean = false): VideoCodec? {
+            val peer = Peer(bytes + eyes)
+            return Startup(request) { peer }.use {
+                it.negotiate(hevc = true, controls = true, av1 = true, telemetry = true, tenBit = high, expandedPlanar = expanded).layout?.codec
+            }
+        }
+        val packed = vid4(height = 1984, width = 4032, render = 2592, outer = 600, flags = 11)
+        assertEquals(VideoCodec.HEVC444, offer(packed))
+        for ((flag, expected) in listOf(13 to VideoCodec.HEVC444_8, 15 to VideoCodec.AV1_444_8, 17 to VideoCodec.AV1_444_10)) {
+            val sample = vid4(height = 1984, width = 4032, render = 2592, outer = 600, flags = flag)
+            assertEquals(expected, offer(sample, expanded = true))
+            assertThrows(IllegalArgumentException::class.java) { offer(sample) }
+            assertThrows(IllegalArgumentException::class.java) { offer(vid4(flags = flag), expanded = true) }
+        }
+        assertEquals(VideoCodec.HEVC10, offer(vid4(flags = 7)))
+        assertEquals(VideoCodec.AV1_TEN, offer(vid4(flags = 9)))
+        for (bytes in listOf(vid4(flags = 7), vid4(flags = 9), packed)) {
+            assertThrows(IllegalArgumentException::class.java) { offer(bytes, false) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { offer(vid4(flags = 11)) }
+        assertThrows(IllegalArgumentException::class.java) {
+            offer(vid4(height = 1984, width = 4032, render = 2592, outer = 600, flags = 7))
+        }
+        val peers = ArrayDeque(listOf(Peer(byteArrayOf()), Peer(vid4(flags = 5) + eyes)))
+        Startup(request) { peers.removeFirst() }.use {
+            assertEquals(Stream.Version.PSQ9,
+                it.negotiate(hevc = true, controls = true, av1 = true, telemetry = true, tenBit = true).version)
         }
     }
 
@@ -927,7 +958,7 @@ class LiveStreamTest {
             val id = Startup(request) { active }.use { startup ->
                 val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
                     crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
-                    floor = version.floor, telemetry = version.telemetry, av1 = version.dualAv1)
+                    floor = version.floor, telemetry = version.telemetry, av1 = version.dualAv1, tenBit = version.tenBit, expandedPlanar = version.expandedPlanar)
                 assertEquals(version, negotiated.version)
                 val stream = startup.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
@@ -941,7 +972,7 @@ class LiveStreamTest {
             Startup(request) { back }.use {
                 it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
                     crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
-                    floor = version.floor, telemetry = version.telemetry, av1 = version.dualAv1)
+                    floor = version.floor, telemetry = version.telemetry, av1 = version.dualAv1, tenBit = version.tenBit, expandedPlanar = version.expandedPlanar)
                 assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
             }
         }

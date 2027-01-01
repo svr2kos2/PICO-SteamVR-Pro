@@ -759,7 +759,7 @@ try {
     Object.assign(state.stream, {
       active_video: structuredClone(state.video), encoder_active: "nvenc", gaze_active: true, hfov_deg: 100, vrs_supported: true,
       hands_enabled: true, hands_active: [true, false],
-      dynamic_supported: true, hevc_supported: true, av1_supported: true, frames: 90, fps: 90, encode_us: 1250,
+      dynamic_supported: true, hevc_supported: true, av1_supported: true, ten_bit_supported: true, expanded_planar_supported: true, frames: 90, fps: 90, encode_us: 1250,
     });
   });
   await pollStatus(page);
@@ -829,7 +829,17 @@ try {
   await text("1104 × 1104").waitFor();
   await text("22.1").waitFor();
 
+  const precision = page.getByRole("combobox", { name: "色深" });
+  const sampling = page.getByRole("combobox", { name: "色度采样" });
+  await sampling.selectOption("444");
+  await text("当前会话 · 高清 · 550 Mbps · HEVC 8-bit 全色度 P1").waitFor();
+  await precision.selectOption("10");
+  await text("当前会话 · 高清 · 550 Mbps · HEVC 10-bit 全色度 P1").waitFor();
   await av1.check();
+  await text("当前会话 · 高清 · 550 Mbps · AV1 10-bit 全色度 P1").waitFor();
+  await precision.selectOption("8");
+  await text("当前会话 · 高清 · 550 Mbps · AV1 8-bit 全色度 P1").waitFor();
+  await sampling.selectOption("420");
   await text("当前会话 · 高清 · 550 Mbps · AV1 P1").waitFor();
   assert(await av1.isChecked());
 

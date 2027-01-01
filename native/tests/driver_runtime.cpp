@@ -992,7 +992,7 @@ void checkQuadFocus(const pvr1::Layout& slot,const aadt_profile::Profile& tier,u
             "quad gaze not quantized for the active VID4 profile");
 }
 
-bool gpuAv1=false;
+bool gpuAv1=false,hevc10=false,av110=false;
 void checkKey(std::span<const uint8_t> b,bool avc,bool av1=false) {
     if (av1) {
         bool sequence=false;
@@ -1126,18 +1126,18 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
                 "missing or duplicate recommendation");
         direct.PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no live frame");
-        require(h.pose_id==id && control.frame_config_id==accepted && h.width==tier.width &&
+        require(h.pose_id==id && control.frame_config_id==accepted && h.width==(codec>=5?3*tier.width:tier.width) &&
                 h.height==(square?tier.width:tier.height),"stale live frame metadata");
         if (queue) checkQuadFocus(slot,tier,id);
         else require(h.left.validAadt(tier) && slot.right.validAadt(tier) && h.focus_ns==0x1200000000ULL+id,
                      "live focus mismatch");
         const std::span<const uint8_t> data(slot.hevc,h.length);
-        require(pvr1::video_pair(data,codec==2),"broken live pair");
+        require(pvr1::video_pair(data,codec==2 || codec==4 || codec==7 || codec==8),"broken live pair");
         if (restart || !valid) {
             uint32_t size;
             std::memcpy(&size,data.data()+data.size()-4,4);
-            checkKey(data.first(size),!codec,codec==2);
-            checkKey(data.subspan(size,data.size()-4-size),!codec,codec==2);
+            checkKey(data.first(size),!codec,codec==2 || codec==4 || codec==7 || codec==8);
+            checkKey(data.subspan(size,data.size()-4-size),!codec,codec==2 || codec==4 || codec==7 || codec==8);
         }
         if (request!=1) pvr1::Atomic(h.ack).store(2*id);
     };
@@ -1148,7 +1148,24 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
     change(1920,20,5,1);
     change(1920,1000);    // older host, preserve HEVC P5
     change(1920,300,0,1,false);
-    change(1920,300,3,3,false);
+    change(1920,300,3,9,false);
+    if (!square) {
+        change(1920,300,1,6);
+        if (gpuAv1) change(1920,300,1,7);
+        if (av110) change(1920,300,1,8);
+        change(1920,300,1,1);
+    }
+    if (hevc10) {
+        change(1920,300,3,3);
+        change(1920,160,3,3);
+        if (!square) {
+            change(1920,160,3,5);
+            change(3480,160,3,5,false);
+            change(1920,160,3,3);
+        }
+        if (av110) change(1920,300,3,4);
+        change(1920,300,5,1);
+    }
     if (gpuAv1) {
         change(1920,300,5,2);
         change(1920,512,5,2);
@@ -1196,8 +1213,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     display->GetRecommendedRenderTargetSize(&w,&y);
     const auto& video=pvr1::video_config(slot);
     const auto caps=pvr1::Atomic(slot.video_control.capability).load();
-    if (video.aadt()) gpuAv1=(caps&4u)!=0;
-    require((caps&~4u)==(video.aadt()?3u:0u),"control capability");
+    if (video.aadt()) { gpuAv1=(caps&4u)!=0; hevc10=(caps&8u)!=0; av110=(caps&16u)!=0; }
+    require((caps&~60u)==(video.aadt()?3u:0u),"control capability");
     const bool testLive=video.avc() && video.preset==1 && video.render_width==1728;
     const bool expectGaze=video.openVrGaze() && host.inputAvailable;
     require(host.gazeCreated==expectGaze && host.gazeAdvertised==expectGaze,"HMD eye tracking availability");
@@ -1363,6 +1380,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     }
     std::printf("PASS P%u %ux%u, %u tracked frames, separate D3D11 device, %s, %s, RG8, tracking loss\n",
                 video.preset,video.video_width,video.video_height,frames,
+                video.planar()?(video.av1()?(video.tenBit()?"planar AV1 10-bit":"planar AV1"):
+                                 (video.tenBit()?"planar HEVC10":"planar HEVC")):video.tenBit()?(video.av1()?"dual AV1 10-bit":"dual HEVC10"):
                 video.av1()?"dual AV1":video.aadt()?(video.avc()?"dual AVC":"dual HEVC"):"HEVC",
                 video.dynamic()?"gaze + fallback":"uniform IDR 1/20/91");
 }
@@ -1456,6 +1475,17 @@ int wmain(int argc,wchar_t** argv) {
                 pair.video_height=t.width;
                 testProfile(pair,output.parent_path()/square);
             }
+            testProfile({2592,2592,4032,1984,1000,600,1,107},output.parent_path()/"planar8-left.h265");
+            if (gpuAv1)
+                testProfile({2592,2592,4032,1984,1000,600,1,123},output.parent_path()/"planar8-left.obu");
+            if (av110)
+                testProfile({2592,2592,4032,1984,1000,600,1,139},output.parent_path()/"planar10-left.obu");
+            if (hevc10) {
+                testProfile({2592,2592,1344,1984,1000,600,1,59},output.parent_path()/"main10-left.h265");
+                testProfile({2592,2592,4032,1984,1000,600,1,91},output.parent_path()/"planar-left.h265");
+            }
+            if (av110)
+                testProfile({2592,2592,1344,1984,1000,600,1,75},output.parent_path()/"main10-left.obu");
             for (uint32_t preset:{1u,3u,5u}) {
                 auto pair=aadtProfile;
                 pair.preset=preset;

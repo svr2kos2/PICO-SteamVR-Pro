@@ -638,8 +638,13 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
     CHECK(xrEnumerateSwapchainFormats(session,0,&count,nullptr));
     std::vector<int64_t> formats(count);
     CHECK(xrEnumerateSwapchainFormats(session,count,&count,formats.data()));
-    s.format=eyeFormat(formats);
-    require(s.format!=VK_FORMAT_UNDEFINED,"No 8-bit RGBA swapchain");
+    const auto standard=eyeFormat(formats);
+    // Linear RGB10A2 loses shadow precision and quantizes passthrough to four
+    // alpha levels. Prefer float for Main10, keep byte readback probes on sRGB.
+    const bool fp16=video.tenBit && video.legend && !probe &&
+        std::find(formats.begin(),formats.end(),VK_FORMAT_R16G16B16A16_SFLOAT)!=formats.end();
+    s.format=fp16?VK_FORMAT_R16G16B16A16_SFLOAT:standard;
+    require(s.format!=VK_FORMAT_UNDEFINED,"No compatible RGBA swapchain");
     if (s.format==VK_FORMAT_R8G8B8A8_UNORM || s.format==VK_FORMAT_B8G8R8A8_UNORM)
         WARN("XR sRGB swapchain unavailable, using linear UNORM8");
     const auto profile=aadt_profile::profile(video.renderWidth);
@@ -647,7 +652,7 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
         projection::layers(sizes,{uint32_t(w/2),uint32_t(h)},video.inner,video.outer,
                            graphics.maxLayerCount,video.narrowAtlas);
     if (video.legend) {
-        require(video.renderWidth==video.renderHeight && profile.validCanvas(w,h) && !video.narrowAtlas,
+        require(video.renderWidth==video.renderHeight && (profile.validCanvas(w,h) || profile.planarCanvas(w,h)) && !video.narrowAtlas,
                 "Unexpected VID4 stereo layout");
         require(plan.wide.width!=0,"VID4 stereo array exceeds OpenXR or Vulkan limits");
         INFO("XR VID4 single projection %ux%u array=2 readers=2 codedEye=%dx%d",
@@ -657,7 +662,6 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
         if (!plan.detail.width) WARN("XR limits prevent VID3 dual projection, using a single layer");
     }
     VkAttachmentDescription attachment{};
-    attachment.format=s.format;
     attachment.samples=VK_SAMPLE_COUNT_1_BIT;
     attachment.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
@@ -670,7 +674,11 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
     sub.colorAttachmentCount=1; sub.pColorAttachments=&ref;
     VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     ri.attachmentCount=ri.subpassCount=1; ri.pAttachments=&attachment; ri.pSubpasses=&sub;
-    CHECK(vkCreateRenderPass(s.device,&ri,nullptr,&s.pass));
+    auto createPass=[&] {
+        attachment.format=s.format;
+        CHECK(vkCreateRenderPass(s.device,&ri,nullptr,&s.pass));
+    };
+    createPass();
     // A runtime with a single projection, or one that rejects the optional
     // swapchain, gets the original full-resolution path.
     auto recoverable=[](XrResult r) {
@@ -687,6 +695,14 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
         } else s.dual=true;
     }
     auto result=s.createSurface(s.wide,session,plan.wide,probe,"wide");
+    if (XR_FAILED(result) && recoverable(result) && fp16 && standard!=VK_FORMAT_UNDEFINED) {
+        WARN("XR float swapchain rejected result=%d, retrying 8-bit",int(result));
+        vkDestroyRenderPass(s.device,s.pass,nullptr);
+        s.pass=VK_NULL_HANDLE;
+        s.format=standard;
+        createPass();
+        result=s.createSurface(s.wide,session,plan.wide,probe,"wide");
+    }
     if (XR_FAILED(result) && recoverable(result) && s.dual) {
         s.detail.clear(s.device);
         s.dual=false;
@@ -808,7 +824,10 @@ std::shared_ptr<Texture> Renderer::State::import(AHardwareBuffer* buffer) {
     VkAndroidHardwareBufferFormatPropertiesANDROID fmt{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
     VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,&fmt};
     CHECK(properties(device,buffer,&props));
-    if (!stream) setupStream(fmt);
+    if (!stream) {
+        INFO("Decoder AHB format=0x%x vk=%d dimensions=%ux%u",desc.format,fmt.format,desc.width,desc.height);
+        setupStream(fmt);
+    }
     require(fmt.externalFormat==external && desc.layers==1,"Decoder changed hardware buffer format");
     VkExternalFormatANDROID ext{VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,nullptr,external};
     VkExternalMemoryImageCreateInfo externalMemory{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,&ext};

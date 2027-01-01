@@ -60,7 +60,7 @@ internal class Startup(
     }
 
     private fun withoutPreview(version: Stream.Version) = when (version) {
-        Stream.Version.PSQ1, Stream.Version.PSPZ, Stream.Version.PSPX, Stream.Version.PSPV, Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
+        Stream.Version.PSS1, Stream.Version.PSR1, Stream.Version.PSQ1, Stream.Version.PSPZ, Stream.Version.PSPX, Stream.Version.PSPV, Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
         Stream.Version.PSPY, Stream.Version.PSPW, Stream.Version.PSPU, Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
         Stream.Version.PSPR, Stream.Version.PSPN -> Stream.Version.PSPH
         Stream.Version.PSPQ, Stream.Version.PSPM -> Stream.Version.PSPG
@@ -81,12 +81,13 @@ internal class Startup(
                   anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null,
                   crown: Boolean = false, setup: Boolean = false, liveAnchors: Boolean = anchors,
                   face: Boolean = false, floor: Boolean = false, telemetry: Boolean = false,
-                  av1: Boolean = false): Stream.Offer {
+                  av1: Boolean = false, tenBit: Boolean = false, expandedPlanar: Boolean = false): Stream.Offer {
         requestSession = resumable || resumeId != null
         requestedId = resumeId?.copyOf()
         val preview = anchors && requestSession
         val first = when {
-            preview && liveAnchors && setup && face && floor && telemetry && hevc && av1 -> Stream.Version.PSQ1
+            preview && liveAnchors && setup && face && floor && telemetry && hevc && av1 ->
+                if (tenBit && expandedPlanar) Stream.Version.PSS1 else if (tenBit) Stream.Version.PSR1 else Stream.Version.PSQ1
             preview && liveAnchors && setup && face && floor && telemetry -> if (hevc) Stream.Version.PSPZ else Stream.Version.PSPY
             preview && liveAnchors && setup && face && floor -> if (hevc) Stream.Version.PSPX else Stream.Version.PSPW
             preview && liveAnchors && setup && face -> if (hevc) Stream.Version.PSPV else Stream.Version.PSPU
@@ -100,7 +101,7 @@ internal class Startup(
             crown -> Stream.Version.PSPI
             anchors && hevc -> Stream.Version.PSPH
             anchors -> Stream.Version.PSPG
-            controls && hevc && av1 && telemetry -> Stream.Version.PSQ9
+            controls && hevc && av1 && telemetry -> if (tenBit && expandedPlanar) Stream.Version.PSS9 else if (tenBit) Stream.Version.PSR9 else Stream.Version.PSQ9
             controls && hevc -> Stream.Version.PSP9
             controls -> Stream.Version.PSP8
             hands && hevc -> Stream.Version.PSP7
@@ -116,6 +117,10 @@ internal class Startup(
             } catch (e: Connection.NoReply) {
                 val tried = if (requestSession) version else withoutPreview(version)
                 version = when (tried) {
+                    Stream.Version.PSS1 -> Stream.Version.PSR1
+                    Stream.Version.PSS9 -> Stream.Version.PSR9
+                    Stream.Version.PSR1 -> Stream.Version.PSQ1
+                    Stream.Version.PSR9 -> Stream.Version.PSQ9
                     Stream.Version.PSQ1 -> Stream.Version.PSPZ
                     Stream.Version.PSPZ -> Stream.Version.PSPX
                     Stream.Version.PSPY -> Stream.Version.PSPW

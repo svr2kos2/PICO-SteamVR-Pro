@@ -170,7 +170,7 @@ public:
     // All VID4 variants share the shaders, grid topology and source scratch
     // textures. Called under DirectVideo's context lock, before taking gaze.
     void selectTier(const pvr1::VideoConfig& next) noexcept {
-        if (next.render_width==video.render_width) return;
+        if (next.render_width==video.render_width && next.input_flags==video.input_flags) return;
         video=next;
         tier=next.tier();
     }
@@ -433,6 +433,17 @@ public:
                 #else
                 float3 c=saturate(color.rgb);
                 float3 rgb=c<=.0031308 ? 12.92*c : 1.055*pow(c,1./2.4)-.055;
+                #if AADT
+                // In planar mode each tile carries one full-resolution component
+                // in neutral grey. The 4:2:0 encoder can only subsample neutral UV.
+                if (encodedTexel.x>=1.) {
+                    float y=dot(rgb,float3(.2126,.7152,.0722));
+                    float v=y;
+                    if (encodedTexel.x==2.) v=.5+(rgb.b-y)/1.8556;
+                    if (encodedTexel.x==3.) v=.5+(rgb.r-y)/1.5748;
+                    return float4(v.xxx,1.);
+                }
+                #endif
                 return float4(rgb,color.a);
                 #endif
             }
@@ -449,7 +460,7 @@ public:
         const bool downsample=video.render_width>video.video_width/2 || video.render_height>video.video_height;
         // Coverage only tracks system layers. It is independent of which
         // colour shader supplied the opaque game underneath.
-        const bool band=video.aadt() && video.video_height>video.video_width;
+        const bool band=video.aadt() && video.video_height!=video.video_width;
         for (int pass=0;pass<3;++pass) {
             if (pass==1 && (!enableQuad || !video.dynamic())) continue;
             if (pass==2 && !band) continue;
@@ -504,7 +515,7 @@ public:
         if (!ctx || !target || !cb || layers.empty() || layers.size()>maxLayers) return E_INVALIDARG;
         D3D11_TEXTURE2D_DESC out{};
         target->GetDesc(&out);
-        if ((out.Width&1) || out.Format!=DXGI_FORMAT_R8G8B8A8_UNORM ||
+        if ((out.Width&1) || out.Format!=(video.tenBit()?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM) ||
             out.SampleDesc.Count!=1 || out.ArraySize!=1) return E_INVALIDARG;
         if ((video.narrow() || video.aadt()) && (out.Width!=video.video_width || out.Height!=video.video_height))
             return E_INVALIDARG;
@@ -521,7 +532,7 @@ public:
             if (FAILED(hr=device->CreateRenderTargetView(right,nullptr,&rtv[1]))) return hr;
         } else if (right) return E_INVALIDARG;
         const unsigned count=unsigned(layers.size());
-        if (band!=Band::Skip && (!video.aadt() || out.Height<=out.Width || !bandPs[0])) return E_INVALIDARG;
+        if (band!=Band::Skip && (!video.aadt() || out.Height==out.Width || !bandPs[0])) return E_INVALIDARG;
         const bool quad=layers.front().quad;
         const bool systemAtlas=video.aadt() && !quad && count==1 && layers.front().systemOnly;
         auto& shader=(quad?quadPs:ps)[std::min(count,3u)-1];
@@ -548,7 +559,7 @@ public:
                 p.origin[0]=focus.eye[e].x/3840.f;
                 p.origin[1]=focus.eye[e].y/3552.f;
             }
-            p.encodedTexel[0]=2.f/out.Width;
+            p.encodedTexel[0]=video.planar()?1.f:2.f/out.Width;
             p.encodedTexel[1]=1.f/out.Height;
             for (unsigned i=0;i<count;++i) {
                 const auto &layer=layers[i];
@@ -634,9 +645,16 @@ public:
                 const aadt::Grid mesh(tier,focus.eye[e]);
                 ctx->UpdateSubresource(grid.Get(),0,nullptr,&mesh,0,0);
                 ctx->OMSetRenderTargets(1,rtv[e].GetAddressOf(),nullptr);
-                const D3D11_VIEWPORT viewport{0,0,float(tier.color),float(tier.color),0,1};
-                ctx->RSSetViewports(1,&viewport);
-                ctx->DrawIndexed(30*30*6,0,0);
+                D3D11_VIEWPORT viewport{0,0,float(tier.color),float(tier.color),0,1};
+                for (unsigned tile=0;tile<(video.planar()?3u:1u);++tile) {
+                    if (tile) {
+                        params[e].encodedTexel[0]=float(tile+1);
+                        ctx->UpdateSubresource(cb.Get(),0,nullptr,&params[e],0,0);
+                        viewport.TopLeftX=float(tier.width*tile);
+                    }
+                    ctx->RSSetViewports(1,&viewport);
+                    ctx->DrawIndexed(30*30*6,0,0);
+                }
                 if (band!=Band::Skip) {
                     const unsigned variant=band==Band::White ? 0u : std::min(count,3u)-1;
                     ctx->PSSetShader(bandPs[variant].Get(),nullptr,0);

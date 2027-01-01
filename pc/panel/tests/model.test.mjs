@@ -480,7 +480,7 @@ test("quality steps pair each render target with its AADT colour area and outer 
 });
 
 test("AADT accepts AVC, HEVC and AV1 at P1, P3 or P5", () => {
-  for (const codec of ["avc", "hevc", "av1"]) {
+  for (const codec of ["avc", "hevc", "av1", "hevc10", "av1_10"]) {
     for (const preset of [1, 3, 5]) {
       const draft = { ...video, codec, preset };
       assert(validVideo(draft));
@@ -513,6 +513,12 @@ test("only pending live changes request fast status updates", () => {
   assert(!pending({ quad_views: true }));
   assert(!pending({}, { active_video: quad }));
   assert(pending({ quad_views: true, mbps: 400 }));
+  for (const codec of ["hevc444", "hevc444_8", "av1_444_8", "av1_444_10"]) {
+    assert(validVideo({ ...video, codec, render_size: 2592, outer: 60 }));
+    assert(!validVideo({ ...video, codec }));
+  }
+  assert(!pending({ codec: "hevc10" }, { active_video: { ...video, codec: "hevc" } }));
+  assert(pending({ codec: "hevc10" }, { active_video: { ...video, codec: "hevc" }, ten_bit_supported: true }));
   assert(pending({ codec: "av1" }, { av1_supported: true }));
   assert(!pending({ codec: "av1" }, { hevc_supported: false }));
   assert(!pending({ codec: "av1" }, { active_video: { ...video, codec: "hevc" } }));

@@ -7,7 +7,11 @@ private const val VID2 = 0x56494432
 private const val VID3 = 0x56494433
 private const val VID4 = 0x56494434
 
-internal enum class VideoCodec { AVC, HEVC, AV1 }
+internal enum class VideoCodec(val tenBit: Boolean = false, val planar: Boolean = false, val av1: Boolean = false) {
+    AVC, HEVC, AV1(av1 = true), HEVC10(tenBit = true), AV1_TEN(tenBit = true, av1 = true),
+    HEVC444(tenBit = true, planar = true), HEVC444_8(planar = true),
+    AV1_444_8(planar = true, av1 = true), AV1_444_10(tenBit = true, planar = true, av1 = true)
+}
 
 /** VID4 reference grid, one-eye decoder surface and FRM9 focus lattice. */
 internal enum class AadtProfile(val render: Int) {
@@ -23,7 +27,9 @@ internal enum class AadtProfile(val render: Int) {
     private val step = if (small) 5 else 25
     private val bias = if (small) color % 5 else if (render == 5184) 2 else 0
 
-    fun validCanvas(video: Config) = video.width == width && (video.height == height || video.height == width)
+    fun validCanvas(video: Config, planar: Boolean = false) = if (planar) {
+        render <= 3120 && video.width == width * 3 && video.height == height
+    } else video.width == width && (video.height == height || video.height == width)
     fun validFocus(x: Int) = x in 7 * render / 24..17 * render / 24 && x % step == bias
 }
 
@@ -49,18 +55,24 @@ internal data class VideoLayout(
                 // PVS9 describes one decoder surface. Reject unadvertised codecs.
                 val flags = readInt()
                 val profile = AadtProfile.entries.firstOrNull { it.render == w }
-                require(peer != Stream.Version.PSP3 && (flags == 1 || (peer.dualHevc && flags == 3) ||
-                    (peer.dualAv1 && flags == 5)) &&
+                val codec = when (flags) {
+                    1 -> VideoCodec.AVC
+                    3 -> VideoCodec.HEVC.takeIf { peer.dualHevc }
+                    5 -> VideoCodec.AV1.takeIf { peer.dualAv1 }
+                    7 -> VideoCodec.HEVC10.takeIf { peer.tenBit }
+                    9 -> VideoCodec.AV1_TEN.takeIf { peer.tenBit }
+                    11 -> VideoCodec.HEVC444.takeIf { peer.tenBit }
+                    13 -> VideoCodec.HEVC444_8.takeIf { peer.expandedPlanar }
+                    15 -> VideoCodec.AV1_444_8.takeIf { peer.expandedPlanar }
+                    17 -> VideoCodec.AV1_444_10.takeIf { peer.expandedPlanar }
+                    else -> null
+                }
+                require(peer != Stream.Version.PSP3 && codec != null &&
                     profile != null && w == h && inner == 1000 && outer == profile.outer &&
-                    video.stereo && profile.validCanvas(video)) {
+                    video.stereo && profile.validCanvas(video, codec.planar)) {
                     "Unsupported VID4 stereo layout"
                 }
-                return VideoLayout(w, h, inner, outer, eyeTracking = true, aadt = profile,
-                    codec = when (flags) {
-                        5 -> VideoCodec.AV1
-                        3 -> VideoCodec.HEVC
-                        else -> VideoCodec.AVC
-                    })
+                return VideoLayout(w, h, inner, outer, eyeTracking = true, aadt = profile, codec = codec)
             }
             if (version == VID3) {
                 // C retains B's panel parameters. The flags select the fixed mapping,

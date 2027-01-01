@@ -106,7 +106,7 @@ fn complete(
 fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Result<()> {
     for prefix in [
         b"PSPQ", b"PSPR", b"PSPS", b"PSPT", b"PSPU", b"PSPV", b"PSPW", b"PSPX", b"PSPY", b"PSPZ",
-        b"PSQ1",
+        b"PSQ1", b"PSR1", b"PSS1",
     ] {
         for policy in [None, Some(false), Some(true)] {
             for resume in [false, true] {
@@ -150,16 +150,29 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 assert!(caps.hands && caps.controls);
                 let face = matches!(
                     prefix,
-                    b"PSPU" | b"PSPV" | b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1"
+                    b"PSPU"
+                        | b"PSPV"
+                        | b"PSPW"
+                        | b"PSPX"
+                        | b"PSPY"
+                        | b"PSPZ"
+                        | b"PSQ1"
+                        | b"PSR1"
+                        | b"PSS1"
                 );
-                assert_eq!(caps.av1, prefix == b"PSQ1");
+                assert_eq!(caps.av1, matches!(prefix, b"PSQ1" | b"PSR1" | b"PSS1"));
+                assert_eq!(caps.ten_bit, matches!(prefix, b"PSR1" | b"PSS1"));
+                assert_eq!(caps.expanded_planar, prefix == b"PSS1");
                 assert_eq!(
                     caps.telemetry,
-                    matches!(prefix, b"PSPY" | b"PSPZ" | b"PSQ1")
+                    matches!(prefix, b"PSPY" | b"PSPZ" | b"PSQ1" | b"PSR1" | b"PSS1")
                 );
                 assert_eq!(
                     caps.floor,
-                    matches!(prefix, b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1")
+                    matches!(
+                        prefix,
+                        b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1" | b"PSR1" | b"PSS1"
+                    )
                 );
                 if face {
                     let mut extra = [0; 8];
@@ -172,7 +185,14 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                     caps.hevc,
                     matches!(
                         prefix,
-                        b"PSPR" | b"PSPT" | b"PSPV" | b"PSPX" | b"PSPZ" | b"PSQ1"
+                        b"PSPR"
+                            | b"PSPT"
+                            | b"PSPV"
+                            | b"PSPX"
+                            | b"PSPZ"
+                            | b"PSQ1"
+                            | b"PSR1"
+                            | b"PSS1"
                     )
                 );
                 assert_eq!(
@@ -188,6 +208,8 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                             | b"PSPY"
                             | b"PSPZ"
                             | b"PSQ1"
+                            | b"PSR1"
+                            | b"PSS1"
                     )
                 );
                 assert_eq!(caps.dial, caps.extended);

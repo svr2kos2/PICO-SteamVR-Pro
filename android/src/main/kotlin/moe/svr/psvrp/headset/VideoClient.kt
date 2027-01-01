@@ -76,9 +76,8 @@ internal class VideoClient(
     private val startup = Startup(connection)
     // Advertise only a low-latency hardware decoder that can cover all live tiers.
     // Creating by MIME can silently select a software or normal-latency decoder.
-    private val av1Decoder: String? by lazy {
-        try {
-            val mime = MediaFormat.MIMETYPE_VIDEO_AV1
+    private fun hardwareDecoder(mime: String, profile: Int? = null, planar: Boolean = false): String? {
+        return try {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
                 if (info.isEncoder || !info.isHardwareAccelerated || mime !in info.supportedTypes) {
                     return@firstOrNull false
@@ -86,16 +85,34 @@ internal class VideoClient(
                 val caps = info.getCapabilitiesForType(mime)
                 val video = caps.videoCapabilities ?: return@firstOrNull false
                 caps.maxSupportedInstances >= 2 &&
+                    (profile == null || caps.profileLevels.any { it.profile == profile }) &&
                     caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) &&
                     AadtProfile.entries.all {
                         video.areSizeAndRateSupported(it.width, it.height, 90.0) &&
-                            video.areSizeAndRateSupported(it.width, it.width, 90.0)
+                            video.areSizeAndRateSupported(it.width, it.width, 90.0) &&
+                            (!planar || it.render > 3120 || video.areSizeAndRateSupported(it.width * 3, it.height, 90.0))
                     }
             }?.name
         } catch (error: RuntimeException) {
-            Log.w(TAG, "Unable to query AV1 hardware decoder", error)
+            Log.w(TAG, "Unable to query $mime hardware decoder", error)
             null
         }
+    }
+    private val av1Decoder by lazy { hardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1) }
+    private val av1Ten by lazy {
+        hardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10)
+    }
+    private val hevcTen by lazy {
+        hardwareDecoder(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10, planar = true)
+    }
+    private val packedHevc by lazy {
+        hardwareDecoder(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, planar = true)
+    }
+    private val packedAv1 by lazy {
+        hardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8, planar = true)
+    }
+    private val packedAv1Ten by lazy {
+        hardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10, planar = true)
     }
     private val stopped = AtomicBoolean()
     private data class Projection(val optics: Optics, val peripheralVrs: Boolean, val handsReady: Boolean)
@@ -133,7 +150,7 @@ internal class VideoClient(
     private lateinit var offer: Stream.Offer
     private data class Targets(val left: Surface, val right: Surface?)
     private class Resize(config: Config, layout: VideoLayout) {
-        val video = intArrayOf(config.width, config.height, layout.renderWidth)
+        val video = intArrayOf(config.width, config.height, layout.renderWidth, if (layout.codec.tenBit) 1 else 0)
         val ready = CompletableFuture<Targets>()
     }
     private val resizing = AtomicReference<Resize?>()
@@ -172,7 +189,9 @@ internal class VideoClient(
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
             resumable = resumable, resumeId = resumeId, crown = crown, setup = crown,
-            liveAnchors = liveAnchors, face = face, floor = true, telemetry = true, av1 = hevc && av1Decoder != null)
+            liveAnchors = liveAnchors, face = face, floor = true, telemetry = true, av1 = hevc && av1Decoder != null,
+            tenBit = hevc && av1Ten != null && hevcTen != null,
+            expandedPlanar = packedHevc != null && packedAv1 != null && packedAv1Ten != null)
         if (offer.version?.telemetry == true) timings = XrTimings()
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
@@ -306,10 +325,10 @@ internal class VideoClient(
     }
 
     private fun openCodec(config: Config, target: Surface, codec: VideoCodec, label: String): MediaCodec {
-        val mime = when (codec) {
-            VideoCodec.AVC -> MediaFormat.MIMETYPE_VIDEO_AVC
-            VideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
-            VideoCodec.AV1 -> MediaFormat.MIMETYPE_VIDEO_AV1
+        val mime = when {
+            codec == VideoCodec.AVC -> MediaFormat.MIMETYPE_VIDEO_AVC
+            codec.av1 -> MediaFormat.MIMETYPE_VIDEO_AV1
+            else -> MediaFormat.MIMETYPE_VIDEO_HEVC
         }
         val format = MediaFormat.createVideoFormat(mime, config.width, config.height).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -318,9 +337,15 @@ internal class VideoClient(
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_VIDEO)
         }
-        val active = if (codec == VideoCodec.AV1) {
-            MediaCodec.createByCodecName(checkNotNull(av1Decoder))
-        } else MediaCodec.createDecoderByType(mime)
+        val active = when (codec) {
+            VideoCodec.AV1 -> MediaCodec.createByCodecName(checkNotNull(av1Decoder))
+            VideoCodec.AV1_TEN -> MediaCodec.createByCodecName(checkNotNull(av1Ten))
+            VideoCodec.HEVC10, VideoCodec.HEVC444 -> MediaCodec.createByCodecName(checkNotNull(hevcTen))
+            VideoCodec.HEVC444_8 -> MediaCodec.createByCodecName(checkNotNull(packedHevc))
+            VideoCodec.AV1_444_8 -> MediaCodec.createByCodecName(checkNotNull(packedAv1))
+            VideoCodec.AV1_444_10 -> MediaCodec.createByCodecName(checkNotNull(packedAv1Ten))
+            VideoCodec.AVC, VideoCodec.HEVC -> MediaCodec.createDecoderByType(mime)
+        }
         try {
             active.configure(format, target, null, 0)
             active.start()

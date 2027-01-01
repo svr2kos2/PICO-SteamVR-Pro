@@ -48,6 +48,7 @@ struct VideoLayout {
     float inner, outer;
     bool narrowAtlas=false;
     bool legend=false;
+    bool tenBit=false;
 };
 
 struct Push {

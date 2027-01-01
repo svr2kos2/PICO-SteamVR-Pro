@@ -248,6 +248,8 @@ public:
         char line[208];
         sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, %s %ux%u, %sdensity %u/%u, P%u, %u Mbps)",
                   video.render_width,video.render_height,
+                  video.planar()?(video.av1()?(video.tenBit()?"AADT planar AV1 10-bit":"AADT planar AV1"):
+                                  (video.tenBit()?"AADT planar HEVC10":"AADT planar HEVC")):video.tenBit()?(video.av1()?"AADT dual AV1 10-bit":"AADT dual HEVC10"):
                   video.av1()?"AADT dual AV1 per eye":video.aadt()?(video.avc()?"AADT dual AVC per eye":"AADT dual HEVC per eye"):"HEVC",
                   video.video_width,video.video_height,
                   video.narrow() ? "narrow focus 1/6, base " : "",

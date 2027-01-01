@@ -3,7 +3,7 @@
   import type { Snippet } from "svelte";
   import Help from "./Help.svelte";
   import {
-    applyingVideo, codecs, encoderPresets, gazeStatus, maxMbps, minMbps, picture, qualityLevels,
+    applyingVideo, codecFor, codecMode, sessionCodec, codecs, encoderPresets, gazeStatus, maxMbps, minMbps, picture, qualityLevels,
     type Snapshot, type Video,
   } from "./model";
 
@@ -29,13 +29,16 @@
   const applying = $derived(applyingVideo(core));
   const quadPending = $derived(active && active.quad_views !== video.quad_views);
   const encoderPending = $derived(active && (active.encoder ?? "auto") !== (video.encoder ?? "auto"));
-  const fallback = $derived(core.phase === "streaming" && active && video.codec !== active.codec &&
-    ((video.codec === "hevc" && !stream?.hevc_supported) ||
-     (video.codec === "av1" && (!stream?.av1_supported || active.encoder === "amf"))));
+  const mode = $derived(codecMode(video.codec));
+  const family = $derived(mode.family);
+  const fallback = $derived(core.phase === "streaming" && active && stream &&
+    active.codec !== video.codec && active.codec === sessionCodec(video.codec, stream));
+  const codecName = (value: Video["codec"]) => codecs.find(c => c.value === value)?.name;
 
   function editQuality(index: number) {
     const { size, outer } = qualityLevels[index];
-    edit({ ...video, render_size: size, outer });
+    edit({ ...video, render_size: size, outer,
+      codec: codecFor(family, mode.ten, mode.planar && size <= 3120) });
   }
 
   function editRate(mbps: number) {
@@ -53,7 +56,7 @@
     <div class="title-line">
       <ScanLine size={16}/>
       {#if active}
-        <span>当前会话 · {current?.name} · {active.mbps} Mbps · {active.codec.toUpperCase()} P{active.preset}</span>
+        <span>当前会话 · {current?.name} · {active.mbps} Mbps · {codecName(active.codec)} P{active.preset}</span>
       {:else}
         <span>参数预览</span>
       {/if}
@@ -140,13 +143,13 @@
     <fieldset aria-labelledby="codec-label">
       <legend class="title-line">
         <span id="codec-label">编码格式</span>
-        <Help label="编码格式" text="AV1 需要支持 AV1 的 NVIDIA 显卡和头显双路低延迟硬解。头显不支持所选格式时优先回退到 HEVC，其次为 AVC，保留原偏好。切换格式会重启解码器。"/>
+        <Help label="编码格式" text="AV1、10-bit 与全色度打包需要支持对应格式的 NVIDIA 显卡和头显双路低延迟硬解。头显不支持所选格式时优先回退到 HEVC，其次为 AVC，保留原偏好。切换格式会重启解码器。"/>
       </legend>
       <div class="choices">
-        {#each codecs as codec}
+        {#each codecs.filter(c => c.family === c.value) as codec}
           <label>
-            <input type="radio" name="codec" value={codec.value} checked={video.codec === codec.value}
-              onchange={() => selectOption({ codec: codec.value })}/>
+            <input type="radio" name="codec" value={codec.value} checked={family === codec.value}
+              onchange={() => selectOption({ codec: codecFor(codec.family, mode.ten, mode.planar) })}/>
             <span>{codec.name} <small>{codec.detail}</small></span>
           </label>
         {/each}
@@ -167,6 +170,32 @@
         {/each}
       </div>
     </fieldset>
+    {#if family !== "avc"}
+      <div class="precision">
+        <div class="heading">
+          <span class="title-line">色深
+            <Help label="色深" text="10-bit 可以减少渐变色带，使用 BT.709 SDR。两种色深均可独立选择色度采样。"/>
+          </span>
+          <select aria-label="色深" value={mode.ten ? "10" : "8"}
+            onchange={(event) => selectOption({ codec: codecFor(family, event.currentTarget.value === "10", mode.planar) })}>
+            <option value="8">8-bit</option>
+            <option value="10">10-bit</option>
+          </select>
+        </div>
+        <div class="heading">
+          <span class="title-line">色度采样
+            <Help label="色度采样" text="全色度模式将 Y、Cb、Cr 分区打包到亮度平面，保留每个彩色像素的色度。编码和解码开销更高，超过 3120 档时切回 4:2:0，保留色深。"/>
+          </span>
+          <select aria-label="色度采样" value={mode.planar ? "444" : "420"}
+            onchange={(event) => selectOption({ codec: codecFor(family, mode.ten, event.currentTarget.value === "444") })}>
+            <option value="420">4:2:0</option>
+            <option value="444" disabled={video.render_size > 3120}>
+              4:4:4 打包{video.render_size > 3120 ? "（≤ 3120）" : "（实验）"}
+            </option>
+          </select>
+        </div>
+      </div>
+    {/if}
   </section>
 </div>
 
@@ -206,9 +235,9 @@
   {/if}
   {#if applying && !error}<strong>正在应用…</strong>{/if}
   {#if fallback && active}
-    <strong>{video.codec === "av1" && active.encoder === "amf" ? "AMF 暂不支持" : "头显不支持"} {video.codec.toUpperCase()}，本次使用 {active.codec.toUpperCase()}</strong>
-  {:else if video.codec === "av1" && video.encoder === "amf"}
-    <strong>AMF 暂不支持 AV1，连接时将根据头显能力选择 HEVC 或 AVC</strong>
+    <strong>{active.encoder === "amf" ? "AMF 暂不支持" : "头显不支持"} {codecName(video.codec)}，本次使用 {codecName(active.codec)}</strong>
+  {:else if (family === "av1" || family !== video.codec) && video.encoder === "amf"}
+    <strong>AMF 暂不支持所选格式，连接时将根据头显能力选择 HEVC 或 AVC</strong>
   {/if}
 </div>
 {#if error}<p class="invalid" role="alert"><CircleAlert size={16}/>{error}</p>{/if}
@@ -298,6 +327,11 @@
   .levels { box-sizing: content-box; container-type: inline-size }
   .levels input { width: calc(87.5% + 16px); margin-inline: auto }
   datalist { display: grid; grid-template-columns: repeat(8, 1fr); margin-top: 6px }
+  .precision {
+    display: grid; grid-template-columns: 2fr 3fr; gap: 10px; margin-top: var(--row-gap);
+  }
+  .precision .heading { flex-direction: column; align-items: stretch; gap: 4px; min-width: 0 }
+  .precision select { width: 100%; min-width: 0; text-overflow: ellipsis }
   .heading select {
     font: inherit; font-size: 13px; color: inherit; background: white;
     border: 1px solid #d4ddea; border-radius: 8px; padding: 5px 7px; cursor: pointer;

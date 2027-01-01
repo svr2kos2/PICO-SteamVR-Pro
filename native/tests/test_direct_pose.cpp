@@ -390,7 +390,7 @@ static void aadtModel() {
         c.input_flags=flags;
         for (uint32_t preset=0;preset<7;++preset) {
             c.preset=preset;
-            assert(c.valid()==((flags==11 || flags==27 || flags==43) && (preset==1 || preset==3 || preset==5)));
+            assert(c.valid()==((flags==11 || flags==27 || flags==43 || flags==59) && (preset==1 || preset==3 || preset==5)));
             if (c.valid()) assert(c.avc()==(flags==11));
         }
     }
@@ -415,6 +415,22 @@ static void aadtModel() {
     auto av1=request.requested(*hevc);
     assert(av1 && av1->av1() && !av1->avc() && av1->input_flags==43);
     request.codec=3;
+    assert(request.requested(pair)->tenBit() && !request.requested(pair)->av1());
+    request.codec=4;
+    assert(request.requested(pair)->tenBit() && request.requested(pair)->av1());
+    request.codec=5;
+    auto planar=request.requested(pair);
+    assert(planar && planar->planar() && planar->video_width==4032 && planar->video_height==2048);
+    for (unsigned id : {6u,7u,8u}) {
+        request.codec=id;
+        auto v=request.requested(pair);
+        assert(v && v->planar() && v->tenBit()==(id==8) && v->av1()==(id!=6));
+    }
+    request.codec=9;
+    assert(!request.requested(pair));
+    request.render_size=3480;
+    assert(!request.requested(pair));
+    request.codec=6;
     assert(!request.requested(pair));
     static_assert(aadt::nodes==31 && std::tuple_size_v<decltype(aadt::triangles())> == 5400);
     static_assert(!pvr1::VideoConfig{2048,2048,1024,1664,1000,600,1,11}.valid());

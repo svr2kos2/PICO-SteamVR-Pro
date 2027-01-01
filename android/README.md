@@ -169,8 +169,10 @@ gradle -p android clean testDebugUnitTest assembleDebug testReleaseUnitTest asse
 主程序通过 [VID4](../protocol/README.md) 协商双眼视频布局和画质档位。
 
 - 手动连接先发 `NEW1` 获取恢复标识。仅当旧电脑在回复首字节前关闭或重置连接，才另开连接直接协商视频版本。自动恢复发送 `RSM1` 加原标识，收到 `OKR1` 后才能发送视频版本。
-- 从连接页发起串流并取得恢复标识后，优先协商 `PSQ1`（AV1，继承 PSPZ）。要求有 HEVC 解码器，并且 AV1 硬件解码器声明支持低延迟、至少两个实例和全部画布 90 Hz，按名称创建该解码器。否则使用 `PSPZ`（HEVC）或 `PSPY`（AVC）。旧主机在回复视频首字节前关闭连接时，PSQ1 先回退到 PSPZ，随后分别按 PSPX → PSPV → PSPT → PSPP → PSPL → PSPJ → PSPH → PSP9 → PSP7 → PSP5 → PSP4 → PSP3 或 PSPW → PSPU → PSPS → PSPO → PSPK → PSPI → PSPG → PSP8 → PSP6 → PSP4 → PSP3 顺序降级。收到部分回复、超时或明确停止时不降级。
-- 电脑返回 PVS9、VID4 和 AUD1，PSPG 至 PSPZ 以及 PSQ1 再接 XAS1。PSPU 至 PSPZ 以及 PSQ1 最后接 XFS1。PVS9 宽高表示**单眼**画布。VID4 标志为 1 时使用默认 AVC，为 3 时使用 HEVC Main 8 位，为 5 时使用 AV1 Main 8 位（仅 PSQ1 或 PSQ9）。PSP5、PSP7、PSP9、PSPH、PSPJ、PSPL、PSPN、PSPP、PSPR、PSPT、PSPV、PSPX、PSPZ、PSQ1 和 PSQ9 支持双路 HEVC。通过 ADB 直接启动时，有双路 AV1 低延迟硬解的设备在 PSP9 之前尝试 PSQ9，提供 AV1 和性能反馈，不发放连接页的一次性授权。检测到解码器仍需在设备上验证所选尺寸和帧率下两路同时解码的能力。
+- 四种打包模式均有双路低延迟硬解时，连接页优先尝试 PSS1，直启优先尝试 PSS9。VID4 标志 13、15、17 分别选择 HEVC 8 位打包、AV1 8 位打包和 AV1 10 位打包。旧主机拒绝后分别回退到 PSR1 或 PSR9。
+- 支持基础 10 位模式时，连接页可用 PSR1，直启可用 PSR9。两者分别继承 PSQ1 和 PSQ9，向旧主机降级时先尝试对应的 PSQ 版本。要求 HEVC Main10 与 AV1 Main10 均有低延迟硬解，声明至少两个实例及相应画布的 90 Hz 支持。VID4 标志 7、9、11 分别表示 HEVC Main10、AV1 10-bit、全色度打包 HEVC Main10。打包模式仅限 3120 档及以下，着色器从三个等宽图块重建 BT.709 RGB，透明度带位于第一块下方。
+- 从连接页发起串流并取得恢复标识后，8 位路径优先协商 `PSQ1`（AV1，继承 PSPZ）。要求有 HEVC 解码器，并且 AV1 硬件解码器声明支持低延迟、至少两个实例和全部画布 90 Hz，按名称创建该解码器。否则使用 `PSPZ`（HEVC）或 `PSPY`（AVC）。旧主机在回复视频首字节前关闭连接时，PSQ1 先回退到 PSPZ，随后分别按 PSPX → PSPV → PSPT → PSPP → PSPL → PSPJ → PSPH → PSP9 → PSP7 → PSP5 → PSP4 → PSP3 或 PSPW → PSPU → PSPS → PSPO → PSPK → PSPI → PSPG → PSP8 → PSP6 → PSP4 → PSP3 顺序降级。收到部分回复、超时或明确停止时不降级。
+- 电脑返回 PVS9、VID4 和 AUD1，PSPG 至 PSPZ 以及 PSQ1 再接 XAS1。PSPU 至 PSPZ 以及 PSQ1 最后接 XFS1。PVS9 宽高表示**单眼**画布。VID4 标志为 1 时使用默认 AVC，为 3 时使用 HEVC Main 8 位，为 5 时使用 AV1 Main 8 位（PSQ1、PSQ9、PSR1、PSR9、PSS1 或 PSS9）。PSP5、PSP7、PSP9、PSPH、PSPJ、PSPL、PSPN、PSPP、PSPR、PSPT、PSPV、PSPX、PSPZ、PSQ1 和 PSQ9 支持双路 HEVC。通过 ADB 直接启动时，有双路 AV1 低延迟硬解的设备在 PSP9 之前尝试 PSQ9，提供 AV1 和性能反馈，不发放连接页的一次性授权。检测到解码器仍需在设备上验证所选尺寸和帧率下两路同时解码的能力。
 - VID4 指定从流畅到传奇+ 的八档单眼参考网格，范围为 1728² 至 5184²。每档均支持带透明度的长画布和开发用方形画布。客户端按参考网格核对采样密度及画布，随后请求眼动权限。
 - 流畅至超清四档的有效彩色区边长为参考边长的 1/2，外围相对密度为 60%。超高清至传奇+ 四档分别为 5/12 和 40%。头显按档位校验 FRM9 的注视坐标，Vulkan 用相应网格和曲线展开左右眼。超清与超高清的方形画布均为 1344²，展开尺寸和曲线由 VID4 区分。
 - 每帧携带左右眼独立的 Annex B 访问单元。两路 MediaCodec 按协商格式解码，分别输出到各自的 AImageReader。只接收时间戳相同的完整眼对。渲染时由该时间戳取回源姿态、视锥、双眼注视中心和透明度。OpenXR 使用当前档位参考尺寸的双眼数组交换链，要求运行时和 Vulkan 支持此尺寸。
@@ -208,7 +210,8 @@ gradle -p android clean testDebugUnitTest assembleDebug testReleaseUnitTest asse
 - 交换链尺寸在连接时确定，受每眼 3840 × 3552、OpenXR 和 Vulkan 上限约束。对于 VID1 和 VID2，设单轴实际编码像素为 E，平均采样密度为 D = 0.25 × 中心密度 + 0.75 × 外围密度。底层覆盖 E × 外围密度 / D，在可用渲染尺寸内至少取推荐尺寸。高清层按 E × 中心密度 / (4 × D) 留 25% 重投影余量，至少保留原单层对应的 1/4 轴长。两层使用相同的解码裁切和半纹素保护。交换链余量本身不会增加视频源细节。
 - B3110 的 Pico XRRuntime 2.2.0 实测会把 `XrEyeGazeSampleTimeEXT.time` 固定填为 2。此时采用本次观测时间，故 `gazeTimed` 可为 0 且 `gazeValid` 持续增长。有效测量时间仍经过 150 ms 时差检查。
 
-- 广角层和高清层优先使用 8 位 sRGB 交换链。着色器把解码颜色还原为线性光，在线性空间预乘透明度，Vulkan 写入时只对 RGB 做 sRGB 编码。查看 `XR Vulkan eye` 日志可确认格式，43 为 RGBA sRGB，50 为 BGRA sRGB。运行时不支持时回退到线性 UNORM8（37 或 44），此路径会损失暗部色阶。
+- 10 位 VID4 优先使用线性 RGBA16F（97），保留暗部和透明度精度。调试读回、运行时缺少该格式或创建时发生可恢复错误时改用 8 位。
+- 8 位路径的广角层和高清层优先使用 8 位 sRGB 交换链。着色器把解码颜色还原为线性光，在线性空间预乘透明度，Vulkan 写入时只对 RGB 做 sRGB 编码。查看 `XR Vulkan eye` 日志可确认格式，43 为 RGBA sRGB，50 为 BGRA sRGB。运行时不支持时回退到线性 UNORM8（37 或 44），此路径会损失暗部色阶。
 
 ## 受控实机测试
 

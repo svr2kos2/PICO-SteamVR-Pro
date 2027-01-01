@@ -52,6 +52,10 @@ impl VideoLayout {
                 self == profile.layout(self.square_aadt),
                 "invalid VID4 profile",
             )?;
+            ensure(
+                !self.codec.planar() || (!self.square_aadt && self.render_width <= 3120),
+                "invalid planar VID4 canvas",
+            )?;
             let [width, height] = profile.coded(self.square_aadt);
             return Ok(Hello {
                 width,
@@ -127,7 +131,7 @@ impl VideoLayout {
             b.extend(x.to_be_bytes());
         }
         if self.legend_plus {
-            // Bit 0 requires EYE1. Bits 1..2 select the negotiated codec.
+            // Bit 0 requires EYE1. Bits 1..3 select the negotiated codec.
             let flags = 1 | (self.codec as u32) << 1;
             b.extend(flags.to_be_bytes());
         } else if self.narrow_focus {
@@ -181,6 +185,12 @@ impl VideoLayout {
                     1 => Codec::Avc,
                     3 => Codec::Hevc,
                     5 => Codec::Av1,
+                    7 => Codec::Hevc10,
+                    9 => Codec::Av1Ten,
+                    11 => Codec::Hevc444,
+                    13 => Codec::HevcPlanar8,
+                    15 => Codec::Av1Planar8,
+                    17 => Codec::Av1Planar10,
                     _ => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -412,9 +422,42 @@ mod tests {
             av1.write_change(&mut change).unwrap();
             assert_eq!(change[43], 5);
             assert_eq!(VideoLayout::read(&mut &change[4..]).unwrap(), av1);
-            for invalid in [0, 2, 4, 6, 7, 255] {
+            for (codec, flag) in [(Codec::Hevc10, 7), (Codec::Av1Ten, 9)] {
+                let layout = VideoLayout { codec, ..hevc };
+                change.clear();
+                layout.write_change(&mut change).unwrap();
+                assert_eq!(change[43], flag);
+                assert_eq!(VideoLayout::read(&mut &change[4..]).unwrap(), layout);
+            }
+            for invalid in [0, 2, 4, 6, 8, 10, 11, 13, 15, 17, 19, 255] {
                 offer[39] = invalid;
                 assert!(VideoLayout::read(&mut offer.as_slice()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn packed_formats_require_three_equal_width_tiles_and_the_tall_layout() {
+        for (codec, flag) in [
+            (Codec::Hevc444, 11),
+            (Codec::HevcPlanar8, 13),
+            (Codec::Av1Planar8, 15),
+            (Codec::Av1Planar10, 17),
+        ] {
+            for r in AadtProfile::SIZES {
+                let profile = AadtProfile::new(r).unwrap().with_codec(codec);
+                assert!(profile.layout(true).hello().is_err());
+                let layout = profile.layout(false);
+                let mut data = Vec::new();
+                if r > 3120 {
+                    assert!(layout.write(&mut data).is_err());
+                    continue;
+                }
+                layout.write(&mut data).unwrap();
+                assert_eq!(data[39], flag);
+                assert_eq!(VideoLayout::read(&mut data.as_slice()).unwrap(), layout);
+                data[39] = 7;
+                assert!(VideoLayout::read(&mut data.as_slice()).is_err());
             }
         }
     }

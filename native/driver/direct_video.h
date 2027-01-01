@@ -53,9 +53,12 @@ public:
         else if (backend!=Backend::Nvenc) throw E_INVALIDARG;
         std::visit([&](auto& e){ e.start(device,first,second,fps,mbps,config); },impl);
     }
-    bool supportsAv1() const {
+    uint32_t extraCodecs() const {
         const auto nv=std::get_if<NvEncoder>(&impl);
-        return nv && nv->supportsAv1();
+        if (!nv) return 0;
+        const bool av1=nv->supportsAv1();
+        return 32u | (av1?4u:0u) | (nv->supportsTenBit(NV_ENC_CODEC_HEVC_GUID)?8u:0u) |
+            (av1 && nv->supportsTenBit(NV_ENC_CODEC_AV1_GUID)?16u:0u);
     }
     void changePairedRate(uint32_t rate) {
         std::visit([&](auto& e){ e.changePairedRate(rate); },impl);
@@ -156,13 +159,13 @@ class DirectVideo {
         D3D11_TEXTURE2D_DESC d{};
         d.Width=layout.video_width; d.Height=layout.video_height;
         d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
-        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.Format=layout.tenBit()?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
         d.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         // The colour viewport is identical on both canvases. Only the
         // tall canvas has storage for a separate alpha band.
         std::vector<uint32_t> canvas;
         if (layout.aadt()) {
-            canvas.resize(d.Width*d.Height,0xff000000);
+            canvas.resize(d.Width*d.Height,layout.tenBit()?0xc0000000u:0xff000000u);
             const auto tier=layout.tier();
             if (d.Height==tier.height) {
                 const auto end=tier.color+(tier.color+2)/3;
@@ -197,11 +200,12 @@ class DirectVideo {
     // consumed the last frame. Never block a keyed-mutex handoff to build
     // the replacement. The old pair remains usable if either new eye fails.
     void reconfigure(std::unique_lock<std::mutex>& guard,const pvr1::VideoConfig& next,uint32_t rate) {
-        const bool resize=next.render_width!=config.render_width;
+        const bool resize=next.render_width!=config.render_width || next.tenBit()!=config.tenBit()
+            || next.planar()!=config.planar();
         if (resize || next.preset!=config.preset || next.input_flags!=config.input_flags) {
             guard.unlock();
             try {
-                // On codec/preset changes only the registrations change. These
+                // If the canvas and precision stay the same, these
                 // texture handles stay put while Present draws the next pair.
                 Slots targets;
                 if (resize) targets=makeTargets(next);
@@ -209,7 +213,7 @@ class DirectVideo {
                 guard.lock();
                 encoder.swap(pair);
                 if (resize) {
-                    // Only an old-size drawing is incompatible with the next pair.
+                    // Never submit a pending frame from the old pixel layout.
                     pending=-1;
                     slots.swap(targets);
                     renderSide.store(next.render_width);
@@ -380,9 +384,9 @@ public:
             for (size_t i=0; i<opaquePlane.size(); i+=2) opaquePlane[i]=255;
             quitting=false;
             wakeHost.open(slot);
-            const bool av1=config.aadt() && encoder[0].supportsAv1();
+            const auto extra=config.aadt()?encoder[0].extraCodecs():0u;
             worker=std::thread(&DirectVideo::run,this);
-            if (av1) pvr1::Atomic(slot.video_control.capability).store(4,std::memory_order_release);
+            if (extra) pvr1::Atomic(slot.video_control.capability).store(extra,std::memory_order_release);
             pvr1::Atomic(slot.encoder_active).store(uint32_t(backend),std::memory_order_release);
         } catch (HRESULT error) {
             pvr1::Atomic(slot.encoder_error).store(uint32_t(error),std::memory_order_release);
@@ -444,7 +448,7 @@ public:
                      layers.size()==1 && layers.front().systemOnly};
         // The band is part of each encoder surface. Clear each reused slot
         // once when overlays disappear, the setting changes or a peer leaves.
-        const bool requested=streams==2 && config.video_height>config.video_width &&
+        const bool requested=streams==2 && config.video_height!=config.video_width &&
             pvr1::Atomic(channel->overlay_band).load(std::memory_order_acquire)==1;
         const auto band=DirectComposite::selectBand(layers,requested,slot.hasCoverage);
         auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get(),band);

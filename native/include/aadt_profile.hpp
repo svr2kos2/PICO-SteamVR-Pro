@@ -18,6 +18,9 @@ struct Profile {
     constexpr bool validCanvas(uint32_t w,uint32_t h) const noexcept {
         return valid() && w==width && (h==height || h==width);
     }
+    constexpr bool planarCanvas(uint32_t w,uint32_t h) const noexcept {
+        return valid() && render<=3120 && w==3*width && h==height;
+    }
     constexpr bool validFocus(uint32_t x) const noexcept {
         return valid() && x>=first && x<=last && x%step==bias;
     }

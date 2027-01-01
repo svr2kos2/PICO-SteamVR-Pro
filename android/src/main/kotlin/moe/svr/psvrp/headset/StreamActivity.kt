@@ -46,7 +46,7 @@ private const val REQUEST_FACE = 5
 @Suppress("unused") // Private methods below are also called from the native OpenXR worker.
 class StreamActivity : Activity() {
     private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, hands: Boolean, width: Int, height: Int,
-                                renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean,
+                                renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean, tenBit: Boolean,
                                 fps: Int, timingPath: String?, comparePairs: Boolean, compareThreshold: Boolean,
                                 compareLayers: Int, controls: Boolean, face: Boolean)
     private external fun renderAnchor(id: ByteArray, stations: FloatArray, serials: Array<String>)
@@ -226,7 +226,7 @@ class StreamActivity : Activity() {
                     } else null
                     deadline = System.nanoTime() + 100_000_000_000L
                     render(prediction, probe, gaze, hands, offer.config.width, offer.config.height,
-                        layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend,
+                        layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend, layout.codec.tenBit,
                         offer.config.fps, timing, pairs, threshold, layers, offer.version?.controls == true, face)
                 }
             } catch (_: Stream.HostStopped) {

@@ -5,11 +5,14 @@ use std::io;
 
 /// Check parameter sets up to the first VCL unit. Do not scan compressed slices.
 pub fn is_idr(mut data: &[u8], codec: Codec) -> io::Result<bool> {
-    if codec == Codec::Av1 {
+    if matches!(
+        codec,
+        Codec::Av1 | Codec::Av1Ten | Codec::Av1Planar8 | Codec::Av1Planar10
+    ) {
         return av1_key(data);
     }
     let mut sets = 0;
-    let minimum = if codec == Codec::Hevc { 3 } else { 2 };
+    let minimum = if codec == Codec::Avc { 2 } else { 3 };
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Annex B access unit");
     loop {
         let nal = data
@@ -20,7 +23,7 @@ pub fn is_idr(mut data: &[u8], codec: Codec) -> io::Result<bool> {
             return Err(invalid());
         }
         match codec {
-            Codec::Av1 => unreachable!(),
+            Codec::Av1 | Codec::Av1Ten | Codec::Av1Planar8 | Codec::Av1Planar10 => unreachable!(),
             Codec::Avc => match nal[0] & 31 {
                 5 => return Ok(sets == 3),
                 1 => return Ok(false),
@@ -29,7 +32,7 @@ pub fn is_idr(mut data: &[u8], codec: Codec) -> io::Result<bool> {
                 6 | 9 | 12 => (),
                 _ => return Err(invalid()),
             },
-            Codec::Hevc => {
+            Codec::Hevc | Codec::Hevc10 | Codec::Hevc444 | Codec::HevcPlanar8 => {
                 // Single-layer HEVC with a nonzero nuh_temporal_id_plus1.
                 if nal[0] & 1 != 0 || nal[1] & 0xf8 != 0 || nal[1] & 7 == 0 {
                     return Err(invalid());

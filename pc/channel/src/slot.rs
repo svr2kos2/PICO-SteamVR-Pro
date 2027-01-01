@@ -396,6 +396,7 @@ impl Reader {
             let square = config.coded[0] == config.coded[1];
             let layout = profile.layout(square);
             if w != h
+                || (profile.codec.planar() && (square || w > 3120))
                 || config.density != [layout.inner.into(), layout.outer.into()]
                 || config.narrow_focus
                 || !config.eye_tracking
@@ -484,7 +485,11 @@ impl Reader {
             || !matches!(preset, 1 | 3 | 5)
             || self.pending.is_some()
             || cap & 1 == 0
-            || (codec == Codec::Av1 && cap & 4 == 0)
+            || (codec.without_packing() == Codec::Av1 && cap & 4 == 0)
+            || (codec.without_packing() == Codec::Hevc10 && cap & 8 == 0)
+            || (codec.planar() && codec != Codec::Hevc444 && cap & 32 == 0)
+            || (codec.without_packing() == Codec::Av1Ten && cap & 16 == 0)
+            || (codec.planar() && (render > 3120 || self.coded[0] == self.coded[1]))
             || (cap & 2 == 0 && (preset != 1 || codec != Codec::Avc))
         {
             return Err(Error::InvalidConfig);

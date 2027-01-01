@@ -355,6 +355,10 @@ struct Stream {
     hevc_supported: bool,
     #[serde(default)]
     av1_supported: bool,
+    #[serde(default)]
+    ten_bit_supported: bool,
+    #[serde(default)]
+    expanded_planar_supported: bool,
     video_error: Option<String>,
     error: Option<String>,
     frames: u64,
@@ -383,6 +387,16 @@ enum Codec {
     Avc,
     Hevc,
     Av1,
+    Hevc10,
+    #[serde(rename = "av1_10")]
+    Av1Ten,
+    Hevc444,
+    #[serde(rename = "hevc444_8")]
+    HevcPlanar8,
+    #[serde(rename = "av1_444_8")]
+    Av1Planar8,
+    #[serde(rename = "av1_444_10")]
+    Av1Planar10,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -418,6 +432,10 @@ impl Video {
             && self.foveated
             && self.scale == 200
             && self.inner == 100
+            && (!matches!(
+                self.codec,
+                Codec::Hevc444 | Codec::HevcPlanar8 | Codec::Av1Planar8 | Codec::Av1Planar10
+            ) || self.render_size <= 3120)
             && matches!(
                 (self.render_size, self.outer),
                 (1728 | 1920 | 2208 | 2592, 60) | (3120 | 3480 | 4320 | 5184, 40)
@@ -1533,7 +1551,13 @@ mod tests {
             .status
             .unwrap();
         let mut video = status.video;
-        for codec in [Codec::Avc, Codec::Hevc, Codec::Av1] {
+        for codec in [
+            Codec::Avc,
+            Codec::Hevc,
+            Codec::Av1,
+            Codec::Hevc10,
+            Codec::Av1Ten,
+        ] {
             for preset in [1, 3, 5] {
                 assert!(
                     Video {
