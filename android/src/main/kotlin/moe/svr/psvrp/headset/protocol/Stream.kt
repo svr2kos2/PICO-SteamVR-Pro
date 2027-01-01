@@ -148,7 +148,7 @@ private class LivePlane {
     }
 }
 
-/** Validate both Annex B access units up to their first slice, matching pc/protocol/legend.rs. */
+/** Validate both access units, matching pc/protocol/legend.rs. */
 internal fun stereoSplit(video: ByteArray, codec: VideoCodec, requireIdr: Boolean = false): Int {
     require(video.size in 14..MAX_VIDEO) { "Invalid VID4 payload length" }
     val end = video.size - 4
@@ -159,7 +159,54 @@ internal fun stereoSplit(video: ByteArray, codec: VideoCodec, requireIdr: Boolea
     return split
 }
 
+// The low-overhead NVENC stream has one visible frame per eye and no OBU extensions.
+// Use the eye boundary even on the early-left path, before the right eye has arrived.
+private fun checkAv1(video: ByteArray, start: Int, limit: Int, requireKey: Boolean) {
+    var at = start
+    var sequence = false
+    var frame = false
+    var tiles = false
+    while (at < limit) {
+        val header = video[at++].toInt() and 255
+        require(header and 0x87 == 2) { "Invalid AV1 OBU header" }
+        var size = 0L
+        var shift = 0
+        while (true) {
+            require(at < limit && shift < 56) { "Invalid AV1 OBU size" }
+            val part = video[at++].toInt()
+            size = size or ((part and 127).toLong() shl shift)
+            if (part and 128 == 0) break
+            shift += 7
+        }
+        require(size <= limit - at) { "Truncated AV1 OBU" }
+        when (val kind = header shr 3) {
+            1 -> {
+                require(!frame && size >= 4 && video[at].toInt() and 0xf8 == 0)
+                sequence = true
+            }
+            2 -> require(!frame && size == 0L)
+            3, 6 -> {
+                require(!frame && size >= 2)
+                val flags = (video[at].toInt() and 255) shr 4
+                require(flags == 1 || flags == 3) { "Expected visible AV1 key or inter frame" }
+                require(!requireKey || (sequence && flags == 1)) { "Expected AV1 sequence and key frame" }
+                frame = true
+                tiles = kind == 6
+            }
+            4 -> {
+                require(frame && size > 0)
+                tiles = true
+            }
+            5, 15 -> Unit
+            else -> throw IllegalArgumentException("Unsupported AV1 OBU")
+        }
+        at += size.toInt()
+    }
+    require(frame && tiles) { "Missing AV1 frame data" }
+}
+
 private fun checkUnit(video: ByteArray, codec: VideoCodec, start: Int, limit: Int, requireIdr: Boolean) {
+    if (codec == VideoCodec.AV1) return checkAv1(video, start, limit, requireIdr)
     val hevc = codec == VideoCodec.HEVC
     val header = if (hevc) 2 else 1
     var prefix = start
@@ -247,7 +294,7 @@ internal class Stream private constructor(
                        val controls: Boolean = false, val spatialOptions: Boolean = false,
                        val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
                        val liveAnchors: Boolean = false, val face: Boolean = false, val floor: Boolean = false,
-                       val telemetry: Boolean = false) {
+                       val telemetry: Boolean = false, val dualAv1: Boolean = false) {
         PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
         PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
         PSPG(hands = true, controls = true, spatialOptions = true),
@@ -269,7 +316,9 @@ internal class Stream private constructor(
         PSPW(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
         PSPX(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
         PSPY(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
-        PSPZ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true);
+        PSPZ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
+        PSQ9(dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
+        PSQ1(dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true);
 
         val requiresVid4 get() = dualHevc || hands
     }

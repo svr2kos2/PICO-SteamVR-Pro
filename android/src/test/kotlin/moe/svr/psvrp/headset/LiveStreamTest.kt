@@ -795,7 +795,7 @@ class LiveStreamTest {
             val peer = Peer(resumed + input)
             Startup(request) { peer }.use {
                 it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
-                    crown = true, setup = true, face = true, floor = true, telemetry = version.telemetry)
+                    crown = true, setup = true, face = true, floor = true, telemetry = version.telemetry, av1 = version.dualAv1)
                 val stream = it.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = fixture("xhi2"))
                 val queue = SurfaceFrames()
@@ -853,6 +853,53 @@ class LiveStreamTest {
         }
     }
 
+    @Test fun directAv1UsesVideoAndTimingWithoutLauncherOptions() {
+        for (fallback in listOf(false, true)) {
+            val peer = Peer(vid4(flags = if (fallback) 3 else 5) + eyes)
+            val peers = ArrayDeque<Peer>()
+            if (fallback) peers.add(Peer(byteArrayOf()))
+            peers.add(peer)
+            Startup(request) { peers.removeFirst() }.use {
+                val offer = it.negotiate(hevc = true, controls = true, av1 = true, telemetry = true)
+                assertEquals(if (fallback) Stream.Version.PSP9 else Stream.Version.PSQ9, offer.version)
+                assertEquals(if (fallback) VideoCodec.HEVC else VideoCodec.AV1, offer.layout?.codec)
+                assertFalse(offer.anchors)
+                it.accept(Probe.optics)
+            }
+        }
+    }
+
+    @Test fun av1RequiresNegotiationAndTwoCompleteVisibleKeys() {
+        val key = byteArrayOf(18, 0, 10, 4, 0, 0, 0, 0, 26, 2, 16, 0, 34, 1, 42)
+        val pred = byteArrayOf(50, 3, 48, 0, 1)
+        val peer = Peer(resumed + vid4(flags = 5) + spatial(1) + facePolicy(Stream.Version.PSQ1) +
+            eyes + stereoFrame(1, stereoPayload(key, key)) + stereoFrame(2, stereoPayload(pred, pred)) +
+            resize(vid4(flags = 3)) + stereoFrame(3, stereoPayload(hevcLeft, hevcRight)) +
+            resize(vid4(flags = 5)) + stereoFrame(4, stereoPayload(key, pred)))
+        Startup(request) { peer }.use {
+            val offer = it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true, av1 = true)
+            assertEquals(Stream.Version.PSQ1, offer.version)
+            assertEquals(VideoCodec.AV1, offer.layout?.codec)
+            val stream = it.accept(Probe.optics)
+            assertEquals(1L, stream.readLiveFrame().id)
+            assertEquals(2L, stream.readLiveFrame().id)
+            assertEquals(3L, stream.readLiveFrame { _, layout -> assertEquals(VideoCodec.HEVC, layout.codec) }.id)
+            assertThrows(IllegalArgumentException::class.java) { stream.readLiveFrame { _, _ -> } }
+        }
+        for (bad in listOf(key.copyOf(12), key.copyOfRange(8, key.size), byteArrayOf(50, -1, -1, -1, -1))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                stereoSplit(stereoPayload(key, bad), VideoCodec.AV1, true)
+            }
+        }
+        val old = ArrayDeque(listOf(Peer(resumed), Peer(resumed + vid4(flags = 3) + spatial(1) +
+            facePolicy(Stream.Version.PSPZ) + eyes)))
+        Startup(request) { old.removeFirst() }.use {
+            assertEquals(Stream.Version.PSPZ, it.negotiate(hevc = true, anchors = true, resumeId = sessionId,
+                crown = true, setup = true, face = true, floor = true, telemetry = true, av1 = true).version)
+        }
+    }
+
     @Test fun telemetryFallsBackWithoutLeakingReports() {
         for ((latest, previous) in mapOf(Stream.Version.PSPY to Stream.Version.PSPW,
                 Stream.Version.PSPZ to Stream.Version.PSPX)) {
@@ -880,7 +927,7 @@ class LiveStreamTest {
             val id = Startup(request) { active }.use { startup ->
                 val negotiated = startup.negotiate(hevc = version.dualHevc, anchors = true, resumable = true,
                     crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
-                    floor = version.floor, telemetry = version.telemetry)
+                    floor = version.floor, telemetry = version.telemetry, av1 = version.dualAv1)
                 assertEquals(version, negotiated.version)
                 val stream = startup.accept(Probe.optics)
                 stream.sendPose(Probe.pose, initial = if (version.setup) fixture("xhi2") else null)
@@ -894,7 +941,7 @@ class LiveStreamTest {
             Startup(request) { back }.use {
                 it.negotiate(hevc = version.dualHevc, anchors = true, resumable = true, resumeId = id,
                     crown = version.crown, setup = version.setup, liveAnchors = version.liveAnchors, face = version.face,
-                    floor = version.floor, telemetry = version.telemetry)
+                    floor = version.floor, telemetry = version.telemetry, av1 = version.dualAv1)
                 assertArrayEquals(resume + sessionId + version.name.toByteArray(), back.sent.toByteArray())
             }
         }

@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn all_encoder_choices_roundtrip_without_changing_the_eye_canvas() -> io::Result<()> {
-        for codec in [Codec::Avc, Codec::Hevc] {
+        for codec in [Codec::Avc, Codec::Hevc, Codec::Av1] {
             for preset in [1, 3, 5] {
                 let v = Video {
                     codec,

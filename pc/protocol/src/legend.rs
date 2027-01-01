@@ -1,10 +1,13 @@
-//! VID4 is one presentation unit containing two independent AVC or HEVC access
+//! VID4 is one presentation unit containing two independent AVC, HEVC or AV1 access
 //! units. A PVR1 slot, TCP write and recovery request always cover both eyes.
 use super::{Codec, MAX_HEVC, ensure};
 use std::io;
 
 /// Check parameter sets up to the first VCL unit. Do not scan compressed slices.
 pub fn is_idr(mut data: &[u8], codec: Codec) -> io::Result<bool> {
+    if codec == Codec::Av1 {
+        return av1_key(data);
+    }
     let mut sets = 0;
     let minimum = if codec == Codec::Hevc { 3 } else { 2 };
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Annex B access unit");
@@ -17,6 +20,7 @@ pub fn is_idr(mut data: &[u8], codec: Codec) -> io::Result<bool> {
             return Err(invalid());
         }
         match codec {
+            Codec::Av1 => unreachable!(),
             Codec::Avc => match nal[0] & 31 {
                 5 => return Ok(sets == 3),
                 1 => return Ok(false),
@@ -48,6 +52,58 @@ pub fn is_idr(mut data: &[u8], codec: Codec) -> io::Result<bool> {
         }
         data = &nal[next..];
     }
+}
+
+// NVENC low-overhead AV1, single layer, one displayed frame per eye.
+// Skip tile payloads by OBU size, including padded LEB128 encodings.
+fn av1_key(mut data: &[u8]) -> io::Result<bool> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid VID4 AV1 unit");
+    let mut sequence = false;
+    let mut frame = None;
+    let mut tiles = false;
+    while !data.is_empty() {
+        let header = data[0];
+        if header & 0x87 != 2 {
+            return Err(invalid());
+        }
+        data = &data[1..];
+        let mut size = 0u64;
+        let mut shift = 0;
+        loop {
+            let (&v, rest) = data.split_first().ok_or_else(invalid)?;
+            data = rest;
+            size |= u64::from(v & 127) << shift;
+            if v & 128 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 56 {
+                return Err(invalid());
+            }
+        }
+        if size > data.len() as u64 {
+            return Err(invalid());
+        }
+        let (body, rest) = data.split_at(size as usize);
+        data = rest;
+        match (header >> 3) & 15 {
+            // Main profile, normal video sequence header.
+            1 if frame.is_none() && body.len() >= 4 && body[0] & 0xf8 == 0 => sequence = true,
+            2 if frame.is_none() && body.is_empty() => (),
+            kind @ (3 | 6) if frame.is_none() && body.len() >= 2 => {
+                // show_existing_frame=0, frame_type=KEY/INTER, show_frame=1
+                if !matches!(body[0] >> 4, 1 | 3) {
+                    return Err(invalid());
+                }
+                frame = Some(sequence && body[0] >> 4 == 1);
+                tiles = kind == 6;
+            }
+            4 if frame.is_some() && !body.is_empty() => tiles = true,
+            5 | 15 => (),
+            _ => return Err(invalid()),
+        }
+    }
+    frame.filter(|_| tiles).ok_or_else(invalid)
 }
 
 /// The final LE length is part of the opaque video payload, not the FRM9 header.
@@ -91,6 +147,24 @@ mod tests {
             vec![],
         ] {
             assert!(pair_is_idr(&p, Codec::Avc).is_err());
+        }
+    }
+
+    #[test]
+    fn av1_recovery_checks_both_sequences_and_skips_sized_obus() {
+        let key = &[0x12, 0, 0x0a, 4, 0, 0, 0, 0, 0x32, 0x82, 0, 0x10, 0];
+        let pred = &[0x32, 3, 0x30, 0, 1];
+        assert!(pair_is_idr(&pair(key, key), Codec::Av1).unwrap());
+        for right in [&key[8..], pred] {
+            assert!(!pair_is_idr(&pair(key, right), Codec::Av1).unwrap());
+        }
+        for bad in [
+            &key[..12],
+            &[0x32, 0xff, 0xff, 0xff, 0xff],
+            &[0x32, 3, 0x80, 0, 1],
+            &[0, 0, 1, 0x41, 1],
+        ] {
+            assert!(pair_is_idr(&pair(pred, bad), Codec::Av1).is_err());
         }
     }
 

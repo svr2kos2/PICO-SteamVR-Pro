@@ -1,11 +1,13 @@
 package moe.svr.psvrp.headset
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import moe.svr.psvrp.headset.protocol.AadtProfile
 import moe.svr.psvrp.headset.protocol.Config
 import moe.svr.psvrp.headset.protocol.AnchorAck
 import moe.svr.psvrp.headset.protocol.AnchorWrite
@@ -72,6 +74,29 @@ internal class VideoClient(
     val audio = HeadsetAudio(synthetic)
     val mix = VideoMix()
     private val startup = Startup(connection)
+    // Advertise only a low-latency hardware decoder that can cover all live tiers.
+    // Creating by MIME can silently select a software or normal-latency decoder.
+    private val av1Decoder: String? by lazy {
+        try {
+            val mime = MediaFormat.MIMETYPE_VIDEO_AV1
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                if (info.isEncoder || !info.isHardwareAccelerated || mime !in info.supportedTypes) {
+                    return@firstOrNull false
+                }
+                val caps = info.getCapabilitiesForType(mime)
+                val video = caps.videoCapabilities ?: return@firstOrNull false
+                caps.maxSupportedInstances >= 2 &&
+                    caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) &&
+                    AadtProfile.entries.all {
+                        video.areSizeAndRateSupported(it.width, it.height, 90.0) &&
+                            video.areSizeAndRateSupported(it.width, it.width, 90.0)
+                    }
+            }?.name
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Unable to query AV1 hardware decoder", error)
+            null
+        }
+    }
     private val stopped = AtomicBoolean()
     private data class Projection(val optics: Optics, val peripheralVrs: Boolean, val handsReady: Boolean)
     private val optics = CompletableFuture<Projection>()
@@ -147,7 +172,7 @@ internal class VideoClient(
         }
         offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
             resumable = resumable, resumeId = resumeId, crown = crown, setup = crown,
-            liveAnchors = liveAnchors, face = face, floor = true, telemetry = true)
+            liveAnchors = liveAnchors, face = face, floor = true, telemetry = true, av1 = hevc && av1Decoder != null)
         if (offer.version?.telemetry == true) timings = XrTimings()
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
         return offer
@@ -284,6 +309,7 @@ internal class VideoClient(
         val mime = when (codec) {
             VideoCodec.AVC -> MediaFormat.MIMETYPE_VIDEO_AVC
             VideoCodec.HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            VideoCodec.AV1 -> MediaFormat.MIMETYPE_VIDEO_AV1
         }
         val format = MediaFormat.createVideoFormat(mime, config.width, config.height).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -292,7 +318,9 @@ internal class VideoClient(
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_VIDEO)
         }
-        val active = MediaCodec.createDecoderByType(mime)
+        val active = if (codec == VideoCodec.AV1) {
+            MediaCodec.createByCodecName(checkNotNull(av1Decoder))
+        } else MediaCodec.createDecoderByType(mime)
         try {
             active.configure(format, target, null, 0)
             active.start()

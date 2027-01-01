@@ -390,7 +390,7 @@ static void aadtModel() {
         c.input_flags=flags;
         for (uint32_t preset=0;preset<7;++preset) {
             c.preset=preset;
-            assert(c.valid()==((flags==11 || flags==27) && (preset==1 || preset==3 || preset==5)));
+            assert(c.valid()==((flags==11 || flags==27 || flags==43) && (preset==1 || preset==3 || preset==5)));
             if (c.valid()) assert(c.avc()==(flags==11));
         }
     }
@@ -412,6 +412,9 @@ static void aadtModel() {
     auto avc=request.requested(*legacy);
     assert(avc && avc->avc() && avc->preset==3 && avc->input_flags==11);
     request.codec=2;
+    auto av1=request.requested(*hevc);
+    assert(av1 && av1->av1() && !av1->avc() && av1->input_flags==43);
+    request.codec=3;
     assert(!request.requested(pair));
     static_assert(aadt::nodes==31 && std::tuple_size_v<decltype(aadt::triangles())> == 5400);
     static_assert(!pvr1::VideoConfig{2048,2048,1024,1664,1000,600,1,11}.valid());

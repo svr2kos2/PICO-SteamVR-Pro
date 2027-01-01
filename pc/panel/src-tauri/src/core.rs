@@ -353,6 +353,8 @@ struct Stream {
     vrs_supported: bool,
     dynamic_supported: bool,
     hevc_supported: bool,
+    #[serde(default)]
+    av1_supported: bool,
     video_error: Option<String>,
     error: Option<String>,
     frames: u64,
@@ -380,6 +382,7 @@ enum QuadMode {
 enum Codec {
     Avc,
     Hevc,
+    Av1,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1530,7 +1533,7 @@ mod tests {
             .status
             .unwrap();
         let mut video = status.video;
-        for codec in [Codec::Avc, Codec::Hevc] {
+        for codec in [Codec::Avc, Codec::Hevc, Codec::Av1] {
             for preset in [1, 3, 5] {
                 assert!(
                     Video {
@@ -1585,7 +1588,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             for stale in [
                 SAMPLE.replace("\"codec\":\"avc\",", ""),
-                SAMPLE.replace("\"codec\":\"avc\"", "\"codec\":\"av1\""),
+                SAMPLE.replace("\"codec\":\"avc\"", "\"codec\":\"vp9\""),
                 SAMPLE.replace("\"render_size\":5184,", ""),
                 SAMPLE.replace("\"render_size\":5184", "\"render_size\":1728"),
                 SAMPLE.replace("\"legend_plus\":true,", ""),

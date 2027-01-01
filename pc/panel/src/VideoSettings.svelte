@@ -29,8 +29,9 @@
   const applying = $derived(applyingVideo(core));
   const quadPending = $derived(active && active.quad_views !== video.quad_views);
   const encoderPending = $derived(active && (active.encoder ?? "auto") !== (video.encoder ?? "auto"));
-  const fallback = $derived(core.phase === "streaming" && active?.codec === "avc" &&
-    !stream?.hevc_supported && video.codec === "hevc");
+  const fallback = $derived(core.phase === "streaming" && active && video.codec !== active.codec &&
+    ((video.codec === "hevc" && !stream?.hevc_supported) ||
+     (video.codec === "av1" && (!stream?.av1_supported || active.encoder === "amf"))));
 
   function editQuality(index: number) {
     const { size, outer } = qualityLevels[index];
@@ -139,7 +140,7 @@
     <fieldset aria-labelledby="codec-label">
       <legend class="title-line">
         <span id="codec-label">编码格式</span>
-        <Help label="编码格式" text="头显不支持 HEVC 时，本次使用 AVC，保留 HEVC 偏好。切换编码格式时，头显会重新启动解码器。"/>
+        <Help label="编码格式" text="AV1 需要支持 AV1 的 NVIDIA 显卡和头显双路低延迟硬解。头显不支持所选格式时优先回退到 HEVC，其次为 AVC，保留原偏好。切换格式会重启解码器。"/>
       </legend>
       <div class="choices">
         {#each codecs as codec}
@@ -204,7 +205,11 @@
     {fallback ? "画质档位" : "画质档位与编码格式"}下次新会话生效
   {/if}
   {#if applying && !error}<strong>正在应用…</strong>{/if}
-  {#if fallback}<strong>头显不支持 HEVC，本次使用 AVC</strong>{/if}
+  {#if fallback && active}
+    <strong>{video.codec === "av1" && active.encoder === "amf" ? "AMF 暂不支持" : "头显不支持"} {video.codec.toUpperCase()}，本次使用 {active.codec.toUpperCase()}</strong>
+  {:else if video.codec === "av1" && video.encoder === "amf"}
+    <strong>AMF 暂不支持 AV1，连接时将根据头显能力选择 HEVC 或 AVC</strong>
+  {/if}
 </div>
 {#if error}<p class="invalid" role="alert"><CircleAlert size={16}/>{error}</p>{/if}
 

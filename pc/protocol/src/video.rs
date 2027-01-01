@@ -127,8 +127,8 @@ impl VideoLayout {
             b.extend(x.to_be_bytes());
         }
         if self.legend_plus {
-            // EYE1 required. PSP5 and PSP7 peers can negotiate dual HEVC.
-            let flags = if self.codec == Codec::Hevc { 3u32 } else { 1 };
+            // Bit 0 requires EYE1. Bits 1..2 select the negotiated codec.
+            let flags = 1 | (self.codec as u32) << 1;
             b.extend(flags.to_be_bytes());
         } else if self.narrow_focus {
             b.extend(3u32.to_be_bytes()); // EYE1 + narrow focus
@@ -177,10 +177,17 @@ impl VideoLayout {
             input.read_exact(&mut flags)?;
             let flags = u32::from_be_bytes(flags);
             if layout.legend_plus {
-                ensure(matches!(flags, 1 | 3), "invalid VID4 flags")?;
-                if flags == 1 {
-                    layout.codec = Codec::Avc;
-                }
+                layout.codec = match flags {
+                    1 => Codec::Avc,
+                    3 => Codec::Hevc,
+                    5 => Codec::Av1,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid VID4 flags",
+                        ));
+                    }
+                };
             } else if narrow_focus {
                 ensure(flags == 3, "invalid VID3 flags")?;
             } else {
@@ -397,7 +404,15 @@ mod tests {
             assert_eq!(&change[4..43], &offer[..39]);
             assert_eq!((offer[39], change[43]), (1, 3));
             assert_eq!(VideoLayout::read(&mut &change[4..]).unwrap(), hevc);
-            for invalid in [0, 2, 4, 5, 7, 255] {
+            let av1 = VideoLayout {
+                codec: Codec::Av1,
+                ..hevc
+            };
+            change.clear();
+            av1.write_change(&mut change).unwrap();
+            assert_eq!(change[43], 5);
+            assert_eq!(VideoLayout::read(&mut &change[4..]).unwrap(), av1);
+            for invalid in [0, 2, 4, 6, 7, 255] {
                 offer[39] = invalid;
                 assert!(VideoLayout::read(&mut offer.as_slice()).is_err());
             }

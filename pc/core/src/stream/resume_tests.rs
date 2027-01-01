@@ -106,6 +106,7 @@ fn complete(
 fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Result<()> {
     for prefix in [
         b"PSPQ", b"PSPR", b"PSPS", b"PSPT", b"PSPU", b"PSPV", b"PSPW", b"PSPX", b"PSPY", b"PSPZ",
+        b"PSQ1",
     ] {
         for policy in [None, Some(false), Some(true)] {
             for resume in [false, true] {
@@ -149,12 +150,16 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 assert!(caps.hands && caps.controls);
                 let face = matches!(
                     prefix,
-                    b"PSPU" | b"PSPV" | b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ"
+                    b"PSPU" | b"PSPV" | b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1"
                 );
-                assert_eq!(caps.telemetry, matches!(prefix, b"PSPY" | b"PSPZ"));
+                assert_eq!(caps.av1, prefix == b"PSQ1");
+                assert_eq!(
+                    caps.telemetry,
+                    matches!(prefix, b"PSPY" | b"PSPZ" | b"PSQ1")
+                );
                 assert_eq!(
                     caps.floor,
-                    matches!(prefix, b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ")
+                    matches!(prefix, b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1")
                 );
                 if face {
                     let mut extra = [0; 8];
@@ -165,7 +170,10 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 assert_eq!(caps.face, face.then_some(resume));
                 assert_eq!(
                     caps.hevc,
-                    matches!(prefix, b"PSPR" | b"PSPT" | b"PSPV" | b"PSPX" | b"PSPZ")
+                    matches!(
+                        prefix,
+                        b"PSPR" | b"PSPT" | b"PSPV" | b"PSPX" | b"PSPZ" | b"PSQ1"
+                    )
                 );
                 assert_eq!(
                     caps.extended,
@@ -179,6 +187,7 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                             | b"PSPX"
                             | b"PSPY"
                             | b"PSPZ"
+                            | b"PSQ1"
                     )
                 );
                 assert_eq!(caps.dial, caps.extended);

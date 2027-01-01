@@ -79,7 +79,7 @@ inline constexpr u32 max_coded_eye_width = 3840, max_coded_eye_height = 3552;
 // producer sees a zero-filled extension. Keep it on the original profile.
 struct VideoConfig {
     u32 render_width, render_height; // single eye
-    u32 video_width, video_height;   // stereo HEVC, or one AVC/HEVC eye for VID4
+    u32 video_width, video_height;   // stereo HEVC, or one coded eye for VID4
     u32 inner_permille, outer_permille, preset, input_flags;
 
     constexpr bool dynamic() const noexcept { return inner_permille != outer_permille; }
@@ -87,7 +87,8 @@ struct VideoConfig {
     constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
     constexpr bool narrow() const noexcept { return (input_flags & 4u) != 0; }
     constexpr bool aadt() const noexcept { return (input_flags & 8u) != 0; }
-    constexpr bool avc() const noexcept { return aadt() && !(input_flags & 16u); }
+    constexpr bool avc() const noexcept { return aadt() && !(input_flags & 48u); }
+    constexpr bool av1() const noexcept { return aadt() && (input_flags & 32u); }
     constexpr aadt_profile::Profile tier() const noexcept {
         return aadt() ? aadt_profile::profile(render_width) : aadt_profile::Profile{};
     }
@@ -96,7 +97,7 @@ struct VideoConfig {
         if (preset != 1 && preset != 3 && preset != 5) return false;
         if (aadt()) {
             const auto p=tier();
-            return (input_flags == 11 || input_flags == 27) && render_height == render_width
+            return (input_flags == 11 || input_flags == 27 || input_flags == 43) && render_height == render_width
                 && p.validCanvas(video_width,video_height)
                 && inner_permille == 1000 && outer_permille == p.outer;
         }
@@ -126,20 +127,20 @@ inline constexpr VideoConfig default_video{1920,1776,3840,1776,1000,1000,1,0};
 // VID4 single-flight request, separate from the immutable startup layout.
 // Publish the request/reply IDs last. frame_config_id belongs to frame_seq.
 struct VideoControl {
-    u32 capability; // bit 0: render size and rate, bit 1: preset and codec
+    u32 capability; // bit 0: render size and rate, bit 1: preset and codec, bit 2: AV1
     u32 request_id, render_size, mbps;
     u32 reply_id, error;
     u32 frame_config_id;
-    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1. Both zero retain current settings.
+    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1/AV1=2. Both zero retain current settings.
 
     constexpr std::optional<VideoConfig> requested(const VideoConfig& current) const noexcept {
         const auto tier=aadt_profile::profile(render_size);
-        if (!current.aadt() || !tier.valid() || mbps<20 || mbps>1000 || codec>1) return {};
+        if (!current.aadt() || !tier.valid() || mbps<20 || mbps>1000 || codec>2) return {};
         const bool legacy=!preset && !codec;
         const bool square=current.video_height==current.video_width;
         const VideoConfig next{render_size,render_size,tier.width,square?tier.width:tier.height,
                                1000,tier.outer,legacy?current.preset:preset,
-                               legacy?current.input_flags:(codec?27u:11u)};
+                               legacy?current.input_flags:(11u | (codec<<4))};
         if (!next.valid()) return {};
         return next;
     }
@@ -342,14 +343,16 @@ struct Picture {
 enum class Result { published, busy, invalid };
 
 // VID4 reuses the payload slot for left AU | right AU | little-endian left size.
-inline bool annex_pair(std::span<const byte> data) noexcept {
+inline bool video_pair(std::span<const byte> data,bool av1) noexcept {
     if (data.size()<14 || data.size()>max_hevc) return false;
     u32 left;
     std::memcpy(&left,data.data()+data.size()-4,4);
-    auto annex=[](const byte* s) {
+    // The host validates individual OBU sizes and keyframe headers.
+    auto prefix=[av1](const byte* s) {
+        if (av1) return (s[0] & 0x83)==2;
         return !s[0] && !s[1] && (s[2]==1 || (!s[2] && s[3]==1));
     };
-    return left>=5 && left<=data.size()-9 && annex(data.data()) && annex(data.data()+left);
+    return left>=5 && left<=data.size()-9 && prefix(data.data()) && prefix(data.data()+left);
 }
 
 inline bool writable(Layout& slot) noexcept {
@@ -365,7 +368,7 @@ inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
     if (!writable(slot)) return Result::busy;
     if (video.aadt()) {
         const auto tier=video.tier();
-        if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !annex_pair(frame.hevc)
+        if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !video_pair(frame.hevc,video.av1())
             || frame.focus_flags || frame.live_depth) return Result::invalid;
     } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
     if (frame.opaque_aux ? (!frame.aux.empty() || frame.live_depth || slot.aux_cap != aux1)

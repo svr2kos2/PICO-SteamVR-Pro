@@ -205,7 +205,7 @@ SteamVR 会话期间，面板只列出当前房间的基站。尚未识别房间
 
 「视频编码」提供两组独立选项，点击后自动保存。默认使用 AVC 和 P1。
 
-- **编码格式**可选 AVC（H.264）或 HEVC（H.265）。头显不支持 HEVC 时，本次串流使用 AVC，保留 HEVC 偏好。
+- **编码格式**可选 AVC（H.264）、HEVC（H.265）或 AV1。AV1 需支持该格式的 NVIDIA 显卡和双路低延迟硬解。选择 AMF 或头显未声明 AV1 时，当前会话优先使用 HEVC，其次使用 AVC，保留原偏好。
 - **编码质量**可选 P1 速度优先、P3 均衡、P5 质量优先。编码预设独立于画质档位与目标码率。
 
 串流中，顶部显示当前生效的档位、码率、编码格式和质量，下面的控件显示所选目标。切换画质档位或编码格式无需重启 SteamVR，头显可能短暂黑屏，部分游戏会保留原渲染尺寸。旧客户端可实时调整码率和编码质量，画质档位与编码格式需等新会话才能生效。没有连接头显时，设置会在下次串流时使用。
@@ -320,9 +320,9 @@ npm.cmd run tauri -- build --no-bundle -- --locked
 
 `stream.vrs_supported` 表示当前会话协商的外围 VRS 支持情况。面板只读此状态。
 
-`set_video` 传入完整的画面配置。`render_size` 表示单眼推荐渲染边长，1728、1920、2208、2592 对应 `outer=60`，3120、3480、4320、5184 对应 `outer=40`。`mbps` 为双眼总码率。`codec` 取 `avc` 或 `hevc`，`preset` 取 1、3 或 5。所有档位沿用 `legend_plus=true`、`foveated=true`、`scale=200`、`inner=100`。`quad_views` 为布尔值，默认关闭，在 SteamVR 启动时确定。`stream.quad_mode` 为 `stereo`、`fixed` 或 `gaze`。面板分别校验保存值和当前会话，旧核心缺少必要字段时会提示检查版本。
+`set_video` 传入完整的画面配置。`render_size` 表示单眼推荐渲染边长，1728、1920、2208、2592 对应 `outer=60`，3120、3480、4320、5184 对应 `outer=40`。`mbps` 为双眼总码率。`codec` 取 `avc`、`hevc` 或 `av1`，`preset` 取 1、3 或 5。所有档位沿用 `legend_plus=true`、`foveated=true`、`scale=200`、`inner=100`。`quad_views` 为布尔值，默认关闭，在 SteamVR 启动时确定。`stream.quad_mode` 为 `stereo`、`fixed` 或 `gaze`。面板分别校验保存值和当前会话，旧核心缺少必要字段时会提示检查版本。
 
-`video` 表示已保存的目标，`stream.active_video` 表示当前会话生效的参数。`stream.dynamic_supported` 表示头显支持在串流中更换画质档位和编码格式。`stream.hevc_supported` 表示头显支持 HEVC。`stream.video_error` 单独报告调整错误。面板合并 180 ms 内的连续修改，前一个请求结束后再发送最新目标。
+`video` 表示已保存的目标，`stream.active_video` 表示当前会话生效的参数。`stream.dynamic_supported` 表示头显支持在串流中更换画质档位和编码格式。`stream.hevc_supported` 与 `stream.av1_supported` 分别表示头显声明支持 HEVC 和 AV1。`stream.video_error` 单独报告调整错误。面板合并 180 ms 内的连续修改，前一个请求结束后再发送最新目标。
 
 ## 来源与维护
 

@@ -433,7 +433,7 @@ impl Reader {
                 | (u32::from(config.openvr_gaze) << 1)
                 | (u32::from(config.narrow_focus) << 2)
                 | (u32::from(config.legend_plus) << 3)
-                | (u32::from(config.legend_plus && config.aadt_codec == Codec::Hevc) << 4),
+                | ((u32::from(config.legend_plus) * config.aadt_codec as u32) << 4),
         ]
         .into_iter()
         .enumerate()
@@ -484,6 +484,7 @@ impl Reader {
             || !matches!(preset, 1 | 3 | 5)
             || self.pending.is_some()
             || cap & 1 == 0
+            || (codec == Codec::Av1 && cap & 4 == 0)
             || (cap & 2 == 0 && (preset != 1 || codec != Codec::Avc))
         {
             return Err(Error::InvalidConfig);
@@ -493,8 +494,7 @@ impl Reader {
         mem.word(VIDEO_RENDER).store(render.into(), Relaxed);
         mem.word(VIDEO_MBPS).store(mbps.into(), Relaxed);
         mem.word(VIDEO_PRESET).store(preset.into(), Relaxed);
-        mem.word(VIDEO_CODEC)
-            .store(u32::from(codec == Codec::Hevc), Relaxed);
+        mem.word(VIDEO_CODEC).store(codec as u32, Relaxed);
         mem.word(VIDEO_REQUEST).store(id, Release);
         Ok(())
     }

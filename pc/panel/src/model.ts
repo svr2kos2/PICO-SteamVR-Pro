@@ -499,6 +499,7 @@ export type AlignmentChange =
 export const codecs = [
   { value: "avc", name: "AVC", detail: "H.264" },
   { value: "hevc", name: "HEVC", detail: "H.265" },
+  { value: "av1", name: "AV1", detail: "NVENC" },
 ] as const;
 
 export const encoderPresets = [
@@ -611,6 +612,7 @@ export type Snapshot = Audio & {
     vrs_supported: boolean;
     dynamic_supported: boolean;
     hevc_supported: boolean;
+    av1_supported?: boolean;
     video_error: string | null;
     error: string | null;
     frames: number;
@@ -734,7 +736,8 @@ export function applyingVideo(core: Snapshot): boolean {
   const target = core.video;
   // An AVC fallback or an option deferred to the next session must not
   // keep the fast status poll running.
-  const codec = stream.hevc_supported ? target.codec : "avc";
+  const codec = !stream.hevc_supported ? "avc" :
+    target.codec === "av1" && (!stream.av1_supported || active.encoder === "amf") ? "hevc" : target.codec;
   return target.mbps !== active.mbps || target.preset !== active.preset ||
     (stream.dynamic_supported && (target.render_size !== active.render_size || codec !== active.codec));
 }

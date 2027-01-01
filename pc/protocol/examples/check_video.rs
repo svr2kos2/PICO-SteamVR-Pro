@@ -195,6 +195,7 @@ fn main() -> io::Result<()> {
         let ext = match layout.codec {
             Codec::Avc => "h264",
             Codec::Hevc => "h265",
+            Codec::Av1 => "obu",
         };
         if path.extension().is_some_and(|e| e != ext) {
             return Err(invalid(format!("negotiated stream requires .{ext}")));

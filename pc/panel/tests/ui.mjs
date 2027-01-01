@@ -687,11 +687,12 @@ try {
   const format = page.getByRole("group", { name: "编码格式" });
   const preset = page.getByRole("group", { name: "编码质量" });
   const avc = format.getByRole("radio", { name: /AVC.*H\.264/ });
+  const av1 = format.getByRole("radio", { name: /AV1.*NVENC/ });
   const hevc = format.getByRole("radio", { name: /HEVC.*H\.265/ });
   const p1 = preset.getByRole("radio", { name: /P1.*速度优先/ });
   const p3 = preset.getByRole("radio", { name: /P3.*均衡/ });
   const p5 = preset.getByRole("radio", { name: /P5.*质量优先/ });
-  assert.equal(await format.getByRole("radio").count(), 2);
+  assert.equal(await format.getByRole("radio").count(), 3);
   assert.equal(await preset.getByRole("radio").count(), 3);
   assert(await avc.isChecked());
   assert(await p1.isChecked());
@@ -758,7 +759,7 @@ try {
     Object.assign(state.stream, {
       active_video: structuredClone(state.video), encoder_active: "nvenc", gaze_active: true, hfov_deg: 100, vrs_supported: true,
       hands_enabled: true, hands_active: [true, false],
-      dynamic_supported: true, hevc_supported: true, frames: 90, fps: 90, encode_us: 1250,
+      dynamic_supported: true, hevc_supported: true, av1_supported: true, frames: 90, fps: 90, encode_us: 1250,
     });
   });
   await pollStatus(page);
@@ -828,6 +829,10 @@ try {
   await text("1104 × 1104").waitFor();
   await text("22.1").waitFor();
 
+  await av1.check();
+  await text("当前会话 · 高清 · 550 Mbps · AV1 P1").waitFor();
+  assert(await av1.isChecked());
+
   // New edits replace queued settings while one request is in flight.
   const beforeSlow = await videoWrites();
   await page.evaluate(() => { window.pauseVideo = true; });
@@ -859,7 +864,7 @@ try {
   await rate.fill("575");
   await text("当前会话 · 高清 · 575 Mbps · AVC P5").waitFor();
   await text("头显不支持 HEVC，本次使用 AVC").waitFor();
-  await checkHelp(page, "编码格式", /保留 HEVC 偏好/);
+  await checkHelp(page, "编码格式", /保留原偏好/);
   assert.equal(await page.getByText(/编码格式下次新会话生效/).count(), 0);
   assert.equal(await page.evaluate(() => window.testState.video.codec), "hevc");
   assert(await hevc.isChecked());

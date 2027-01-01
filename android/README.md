@@ -1,6 +1,6 @@
 # PICO SteamVR Pro 头显端
 
-主 APK 使用 `moe.svr.psvrp.headset`，面向 Android 15（API 35）的 PICO arm64 设备。连接页和离线自检使用 Kotlin 原生控件。串流在独立的 OpenXR Activity 中运行。头显接收双路 H.264（AVC）或 H.265（HEVC）视频，完成 AADT 逆映射，通过一个双眼投影层提交给 OpenXR。支持头部位姿、眼动、[面部追踪](#面部追踪)、双手关节与捏合、电脑声音播放和头显麦克风采集。
+主 APK 使用 `moe.svr.psvrp.headset`，面向 Android 15（API 35）的 PICO arm64 设备。连接页和离线自检使用 Kotlin 原生控件。串流在独立的 OpenXR Activity 中运行。头显接收双路 H.264（AVC）、H.265（HEVC）或 AV1 视频，完成 AADT 逆映射，通过一个双眼投影层提交给 OpenXR。支持头部位姿、眼动、[面部追踪](#面部追踪)、双手关节与捏合、电脑声音播放和头显麦克风采集。
 
 ## 连接与退出
 
@@ -169,8 +169,8 @@ gradle -p android clean testDebugUnitTest assembleDebug testReleaseUnitTest asse
 主程序通过 [VID4](../protocol/README.md) 协商双眼视频布局和画质档位。
 
 - 手动连接先发 `NEW1` 获取恢复标识。仅当旧电脑在回复首字节前关闭或重置连接，才另开连接直接协商视频版本。自动恢复发送 `RSM1` 加原标识，收到 `OKR1` 后才能发送视频版本。
-- 从连接页发起串流并取得恢复标识后，自动优先协商 `PSPX`（HEVC）或 `PSPW`（AVC）。旧主机在回复视频首字节前关闭连接时，分别按 PSPV → PSPT → PSPP → PSPL → PSPJ → PSPH → PSP9 → PSP7 → PSP5 → PSP4 → PSP3 或 PSPU → PSPS → PSPO → PSPK → PSPI → PSPG → PSP8 → PSP6 → PSP4 → PSP3 顺序降级。收到部分回复、超时或明确停止时不降级。
-- 电脑返回 PVS9、VID4 和 AUD1，PSPG 至 PSPX 再接 XAS1。PSPU 至 PSPX 最后接 XFS1。PVS9 宽高表示**单眼**画布。VID4 标志为 1 时使用默认 AVC，为 3 时使用 HEVC Main 8 位。PSP5、PSP7、PSP9、PSPH、PSPJ、PSPL、PSPN、PSPP、PSPR、PSPT、PSPV 和 PSPX 支持双路 HEVC。检测到解码器仍需在设备上验证所选尺寸和帧率下两路同时解码的能力。
+- 从连接页发起串流并取得恢复标识后，优先协商 `PSQ1`（AV1，继承 PSPZ）。要求有 HEVC 解码器，并且 AV1 硬件解码器声明支持低延迟、至少两个实例和全部画布 90 Hz，按名称创建该解码器。否则使用 `PSPZ`（HEVC）或 `PSPY`（AVC）。旧主机在回复视频首字节前关闭连接时，PSQ1 先回退到 PSPZ，随后分别按 PSPX → PSPV → PSPT → PSPP → PSPL → PSPJ → PSPH → PSP9 → PSP7 → PSP5 → PSP4 → PSP3 或 PSPW → PSPU → PSPS → PSPO → PSPK → PSPI → PSPG → PSP8 → PSP6 → PSP4 → PSP3 顺序降级。收到部分回复、超时或明确停止时不降级。
+- 电脑返回 PVS9、VID4 和 AUD1，PSPG 至 PSPZ 以及 PSQ1 再接 XAS1。PSPU 至 PSPZ 以及 PSQ1 最后接 XFS1。PVS9 宽高表示**单眼**画布。VID4 标志为 1 时使用默认 AVC，为 3 时使用 HEVC Main 8 位，为 5 时使用 AV1 Main 8 位（仅 PSQ1 或 PSQ9）。PSP5、PSP7、PSP9、PSPH、PSPJ、PSPL、PSPN、PSPP、PSPR、PSPT、PSPV、PSPX、PSPZ、PSQ1 和 PSQ9 支持双路 HEVC。通过 ADB 直接启动时，有双路 AV1 低延迟硬解的设备在 PSP9 之前尝试 PSQ9，提供 AV1 和性能反馈，不发放连接页的一次性授权。检测到解码器仍需在设备上验证所选尺寸和帧率下两路同时解码的能力。
 - VID4 指定从流畅到传奇+ 的八档单眼参考网格，范围为 1728² 至 5184²。每档均支持带透明度的长画布和开发用方形画布。客户端按参考网格核对采样密度及画布，随后请求眼动权限。
 - 流畅至超清四档的有效彩色区边长为参考边长的 1/2，外围相对密度为 60%。超高清至传奇+ 四档分别为 5/12 和 40%。头显按档位校验 FRM9 的注视坐标，Vulkan 用相应网格和曲线展开左右眼。超清与超高清的方形画布均为 1344²，展开尺寸和曲线由 VID4 区分。
 - 每帧携带左右眼独立的 Annex B 访问单元。两路 MediaCodec 按协商格式解码，分别输出到各自的 AImageReader。只接收时间戳相同的完整眼对。渲染时由该时间戳取回源姿态、视锥、双眼注视中心和透明度。OpenXR 使用当前档位参考尺寸的双眼数组交换链，要求运行时和 Vulkan 支持此尺寸。
@@ -181,7 +181,7 @@ gradle -p android clean testDebugUnitTest assembleDebug testReleaseUnitTest asse
 
 - 新版头显交换视锥时发送 `XRD0`，支持外围 VRS 时发送 `XRD1`。手追可用时发送相应的 `XRH0` 或 `XRH1`。电脑统一回复 `XRF2`。PSP5 至 PSP9、PSPG 至 PSPX 在交换中断后重试一次相同能力。若 PSP4 旧主机在交换时断开，客户端会按能力依次尝试 `XRV1` 和 `XRF2`，不支持 VRS 时直接尝试 `XRF2`。这两种旧握手仅允许固定档位。
 - 切换档位或编码格式时，电脑在完整的视频帧之间发出 `CFG1` 和新的 PVS9、VID4。头显校验配置，停止两路旧解码器。在 OpenXR 帧间释放旧图像和交换链，创建双眼交换链和两路解码表面，清空旧时间戳对应的元数据。相同尺寸切换格式也会重建解码器。此时可能短暂看不到视频画面。Activity、OpenXR 会话、参考空间、TCP 连接和音频保持不变，无需再次授权。
-- 两路解码器都启动后，头显发送 `RDY1` 和 4 字节大端参考边长。下一帧两眼都必须包含 SPS、PPS 和 IDR，HEVC 还需包含 VPS，且 IDR 类型为 19 或 20。POS1 和 FRM9 序号保持递增。单独调整编码质量或码率由电脑编码器处理，无需重建头显资源。
+- 两路解码器都启动后，头显发送 `RDY1` 和 4 字节大端参考边长。下一帧的两眼 AV1 码流必须各自包含序列头和可显示关键帧。AVC 与 HEVC 两眼都必须包含 SPS、PPS 和 IDR，HEVC 还需包含 VPS，且 IDR 类型为 19 或 20。POS1 和 FRM9 序号保持递增。单独调整编码质量或码率由电脑编码器处理，无需重建头显资源。
 
 ### 会话与追踪
 

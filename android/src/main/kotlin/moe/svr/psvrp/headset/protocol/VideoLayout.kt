@@ -7,7 +7,7 @@ private const val VID2 = 0x56494432
 private const val VID3 = 0x56494433
 private const val VID4 = 0x56494434
 
-internal enum class VideoCodec { AVC, HEVC }
+internal enum class VideoCodec { AVC, HEVC, AV1 }
 
 /** VID4 reference grid, one-eye decoder surface and FRM9 focus lattice. */
 internal enum class AadtProfile(val render: Int) {
@@ -18,8 +18,8 @@ internal enum class AadtProfile(val render: Int) {
     val outer = if (small) 600 else 400
     private val color = if (small) render / 2 else render * 5 / 12
     private fun align64(n: Int) = (n + 63) / 64 * 64
-    private val width = align64(color)
-    private val height = align64(color + (color + 2) / 3 + 256)
+    val width = align64(color)
+    val height = align64(color + (color + 2) / 3 + 256)
     private val step = if (small) 5 else 25
     private val bias = if (small) color % 5 else if (render == 5184) 2 else 0
 
@@ -46,16 +46,21 @@ internal data class VideoLayout(
             val inner = readUnsignedShort()
             val outer = readUnsignedShort()
             if (version == VID4) {
-                // PVS9 describes one decoder surface. PSP5, PSP7 and PSP9 advertise dual HEVC.
+                // PVS9 describes one decoder surface. Reject unadvertised codecs.
                 val flags = readInt()
                 val profile = AadtProfile.entries.firstOrNull { it.render == w }
-                require(peer != Stream.Version.PSP3 && (flags == 1 || (peer.dualHevc && flags == 3)) &&
+                require(peer != Stream.Version.PSP3 && (flags == 1 || (peer.dualHevc && flags == 3) ||
+                    (peer.dualAv1 && flags == 5)) &&
                     profile != null && w == h && inner == 1000 && outer == profile.outer &&
                     video.stereo && profile.validCanvas(video)) {
                     "Unsupported VID4 stereo layout"
                 }
                 return VideoLayout(w, h, inner, outer, eyeTracking = true, aadt = profile,
-                    codec = if (flags == 3) VideoCodec.HEVC else VideoCodec.AVC)
+                    codec = when (flags) {
+                        5 -> VideoCodec.AV1
+                        3 -> VideoCodec.HEVC
+                        else -> VideoCodec.AVC
+                    })
             }
             if (version == VID3) {
                 // C retains B's panel parameters. The flags select the fixed mapping,

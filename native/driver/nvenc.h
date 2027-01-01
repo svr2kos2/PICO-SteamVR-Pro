@@ -73,11 +73,11 @@ public:
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
         const auto tune = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-        const auto codec=avc ? NV_ENC_CODEC_H264_GUID : NV_ENC_CODEC_HEVC_GUID;
+        const auto codec=video.av1() ? NV_ENC_CODEC_AV1_GUID : avc ? NV_ENC_CODEC_H264_GUID : NV_ENC_CODEC_HEVC_GUID;
         check(nv.nvEncGetEncodePresetConfigEx(session, codec,
                                               presetId, tune, &preset));
         auto &cfg = preset.presetCfg;
-        cfg.profileGUID = avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        cfg.profileGUID = video.av1() ? NV_ENC_AV1_PROFILE_MAIN_GUID : avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
         cfg.gopLength = video.aadt() ? aadtGop : fps;
         cfg.frameIntervalP = 1;
         auto &rc = cfg.rcParams;
@@ -99,15 +99,30 @@ public:
             // Dual 2176x3136 AVC at 90 Hz can outrun B3110's CABAC decode
             // throughput on dense motion. Keep the bitrate and VBV budgets.
             params.h264Config.entropyCodingMode=NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
+        } else if (video.av1()) {
+            auto& c=params.av1Config;
+            c.idrPeriod=cfg.gopLength;
+            c.repeatSeqHdr=1;
+            c.disableSeqHdr=0;
+            c.outputAnnexBFormat=0; // Low-overhead OBUs with internal sizes.
+            c.enableBitstreamPadding=0;
+            c.chromaFormatIDC=1;
+            c.inputBitDepth=c.outputBitDepth=NV_ENC_BIT_DEPTH_8;
+            c.colorPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            c.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            c.matrixCoefficients=NV_ENC_VUI_MATRIX_COEFFS_BT709;
+            c.colorRange=0;
         } else {
             configure(params.hevcConfig);
             params.hevcConfig.tier = NV_ENC_TIER_HEVC_HIGH;
         }
-        auto &vui = avc ? params.h264Config.h264VUIParameters : params.hevcConfig.hevcVUIParameters;
-        vui.videoSignalTypePresentFlag = vui.colourDescriptionPresentFlag = 1;
-        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        if (!video.av1()) {
+            auto &vui = avc ? params.h264Config.h264VUIParameters : params.hevcConfig.hevcVUIParameters;
+            vui.videoSignalTypePresentFlag = vui.colourDescriptionPresentFlag = 1;
+            vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init.encodeGUID = codec;
@@ -163,6 +178,14 @@ public:
             registered[i] = reg.registeredResource;
         }
     }
+    bool supportsAv1() const {
+        GUID ids[16]{};
+        uint32_t count=0;
+        if (nv.nvEncGetEncodeGUIDs(session,ids,16,&count)!=NV_ENC_SUCCESS) return false;
+        for (uint32_t i=0;i<count && i<16;++i) if (ids[i]==NV_ENC_CODEC_AV1_GUID) return true;
+        return false;
+    }
+
     void changePairedRate(uint32_t mbps) {
         NV_ENC_RECONFIGURE_PARAMS params{};
         params.version=NV_ENC_RECONFIGURE_PARAMS_VER;

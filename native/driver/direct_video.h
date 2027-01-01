@@ -53,6 +53,10 @@ public:
         else if (backend!=Backend::Nvenc) throw E_INVALIDARG;
         std::visit([&](auto& e){ e.start(device,first,second,fps,mbps,config); },impl);
     }
+    bool supportsAv1() const {
+        const auto nv=std::get_if<NvEncoder>(&impl);
+        return nv && nv->supportsAv1();
+    }
     void changePairedRate(uint32_t rate) {
         std::visit([&](auto& e){ e.changePairedRate(rate); },impl);
     }
@@ -194,7 +198,7 @@ class DirectVideo {
     // the replacement. The old pair remains usable if either new eye fails.
     void reconfigure(std::unique_lock<std::mutex>& guard,const pvr1::VideoConfig& next,uint32_t rate) {
         const bool resize=next.render_width!=config.render_width;
-        if (resize || next.preset!=config.preset || next.avc()!=config.avc()) {
+        if (resize || next.preset!=config.preset || next.input_flags!=config.input_flags) {
             guard.unlock();
             try {
                 // On codec/preset changes only the registrations change. These
@@ -239,7 +243,7 @@ class DirectVideo {
 
     void handleRequest(std::unique_lock<std::mutex>& guard) {
         auto& ctl=channel->video_control;
-        if (!pvr1::Atomic(ctl.capability).load(std::memory_order_acquire)) return;
+        if (!(pvr1::Atomic(ctl.capability).load(std::memory_order_acquire)&1u)) return;
         const auto id=pvr1::Atomic(ctl.request_id).load(std::memory_order_acquire);
         if (!id || id==pvr1::Atomic(ctl.reply_id).load(std::memory_order_relaxed)) return;
         HRESULT hr=S_OK;
@@ -376,7 +380,9 @@ public:
             for (size_t i=0; i<opaquePlane.size(); i+=2) opaquePlane[i]=255;
             quitting=false;
             wakeHost.open(slot);
+            const bool av1=config.aadt() && encoder[0].supportsAv1();
             worker=std::thread(&DirectVideo::run,this);
+            if (av1) pvr1::Atomic(slot.video_control.capability).store(4,std::memory_order_release);
             pvr1::Atomic(slot.encoder_active).store(uint32_t(backend),std::memory_order_release);
         } catch (HRESULT error) {
             pvr1::Atomic(slot.encoder_error).store(uint32_t(error),std::memory_order_release);

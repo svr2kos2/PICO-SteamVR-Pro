@@ -241,14 +241,14 @@ public:
         pvr1::Atomic(channel->projection_mode).store(projectionMode.load(),std::memory_order_release);
         if (id==k_unTrackedDeviceIndex_Hmd) alignment.open(true);
         notifiedRender=video.render_width;
-        if (video.aadt()) pvr1::Atomic(channel->video_control.capability).store(3,std::memory_order_release);
+        if (video.aadt()) pvr1::Atomic(channel->video_control.capability).fetch_or(3,std::memory_order_release);
         LARGE_INTEGER hz{};
         QueryPerformanceFrequency(&hz);
         frequency=hz.QuadPart;
         char line[208];
         sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, %s %ux%u, %sdensity %u/%u, P%u, %u Mbps)",
                   video.render_width,video.render_height,
-                  video.aadt()?(video.avc()?"AADT dual AVC per eye":"AADT dual HEVC per eye"):"HEVC",
+                  video.av1()?"AADT dual AV1 per eye":video.aadt()?(video.avc()?"AADT dual AVC per eye":"AADT dual HEVC per eye"):"HEVC",
                   video.video_width,video.video_height,
                   video.narrow() ? "narrow focus 1/6, base " : "",
                   video.inner_permille,video.outer_permille,video.preset,channel->header.mbps);

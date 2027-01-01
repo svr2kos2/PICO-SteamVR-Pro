@@ -595,14 +595,19 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
                 .request_video(mem, 3120, 300, 2, Codec::Hevc)
                 .is_err()
         );
+        assert!(reader.request_video(mem, 3120, 300, 1, Codec::Av1).is_err());
+        mem.word(VIDEO_CAP).store(7, Release);
+        let av1_key: &[u8] = &[10, 4, 0, 0, 0, 0, 50, 2, 16, 0];
+        let av1_pred: &[u8] = &[50, 3, 48, 0, 0];
         for (seq, id, codec, preset, predicted, key) in [
             (18, 4, Codec::Hevc, 1, DELTA, IDR),
             (22, 5, Codec::Hevc, 5, DELTA, IDR),
-            (26, 6, Codec::Avc, 3, P, I),
+            (26, 6, Codec::Av1, 3, av1_pred, av1_key),
+            (30, 7, Codec::Avc, 3, P, I),
         ] {
             reader.request_video(mem, 3120, 300, preset, codec).unwrap();
             assert_eq!(mem.get(VIDEO_PRESET), u32::from(preset));
-            assert_eq!(mem.get(VIDEO_CODEC), u32::from(codec == Codec::Hevc));
+            assert_eq!(mem.get(VIDEO_CODEC), codec as u32);
             mem.word(VIDEO_ERROR).store(0, Relaxed);
             mem.word(VIDEO_REPLY).store(id, Release);
             assert_eq!(reader.video_reply(mem), Some(Ok(())));
@@ -617,7 +622,7 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
 #[test]
 fn vid4_initial_encoder_parameters_match_pvr1() {
     fixture(|mem, _| {
-        for (aadt_codec, flags) in [(Codec::Avc, 11), (Codec::Hevc, 27)] {
+        for (aadt_codec, flags) in [(Codec::Avc, 11), (Codec::Hevc, 27), (Codec::Av1, 43)] {
             for preset in [1, 3, 5] {
                 let config = Config {
                     legend_plus: true,

@@ -72,7 +72,7 @@ impl std::fmt::Display for Error {
             Self::OpticsAlreadySet => "projection is immutable for this mapping",
             Self::InvalidPose => "invalid PVR1 position, orientation or IPD",
             Self::InvalidFrame => "invalid PVR1 frame metadata",
-            Self::InvalidAccessUnit => "invalid Annex B HEVC access unit",
+            Self::InvalidAccessUnit => "invalid video access unit",
         })
     }
 }

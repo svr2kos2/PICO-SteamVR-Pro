@@ -7,8 +7,9 @@ use std::io;
 #[serde(rename_all = "lowercase")]
 pub enum Codec {
     #[default]
-    Avc,
-    Hevc,
+    Avc = 0,
+    Hevc = 1,
+    Av1 = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -992,7 +992,32 @@ void checkQuadFocus(const pvr1::Layout& slot,const aadt_profile::Profile& tier,u
             "quad gaze not quantized for the active VID4 profile");
 }
 
-void checkKey(std::span<const uint8_t> b,bool avc) {
+bool gpuAv1=false;
+void checkKey(std::span<const uint8_t> b,bool avc,bool av1=false) {
+    if (av1) {
+        bool sequence=false;
+        while (!b.empty()) {
+            const auto type=(b[0]>>3)&15;
+            require((b[0]&0x87)==2,"unexpected AV1 header");
+            b=b.subspan(1);
+            uint64_t size=0;
+            for (unsigned shift=0;;shift+=7) {
+                require(!b.empty() && shift<56,"invalid OBU size");
+                const auto v=b.front();
+                b=b.subspan(1);
+                size|=uint64_t(v&127)<<shift;
+                if (!(v&128)) break;
+            }
+            require(size<=b.size(),"truncated OBU");
+            if (type==1 && size) sequence=true;
+            if (type==6 || type==3) {
+                require(sequence && size && (b[0]&0xf0)==0x10,"expected AV1 sequence and visible key");
+                return;
+            }
+            b=b.subspan(size);
+        }
+        throw std::runtime_error("missing AV1 key");
+    }
     unsigned sets=0;
     bool idr=false;
     for (size_t i=0;i+4<b.size();++i) {
@@ -1107,12 +1132,12 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
         else require(h.left.validAadt(tier) && slot.right.validAadt(tier) && h.focus_ns==0x1200000000ULL+id,
                      "live focus mismatch");
         const std::span<const uint8_t> data(slot.hevc,h.length);
-        require(pvr1::annex_pair(data),"broken live pair");
+        require(pvr1::video_pair(data,codec==2),"broken live pair");
         if (restart || !valid) {
             uint32_t size;
             std::memcpy(&size,data.data()+data.size()-4,4);
-            checkKey(data.first(size),!codec);
-            checkKey(data.subspan(size,data.size()-4-size),!codec);
+            checkKey(data.first(size),!codec,codec==2);
+            checkKey(data.subspan(size,data.size()-4-size),!codec,codec==2);
         }
         if (request!=1) pvr1::Atomic(h.ack).store(2*id);
     };
@@ -1123,7 +1148,14 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
     change(1920,20,5,1);
     change(1920,1000);    // older host, preserve HEVC P5
     change(1920,300,0,1,false);
-    change(1920,300,3,2,false);
+    change(1920,300,3,3,false);
+    if (gpuAv1) {
+        change(1920,300,5,2);
+        change(1920,512,5,2);
+        change(1920,512,3,2);
+        change(1920,512,1,2);
+        change(1920,300,5,1);
+    }
     change(1920,300,2,0,false);
     change(2208,300);     // older host, new canvas, still HEVC
     change(2208,300,5,0);
@@ -1163,7 +1195,9 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     uint32_t w=0,y=0;
     display->GetRecommendedRenderTargetSize(&w,&y);
     const auto& video=pvr1::video_config(slot);
-    require(pvr1::Atomic(slot.video_control.capability).load()==(video.aadt()?3u:0u),"control capability");
+    const auto caps=pvr1::Atomic(slot.video_control.capability).load();
+    if (video.aadt()) gpuAv1=(caps&4u)!=0;
+    require((caps&~4u)==(video.aadt()?3u:0u),"control capability");
     const bool testLive=video.avc() && video.preset==1 && video.render_width==1728;
     const bool expectGaze=video.openVrGaze() && host.inputAvailable;
     require(host.gazeCreated==expectGaze && host.gazeAdvertised==expectGaze,"HMD eye tracking availability");
@@ -1257,7 +1291,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
         }
         std::span<const uint8_t> first(slot.hevc,h.length),second;
         if (video.aadt()) {
-            require(pvr1::annex_pair(first),"invalid AADT pair");
+            require(pvr1::video_pair(first,video.av1()),"invalid AADT pair");
             uint32_t size;
             std::memcpy(&size,slot.hevc+h.length-4,4);
             second=first.subspan(size,h.length-size-4);
@@ -1266,8 +1300,8 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
             require(rightEye.good(),"cannot write right eye");
         }
         if (id==1 || id==request || id==h.fps+1) {
-            checkKey(first,video.avc());
-            if (video.aadt()) checkKey(second,video.avc());
+            checkKey(first,video.avc(),video.av1());
+            if (video.aadt()) checkKey(second,video.avc(),video.av1());
             require(!pvr1::Atomic(slot.request_idr).load(),"unconsumed IDR request");
             for (size_t i=0;i<pvr1::aux_bytes;i+=2)
                 require(slot.aux[i]==255 && slot.aux[i+1]==0,"opaque RG8");
@@ -1329,7 +1363,7 @@ void testGpu(pvr::Provider& provider,Host& host,Mapping& mapping,const std::file
     }
     std::printf("PASS P%u %ux%u, %u tracked frames, separate D3D11 device, %s, %s, RG8, tracking loss\n",
                 video.preset,video.video_width,video.video_height,frames,
-                video.aadt()?(video.avc()?"dual AVC":"dual HEVC"):"HEVC",
+                video.av1()?"dual AV1":video.aadt()?(video.avc()?"dual AVC":"dual HEVC"):"HEVC",
                 video.dynamic()?"gaze + fallback":"uniform IDR 1/20/91");
 }
 } // namespace
@@ -1429,6 +1463,10 @@ int wmain(int argc,wchar_t** argv) {
                 if (preset!=1) testProfile(pair,output.parent_path()/(prefix+L"-left.h264"));
                 pair.input_flags=27;
                 testProfile(pair,output.parent_path()/(prefix+L"-left.h265"));
+                if (gpuAv1) {
+                    pair.input_flags=43;
+                    testProfile(pair,output.parent_path()/(prefix+L"-left.obu"));
+                }
             }
             testProfile({2560,2368,2240,1040,1000,250,3,3},output.parent_path()/"gaze-p3.h265");
             testProfile({960,888,720,336,750,250,5,1},output.parent_path()/"gaze-p5.h265");

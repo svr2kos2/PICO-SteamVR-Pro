@@ -86,6 +86,7 @@ pub struct Status {
     active_video: Option<Video>,
     dynamic_supported: bool,
     hevc_supported: bool,
+    av1_supported: bool,
     video_error: Option<String>,
     hfov_deg: Option<f32>,
     projection_mode: Option<&'static str>,
@@ -396,6 +397,7 @@ impl Shared {
                 vrs_supported: caps.vrs,
                 dynamic_supported: caps.dynamic,
                 hevc_supported: caps.hevc,
+                av1_supported: caps.av1,
                 hfov_deg: Some(horizontal_fov(optics)),
                 private_steamvr: Some(prefs.private_steamvr),
                 index_fusion: retained_mode.and(s.index_fusion),
@@ -798,6 +800,7 @@ impl Controller {
             current.video_error = None;
             current.dynamic_supported = false;
             current.hevc_supported = false;
+            current.av1_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -806,6 +809,7 @@ impl Controller {
             current.phase = "stopping";
             current.dynamic_supported = false;
             current.hevc_supported = false;
+            current.av1_supported = false;
             current.gaze_active = false;
             current.rotation_supported = false;
             current.vrs_supported = false;
@@ -1104,6 +1108,7 @@ struct Capabilities {
     spatial: alignment::Policy,
     anchor_preview: bool,
     hevc: bool,
+    av1: bool,
     vrs: bool,
     dynamic: bool,
     hands: bool,
@@ -1114,6 +1119,9 @@ struct Capabilities {
 
 impl Capabilities {
     fn compatible_video(self, mut desired: Video) -> Video {
+        if desired.codec == Codec::Av1 && (!self.av1 || desired.encoder == settings::Encoder::Amf) {
+            desired.codec = Codec::Hevc;
+        }
         if !self.hevc {
             desired.codec = Codec::Avc;
         }
@@ -1295,6 +1303,8 @@ impl Pending {
                             | b"PSPX"
                             | b"PSPY"
                             | b"PSPZ"
+                            | b"PSQ1"
+                            | b"PSQ9"
                     ) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1319,9 +1329,13 @@ impl Pending {
                             | b"PSPV"
                             | b"PSPX"
                             | b"PSPZ"
+                            | b"PSQ1"
+                            | b"PSQ9"
                     );
-                    self.caps.telemetry = matches!(input, b"PSPY" | b"PSPZ");
-                    self.caps.floor = self.caps.telemetry || matches!(input, b"PSPW" | b"PSPX");
+                    self.caps.av1 = matches!(input, b"PSQ1" | b"PSQ9");
+                    self.caps.telemetry = self.caps.av1 || matches!(input, b"PSPY" | b"PSPZ");
+                    self.caps.floor =
+                        matches!(input, b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1");
                     self.caps.face = (self.caps.floor || matches!(input, b"PSPU" | b"PSPV"))
                         .then_some(face_enabled);
                     let switchable = self.caps.face.is_some()
@@ -1350,15 +1364,17 @@ impl Pending {
                     self.caps.multi =
                         self.caps.spatial.available() || matches!(input, b"PSPC" | b"PSPD");
                     self.caps.anchors = self.caps.multi || matches!(input, b"PSPA" | b"PSPB");
-                    self.caps.controls =
-                        negotiated || self.caps.anchors || matches!(input, b"PSP8" | b"PSP9");
+                    self.caps.controls = negotiated
+                        || self.caps.anchors
+                        || matches!(input, b"PSP8" | b"PSP9" | b"PSQ9");
                     self.caps.hands = self.caps.controls || matches!(input, b"PSP6" | b"PSP7");
                     // A reconnect must match the encoder still running in the
-                    // driver. Never label an active HEVC stream as AVC.
-                    if previous.is_some() && video.codec == Codec::Hevc && !self.caps.hevc {
+                    // driver. Keep its codec even across standby.
+                    if previous.is_some() && video.codec != self.caps.compatible_video(video).codec
+                    {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "The running HEVC stream requires a HEVC-capable headset",
+                            "Headset does not support the active video codec",
                         ));
                     }
                     let video = self.caps.compatible_video(video);
@@ -1749,6 +1765,7 @@ fn serve(
             s.vrs_supported = false;
             s.dynamic_supported = false;
             s.hevc_supported = false;
+            s.av1_supported = false;
         });
         drop(sound);
         if let Some(writer) = shared.inputs().as_mut() {
@@ -2827,6 +2844,18 @@ mod tests {
         );
         caps.hevc = true;
         assert_eq!(caps.live_target(old, next), next);
+        let av1 = Video {
+            codec: Codec::Av1,
+            ..next
+        };
+        assert_eq!(caps.live_target(old, av1), next);
+        caps.av1 = true;
+        assert_eq!(caps.live_target(old, av1), av1);
+        let amf = Video {
+            encoder: settings::Encoder::Amf,
+            ..av1
+        };
+        assert_eq!(caps.compatible_video(amf).codec, Codec::Hevc);
     }
 
     #[test]
@@ -2888,6 +2917,35 @@ mod tests {
                 assert_eq!(offer[87], u8::from(caps.spatial.available()));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_av1_offer_has_telemetry_without_launcher_features() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (socket, addr) = listener.accept()?;
+        let mut pending = Pending::new(socket, addr.ip())?;
+        client.write_all(b"PSQ9")?;
+        let video = Video {
+            codec: Codec::Av1,
+            ..Video::default()
+        };
+        while matches!(pending.step, Step::Version) {
+            pending.advance(
+                video,
+                None,
+                &audio_live::Control::default(),
+                Some(true),
+                true,
+            )?;
+        }
+        let mut offer = [0; 80];
+        client.read_exact(&mut offer)?;
+        assert_eq!(offer[39], 5);
+        let caps = pending.caps;
+        assert!(caps.av1 && caps.hevc && caps.telemetry && caps.controls && caps.hands);
+        assert!(!caps.anchors && !caps.floor && !caps.dial && caps.face.is_none());
         Ok(())
     }
 
