@@ -1,5 +1,7 @@
 # 来源与分发状态
 
+本项目采用 [MIT 许可证](LICENSE)。第三方代码、SDK 和运行库沿用各自的许可证和分发条款。
+
 本仓以独立历史维护。协议参考 PICO-SteamVR-Pro-Lab 的 `61db09dfdccfee9fe9934be6d8b7a4be2e48e0cc`。该引用用于追溯协议和测试行为，构建不读取实验仓库。
 
 | 组件 | 行为来源 | 新仓实现 |
@@ -32,7 +34,7 @@
 - 仅 `native/build-scene.ps1 -Vrs` 使用 [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi/tree/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e) 的头文件和 x64 静态库。脚本按文件验证 SHA-256，复制许可至测试目录。该场景不随预览包分发。
 - HMD 眼动输入使用 Valve [OpenVR 驱动接口](https://github.com/ValveSoftware/openvr/blob/v2.18.4/headers/openvr_driver.h#L3992-L3995)。组件路径与头部局部坐标约定参考 [Pimax Eye Tracker 的接口说明](https://github.com/mbucchia/Pimax-EyeTracker-SteamVR/blob/b87178af9c1f78447d51483945077bed52df6505/README.md#L23-L99)。由 PSVRP 自有 HMD 直接上报，不加载额外驱动。
 - USB 直连依赖 adb_client、rusb 和 libusb。正式分发前要核对各自的许可、静态链接方式、声明和对应源码的提供方式。
-- 当前未为整个项目指定开源许可证。发布前需确认原始源码授权、审核原生和 Android 传递依赖、补全第三方声明、确认发布签名和可再分发范围。
+- 发布前需确认原始源码授权、审核原生和 Android 传递依赖、补全第三方声明、确认发布签名和可再分发范围。
 
 
 手势模块由 [wasmi](https://github.com/wasmi-labs/wasmi) 在 PC 核心中执行，具体版本见根目录 `Cargo.lock`。预装模块和示例使用项目内的 [Rust SDK](modules/gestures/sdk.rs)，构建时需要 `wasm32-unknown-unknown` 目标。

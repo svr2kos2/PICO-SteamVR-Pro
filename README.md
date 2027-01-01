@@ -52,4 +52,6 @@ PICO SteamVR Pro 是为 **Windows 和 PICO Space Pro** 开发的 SteamVR 串流�
 
 ## 来源与许可
 
-PSVRP Desk 和 PSVRP Live 单独维护，F2R 不在本项目范围内。项目许可证与完整分发清单仍待确定。公开发布前须核对[组件来源、第三方归属与依赖许可](SOURCES.md)。
+本项目采用 [MIT 许可证](LICENSE)（© 2026–2027 svr2kos2）。第三方组件沿用各自的许可证，详见[组件来源与分发说明](SOURCES.md)。
+
+PSVRP Desk 和 PSVRP Live 单独维护，F2R 不在本项目范围内。
