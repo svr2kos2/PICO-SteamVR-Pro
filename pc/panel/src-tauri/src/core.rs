@@ -360,6 +360,8 @@ struct Stream {
     projection_mode: Option<String>,
     encoder_active: Option<Encoder>,
     active_video: Option<Video>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steamvr_scale: Option<f32>,
     hfov_deg: Option<f32>,
     last_hfov_deg: Option<f32>,
     gaze_active: bool,
@@ -434,6 +436,8 @@ pub struct Video {
     scale: u16,
     foveated: bool,
     quad_views: bool,
+    #[serde(default = "default_steamvr_sync")]
+    sync_steamvr_resolution: bool,
     #[serde(default)]
     encoder: Encoder,
     legend_plus: bool,
@@ -443,6 +447,10 @@ pub struct Video {
     preset: u8,
     render_size: u16,
     mbps: u16,
+}
+
+fn default_steamvr_sync() -> bool {
+    true
 }
 
 impl Video {
@@ -1056,6 +1064,7 @@ mod tests {
         let status = &mut value["status"];
         status["private_steamvr"] = false.into();
         status["video"]["encoder"] = "auto".into();
+        status["video"]["sync_steamvr_resolution"] = true.into();
         status["outputs"] = serde_json::json!([{"id":"speakers","name":"Speakers"}]);
         status["active_audio"] = serde_json::json!({
             "downlink":true, "uplink":true, "device_id":"virtual-1",
@@ -1693,6 +1702,8 @@ mod tests {
             .unwrap()
             .video;
         assert_eq!(video.encoder, Encoder::Auto);
+        assert!(video.sync_steamvr_resolution);
+        video.sync_steamvr_resolution = false;
         video.encoder = Encoder::Amf;
         video.mbps = 750;
         video.codec = Codec::Hevc;
@@ -1705,6 +1716,7 @@ mod tests {
             request,
             serde_json::json!({
                 "op":"set_video", "scale":200, "foveated":true, "quad_views":true, "encoder":"amf",
+                "sync_steamvr_resolution":false,
                 "legend_plus":true, "outer":60, "inner":100, "codec":"hevc", "preset":5, "render_size":2592, "mbps":750
             })
         );

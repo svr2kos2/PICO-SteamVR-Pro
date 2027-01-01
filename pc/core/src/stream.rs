@@ -91,6 +91,7 @@ pub struct Status {
     #[serde(skip)]
     arm_only: bool,
     active_video: Option<Video>,
+    steamvr_scale: Option<f32>,
     dynamic_supported: bool,
     hevc_supported: bool,
     av1_supported: bool,
@@ -907,6 +908,7 @@ impl Controller {
         }
         current.last_hfov_deg = *self.shared.last_fov.degrees.lock().unwrap();
         if !matches!(current.phase, "connected" | "streaming") {
+            current.steamvr_scale = None;
             current.hfov_deg = None;
             current.passthrough_supported = false;
             current.projection_mode = None;
@@ -1652,6 +1654,7 @@ impl Live {
         let reset_decoders =
             self.video.render_size != next.render_size || self.video.codec != next.codec;
         self.video = next;
+        self.runtime.sync_resolution(&next);
         if !reset_decoders {
             shared.update(|s| s.active_video = Some(next));
         }
@@ -1662,7 +1665,18 @@ impl Live {
         if self.changing.is_some() || !shared.video_changed.swap(false, Acquire) {
             return;
         }
-        let next = caps.live_target(self.video, shared.video());
+        let desired = shared.video();
+        // SteamVR preferences are independent of encoder and decoder capabilities.
+        if self.video.sync_steamvr_resolution != desired.sync_steamvr_resolution {
+            self.video.sync_steamvr_resolution = desired.sync_steamvr_resolution;
+            self.runtime.sync_resolution(&self.video);
+            shared.update(|s| {
+                if let Some(active) = &mut s.active_video {
+                    active.sync_steamvr_resolution = desired.sync_steamvr_resolution;
+                }
+            });
+        }
+        let next = caps.live_target(self.video, desired);
         shared.update(|s| s.video_error = None);
         if next == self.video {
             return;
@@ -2372,6 +2386,7 @@ fn pump(
                             ));
                         }
                         run.runtime.enable_views(&run.video)?;
+                        run.runtime.sync_resolution(&run.video);
                         ready = true;
                         shared.update(|s| {
                             s.server_pid = Some(pid);
@@ -2380,8 +2395,10 @@ fn pump(
                     }
                     if ready {
                         let mode = run.host.projection_mode();
+                        let scale = run.host.steamvr_scale();
                         shared.update(|s| {
                             s.observe_projection(mode);
+                            s.steamvr_scale = scale;
                             s.encoder_active = match encoder {
                                 1 => Some(settings::Encoder::Nvenc),
                                 2 => Some(settings::Encoder::Amf),

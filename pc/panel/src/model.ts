@@ -520,6 +520,7 @@ export type Video = {
   scale: number;
   foveated: boolean;
   quad_views: boolean;
+  sync_steamvr_resolution?: boolean;
   encoder?: "auto" | "nvenc" | "amf";
   legend_plus: boolean;
   outer: number;
@@ -620,6 +621,7 @@ export type Snapshot = Audio & {
     projection_mode?: "native" | "calibrated" | "unavailable" | null;
     encoder_active?: "nvenc" | "amf" | null;
     active_video: Video | null;
+    steamvr_scale?: number | null;
     quad_mode: "stereo" | "fixed" | "gaze";
     hfov_deg: number | null;
     last_hfov_deg?: number | null;
@@ -735,6 +737,7 @@ export function validBitrate(mbps: number): boolean {
 
 export function validVideo(v: Video): boolean {
   return v.legend_plus && v.foveated && typeof v.quad_views === "boolean"
+    && (v.sync_steamvr_resolution === undefined || typeof v.sync_steamvr_resolution === "boolean")
     && (v.encoder === undefined || ["auto", "nvenc", "amf"].includes(v.encoder))
     && v.scale === 200 && v.inner === 100
     && codecs.some(codec => codec.value === v.codec)
@@ -746,6 +749,7 @@ export function validVideo(v: Video): boolean {
 
 export function videoChanged(a: Video, b: Video): boolean {
   return (a.encoder ?? "auto") !== (b.encoder ?? "auto") ||
+    (a.sync_steamvr_resolution ?? true) !== (b.sync_steamvr_resolution ?? true) ||
     a.render_size !== b.render_size || a.mbps !== b.mbps ||
     a.codec !== b.codec || a.preset !== b.preset || a.quad_views !== b.quad_views;
 }

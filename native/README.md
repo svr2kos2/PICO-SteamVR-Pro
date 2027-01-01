@@ -59,6 +59,7 @@
 | `T+648` | 头显输入原子字（字节 `0` 四键位图、字节 `1` 有符号旋转） |
 | `T+652` / `T+656` | `AUX1` 标记 / 常量辅助图帧序号标记 |
 | `T+668..680` | 事件唤醒 PID、QPC 低/高字与启用标记 |
+| `T+688` | 驱动每 500 ms 回报 SteamVR 全局像素倍率，原子 `u32` 保存 `float` 位模式，0 表示未知。手动模式读 `steamvr/supersampleScale`，自动模式读 `GpuSpeed/gpuSpeedRenderTargetScale`。 |
 | `T+4096` | `1920 × 888` RG8 辅助平面 |
 
 ## AADT 编码与会话内切换
@@ -69,6 +70,7 @@
 - **码率调整**：直接调用 `nvEncReconfigureEncoder`（不重建解码器）。
 - **预设调整**：同画布重建编码器，从双路关键帧恢复。
 - **档位 / 格式 / 色深 / 打包调整**：编码线程先准备新画布与新一对编码器（需同时容纳新旧两对会话，失败保持旧配置），完成后发 `frame_config_id` 并输出带参数集的关键帧。驱动调 `SetRecommendedRenderTargetSize` 通知 SteamVR；`VREvent_LensDistortionChanged` 用于刷新透视投影。
+- SteamVR 2.19.7 设置页缓存每眼基准尺寸。仅当生效尺寸变化时，驱动在通知新尺寸后用一次原子批写将 `Prop_DisplayFrequency_Float` 写为相邻浮点值再写回 90 Hz，触发设置页重新取数。应用可能收到两次属性变化事件。这个兼容处理依赖 SteamVR 的事件行为，不改头显刷新率或超采样设置。
 - **浮窗保护**：游戏首层透明度忽略，后续图层与系统单层（归属 `vrcompositor.exe`）的 alpha 累积写入 VID4 灰度带。
 
 ## 手追、融合与 Dashboard 光标

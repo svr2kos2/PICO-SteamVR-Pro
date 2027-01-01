@@ -411,7 +411,6 @@ impl Launch {
             "steamvr": {
                 "forcedDriver": DRIVER, "activateMultipleDrivers": false,
                 "motionSmoothing": false, "enableHomeApp": false, "ipd": 0.064,
-                "supersampleManualOverride": true, "supersampleScale": 1.0,
                 "startDashboardFromAppLaunch": false, "startOverlayAppsFromDashboard": false
             },
             "driver_psvrp_pro": { "enable": true, "hands": hands },
@@ -513,6 +512,7 @@ pub struct Runtime {
     launch: Launch,
     started: Instant,
     startup_sent: bool,
+    synced_render: Option<u16>,
 }
 
 impl Runtime {
@@ -581,6 +581,7 @@ impl Runtime {
             launch,
             started: Instant::now(),
             startup_sent: false,
+            synced_render: None,
         })
     }
 
@@ -610,6 +611,31 @@ impl Runtime {
             );
         }
         Ok(())
+    }
+
+    // SteamVR permits global writes from clients, not from the HMD driver.
+    // Only react to accepted tier changes or enabling sync. Reconnects and
+    // unrelated edits must leave any subsequent manual adjustments intact.
+    pub fn sync_resolution(&mut self, video: &crate::settings::Video) {
+        let target = video.sync_steamvr_resolution.then_some(video.render_size);
+        if self.synced_render == target {
+            return;
+        }
+        self.synced_render = target;
+        if target.is_none() {
+            return;
+        }
+        let helper = self
+            .driver
+            .with_file_name(lighthouse::NAME)
+            .join("psvrp-dashboard.exe");
+        if let Err(err) = self.job.spawn(
+            &helper,
+            &format!("{} --sync-resolution", self.server.id),
+            &self.launch.environment,
+        ) {
+            eprintln!("SteamVR resolution sync failed: {err}");
+        }
     }
 
     pub fn server_pid(&self) -> io::Result<Option<u32>> {
@@ -644,8 +670,7 @@ impl Runtime {
                     "",
                     &self.launch.environment,
                 )?;
-                // The whole process environment is needed only at startup.
-                self.launch.environment = Vec::new();
+                // Retain the exact private paths for the settings client.
                 self.startup_sent = true;
             } else if self.started.elapsed() > SERVER_LOG_TIMEOUT {
                 return Err(io::Error::new(
@@ -1391,6 +1416,8 @@ mod tests {
         changed["dashboard"]["laserLength"] = json!(0.8);
         changed["dashboard"]["cursorScale"] = json!(1.25);
         changed["steamvr"]["forcedDriver"] = json!("other");
+        changed["steamvr"]["supersampleScale"] = json!(0.8);
+        changed["steamvr"]["supersampleManualOverride"] = json!(false);
         fs::write(
             config.join("steamvr.vrsettings"),
             serde_json::to_vec(&changed)?,
@@ -1413,6 +1440,8 @@ mod tests {
         assert_eq!(retained["dashboard"]["laserLength"], 0.8);
         assert_eq!(retained["dashboard"]["cursorScale"], 1.25);
         assert_eq!(retained["steamvr"]["forcedDriver"], DRIVER);
+        assert_eq!(retained["steamvr"]["supersampleScale"], 0.8);
+        assert_eq!(retained["steamvr"]["supersampleManualOverride"], false);
         assert_eq!(fs::read(config.join("test-binding.json"))?, b"{}");
         let entries: Vec<_> = launch
             .environment

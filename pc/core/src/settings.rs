@@ -185,6 +185,8 @@ pub struct Video {
     pub foveated: bool,
     #[serde(default)]
     pub quad_views: bool,
+    #[serde(default = "default_steamvr_sync")]
+    pub sync_steamvr_resolution: bool,
     #[serde(default)]
     pub encoder: Encoder,
     #[serde(default)]
@@ -200,6 +202,10 @@ pub struct Video {
     pub mbps: u16,
 }
 
+fn default_steamvr_sync() -> bool {
+    true
+}
+
 fn default_render_size() -> u16 {
     VideoLayout::LEGEND_PLUS.render_width
 }
@@ -210,6 +216,7 @@ impl Default for Video {
             scale: 200,
             foveated: true,
             quad_views: false,
+            sync_steamvr_resolution: true,
             encoder: Encoder::Auto,
             legend_plus: true,
             render_size: default_render_size(),
@@ -274,6 +281,7 @@ impl Video {
             outer: layout.outer / 10,
             // Quad Views changes the OpenXR source, never the VID4 layout.
             quad_views: self.quad_views,
+            sync_steamvr_resolution: self.sync_steamvr_resolution,
             encoder: self.encoder,
             mbps: self.mbps,
             codec: self.codec,
@@ -449,9 +457,15 @@ mod tests {
         };
         let mut old = serde_json::to_value(expected)?;
         old.as_object_mut().unwrap().remove("render_size");
+        old.as_object_mut().unwrap().remove("sync_steamvr_resolution");
         old.as_object_mut().unwrap().remove("encoder");
         old.as_object_mut().unwrap().remove("codec");
         assert_eq!(Video::decode(&serde_json::to_vec(&old)?)?, expected);
+        assert!(expected.sync_steamvr_resolution);
+        old["sync_steamvr_resolution"] = false.into();
+        let disabled = Video::decode(&serde_json::to_vec(&old)?)?;
+        assert!(!disabled.sync_steamvr_resolution);
+        assert_eq!(disabled.layout()?, expected.layout()?);
         Ok(())
     }
 

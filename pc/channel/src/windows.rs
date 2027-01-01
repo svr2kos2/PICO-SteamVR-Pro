@@ -204,6 +204,10 @@ impl Host {
         self.mapping.shared().set_overlay(enabled);
     }
 
+    pub fn steamvr_scale(&self) -> Option<f32> {
+        self.mapping.shared().steamvr_scale()
+    }
+
     /// Driver request, retained across socket resets. Does not alter XRF1.
     pub fn set_projection_correction(&self, calibrated: bool) {
         self.mapping.shared().set_projection_correction(calibrated);

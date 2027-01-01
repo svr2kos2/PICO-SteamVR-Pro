@@ -188,7 +188,8 @@ struct Layout {
     u32 event_pid, event_low, event_high; // immutable host event name, zero = disabled
     u32 event_ready; // producer receipt, 1 only when a signal handle is open
     u32 controller_buttons; // Two u16 click masks, left first. Bit 15 = physical input reported.
-    byte extensions[4096 - 688];
+    u32 steamvr_scale; // Driver: effective global pixel scale (float bits), zero if unavailable.
+    byte extensions[4096 - 692];
     byte aux[aux_bytes];
 };
 
@@ -235,6 +236,7 @@ static_assert(offsetof(VideoControl, request_id)==4 && offsetof(VideoControl, re
 static_assert(offsetof(Layout, aux) == trailer + 4096 && sizeof(Layout) <= mapping_size);
 static_assert(offsetof(Layout, event_pid) == trailer + 668 && offsetof(Layout, event_ready) == trailer + 680);
 static_assert(offsetof(Layout, controller_buttons) == trailer + 684);
+static_assert(offsetof(Layout, steamvr_scale) == trailer + 688);
 static_assert(offsetof(Layout, lab_control) == trailer + 660);
 static_assert(offsetof(Layout, headset_input) == trailer + 648);
 static_assert(offsetof(Layout, aux_cap) == trailer + 652 &&

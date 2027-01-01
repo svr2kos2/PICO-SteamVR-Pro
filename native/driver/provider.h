@@ -6,6 +6,7 @@
 #include "psvrp_alignment.h"
 #include "psvrp_fusion.h"
 #include "controllers/registry.h"
+#include <bit>
 #include <cmath>
 #include <cstdio>
 
@@ -58,6 +59,7 @@ private:
     std::atomic<ProjectionMode> projectionMode{Native};
     pvr1::VideoConfig video=pvr1::default_video;
     uint32_t notifiedRender=0;
+    uint64_t nextScaleRead=0;
     const std::function<void()> publishHands;
     DirectDisplay direct{[this](uint64_t pulse) {
         update(pulse);
@@ -177,6 +179,41 @@ private:
         pvr1::Atomic(channel->projection_mode).store(next,std::memory_order_release);
     }
 
+    void updateResolutionScale() {
+        const auto now=GetTickCount64();
+        if (now<nextScaleRead) return;
+        nextScaleRead=now+500;
+        auto* settings=VRSettings();
+        constexpr auto section=k_pch_SteamVR_Section;
+        constexpr auto manualKey=k_pch_SteamVR_SupersampleManualOverride_Bool;
+        constexpr auto scaleKey=k_pch_SteamVR_SupersampleScale_Float;
+        EVRSettingsError error{};
+        const bool manual=settings->GetBool(section,manualKey,&error);
+        float scale=0;
+        if (!error) scale=manual ? settings->GetFloat(section,scaleKey,&error)
+                                 : settings->GetFloat("GpuSpeed","gpuSpeedRenderTargetScale",&error);
+        if (error || !std::isfinite(scale) || scale<=0) scale=0;
+        pvr1::Atomic(channel->steamvr_scale).store(std::bit_cast<uint32_t>(scale),std::memory_order_release);
+    }
+
+    void refreshResolutionLabel() const {
+        // SteamVR 2.19.7 caches the base size in Settings until an HMD
+        // frequency change. Equal writes are ignored. Use one atomic batch
+        // so observers re-query the size but still read the exact same Hz.
+        auto* props=VRPropertiesRaw();
+        const auto hmd=props->TrackedDeviceToPropertyContainer(index);
+        float hz=float(refresh), adjacent=std::nextafter(hz,hz+1);
+        PropertyWrite_t writes[]{
+            {Prop_DisplayFrequency_Float,PropertyWrite_Set,{},&adjacent,sizeof(float),k_unFloatPropertyTag,{}},
+            {Prop_DisplayFrequency_Float,PropertyWrite_Set,{},&hz,sizeof(float),k_unFloatPropertyTag,{}}
+        };
+        if (props->WritePropertyBatch(hmd,writes,2)!=TrackedProp_Success ||
+            writes[0].eError!=TrackedProp_Success || writes[1].eError!=TrackedProp_Success) {
+            VRProperties()->SetFloatProperty(hmd,Prop_DisplayFrequency_Float,hz);
+            VRDriverLog()->Log("psvrp_pro: SteamVR Settings resolution refresh failed");
+        }
+    }
+
     HRESULT configure(uint32_t id) {
         auto *v=VRProperties();
         const auto props=v->TrackedDeviceToPropertyContainer(id);
@@ -244,6 +281,7 @@ public:
         pvr1::Atomic(channel->projection_mode).store(projectionMode.load(),std::memory_order_release);
         if (id==k_unTrackedDeviceIndex_Hmd) alignment.open(true);
         notifiedRender=video.render_width;
+        nextScaleRead=0;
         if (video.aadt()) pvr1::Atomic(channel->video_control.capability).fetch_or(3,std::memory_order_release);
         LARGE_INTEGER hz{};
         QueryPerformanceFrequency(&hz);
@@ -266,8 +304,10 @@ public:
         alignment.close();
         if (index!=k_unTrackedDeviceIndexInvalid)
             pvr1::Atomic(channel->projection_mode).store(0,std::memory_order_release);
-        if (index!=k_unTrackedDeviceIndexInvalid && video.aadt())
+        if (index!=k_unTrackedDeviceIndexInvalid && video.aadt()) {
+            pvr1::Atomic(channel->steamvr_scale).store(0,std::memory_order_release);
             pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
+        }
         index=k_unTrackedDeviceIndexInvalid;
         eyeHandle=k_ulInvalidInputComponentHandle;
         proximity=k_ulInvalidInputComponentHandle;
@@ -301,9 +341,11 @@ public:
         if (!present && video.aadt()) {
             updateProjection();
             const auto render=direct.currentRenderSide();
+            updateResolutionScale();
             if (render && render!=notifiedRender) {
                 notifiedRender=render;
                 VRServerDriverHost()->SetRecommendedRenderTargetSize(index,render,render);
+                refreshResolutionLabel();
             }
         }
         ++reads;

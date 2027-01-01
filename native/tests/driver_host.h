@@ -14,6 +14,8 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     VREyeTrackingData_t gaze{};
     unsigned gazeReports{};
     unsigned renderReports{}, lastRender{};
+    unsigned resolutionRefreshes{};
+    float displayHz{};
 
     void *GetGenericInterface(const char *name, EVRInitError *err) override {
         if (err) *err=VRInitError_None;
@@ -44,6 +46,17 @@ struct Host : IVRDriverContext, IVRServerDriverHost, IVRProperties, IVRDriverInp
     }
     ETrackedPropertyError WritePropertyBatch(PropertyContainerHandle_t handle,PropertyWrite_t *v,uint32_t n) override {
         for (uint32_t i=0;i<n;++i) {
+            if (v[i].prop==Prop_DisplayFrequency_Float) {
+                require(handle==20 && v[i].writeType==PropertyWrite_Set && v[i].unTag==k_unFloatPropertyTag &&
+                        v[i].unBufferSize==sizeof(float),"display rate property");
+                const float value=*static_cast<float*>(v[i].pvBuffer);
+                if (n==2 && i==0) {
+                    require(renderReports==resolutionRefreshes+1 && v[1].prop==v[0].prop &&
+                            value==std::nextafter(displayHz,displayHz+1),
+                            "settings refresh must follow resize in a single batch");
+                    ++resolutionRefreshes;
+                } else displayHz=value;
+            }
             if (v[i].prop==Prop_GraphicsAdapterLuid_Uint64) {
                 require(v[i].unBufferSize==sizeof(adapter),"LUID size");
                 memcpy(&adapter,v[i].pvBuffer,sizeof(adapter));

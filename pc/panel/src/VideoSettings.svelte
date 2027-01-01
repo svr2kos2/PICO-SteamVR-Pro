@@ -25,6 +25,9 @@
   const level = $derived(qualityLevels.findIndex(q => q.size === video.render_size));
   const quality = $derived(qualityLevels[level]);
   const current = $derived(qualityLevels.find(q => q.size === active?.render_size));
+  const syncResolution = $derived(video.sync_steamvr_resolution ?? true);
+  const scale = $derived(active && core.phase === "streaming" ? stream?.steamvr_scale : null);
+  const percent = $derived(scale && scale > 0 ? Math.round(scale * 100) : null);
   const preview = $derived(picture(quality, stream?.hfov_deg, stream?.last_hfov_deg));
   const live = $derived(current ? picture(current, stream?.hfov_deg, stream?.last_hfov_deg) : preview);
   const error = $derived(videoError || stream?.video_error);
@@ -47,7 +50,7 @@
     edit({ ...video, mbps });
   }
 
-  function selectOption(choice: Pick<Video, "codec"> | Pick<Video, "preset"> | Pick<Video, "quad_views"> | Pick<Video, "encoder">) {
+  function selectOption(choice: Partial<Pick<Video, "codec" | "preset" | "quad_views" | "encoder" | "sync_steamvr_resolution">>) {
     edit({ ...video, ...choice });
     commit();
   }
@@ -70,7 +73,7 @@
   </div>
   <div class="stats">
     <div>
-      <span>{msg("recommended_per_eye")}</span>
+      <span>{msg(percent && percent !== 100 ? "base_per_eye" : "recommended_per_eye")}</span>
       <strong>{live.render}</strong>
     </div>
     <div>
@@ -83,6 +86,12 @@
       <small>{live.source} {Number(live.degrees.toFixed(1))}°</small>
     </div>
   </div>
+  {#if percent && percent !== 100}
+    <div class="scale-note" role="status">
+      <CircleAlert size={15}/>
+      <span>{msg("steamvr_scale_notice", percent)}</span>
+    </div>
+  {/if}
 </section>
 
 <div class="controls">
@@ -108,6 +117,14 @@
           <option value={i} class={{ current: i === level }}>{q.name}</option>
         {/each}
       </datalist>
+      <div class="line sync-resolution">
+        <div class="title-line">
+          <span id="sync-resolution-label">{msg("sync_steamvr_resolution")}</span>
+          <Help label={msg("sync_steamvr_resolution")} text={msg("sync_steamvr_resolution_help")}/>
+        </div>
+        <button class="switch" role="switch" aria-labelledby="sync-resolution-label"
+          aria-checked={syncResolution} onclick={() => selectOption({ sync_steamvr_resolution: !syncResolution })}></button>
+      </div>
     </div>
     <div class="line target">
       <div class="title-line">
@@ -257,6 +274,10 @@
   .headline { justify-content: space-between; margin-bottom: 13px; flex-wrap: wrap }
   .headline .title-line { font-weight: 600 }
   .gaze { color: var(--help-color); font-size: 13px }
+  .sync-resolution { margin-top: 12px; font-size: 13px }
+  .sync-resolution .switch { margin: 0 }
+  .scale-note { display: flex; align-items: center; gap: 7px; font-size: 13px; margin-top: 12px; color: #ffe2a9 }
+  .scale-note :global(svg) { flex-shrink: 0 }
   .stats { display: grid; grid-template-columns: 1fr 1fr 1fr }
   .stats > div + div { border-left: 1px solid #ffffff2b; padding-left: clamp(16px,3vw,38px) }
   .stats span { display: block; color: var(--help-color); font-size: 13px; margin-bottom: 4px }

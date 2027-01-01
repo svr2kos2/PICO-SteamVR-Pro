@@ -452,6 +452,15 @@ const video = {
   outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600,
 };
 
+test("SteamVR resolution sync defaults on without making an encoder change", () => {
+  const off = { ...video, sync_steamvr_resolution: false };
+  assert(validVideo(off));
+  assert(!validVideo({ ...video, sync_steamvr_resolution: "false" }));
+  assert(!videoChanged(video, { ...video, sync_steamvr_resolution: true }));
+  assert(videoChanged(video, off));
+  assert(!applyingVideo({ phase: "streaming", video: off, stream: { active_video: video } }));
+});
+
 test("AADT reports reference and visible dimensions per eye", () => {
   const legendPlus = qualityLevels.at(-1);
   assert.deepEqual(picture(legendPlus, null), {

@@ -17,6 +17,21 @@ fn fixture(run: impl FnOnce(Shared<'_>, Reader)) {
 }
 
 #[test]
+fn steamvr_scale_is_a_driver_reading_not_a_requested_value() {
+    fixture(|mem, _| {
+        assert_eq!(mem.steamvr_scale(), None);
+        for scale in [0.8f32, 1.0, 1.25] {
+            mem.word(TRAILER + 688).store(scale.to_bits(), Release);
+            assert_eq!(mem.steamvr_scale(), Some(scale));
+        }
+        for invalid in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            mem.word(TRAILER + 688).store(invalid.to_bits(), Release);
+            assert_eq!(mem.steamvr_scale(), None);
+        }
+    });
+}
+
+#[test]
 fn encoder_selection_is_latched_across_reconnects() {
     fixture(|mem, mut reader| {
         assert_eq!(mem.encoder_status(), Ok(0));

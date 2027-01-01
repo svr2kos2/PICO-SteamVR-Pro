@@ -1152,6 +1152,8 @@ void testVideoChanges(pvr::Provider& provider,Host& host,Mapping& mapping,IVRDis
         if (request!=2) draw();
         require(host.renderReports==reports+unsigned(resize) && host.lastRender==render,
                 "missing or duplicate recommendation");
+        require(host.resolutionRefreshes==host.renderReports && host.displayHz==float(pvr::refresh),
+                "settings refresh must match accepted resizes and preserve display frequency");
         direct.PostPresent(nullptr);
         waitUntil([&]{return pvr1::Atomic(h.frame_seq).load()==2*id;},"no live frame");
         require(h.pose_id==id && control.frame_config_id==accepted && h.width==(codec>=5?3*tier.width:tier.width) &&

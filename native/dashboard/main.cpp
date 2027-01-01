@@ -17,6 +17,32 @@ void keyboardDone(vr::IVROverlay& api) {
              CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded, &size)) std::printf("text %s\n", encoded);
 }
 
+// One-shot settings client. No overlay, scene transition or desktop window.
+int syncResolution(HANDLE server) {
+    using namespace vr;
+    EVRInitError init{};
+    auto* system=VR_Init(&init,VRApplication_Background);
+    if (!system) return 2;
+    struct Shutdown { ~Shutdown() { VR_Shutdown(); } } shutdown;
+    char serial[128]{};
+    ETrackedPropertyError property{};
+    system->GetStringTrackedDeviceProperty(k_unTrackedDeviceIndex_Hmd,Prop_SerialNumber_String,
+                                           serial,sizeof(serial),&property);
+    auto* settings=VRSettings();
+    if (property || std::string_view(serial)!="PSVRP-PRO-HMD-1" || !settings ||
+        WaitForSingleObject(server,0)!=WAIT_TIMEOUT) return 3;
+    constexpr auto section=k_pch_SteamVR_Section;
+    constexpr auto scale=k_pch_SteamVR_SupersampleScale_Float;
+    constexpr auto manual=k_pch_SteamVR_SupersampleManualOverride_Bool;
+    EVRSettingsError error{};
+    if (settings->GetFloat(section,scale,&error)!=1.f || error)
+        settings->SetFloat(section,scale,1.f,&error);
+    if (error) return 4;
+    if (!settings->GetBool(section,manual,&error) || error)
+        settings->SetBool(section,manual,true,&error);
+    return error ? 4 : 0;
+}
+
 int run(HANDLE server, Buffer& logo) {
     vr::EVRInitError err{};
     auto* system = vr::VR_Init(&err, vr::VRApplication_Overlay);
@@ -102,7 +128,8 @@ int run(HANDLE server, Buffer& logo) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE) return 1;
+    const bool sync=argc==3 && std::string_view(argv[2])=="--sync-resolution";
+    if (!sync && (argc != 2 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE)) return 1;
     DWORD pid{};
     const auto end = argv[1] + std::string_view(argv[1]).size();
     auto parsed = std::from_chars(argv[1], end, pid);
@@ -114,10 +141,12 @@ int main(int argc, char** argv) {
     dashboard::Buffer logo;
     int result = 1;
     if (QueryFullProcessImageNameW(server, 0, path, &size) && size >= 13 &&
-        !_wcsicmp(path + size - 13, L"\\vrserver.exe") && dashboard::readPacket(logo, 4 << 20) &&
-        WaitForSingleObject(server, 0) == WAIT_TIMEOUT && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-        result = run(server, logo);
-        CoUninitialize();
+        !_wcsicmp(path + size - 13, L"\\vrserver.exe") && WaitForSingleObject(server, 0) == WAIT_TIMEOUT) {
+        if (sync) result=syncResolution(server);
+        else if (dashboard::readPacket(logo, 4 << 20) && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+            result = run(server, logo);
+            CoUninitialize();
+        }
     }
     CloseHandle(server);
     return result;
