@@ -20,6 +20,7 @@ pub(super) struct Device {
     pub(super) enabled: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Request {
     nonce: Option<[u8; 16]>,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -40,8 +41,12 @@ impl Request {
         let _operation = OPERATION.lock().unwrap_or_else(|e| e.into_inner());
         self.check()?;
         let device = match server::endpoints()? {
-            Some(ports) => server::enable_wireless(self, &ports),
-            None => usb::wireless(self),
+            Some(ports) => server::enable_wireless(&self, &ports, server::local_server),
+            None => {
+                let device = usb::wireless(self.clone())?;
+                server::connect_direct(&self, &device)?;
+                Ok(device)
+            }
         }?;
         Ok(device.endpoint)
     }

@@ -53,7 +53,7 @@ fn wireless_setup_requires_one_authorized_physical_headset() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ports = [listener.local_addr().unwrap()].into_iter().collect();
         let mock = thread::spawn(move || list(&listener, inventory));
-        let error = server::enable_wireless(job(), &ports).unwrap_err();
+        let error = server::enable_wireless(&job(), &ports, || Ok(None)).unwrap_err();
         assert_eq!(
             matches!(error, Failure::Auth(_)),
             inventory.contains("unauthorized")
@@ -83,7 +83,7 @@ fn wireless_tcpip_only_after_usb_check_then_verify_even_when_connect_reports_suc
             s.write_all(b"0009connected").unwrap();
             wifi(&listener, expected, Some(remote));
         });
-        let result = server::enable_wireless(job(), &ports);
+        let result = server::enable_wireless(&job(), &ports, || Ok(None));
         mock.join().unwrap();
         if remote == "PSP" {
             assert_eq!(result.unwrap().endpoint.to_string(), "192.168.2.42:5555");
@@ -94,6 +94,52 @@ fn wireless_tcpip_only_after_usb_check_then_verify_even_when_connect_reports_suc
 }
 
 #[test]
+fn wireless_connect_uses_cli_server_even_when_another_server_owns_usb() {
+    let owner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cli = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = cli.local_addr().unwrap();
+    let ports = [owner.local_addr().unwrap(), target].into_iter().collect();
+    let inventory = thread::spawn(move || usb_info(&owner, "5566"));
+    let mock = thread::spawn(move || {
+        list(&cli, "");
+        wifi(&cli, 5566, None);
+        let (mut s, _) = cli.accept().unwrap();
+        assert_eq!(smart_request(&mut s), "host:connect:192.168.2.42:5566");
+        s.write_all(b"0009connected").unwrap();
+        wifi(&cli, 5566, Some("PSP"));
+    });
+    let device = server::enable_wireless(&job(), &ports, || Ok(Some(target))).unwrap();
+    assert_eq!(device.endpoint.port(), 5566);
+    inventory.join().unwrap();
+    mock.join().unwrap();
+}
+
+#[test]
+fn wireless_usb_dropped_before_ack_still_connects_and_retries_only_wifi() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ports = [listener.local_addr().unwrap()].into_iter().collect();
+    let mock = thread::spawn(move || {
+        usb_info(&listener, "");
+        wifi(&listener, 5555, None);
+        let (mut s, _) = listener.accept().unwrap();
+        assert_eq!(smart_request(&mut s), "host:transport-id:8");
+        let mut command = [0; 14];
+        s.read_exact(&mut command).unwrap();
+        assert_eq!(&command, b"000atcpip:5555");
+        drop(s);
+        for reply in [None, Some("PSP")] {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(smart_request(&mut s), "host:connect:192.168.2.42:5555");
+            s.write_all(b"0009connected").unwrap();
+            wifi(&listener, 5555, reply);
+        }
+    });
+    let device = server::enable_wireless(&job(), &ports, || Ok(None)).unwrap();
+    assert_eq!(device.endpoint.port(), 5555);
+    mock.join().unwrap();
+}
+
+#[test]
 fn wireless_existing_connection_is_verified_without_a_restart_or_connect() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ports = [listener.local_addr().unwrap()].into_iter().collect();
@@ -101,7 +147,7 @@ fn wireless_existing_connection_is_verified_without_a_restart_or_connect() {
         usb_info(&listener, "");
         wifi(&listener, 5555, Some("PSP"));
     });
-    let result = server::enable_wireless(job(), &ports);
+    let result = server::enable_wireless(&job(), &ports, || Ok(None));
     mock.join().unwrap();
     assert_eq!(result.unwrap().endpoint.port(), 5555);
 }
@@ -119,7 +165,8 @@ fn wireless_after_unplug_and_mode_change_reuses_only_an_online_matching_address(
         assert!(inspect.contains("ro.product.model") && inspect.contains("service.adb.tcp.port"));
         write!(s, "PSVRP_ADB\nPSP\n5555\n16: wlan0 inet 192.168.2.42/24\n").unwrap();
     });
-    let after_unplug = server::enable_wireless(Request::new(None, || true), &ports).unwrap();
+    let after_unplug =
+        server::enable_wireless(&Request::new(None, || true), &ports, || Ok(None)).unwrap();
     mock.join().unwrap();
     assert_eq!(after_unplug.endpoint.port(), 5555);
 }

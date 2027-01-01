@@ -53,7 +53,7 @@ impl Controller {
         let state = self.wireless.0.lock().unwrap();
         let (message, error) = match &state.result {
             Some(Ok(endpoint)) => (
-                Some(format!("已验证无线 ADB {endpoint}，可拔下 USB 线。")),
+                Some(format!("无线 ADB 已连接并验证 {endpoint}，可拔下 USB 线。")),
                 None,
             ),
             Some(Err(Failure::NoDevice(_))) if automatic => {

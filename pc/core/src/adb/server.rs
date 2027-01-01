@@ -1,5 +1,5 @@
-//! Talk to a running local ADB server without ever starting, replacing, or
-//! terminating it. In particular, "adb devices" can start a second server.
+//! Probe running local ADB servers without changing them. Only wireless
+//! setup can start the CLI server, after identifying the headset.
 use std::{
     collections::BTreeSet,
     io::{self, Read, Write},
@@ -17,8 +17,10 @@ use windows_sys::Win32::{
 
 use super::{Failure, NO_DEVICE, REQUEST_AUTH, Shell, Target};
 
+mod cli;
 mod wireless;
-pub(super) use wireless::enable as enable_wireless;
+pub(super) use cli::local_server;
+pub(super) use wireless::{connect_direct, enable as enable_wireless};
 
 /// None permits USB. Even a running server with an empty device list rules out
 /// direct USB. Failure to establish ownership must never count as "no ADB".

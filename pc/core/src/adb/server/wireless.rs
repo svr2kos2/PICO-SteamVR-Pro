@@ -1,5 +1,5 @@
-//! Use the local server which already owns the USB transport. Do not start
-//! a second server, disconnect other devices, or send tcpip over Wi-Fi.
+//! Only the USB owner may send tcpip. Connect Wi-Fi on the server used
+//! by the CLI, which may be different from the USB owner.
 use super::{Bridge, connection, query, request};
 use crate::adb::{
     Failure, NO_DEVICE, REQUEST_AUTH,
@@ -14,8 +14,9 @@ use std::{
 };
 
 pub(in crate::adb) fn enable(
-    job: Request,
+    job: &Request,
     ports: &BTreeSet<SocketAddr>,
+    cli: impl FnOnce() -> Result<Option<SocketAddr>, Failure>,
 ) -> Result<Device, Failure> {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut usb = None;
@@ -89,6 +90,12 @@ pub(in crate::adb) fn enable(
             };
             let device = job.inspect(&wifi)?;
             if device.endpoint == endpoint {
+                job.check()?;
+                if let Some(target) = cli()?
+                    && target != addr
+                {
+                    connect_verified(job, &device, target, None)?;
+                }
                 return Ok(device);
             }
             return Err(Failure::Other(
@@ -107,29 +114,60 @@ pub(in crate::adb) fn enable(
     if device.serial != serial {
         return Err(Failure::Other("USB 头显序列号不一致，请重新连接。".into()));
     }
-    let endpoint = device.endpoint;
-    let wifi = Bridge {
-        addr: wired.addr,
-        transport: format!("host:transport:{endpoint}"),
-        deadline,
-    };
-    // A verified route takes precedence even if the firmware left the port
-    // property empty. Never restart an already working debug connection.
-    match job.verify(&wifi, &serial) {
-        Ok(()) => return Ok(device),
-        Err(Failure::NoDevice(_)) => (),
-        Err(e) => return Err(e),
-    }
-    if !device.enabled {
-        let fail = |_| Failure::Other("无法通过 USB 开启无线 ADB，请检查调试授权。".into());
-        let mut stream = connection(wired.addr, deadline).map_err(fail)?;
-        request(&mut stream, &wired.transport).map_err(fail)?;
-        job.check()?;
-        request(&mut stream, "tcpip:5555").map_err(fail)?;
-        // The restart may close USB before the reply is fully received.
-        let _ = stream.read(&mut [0; 128]);
-    }
+    job.check()?;
+    let target = cli()?.unwrap_or(wired.addr);
+    let restart = (!device.enabled && !existing.contains_key(&device.endpoint)).then_some(&wired);
+    connect_verified(job, &device, target, restart)?;
+    Ok(device)
+}
 
+fn start_tcpip(job: &Request, wired: &Bridge) -> Result<(), Failure> {
+    let fail = |_| Failure::Other("无法通过 USB 开启无线 ADB，请检查调试授权。".into());
+    let mut stream = connection(wired.addr, wired.deadline).map_err(fail)?;
+    request(&mut stream, &wired.transport).map_err(fail)?;
+    job.check()?;
+    // Restarting adbd can drop USB even before the OKAY arrives.
+    match request(&mut stream, "tcpip:5555") {
+        Ok(()) => {
+            let _ = stream.read(&mut [0; 128]);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Err(fail(e)),
+        Err(_) => (),
+    }
+    Ok(())
+}
+
+// A private adb_client socket isn't visible to adb devices.
+pub(in crate::adb) fn connect_direct(job: &Request, device: &Device) -> Result<(), Failure> {
+    job.check()?;
+    if let Some(addr) = super::local_server()? {
+        connect_verified(job, device, addr, None)?;
+    }
+    Ok(())
+}
+
+fn connect_verified(
+    job: &Request,
+    device: &Device,
+    addr: SocketAddr,
+    restart: Option<&Bridge>,
+) -> Result<(), Failure> {
+    let endpoint = device.endpoint;
+    let mut wifi = Bridge {
+        addr,
+        transport: format!("host:transport:{endpoint}"),
+        deadline: Instant::now() + Duration::from_secs(2),
+    };
+    // Never restart an already working debug connection.
+    match job.verify(&wifi, &device.serial) {
+        Err(Failure::NoDevice(_)) => (),
+        result => return result,
+    }
+    if let Some(wired) = restart {
+        start_tcpip(job, wired)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    wifi.deadline = deadline;
     // A successful host:connect reply can contain an error. Only a verified
     // shell on the new transport counts, and no retry issues another tcpip.
     for delay in [0, 350, 650, 1000, 1500] {
@@ -139,9 +177,9 @@ pub(in crate::adb) fn enable(
         }
         thread::sleep(Duration::from_millis(delay));
         job.check()?;
-        let _ = query(wired.addr, &format!("host:connect:{endpoint}"), deadline);
-        match job.verify(&wifi, &serial) {
-            Ok(()) => return Ok(device),
+        let _ = query(addr, &format!("host:connect:{endpoint}"), deadline);
+        match job.verify(&wifi, &device.serial) {
+            Ok(()) => return Ok(()),
             Err(Failure::NoDevice(_)) => (),
             Err(e) => return Err(e),
         }
