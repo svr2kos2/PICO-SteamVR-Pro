@@ -65,11 +65,11 @@
   <div class="option sub">
     <div>
       <div class="title-line">
-        <h3 id="overlay-title">不透视 Overlay</h3>
-        <Help label="浮窗保护" text="全景透视时，SteamVR 单独合成的浮窗和菜单保持原有可见度。游戏画面内的界面仍会随背景淡出。"/>
+        <h3 id="overlay-title">排除浮窗</h3>
+        <Help label="排除浮窗" text="全景透视时，SteamVR 单独合成的浮窗和菜单保持原有可见度。游戏画面内的界面仍会随背景淡出。"/>
       </div>
       {#if settings.enabled && settings.protect_overlay && headset.extensionUnsupported && headset.supported !== false}
-        <p class="warning" role="status">当前头显应用不支持浮窗保护</p>
+        <p class="warning" role="status">当前头显应用不支持排除浮窗</p>
       {/if}
     </div>
     <button class="switch" role="switch" aria-labelledby="overlay-title"
@@ -79,8 +79,8 @@
     <span class="tile"><ScanLine size={18}/></span>
     <div>
       <div class="title-line">
-        <h2 id="projection-title">标定投影</h2>
-        <Help label="标定投影" text="开启后，虚拟画面将与透视画面对齐。"/>
+        <h2 id="projection-title">透视投影</h2>
+        <Help label="透视投影" text="开启后，虚拟画面将与透视画面对齐。"/>
       </div>
       <p id="projection-status" role="status" class={{ warning: projection.warning }}>{projection.text}</p>
     </div>

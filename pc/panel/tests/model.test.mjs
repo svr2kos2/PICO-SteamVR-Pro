@@ -311,14 +311,14 @@ test("PC projection selection and driver acknowledgment are independent of heads
     stream: { projection_mode: mode, ...extra },
   });
   assert.match(projectionStatus(base).text, /已选头显原始投影.*等待驱动回报/);
-  assert.match(read(true, null).text, /已选标定投影.*等待驱动回报/);
-  assert.match(read(false, "calibrated").text, /已选头显原始投影.*驱动正在使用标定投影/);
-  assert.match(read(true, "native").text, /已选标定投影.*驱动正在使用头显原始投影/);
+  assert.match(read(true, null).text, /已选透视投影.*等待驱动回报/);
+  assert.match(read(false, "calibrated").text, /已选头显原始投影.*驱动正在使用透视投影/);
+  assert.match(read(true, "native").text, /已选透视投影.*驱动正在使用头显原始投影/);
   assert.equal(read(false, "native").text, "驱动正在使用头显原始投影。");
   const legacy = { passthrough_supported: false, headset_input: { live: false, extended: false } };
-  assert.deepEqual(read(true, "calibrated", legacy), { warning: false, text: "驱动正在使用标定投影。" });
+  assert.deepEqual(read(true, "calibrated", legacy), { warning: false, text: "驱动正在使用透视投影。" });
   assert(read(true, "unavailable").warning);
-  assert.match(read(true, "unavailable").text, /标定投影不可用.*头显原始投影/);
+  assert.match(read(true, "unavailable").text, /透视投影不可用.*头显原始投影/);
 });
 
 test("known legacy clients, no heartbeat, and missing status are distinct", () => {

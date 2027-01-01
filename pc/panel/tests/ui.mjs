@@ -2311,8 +2311,8 @@ async function checkHeadsetSetup(page, text) {
   const switchFor = name => page.getByRole("switch", { name, exact: true });
   const passthrough = switchFor("透视");
   const arms = switchFor("手臂透视");
-  const overlay = switchFor("不透视 Overlay");
-  const projection = switchFor("标定投影");
+  const overlay = switchFor("排除浮窗");
+  const projection = switchFor("透视投影");
   const home = switchFor("接管返回主菜单");
   const back = page.getByRole("button", { name: "返回", exact: true });
   const armWarning = page.locator(".arm-alert");
@@ -2458,7 +2458,7 @@ async function checkHeadsetSetup(page, text) {
   await page.evaluate(() => { window.testState.headset_setup.message = null; });
   await text("环境").click();
   await checkHelp(page, "手臂透视", /debug\.pxr\.seg\.mask\.canopenbyapp=0\s+debug\.pxr\.seg\.mask\.enable=1\s+单独关闭时只将 enable 设为 0/);
-  await checkHelp(page, "浮窗保护", /SteamVR 单独合成的浮窗和菜单.*游戏画面/);
+  await checkHelp(page, "排除浮窗", /SteamVR 单独合成的浮窗和菜单.*游戏画面/);
   await passthrough.click();
   await overlay.click();
   assert(await arms.isChecked());
@@ -2493,12 +2493,12 @@ async function checkHeadsetSetup(page, text) {
   await text("概览").click();
   assert.match(await armWarning.innerText(), /无法使用手臂透视/);
   await text("环境").click();
-  assert.equal(await page.getByText(/不支持浮窗保护/).count(), 0);
+  assert.equal(await page.getByText(/不支持排除浮窗/).count(), 0);
   await report({ arm_supported: false, mask_enabled: false });
-  await page.getByText(/不支持浮窗保护/).waitFor();
+  await page.getByText(/不支持排除浮窗/).waitFor();
   await report({ extended: false });
   await text("头显应用不回报画面状态").waitFor();
-  await page.getByText(/不支持浮窗保护/).waitFor();
+  await page.getByText(/不支持排除浮窗/).waitFor();
   await page.evaluate(() => {
     window.savedInput = window.testState.stream.headset_input;
     delete window.testState.stream.headset_input;
@@ -2525,7 +2525,7 @@ async function checkHeadsetSetup(page, text) {
   assert(await passthrough.isChecked());
   await arms.click();
   assert(await arms.isChecked());
-  assert.equal(await page.getByText(/请先连接头显|不支持浮窗保护|无法使用手臂透视/).count(), 0);
+  assert.equal(await page.getByText(/请先连接头显|不支持排除浮窗|无法使用手臂透视/).count(), 0);
   await text("概览").click();
   assert.equal(await armWarning.count(), 0);
   assert.deepEqual((await changes()).slice(4), [
@@ -2578,7 +2578,7 @@ async function checkHeadsetSetup(page, text) {
     await refresh();
   };
   assert(!(await projection.isChecked()));
-  await checkHelp(page, "标定投影", /^开启后，虚拟画面将与透视画面对齐。$/);
+  await checkHelp(page, "透视投影", /^开启后，虚拟画面将与透视画面对齐。$/);
   await passthrough.click();
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await driver(null);
@@ -2587,23 +2587,23 @@ async function checkHeadsetSetup(page, text) {
   assert.deepEqual((await changes()).at(-1), ["set_passthrough", {
     enabled: false, arms: false, protect_overlay: true, projection_correction: true,
   }]);
-  await text("已选标定投影，等待驱动回报。").waitFor();
+  await text("已选透视投影，等待驱动回报。").waitFor();
   await page.evaluate(() => { window.testState.phase = "streaming"; });
   await report({ live: false, extended: false });
   await driver("native");
-  await text("已选标定投影，驱动正在使用头显原始投影。").waitFor();
+  await text("已选透视投影，驱动正在使用头显原始投影。").waitFor();
   await driver("unavailable");
-  await text("标定投影不可用，驱动正在使用头显原始投影。").waitFor();
+  await text("透视投影不可用，驱动正在使用头显原始投影。").waitFor();
   assert(await projection.isChecked());
   await driver("calibrated");
-  await text("驱动正在使用标定投影。").waitFor();
+  await text("驱动正在使用透视投影。").waitFor();
   await passthrough.click();
   await report({ live: true, extended: true, passthrough: true });
   assert(await projection.isChecked());
   await report({ passthrough: false });
-  await text("驱动正在使用标定投影。").waitFor();
+  await text("驱动正在使用透视投影。").waitFor();
   await projection.click();
-  await text("已选头显原始投影，驱动正在使用标定投影。").waitFor();
+  await text("已选头显原始投影，驱动正在使用透视投影。").waitFor();
   await driver("native");
   await text("驱动正在使用头显原始投影。").waitFor();
   assert(await overlay.isChecked());
@@ -2687,7 +2687,8 @@ async function checkFace(page, text) {
   const previewCount = () => page.evaluate(() => window.calls.filter(c => c === "face_preview").length);
   await enabled.waitFor();
   assert(!(await enabled.isChecked()));
-  assert.equal(await output.locator("option:checked").innerText(), "VRChat 直连 OSC");
+  assert.deepEqual(await output.locator("option").allTextContents(), ["暂停输出", "输出到 VRChat", "输出到 VRCFT"]);
+  assert.equal(await output.inputValue(), "vrchat");
   assert(await gaze.isChecked());
   await checkHelp(page, "面部追踪", /头显系统提示.*面部追踪、录音和眼动权限.*麦克风回传需单独开启/);
   await output.selectOption("paused");

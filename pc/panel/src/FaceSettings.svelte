@@ -105,9 +105,9 @@
   <div class="options">
     <label class="route">输出
       <select aria-label="面捕输出" value={settings.output} disabled={busy} onchange={e => outputChanged(e.currentTarget)}>
-        <option value="vrchat">VRChat 直连 OSC</option>
-        <option value="paused">暂停输出 · 仅预览</option>
-        <option value="external">外部 VRCFT</option>
+        <option value="paused">暂停输出</option>
+        <option value="vrchat">输出到 VRChat</option>
+        <option value="external">输出到 VRCFT</option>
       </select>
       <ChevronDown size={15}/>
     </label>

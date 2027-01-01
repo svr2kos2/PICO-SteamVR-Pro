@@ -250,10 +250,10 @@ export function headsetReport(snapshot: Snapshot) {
 // Projection is selected on the PC and reported by the driver, even without headset input.
 export function projectionStatus(snapshot: Snapshot) {
   const mode = snapshot.stream?.projection_mode;
-  const selected = snapshot.passthrough?.projection_correction ? "标定投影" : "头显原始投影";
-  if (mode === "unavailable") return { warning: true, text: "标定投影不可用，驱动正在使用头显原始投影。" };
+  const selected = snapshot.passthrough?.projection_correction ? "透视投影" : "头显原始投影";
+  if (mode === "unavailable") return { warning: true, text: "透视投影不可用，驱动正在使用头显原始投影。" };
   if (mode !== "native" && mode !== "calibrated") return { warning: false, text: `已选${selected}，等待驱动回报。` };
-  const active = mode === "calibrated" ? "标定投影" : "头显原始投影";
+  const active = mode === "calibrated" ? "透视投影" : "头显原始投影";
   const prefix = active === selected ? "" : `已选${selected}，`;
   return { warning: false, text: `${prefix}驱动正在使用${active}。` };
 }
