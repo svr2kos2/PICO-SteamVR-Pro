@@ -31,6 +31,7 @@ pub(super) struct Status {
     mask_enabled: Option<bool>,
     passthrough: Option<bool>,
     arm_supported: bool,
+    gaze_sampling: Option<bool>,
     arm_active: bool,
     arm_unavailable: bool,
     home: bool,
@@ -162,6 +163,19 @@ impl Sample {
     fn held(self) -> u8 {
         (self.flags >> 4) as u8 & 15
     }
+    // XHI2 display-only bits. Never use these for SteamVR, CTL1 or capture.
+    fn observation(self) -> Option<(u8, u8)> {
+        let bits = self.extra?.bits;
+        if bits & (1 << 17) == 0
+            || !self.authorized()
+            || self.report & 2 == 0
+            || self.flags & 4 == 0
+            || self.paused()
+        {
+            return None;
+        }
+        Some(((bits >> 18) as u8 & 15, (bits >> 22) as u8 & 15))
+    }
     fn intercept(self) -> u8 {
         (self.flags >> 8) as u8 & 15
     }
@@ -257,6 +271,7 @@ pub(super) struct Link {
     armed: bool,
     motion: Option<(Instant, i64, bool)>,
     steam: SteamInput,
+    observed_at: [Option<Instant>; 4],
 }
 
 impl Link {
@@ -301,14 +316,53 @@ impl Link {
         self.steam.read(now)
     }
 
+    // Keep the direction visible across panel ticks without extending the
+    // SteamVR pulse or taking the adjustment queued for the video writer.
+    pub(super) fn turn_direction(&self, now: Instant) -> Option<i8> {
+        let sample = self.live(now)?;
+        if !sample.authorized() || sample.active() & ROTATION == 0 {
+            return None;
+        }
+        Some(
+            self.steam
+                .turn
+                .filter(|(at, _)| now.duration_since(*at) < Duration::from_millis(150))
+                .map_or(0, |(_, delta)| delta.signum()),
+        )
+    }
+
+    pub(super) fn button_state(&self, now: Instant) -> Option<u8> {
+        let sample = self.live(now)?;
+        if let Some((mut held, _)) = sample.observation() {
+            // Give a short tap at least one tick of the 50 ms panel feed.
+            for (i, at) in self.observed_at.iter().enumerate() {
+                if at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(80)) {
+                    held |= 1 << i;
+                }
+            }
+            return Some(held);
+        }
+        let mask = sample.active() & 15;
+        (mask != 0).then_some(sample.held() & mask)
+    }
+
     fn live(&self, now: Instant) -> Option<Sample> {
         let (when, s) = self.last?;
-        let age = if s.flags & 3 != 0 || s.report & 0x4000 != 0 {
+        let age = if s.flags & 3 != 0 || s.report & 0x4000 != 0 || s.observation().is_some() {
             ACTIVE
         } else {
             IDLE
         };
         (now.duration_since(when) < age).then_some(s)
+    }
+
+    pub(super) fn update_overview(&self, now: Instant, next: &mut super::InputUpdate) {
+        if let Some(x) = self.live(now).and_then(|s| s.extra) {
+            next.gaze_sampling = x.check(26);
+            next.arm_active = Some(x.bits & (1 << 13) != 0);
+            next.arm_unavailable = Some(x.arm_unavailable());
+            next.passthrough_shown = x.check(9);
+        }
     }
 
     pub(super) fn environment(&self, pass: Passthrough, now: Instant) -> Environment {
@@ -385,6 +439,20 @@ impl Link {
             self.request = None;
         }
         let previous = self.live(now);
+        // Even if the outbox coalesces DOWN and UP, the parity bit changes.
+        // A reconnect or lease change supplies a baseline, never a press.
+        let last = previous
+            .filter(|p| p.epoch == next.epoch)
+            .and_then(Sample::observation);
+        if let (Some((_, before)), Some((_, after))) = (last, next.observation()) {
+            for (i, at) in self.observed_at.iter_mut().enumerate() {
+                if (before ^ after) & (1 << i) != 0 {
+                    *at = Some(now);
+                }
+            }
+        } else {
+            self.observed_at = [None; 4];
+        }
         self.last = Some((now, next));
         if !next.authorized() && !self.request.as_ref().is_some_and(|r| r.action == PAUSE) {
             // Reconcile with a new serial when authorization returns.
@@ -461,6 +529,7 @@ impl Link {
             can_open_by_app: x.check(5).map(|zero| !zero),
             mask_enabled: x.check(7),
             passthrough: x.check(9),
+            gaze_sampling: x.check(26),
             arm_supported: x.arm_supported(),
             arm_active: x.bits & (1 << 13) != 0,
             arm_unavailable: x.arm_unavailable(),

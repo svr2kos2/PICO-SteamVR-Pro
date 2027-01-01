@@ -47,6 +47,28 @@ fn both(ms: u64, index: f32, middle: f32) -> Hands {
 }
 
 #[test]
+fn overview_separates_held_gestures_from_recent_pulses() {
+    let library = Library::load(
+        std::env::temp_dir().join(format!("psvrp-indicators-{}.json", std::process::id())),
+    );
+    let now = Instant::now();
+    {
+        let mut pipeline = library.pipeline.lock().unwrap();
+        pipeline.last_at = Some(now);
+        let outputs = &mut pipeline.loaded[0].indicators;
+        outputs[0] = Indicator {
+            last: Some(now),
+            active: true,
+            value: 1.0,
+        };
+        outputs[1].last = Some(now);
+    }
+    assert_eq!(library.activity(), vec![("psvrp.swipes".to_string(), 1, 2)]);
+    library.pipeline.lock().unwrap().reset();
+    assert!(library.activity().is_empty());
+}
+
+#[test]
 fn native_hand_outputs_keep_order_and_only_capture_their_own_pointer() {
     let mut config = defaults();
     for entry in &mut config[1..] {
@@ -492,14 +514,18 @@ fn passthrough_feature_gates_all_inputs_without_replaying_the_held_axis() {
     assert!(c.take().is_none());
     c.dial(mapping, -503, false);
     let arm = c.take().unwrap();
+    assert_eq!(c.passthrough_pct(), 0);
+    assert!(c.arm_only());
     assert_eq!(arm[4], 0x63);
     assert_eq!(arm[8..12], 1f32.to_le_bytes());
     assert_eq!(arm[12..16], 0f32.to_le_bytes());
     c.dial(mapping, -754, false);
     let fade = c.take().unwrap();
+    assert!(!c.arm_only());
     assert_eq!(fade[4], 3);
     let alpha = f32::from_le_bytes(fade[12..16].try_into().unwrap());
     assert!((0.1..0.13).contains(&alpha));
+    assert_eq!(c.passthrough_pct(), (alpha * 100.).round() as u8);
     c.environment(Environment::new(
         Passthrough {
             protect_overlay: true,
@@ -509,9 +535,11 @@ fn passthrough_feature_gates_all_inputs_without_replaying_the_held_axis() {
         true,
     ));
     assert_eq!(c.take().unwrap()[4], 0xe0);
+    assert_eq!(c.passthrough_pct(), (alpha * 100.).round() as u8);
     c.environment(Environment::new(Passthrough::default(), true, true));
     let off = c.take().unwrap();
     assert_eq!(off[4], 0x21);
+    assert_eq!(c.passthrough_pct(), 0);
     assert_eq!(off[8..12], 0f32.to_le_bytes());
     c.environment(Environment::new(enabled, true, true));
     assert!(c.take().is_none());

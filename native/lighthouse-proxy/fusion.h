@@ -19,6 +19,7 @@ class Fusion final : public IVRProperties {
     bool observeUnmatchedOnly=false;
 public:
     unsigned active() const { return mask; }
+    unsigned buttonState() const { return controls.buttonState(); }
     void open(IVRDriverContext* context,IVRServerDriverHost* host,IVRDriverLog* log,alignment::Writer& raw,
               alignment::Receiver& correction,const wchar_t* routeMapping) {
         const auto session=psvrp::controllers::requested();

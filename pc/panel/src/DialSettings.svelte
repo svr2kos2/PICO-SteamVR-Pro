@@ -82,7 +82,7 @@
       <div class="row">
         <div class="title-line">
           <strong>头显接管</strong>
-          <Help label="头显接管" text="已接管的 AI 键、音量键和旋钮可供 SteamVR 应用绑定。暂停后交还系统，恢复时沿用已保存的设置。"/>
+          <Help label="头显接管" text="前台串流时，概览显示四个头显按键的按下状态。未勾选拦截的按键仍由系统处理。已接管的 AI 键、音量键和旋钮可供 SteamVR 应用绑定。暂停后停止监听，恢复时沿用已保存的设置。"/>
         </div>
         <span class={["badge", { online: active }]} role="status">
           <i class="dot"></i>{captureStatus(input, streaming)}

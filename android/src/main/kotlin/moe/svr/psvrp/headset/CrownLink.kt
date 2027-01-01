@@ -77,6 +77,7 @@ internal class CrownLink(private val context: Context, private val owner: CrownC
 
     fun bound(now: Long) = subscription.bound(now)
     fun armed(now: Long) = subscription.armed(now)
+    fun observing(now: Long) = subscription.observing(now)
 
     fun update(selection: Int, now: Long) {
         if (remote == null) {

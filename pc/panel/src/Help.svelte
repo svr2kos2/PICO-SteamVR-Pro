@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { CircleHelp } from "@lucide/svelte";
+  import { positionTooltip } from "./tooltips";
 
   let { label, text }: { label: string; text: string } = $props();
   const id = $props.id();
@@ -43,16 +44,7 @@
     // The top layer keeps help visible inside scrollable cards and dialogs.
     const popup = tip;
     popup.showPopover();
-    function position() {
-      const rect = trigger.getBoundingClientRect();
-      const gap = 8;
-      const left = rect.left + (rect.width - popup.offsetWidth) / 2;
-      const above = rect.top - popup.offsetHeight - gap;
-      const below = rect.bottom + gap;
-      if (rect.bottom < 0 || rect.top > innerHeight) return hide();
-      popup.style.left = Math.max(gap, Math.min(left, innerWidth - popup.offsetWidth - gap)) + "px";
-      popup.style.top = (below + popup.offsetHeight + gap <= innerHeight ? below : Math.max(gap, above)) + "px";
-    }
+    const position = () => positionTooltip(trigger, popup, hide);
     position();
     const observer = new ResizeObserver(position);
     observer.observe(popup);
@@ -86,12 +78,4 @@
   .help, button { display: inline-flex; width: 20px; height: 20px; flex: none; vertical-align: middle }
   button { padding: 0; cursor: help; border-radius: 50%; color: var(--help-color, #75849d) }
   button:hover, button:focus-visible { color: var(--blue); background: #eaf1ff }
-  [role="tooltip"] {
-    position: fixed; inset: auto; margin: 0; padding: 10px 13px;
-    width: max-content; max-width: min(350px, 100vw - 16px); max-height: calc(100vh - 16px);
-    border: 0; border-radius: 10px;
-    color: white; background: #182b4d; box-shadow: 0 5px 18px #10265024;
-    font-size: 13px; font-weight: 400; line-height: 1.65; text-align: left;
-    white-space: pre-line; overflow-wrap: anywhere; user-select: text;
-  }
 </style>

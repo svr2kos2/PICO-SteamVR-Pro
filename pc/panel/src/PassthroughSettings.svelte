@@ -55,7 +55,7 @@
       {#if headset.armError}
         <p class="warning" role="alert" id="arms-requirements">{headset.armError}</p>
       {:else if armNote}
-        <p class={{ warning: !!headset.armAlert }} role="status" id="arms-requirements" title={headset.armAlert ?? undefined}>{armNote}</p>
+        <p class={{ warning: !!headset.armAlert }} role="status" id="arms-requirements" data-tooltip={headset.armAlert ?? undefined}>{armNote}</p>
       {/if}
     </div>
     <button class="switch" role="switch" aria-labelledby="arms-title"

@@ -36,6 +36,7 @@ const VIDEO_PRESET: usize = TRAILER + 608;
 const VIDEO_CODEC: usize = TRAILER + 612;
 const QUIT_PID: usize = TRAILER + 616;
 const FUSION_SOURCES: usize = TRAILER + 620;
+const CONTROLLER_BUTTONS: usize = TRAILER + 684;
 const OVERLAY_BAND: usize = TRAILER + 624;
 const PROJECTION_REQUEST: usize = TRAILER + 628;
 const PROJECTION_MODE: usize = TRAILER + 632;
@@ -84,6 +85,11 @@ impl<'a> Shared<'a> {
         // One driver publication carries both sides. Upper bytes are reserved.
         let [left, right, ..] = self.word(FUSION_SOURCES).load(Acquire).to_le_bytes();
         [left, right]
+    }
+
+    pub(super) fn controller_buttons(self) -> [Option<u16>; 2] {
+        let word = self.word(CONTROLLER_BUTTONS).load(Acquire);
+        [word as u16, (word >> 16) as u16].map(|mask| (mask & 0x8000 != 0).then_some(mask & 0x7ff))
     }
 
     pub(super) fn set_overlay(self, enabled: bool) {

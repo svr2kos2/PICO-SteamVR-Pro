@@ -104,7 +104,7 @@
           </span>
         {/if}
         {#if steamVrRunning && !privateMode && alignment.station_source === "openhouse"}
-          <span class="tag" title="本次使用 PSVRP 独立的 OpenHouse 房间地图。首次校准请在此会话中完成。">OpenHouse</span>
+          <span class="tag" data-tooltip="本次使用 PSVRP 独立的 OpenHouse 房间地图。首次校准请在此会话中完成。">OpenHouse</span>
         {/if}
       </div>
       <div id="alignment-note" class={{ warning }} role={warning ? "alert" : "status"}>
@@ -158,7 +158,7 @@
             <Help label="当前变换" text="本次会话从 Lighthouse 到 PICO 的变换，已计入调平补偿。旋转按偏航、俯仰、滚转（Y、X、Z）显示。保存锚点时使用经基站回读确认的实际变换。"/>
           </div>
           {#if current}
-            <span class="tag" title={activeAnchor?.name || undefined}>{transformSources[current.source]}{activeAnchor ? " · " + (activeAnchor.name || activeAnchor.anchor) : ""}</span>
+            <span class="tag" data-tooltip={activeAnchor?.name || undefined}>{transformSources[current.source]}{activeAnchor ? " · " + (activeAnchor.name || activeAnchor.anchor) : ""}</span>
           {:else}
             <span class="counts">等待定位</span>
           {/if}
@@ -201,10 +201,10 @@
     </div>
     {#if anchorGuide.text}<p class={["hint", { warning: catalogNote && alignment.phase === "error" }]}>{anchorGuide.text}</p>{/if}
     {#if noHeadsetDelete}
-      <p class="hint" title="旧版头显客户端请更新后重连。">暂时无法从头显删除锚点</p>
+      <p class="hint" data-tooltip="旧版头显客户端请更新后重连。">暂时无法从头显删除锚点</p>
     {/if}
     {#if anchors.some(canPreview)}
-      <p class="hint" id="anchor-preview-note" title={previewNote}>预览会暂停串流，退出预览后自动恢复</p>
+      <p class="hint" id="anchor-preview-note" data-tooltip={previewNote}>预览会暂停串流，退出预览后自动恢复</p>
     {/if}
     {#if anchors.length}
       <ul>
@@ -222,7 +222,7 @@
                   {:else if !cached && item.visible}
                     <span class="tag">已定位</span>
                   {:else if !cached}
-                    <span class="tag pending-location" title="定位后可更新或删除锚点">未定位</span>
+                    <span class="tag pending-location" data-tooltip="定位后可更新或删除锚点">未定位</span>
                   {/if}
                 </div>
                 <div class="metadata">
@@ -236,7 +236,7 @@
               </div>
               <div class="tools">
                 {#if canPreview(item)}
-                  <button class="link" disabled={busy} title={previewNote} aria-describedby="anchor-preview-note"
+                  <button class="link" disabled={busy} data-tooltip={previewNote} aria-describedby="anchor-preview-note"
                     onclick={() => edit({ command: "alignment_action", args: { action: "preview", target: item.target } })}>
                     <View size={15}/>在头显中预览
                   </button>
@@ -249,7 +249,7 @@
                     {item.saved ? "更新锚点" : "绑定对齐"}
                   </button>
                 {/if}
-                <button class="icon" title="重命名" aria-label="重命名" disabled={busy || !canEditAnchors}
+                <button class="icon" data-tooltip="重命名" aria-label="重命名" disabled={busy || !canEditAnchors}
                   onclick={() => dialog = { action: "rename", anchor: item }}><Pencil size={16}/></button>
                 {#if item.saved}
                   <button class="local" disabled={busy || !canEditAnchors}

@@ -13,8 +13,12 @@ import java.nio.ByteBuffer
 import java.security.SecureRandom
 
 /** One XR submission result. Do not combine flags from different frames. */
-internal data class PassthroughReport(val shown: Boolean, val armsActive: Boolean, val armsUnavailable: Boolean) {
-    fun withFocus(focused: Boolean) = if (focused || !shown) this else copy(shown = false, armsActive = false)
+internal data class PassthroughReport(
+    val shown: Boolean, val armsActive: Boolean, val armsUnavailable: Boolean,
+    val samplingEyes: Boolean? = null,
+) {
+    fun withFocus(focused: Boolean) = if (focused || (!shown && samplingEyes != true)) this
+        else copy(shown = false, armsActive = false, samplingEyes = samplingEyes?.let { false })
 }
 
 /** No property values, device identifiers or lists of other services leave the headset. */
@@ -39,13 +43,13 @@ internal data class SetupSnapshot(
             (mask shl 5) or (tri(passthrough?.shown) shl 9) or (if (home) 1 shl 11 else 0) or
             (if (passthrough?.armsActive == true) 1 shl 13 else 0) or
             (if (passthrough?.armsUnavailable == true) 1 shl 14 else 0) or
-            (tri(powerAllowlisted) shl 15)
+            (tri(powerAllowlisted) shl 15) or (tri(passthrough?.samplingEyes) shl 26)
 
     fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray): ByteArray {
         require(nonce.size == 16)
         val base = state.packet(authorized, bound == true, navigation)
         return ByteBuffer.allocate(72).put(base).putInt(0, 0x58484932)
-            .putInt(flags(state.home, passthrough)).put(nonce).array()
+            .putInt(flags(state.home, passthrough) or state.observation).put(nonce).array()
     }
 }
 

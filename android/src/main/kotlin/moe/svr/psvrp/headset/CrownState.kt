@@ -34,7 +34,9 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
     private val buttons = CrownButtons()
     private var total = 0L
     private var events = 0L
-    val active get() = guardingHome || status > 0 && status and 3 != 0
+    val active get() = buttons.observing || guardingHome || status > 0 && status and 3 != 0
+    val observation get() = if (buttons.observing && !paused)
+        (1 shl 17) or (buttons.observed shl 18) or (buttons.edges shl 22) else 0
     val privateGuard get() = buttons.privateGuard
 
     fun accepts(word: Int, authorized: Boolean) =
@@ -65,17 +67,18 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
     }
 
     /** Return true for the start of an epoch, whose first packet must precede its input. */
-    fun configure(focused: Boolean, armed: Boolean, navigating: Boolean = false): Boolean {
+    fun configure(focused: Boolean, armed: Boolean, navigating: Boolean = false, observe: Boolean = false): Boolean {
         val selected = requested(focused && armed)
         val keys = selected and 15
         val next = (if (focused) 4 else 0) or (if (keys != 0) 2 else 0) or
             (if (selected and ROTATE != 0) 1 else 0) or (keys shl 8)
         val guard = navigating && focused && armed && home && !paused
-        if (status == next && guard == guardingHome) return false
+        val watch = observe && focused && armed && !paused
+        if (status == next && guard == guardingHome && watch == buttons.observing) return false
         status = next
         guardingHome = guard
         epoch++
-        buttons.reset(keys or (if (guard) HOME else 0))
+        buttons.reset(keys or (if (guard) HOME else 0) or (if (watch) InputProtocol.OBSERVE else 0))
         total = 0
         events = 0
         return true
@@ -88,8 +91,12 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
         return true
     }
 
-    fun key(scan: Int, pressed: Boolean, repeat: Boolean, now: Long) =
-        active && !paused && buttons.key(scan, pressed, repeat, now)
+    // On the app side the return value indicates a report, never OS consumption.
+    fun key(scan: Int, pressed: Boolean, repeat: Boolean, now: Long): Boolean {
+        if (!active || paused) return false
+        val previous = buttons.observed
+        return buttons.key(scan, pressed, repeat, now) || previous != buttons.observed
+    }
 
     fun escape(now: Long): Boolean {
         if (!buttons.escape(now)) return false

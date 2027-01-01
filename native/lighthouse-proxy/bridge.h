@@ -97,6 +97,7 @@ class Bridge final : public IVRDriverContext, public IVRServerDriverHost {
         flush(id,slot);
     }
 public:
+    unsigned buttonState() const { return fusion.buttonState(); }
     unsigned pulse(const hands::Snapshot* frame,const routes::Snapshot* sample,uint64_t now,int visibility) {
         return fusion.pulse(frame,sample,now,visibility);
     }

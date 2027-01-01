@@ -114,7 +114,7 @@
     {#if settings.output === "vrchat" && !parameters && !eyeOnly}
       <div class="title-line">
         <span id="direct-label">独立视线</span>
-        <Help label="独立视线" text="仅对原生面捕头像生效。开启后额外发送相对头部的视线角度，关闭后仅用面部包中的 EyeLook 权重，可比较眼球骨骼和形态键的效果。"/>
+        <Help label="独立视线" text="仅对支持原生面捕的 avatar 生效。开启后额外发送相对头部的视线角度，关闭后仅用面部包中的 EyeLook 权重，可比较眼球骨骼和形态键的效果。"/>
         <button class="switch" role="switch" aria-labelledby="direct-label" aria-checked={settings.direct_gaze}
           disabled={busy} onclick={() => save({ direct_gaze: !settings.direct_gaze })}></button>
       </div>
@@ -126,9 +126,9 @@
   {#if external}
     <p class="hint">请单独启动 VRCFT 并加载 PICO 1.0.1 模块。表情由外部模块校准，本机预览仅供参考。</p>
   {:else if parameters}
-    <p class="hint">优先使用头像的视线和眼睑形态键。缺少相应参数时，自动补发独立眼动或合并眨眼。</p>
+    <p class="hint">优先使用 avatar 的视线和眼睑形态键。缺少相应参数时，自动补发独立眼动或合并眨眼。</p>
   {:else if native && !settings.direct_gaze}
-    <p class="hint">原生面捕头像仅使用 EyeLook 形态键权重。切换后，VRChat 可能需要约 10 秒释放独立视线。</p>
+    <p class="hint">支持原生面捕的 avatar 仅使用 EyeLook 形态键权重。切换后，VRChat 可能需要约 10 秒释放独立视线。</p>
   {/if}
   {#if expanded}
     <div class="calibration">

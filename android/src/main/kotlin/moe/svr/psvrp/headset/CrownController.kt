@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import moe.svr.psvrp.input.InputProtocol
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
@@ -133,7 +134,9 @@ internal class CrownController(
         val focused = !blur && !state.paused && (lease == 0L || now < lease) && focused(video)
         val selected = state.requested(focused && setup.authorized,
             video.handshake != null && navigation.available)
-        if (setup.authorized) input.update(selected, now) else input.close()
+        val watch = focused && setup.authorized && video.handshake != null
+        if (setup.authorized) input.update(selected or (if (watch) InputProtocol.OBSERVE else 0), now)
+        else input.close()
         val bound = input.bound(now)
         if (bound != setup.bound) {
             setup = setup.copy(bound = bound)
@@ -141,7 +144,7 @@ internal class CrownController(
         }
         val armed = input.armed(now)
         navigation.update(armed && CrownState.navigation(selected))
-        val reset = state.configure(focused, armed, navigation.active)
+        val reset = state.configure(focused, armed, navigation.active, input.observing(now))
         lease = if (armed) now + CrownState.LEASE_MS else 0
         if (reset || now >= nextReport) publish(reset)
     }
@@ -176,7 +179,7 @@ internal class CrownController(
     fun key(scan: Int, down: Boolean, repeat: Boolean): Boolean {
         val now = SystemClock.elapsedRealtime()
         if (!ready(now) || !state.key(scan, down, repeat, now)) return false
-        if (!repeat && !(scan == 172 && state.privateGuard)) publish()
+        if (!repeat) publish()
         return true
     }
 }

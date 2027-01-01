@@ -10,7 +10,7 @@ internal class CaptureLease {
     fun active(now: Long) = selection != 0 && now < deadline
 
     fun renew(flags: Int, sent: Long, now: Long): Boolean {
-        if (flags !in 1..63 || sent <= 0 || now - sent !in 0 until InputProtocol.TIMEOUT) return false
+        if (flags !in 1..127 || sent <= 0 || now - sent !in 0 until InputProtocol.TIMEOUT) return false
         if (selection != flags || !active(now)) buttons.reset(flags)
         selection = flags
         deadline = sent + InputProtocol.TIMEOUT

@@ -6,6 +6,46 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CrownTest {
+    @Test fun gazeSamplingIsIndependentOfPassthroughAndKeyObservation() {
+        val setup = SetupSnapshot(true, true, 0)
+        val eyes = PassthroughReport(false, false, false, true)
+        assertEquals(0, setup.flags(false, null) ushr 26)
+        assertEquals(2, setup.flags(false, eyes) ushr 26)
+        assertEquals(1, setup.flags(false, eyes.withFocus(false)) ushr 26)
+        val state = CrownState()
+        state.configure(true, true, observe = true)
+        state.key(114, true, false, 101)
+        val flags = ByteBuffer.wrap(setup.packet(state, false, eyes, ByteArray(16))).getInt(52)
+        assertEquals(2, flags ushr 26)
+        assertEquals(8, flags ushr 22 and 15)
+    }
+
+    @Test fun observationOnlyExtendsXhi2AndClearsOnBlur() {
+        val state = CrownState()
+        val setup = SetupSnapshot(true, true, 0)
+        fun read() = ByteBuffer.wrap(setup.packet(state, false, null, ByteArray(16)))
+        state.configure(true, true, observe = true)
+        assertTrue(state.key(172, true, false, 10))
+        assertTrue(state.key(115, true, false, 11))
+        val down = read()
+        assertEquals(4, down.getInt(4))
+        assertEquals(6, down.getInt(52) ushr 18 and 15)
+        assertEquals(6, down.getInt(52) ushr 22 and 15)
+        assertEquals(0L, down.getLong(32))
+        assertEquals(0L, down.getLong(40))
+        assertFalse(state.escape(4000))
+        assertTrue(state.key(172, false, false, 4001))
+        assertEquals(4, read().getInt(52) ushr 18 and 15)
+        assertEquals(6, read().getInt(52) ushr 22 and 15)
+        state.configure(false, true, observe = true)
+        assertEquals(0, read().getInt(52) ushr 17)
+        assertFalse(state.key(115, true, false, 4002))
+        state.configure(true, true, observe = true)
+        assertEquals(1, read().getInt(52) ushr 17)
+        state.accept(command(1, CrownState.PAUSE))
+        assertEquals(0, read().getInt(52) ushr 17)
+    }
+
     private fun command(serial: Int, action: Int) = (serial shl 6) or action
     private fun CrownState.report(grant: Boolean = true, bound: Boolean = true) =
         ByteBuffer.wrap(packet(grant, bound, false))

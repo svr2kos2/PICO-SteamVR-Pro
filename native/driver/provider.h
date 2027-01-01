@@ -419,6 +419,8 @@ class Provider final : public IServerTrackedDeviceProvider {
     uint64_t retryAt=0,lastTick=0;
     HMODULE proxy=nullptr;
     psvrp::fusion::Pulse pulse=nullptr;
+    using Buttons=unsigned (*)();
+    Buttons buttons=nullptr;
     bool pendingHands=false;
     unsigned ordinary=0,fallback=0;
     std::atomic<unsigned> rejected{};
@@ -446,6 +448,7 @@ class Provider final : public IServerTrackedDeviceProvider {
                 if (owned) {
                     std::lock_guard guard(handPublisher);
                     pulse=callback;
+                    buttons=reinterpret_cast<Buttons>(GetProcAddress(proxy,"PSVRPFusionButtonsV1"));
                 }
             }
         }
@@ -533,6 +536,8 @@ class Provider final : public IServerTrackedDeviceProvider {
             const auto result=pulse?pulse(frame,values,now,visibility):0u;
             for (int i=0;i<2;++i) command[i]=psvrp::fusion::LaserControl::unpack(result,i);
             const auto sources=fallback | (result&0xffffu);
+            const auto held=buttons ? buttons() : 0u;
+            pvr1::Atomic(mapping->slot().controller_buttons).store(held,std::memory_order_release);
             pvr1::Atomic(mapping->slot().fusion_sources).store(sources,std::memory_order_release);
             // Registration may have been accepted before a deferred Activate
             // failed. Add the ordinary fallback only on the server thread.
@@ -595,6 +600,7 @@ public:
             std::lock_guard guard(handPublisher);
             reader.reset();
             pulse=nullptr;
+            buttons=nullptr;
             fallback=ordinary=0;
             rejected=0;
             visibility=psvrp::fusion::unchanged;

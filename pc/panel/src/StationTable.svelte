@@ -75,7 +75,7 @@
               </span>
             </td>
             <td>{poseState(station)}</td>
-            <td class="uncertainty" title={uncertainty.title}>{uncertainty.text}</td>
+            <td class="uncertainty" data-tooltip={uncertainty.title}>{uncertainty.text}</td>
             <td>
               {#if hasPose}
                 <button class="link" aria-expanded={open} aria-label={station.serial + " 位置与朝向"}

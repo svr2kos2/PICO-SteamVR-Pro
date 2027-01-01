@@ -101,6 +101,10 @@ impl Sender {
         }
     }
 
+    pub(super) fn parameter_count(&self) -> Option<usize> {
+        self.last.as_ref()?.parameters.as_ref().map(|p| p.count())
+    }
+
     pub(super) fn stop(&mut self) {
         self.release();
         self.watch = None;

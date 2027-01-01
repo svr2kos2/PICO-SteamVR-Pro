@@ -51,7 +51,6 @@ impl Bindings {
         }))
     }
 
-    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.entries.len()
     }

@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
-  import { invoke, isTauri } from "@tauri-apps/api/core";
+  import { onMount, tick, untrack } from "svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowLeft, ArrowRight, Box, CircleAlert, Check, LayoutDashboard,
-    Hand, Monitor, RefreshCw, Scan, Server, Settings, Share2, SlidersHorizontal, Wifi,
+    Hand, Minus, Monitor, Scan, Server, Settings, Share2, SlidersHorizontal, Wifi, X,
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
@@ -12,8 +13,10 @@
   import AlignmentSettings from "./AlignmentSettings.svelte";
   import AudioSettings from "./AudioSettings.svelte";
   import Help from "./Help.svelte";
+  import { installTooltips } from "./tooltips";
   import InputSettings from "./InputSettings.svelte";
   import Overview from "./Overview.svelte";
+  import { appendSample, sample, type Sample } from "./streamMetrics";
   import SessionCard from "./SessionCard.svelte";
   import PassthroughSettings from "./PassthroughSettings.svelte";
   import Lab from "./Lab.svelte";
@@ -23,12 +26,19 @@
   type Page = "overview" | "audio" | "video" | "input" | "environment" | "settings";
   type Section = "passthrough" | "anchors";
   let page = $state<Page>("overview");
-  const trail = $state<{ page: Page; top: number; focus: string }[]>([]);
+  let content: HTMLElement;
+  let origin = $state<{ page: Page; top: number; focus: string } | null>(null);
   let core = $state.raw<Snapshot | null>(null);
+  let history = $state.raw<Sample[]>([]);
   let audio = $state<Audio>({
     downlink: false, uplink: false, device_id: null, output_id: null, mic_source: "UNPROCESSED",
   });
-  let lastCheck = $state("");
+  type StreamUpdate = Pick<Snapshot, "phase" | "peer"> &
+    Pick<NonNullable<Snapshot["stream"]>, "fps" | "encode_us" | "frames" | "dropped" | "telemetry">;
+  let visible = $state(document.visibilityState === "visible");
+  let subscribed = $state(false);
+  let syncRequested = $state(false);
+  const watchEnabled = $derived(visible && core !== null);
   let loading = $state(false);
   let saving = $state(false);
   let videoDraft = $state.raw<Video | null>(null);
@@ -90,14 +100,15 @@
     if (core?.index_fusion !== value.index_fusion || core?.fusion_preset !== value.fusion_preset) settingErrors.index_fusion = "";
     if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
     if (core?.phase !== value.phase) faceError = dialError = passthroughError = "";
+    const newSession = core?.phase !== value.phase || core?.peer !== value.peer;
+    if (newSession) history = [];
+    if (value.phase === "streaming" && value.stream && (newSession || !subscribed)) {
+      history = appendSample(history, sample(value.stream));
+    }
     core = value;
     if (sync) audio = preferences(value);
     restartError = "";
     failed = "";
-  }
-
-  function stamp() {
-    lastCheck = new Date().toLocaleTimeString("zh-CN", { hour12: false });
   }
 
   async function refresh(manual = false) {
@@ -122,6 +133,7 @@
     } catch (error) {
       if (ticket === mine) {
         core = null;
+        history = [];
         const reason = typeof error === "string" ? error : error instanceof Error ? error.message : "";
         // A generic pipe error on a later poll must not hide the launch failure.
         if (reconnect) restartError = reason || "无法启动串流核心。";
@@ -134,7 +146,6 @@
     } finally {
       if (ticket === mine) {
         loading = false;
-        stamp();
       }
     }
   }
@@ -147,7 +158,6 @@
     streamError = "";
     try {
       applySnapshot(await invoke<Snapshot>(canStart ? "start_stream" : "stop_stream"));
-      stamp();
     } catch (error) {
       streamError = typeof error === "string" ? error : "操作未完成，请刷新状态。";
     } finally {
@@ -198,9 +208,8 @@
         ? await invoke<Snapshot>(settingCommands[key], { enabled: !core[key] })
         : await invoke<Snapshot>("set_fusion_preset", { preset });
       applySnapshot(updated);
-      stamp();
     } catch (error) {
-      settingErrors[key] = typeof error === "string" ? error : "未能确认设置，请刷新状态。";
+      settingErrors[key] = typeof error === "string" ? error : "未能确认设置，请稍后重试。";
     } finally {
       switching = false;
     }
@@ -218,9 +227,8 @@
         ? await invoke<Snapshot>("set_auto_wireless_adb", { enabled: !wirelessAdb.automatic })
         : await invoke<Snapshot>("enable_wireless_adb");
       applySnapshot(updated);
-      stamp();
     } catch (error) {
-      wirelessAdbError = typeof error === "string" ? error : "无线 ADB 操作未完成，请刷新状态。";
+      wirelessAdbError = typeof error === "string" ? error : "无线 ADB 操作未完成，请稍后重试。";
     } finally {
       switching = false;
     }
@@ -244,45 +252,43 @@
     try {
       // Cancelling the native file picker leaves the confirmed state intact.
       const updated = await invoke<Snapshot | null>(command, args);
-      if (updated) {
-        applySnapshot(updated);
-        stamp();
-      }
+      if (updated) applySnapshot(updated);
       return !!updated;
     } catch (error) {
-      if (command === "set_face") faceError = typeof error === "string" ? error : "面部追踪设置未更新，请刷新状态。";
-      else if (dial) dialError = typeof error === "string" ? error : "头显按键设置未更新，请刷新状态。";
-      else gestureError = typeof error === "string" ? error : "手势设置未更新，请刷新状态。";
+      if (command === "set_face") faceError = typeof error === "string" ? error : "面部追踪设置未更新，请稍后重试。";
+      else if (dial) dialError = typeof error === "string" ? error : "头显按键设置未更新，请稍后重试。";
+      else gestureError = typeof error === "string" ? error : "手势设置未更新，请稍后重试。";
       return false;
     } finally {
       switching = false;
     }
   }
 
-  async function navigate(next: Page, section?: Section) {
-    if (next !== page) {
-      trail.push({ page, top: window.scrollY, focus: document.activeElement?.id ?? "" });
-      page = next;
-    }
+  function selectPage(next: Page) {
+    if (next === page) return;
+    origin = null;
+    page = next;
+    content.scrollTop = 0;
+  }
+
+  async function showSection(section: Section) {
+    origin = page === "input"
+      ? { page, top: content.scrollTop, focus: document.activeElement?.id ?? "" }
+      : null;
+    page = "environment";
+    content.scrollTop = 0;
     await tick();
-    if (!section) {
-      window.scrollTo(0, 0);
-      return;
-    }
     document.getElementById(section + "-title")?.focus({ preventScroll: true });
     document.getElementById(section + "-settings")?.scrollIntoView({ block: "start" });
   }
 
-  function showSection(section: Section) {
-    return navigate("environment", section);
-  }
-
   async function goBack() {
-    const last = trail.pop();
+    const last = origin;
     if (!last) return;
+    origin = null;
     page = last.page;
     await tick();
-    window.scrollTo(0, last.top);
+    content.scrollTop = last.top;
     if (last.focus) document.getElementById(last.focus)?.focus({ preventScroll: true });
   }
 
@@ -294,9 +300,8 @@
     passthroughError = "";
     try {
       applySnapshot(await invoke<Snapshot>(command, args));
-      stamp();
     } catch (error) {
-      passthroughError = typeof error === "string" ? error : "无法确认头显设置，请刷新状态。";
+      passthroughError = typeof error === "string" ? error : "无法确认头显设置，请稍后重试。";
     } finally {
       switching = false;
     }
@@ -307,7 +312,7 @@
     // the open dialog consumes it, never replace the main snapshot with it.
     const snapshot = await invoke<Snapshot>("alignment_details", { target });
     const details = snapshot.alignment?.details;
-    if (!details || details.target !== target) throw "锚点已变化，请刷新后重试。";
+    if (!details || details.target !== target) throw "锚点已变化，请稍后重试。";
     return details;
   }
 
@@ -319,10 +324,9 @@
     alignmentError = "";
     try {
       applySnapshot(await invoke<Snapshot>(command, args));
-      stamp();
       return true;
     } catch (error) {
-      alignmentError = typeof error === "string" ? error : "空间对齐操作未完成，请刷新状态。";
+      alignmentError = typeof error === "string" ? error : "空间对齐操作未完成，请稍后重试。";
       return false;
     } finally {
       switching = false;
@@ -359,7 +363,6 @@
     loading = false;
     try {
       applySnapshot(await invoke<Snapshot>("set_lab", { settings }));
-      stamp();
     } finally {
       saving = false;
     }
@@ -380,7 +383,6 @@
     loading = false;
     try {
       applySnapshot(await invoke<Snapshot>("set_video", { settings }));
-      stamp();
     } catch (error) {
       if (videoDraft === settings) {
         videoError = typeof error === "string" ? error : "画面设置保存失败，请重试。";
@@ -400,7 +402,6 @@
     try {
       const value = await invoke<Snapshot>("set_audio", { settings: $state.snapshot(audio) });
       applySnapshot(value, true);
-      stamp();
       message = "音频设置已保存";
       saved = true;
     } catch (error) {
@@ -410,171 +411,195 @@
     }
   }
 
-  // The driver replies asynchronously. Refresh the active values promptly
-  // without increasing idle polling or writing another setting.
-  $effect(() => {
-    if (page !== "video" || !core || !applyingVideo(core)) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, 250);
-    return () => window.clearInterval(timer);
-  });
-
+  onMount(installTooltips);
   onMount(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, 3000);
-    const visible = () => {
-      if (document.visibilityState === "visible") void refresh();
+    if (visible) void refresh();
+    const visibilityChanged = () => {
+      visible = document.visibilityState === "visible";
+      if (visible) void refresh();
+      else history = [];
     };
-    document.addEventListener("visibilitychange", visible);
+    document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       ++ticket;
       window.clearTimeout(videoTimer);
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", visible);
+      document.removeEventListener("visibilitychange", visibilityChanged);
     };
   });
 
-  // Poll rapidly only while the active page needs live input or ADB progress.
+  // The core sends phase/peer changes immediately, plus one sample per second.
+  // Reconcile changes with a full snapshot so capabilities and controls switch
+  // together. A push during a write must not overwrite the user's draft.
   $effect(() => {
-    const input = page === "input" && (core?.phase === "streaming" || core?.headset_setup?.busy);
-    if (!input && !(page === "settings" && wirelessAdb?.busy)) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, 300);
-    return () => window.clearInterval(timer);
+    if (!watchEnabled || !isTauri()) return;
+    let disposed = false;
+    let retry: number | undefined;
+    function disconnected() {
+      if (disposed) return;
+      if (subscribed) syncRequested = true;
+      subscribed = false;
+      retry = window.setTimeout(connect, 3000);
+    }
+    function connect() {
+      const channel = new Channel<StreamUpdate | null>(update => {
+        if (disposed) return;
+        if (!update) return disconnected();
+        subscribed = true;
+        const { phase, peer, ...metrics } = update;
+        if (phase !== core?.phase || peer !== core.peer) {
+          syncRequested = true;
+        } else if (phase === "streaming" && core.stream) {
+          const stream = { ...core.stream, ...metrics };
+          core = { ...core, stream };
+          history = appendSample(history, sample(stream));
+        }
+      });
+      void invoke("watch_stream", { channel }).catch(disconnected);
+    }
+    // A synchronous first sample must not make this effect track the snapshot.
+    untrack(connect);
+    return () => {
+      disposed = true;
+      window.clearTimeout(retry);
+      subscribed = false;
+      void invoke("unwatch_stream").catch(() => {});
+    };
   });
 
   $effect(() => {
-    if (page !== "video" || !core?.lab || core.phase !== "streaming") return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, 1000);
-    return () => window.clearInterval(timer);
+    if (!syncRequested || !visible || loading || saving || switching) return;
+    syncRequested = false;
+    void refresh();
   });
 
-  // Track APK confirmations and anchor states on the environment tab.
+  // Keep slow-changing settings and device inventories current. Use just one
+  // timer, selecting the fastest cadence needed by the visible controls.
+  const pollMs = $derived.by(() => {
+    if (page === "video" && core && applyingVideo(core)) return 250;
+    if (page === "input" && (core?.phase === "streaming" || core?.headset_setup?.busy)) return 300;
+    if (page === "settings" && wirelessAdb?.busy) return 300;
+    if (page === "environment") {
+      const stations = core?.alignment && steamVrRunning;
+      const headset = core?.headset_setup && (core.phase === "streaming" || core.headset_setup.arm_sync_busy);
+      if (stations || headset) return core?.alignment?.manual ? 200 : 750;
+    }
+    return !subscribed && core?.phase === "streaming" ? 1000 : 3000;
+  });
   $effect(() => {
-    const stations = page === "environment" && core?.alignment && steamVrRunning;
-    const headset = page === "environment" && core?.headset_setup &&
-      (core.phase === "streaming" || core.headset_setup.arm_sync_busy);
-    if (!stations && !headset) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, core?.alignment?.manual ? 200 : 750);
+    if (!visible) return;
+    const timer = window.setInterval(() => void refresh(), pollMs);
     return () => window.clearInterval(timer);
   });
 </script>
 
 <header>
-  <div class="bar">
-    <div class="brand">
-      <button class="back" aria-label="返回" title="返回" disabled={!trail.length} onclick={goBack}>
-        <ArrowLeft size={18} /><span>返回</span>
+  <div class="bar" data-tauri-drag-region="deep">
+    <div class="back-slot" inert={!origin} aria-hidden={!origin}>
+      <button class="back" aria-label="返回" data-tooltip="返回到输入" onclick={goBack}>
+        <ArrowLeft size={20} />
       </button>
-      <img src={mark} alt="" width="35" height="35" />
+    </div>
+    <div class="brand">
+      <img src={mark} alt="" draggable="false" width="30" height="30" />
       PICO SteamVR Pro
     </div>
-    <nav aria-label="控制面板">
-      <button aria-current={page === "overview" ? "page" : undefined} onclick={() => navigate("overview")}>
-        <LayoutDashboard size={17} />概览
+    <div class="window-controls">
+      <button aria-label="最小化" data-tooltip="最小化" onclick={() => getCurrentWindow().minimize()}>
+        <Minus size={17} strokeWidth={1.6} />
       </button>
-      <button aria-current={page === "video" ? "page" : undefined} onclick={() => navigate("video")}>
-        <Monitor size={17} />画面
-        {#if videoError || core?.stream?.video_error}<span class="pending" aria-label="画面设置异常"></span>{/if}
+      <button class="close" aria-label="关闭" data-tooltip="关闭到托盘" onclick={() => getCurrentWindow().close()}>
+        <X size={17} strokeWidth={1.6} />
       </button>
-      <button aria-current={page === "audio" ? "page" : undefined} onclick={() => navigate("audio")}>
-        <SlidersHorizontal size={17} />音频
-        {#if dirty}<span class="pending" aria-label="有未保存的音频设置"></span>{/if}
-      </button>
-      <button aria-current={page === "input" ? "page" : undefined} onclick={() => navigate("input")}>
-        <Hand size={17} />输入
-      </button>
-      <button aria-current={page === "environment" ? "page" : undefined} onclick={() => navigate("environment")}>
-        <Scan size={17} />环境
-        {#if alignmentAlert || armAlert}<span class="pending warning" aria-label={alignmentAlert ? "空间对齐提醒" : "手臂透视提醒"}></span>{/if}
-      </button>
-      <button aria-current={page === "settings" ? "page" : undefined} onclick={() => navigate("settings")}>
-        <Settings size={17} />设置
-      </button>
-    </nav>
-    <div class={["connection", { online: !!core }]} role="status">
-      <span class="dot"></span>
-      {core ? "核心在线" : lastCheck ? "核心离线" : "正在检测"}
     </div>
   </div>
 </header>
 
-{#snippet settingsHeader(id: string, title: string)}
-  <div class="section-title">
-    <h1 {id}>{title}</h1>
-    <button class={core ? "read-status" : "link"}
-      aria-label={core ? (page === "audio" ? "重新检测" : "刷新状态") : "重新连接"}
-      title={core ? "重新读取串流状态、设置和音频设备" : "重新连接本机核心"}
-      disabled={loading || saving || switching} onclick={() => refresh(true)}>
-      <span class={{ spin: loading }}><RefreshCw size={16} /></span>
-      {#if !core}重新连接{/if}
-    </button>
+<nav aria-label="控制面板">
+  <button aria-current={page === "overview" ? "page" : undefined} onclick={() => selectPage("overview")}>
+    <LayoutDashboard size={17} />概览
+  </button>
+  <button aria-current={page === "video" ? "page" : undefined} onclick={() => selectPage("video")}>
+    <Monitor size={17} />画面
+    {#if videoError || core?.stream?.video_error}<span class="pending" aria-label="画面设置异常"></span>{/if}
+  </button>
+  <button aria-current={page === "audio" ? "page" : undefined} onclick={() => selectPage("audio")}>
+    <SlidersHorizontal size={17} />音频
+    {#if dirty}<span class="pending" aria-label="有未保存的音频设置"></span>{/if}
+  </button>
+  <button aria-current={page === "input" ? "page" : undefined} onclick={() => selectPage("input")}>
+    <Hand size={17} />输入
+  </button>
+  <button aria-current={page === "environment" ? "page" : undefined} onclick={() => selectPage("environment")}>
+    <Scan size={17} />环境
+    {#if alignmentAlert || armAlert}<span class="pending warning" aria-label={alignmentAlert ? "空间对齐提醒" : "手臂透视提醒"}></span>{/if}
+  </button>
+  <button aria-current={page === "settings" ? "page" : undefined} onclick={() => selectPage("settings")}>
+    <Settings size={17} />设置
+  </button>
+</nav>
+
+{#snippet offlineNotice(pending: string)}
+  <div class="notice" role="status">
+    <CircleAlert size={17}/><span>{failed || pending}</span>
+    {#if failed}
+      <button class="link" disabled={loading || saving || switching} onclick={() => refresh(true)}>重新连接</button>
+    {/if}
   </div>
 {/snippet}
 
-<main>
+<main bind:this={content}>
   {#if page === "overview"}
-    <SessionCard {core} {canStart} {loading} busy={saving || switching}
-      {failed} {streamError} {exitReminder} {toggleStream} refresh={() => refresh(true)} />
-    {#if alignmentAlert}
-      <div class="notice alignment-alert" role="alert" title={alignmentAlert.detail}>
+    <SessionCard {core} {steamVr} {canStart} {loading} busy={saving || switching}
+      {failed} {streamError} {exitReminder} {toggleStream} refresh={() => refresh(true)} navigate={selectPage} />
+    {#if alignmentAlert && core?.alignment?.applied}
+      <div class="notice alignment-alert" role="alert" data-tooltip={alignmentAlert.detail}>
         <CircleAlert size={17}/>{alignmentAlert.text}
         <button id="overview-anchors-link" class="link" onclick={() => showSection("anchors")}>查看锚点 <ArrowRight size={15}/></button>
       </div>
     {/if}
     {#if armAlert && headset?.armHint}
-      <div class="notice arm-alert" role="alert" title={armAlert}>
+      <div class="notice arm-alert" role="alert" data-tooltip={armAlert}>
         <CircleAlert size={17}/>{headset.armHint}
         <button id="overview-arms-link" class="link" onclick={() => showSection("passthrough")}>查看透视设置 <ArrowRight size={15}/></button>
       </div>
     {/if}
-    {#if core}
-      <Overview {core} {headset} {steamVr} {navigate} />
+    {#if core?.phase === "streaming"}
+      <Overview {core} {headset} {history} {visible} navigate={selectPage} />
     {/if}
   {:else if page === "video"}
-    <section class="settings picture" aria-labelledby="video-title">
-      {@render settingsHeader("video-title", "画面设置")}
+    <section class="settings picture" aria-label="画面设置">
       {#if core}
-        {#if core.lab}
-          <Lab {core} settings={core.lab} {setLab} busy={saving || switching || videoDraft !== null} />
-        {/if}
         <VideoSettings
           video={videoDraft ?? core.video} {core}
           {videoError} edit={editVideo} commit={commitVideo}
-        />
+        >
+          {#if core.lab}
+            <Lab {core} settings={core.lab} {setLab} busy={saving || switching || videoDraft !== null} />
+          {/if}
+        </VideoSettings>
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取画面设置。"}</div>
+        {@render offlineNotice("正在读取画面设置。")}
       {/if}
     </section>
   {:else if page === "input"}
-    <section class="settings input" aria-labelledby="input-title">
-      {@render settingsHeader("input-title", "输入设置")}
+    <section class="settings input" aria-label="输入设置">
       {#if core}
         <InputSettings {core} error={gestureError} {dialError} {faceError} busy={saving || switching} edit={editInput}
           {showSection}
           fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
       {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取输入设置。"}</div>
+        {@render offlineNotice("正在读取输入设置。")}
       {/if}
     </section>
   {:else if page === "environment"}
-    <section class="settings environment" aria-labelledby="environment-title">
-      {@render settingsHeader("environment-title", "环境设置")}
+    <section class="settings environment" aria-label="环境设置">
       {#if core?.passthrough && headset}
         <PassthroughSettings settings={core.passthrough} {headset} projection={projectionStatus(core)}
           streaming={core.phase === "streaming"}
           busy={saving || switching} error={passthroughError} edit={editHeadset}/>
       {/if}
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取环境设置。"}</div>
+        {@render offlineNotice("正在读取环境设置。")}
       {:else if core.alignment}
         <AlignmentSettings alignment={core.alignment} session={core.phase} {steamVrRunning} privateMode={steamVr.active ?? steamVr.saved}
           busy={saving || switching} error={alignmentError} edit={editAlignment} {readDetails}/>
@@ -583,10 +608,9 @@
       {/if}
     </section>
   {:else if page === "settings"}
-    <section class="settings general" aria-labelledby="settings-title">
-      {@render settingsHeader("settings-title", "通用设置")}
+    <section class="settings general" aria-label="通用设置">
       {#if !core}
-        <div class="notice" role="status"><CircleAlert size={17}/>{failed || "正在读取设置。"}</div>
+        {@render offlineNotice("正在读取设置。")}
       {:else}
         <div class="settings-card">
           <div class="option">
@@ -696,13 +720,13 @@
           </div>
         {/if}
       </div>
+      <p class="panel-version">PICO SteamVR Pro · v{version}</p>
     </section>
   {:else}
-    <section class="settings audio" aria-labelledby="audio-title">
-      {@render settingsHeader("audio-title", "音频设置")}
-      {#if !core && failed}
-        <div class="notice" role="status"><CircleAlert size={17} />{failed}</div>
-      {:else if core?.audio_error}
+    <section class="settings audio" aria-label="音频设置">
+      {#if !core}
+        {@render offlineNotice("正在读取音频设置。")}
+      {:else if core.audio_error}
         <div class="notice" role="alert"><CircleAlert size={17} />{core.audio_error}</div>
       {/if}
       <AudioSettings {core} {audio} busy={saving || switching}
@@ -730,8 +754,4 @@
       </div>
     </section>
   {/if}
-
-  <footer>
-    {#if lastCheck}上次检测 {lastCheck} · {/if}v{version}
-  </footer>
 </main>

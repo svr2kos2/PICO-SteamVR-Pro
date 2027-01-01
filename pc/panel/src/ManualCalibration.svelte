@@ -80,7 +80,7 @@
         <button class="link" disabled={busy} onclick={() => ending = null}>继续校准</button>
         <button class="secondary" disabled={busy} onclick={() => send({ action: "end", id: session.id })}>确认放弃</button>
       {:else}
-        <button class="secondary" disabled={busy} title="恢复之前的变换并解除实体手柄锁定"
+        <button class="secondary" disabled={busy} data-tooltip="恢复之前的变换并解除实体手柄锁定"
           onclick={() => !session.fitted && session.points.length
             ? ending = session.id : send({ action: "end", id: session.id })}>
           取消校准
@@ -111,10 +111,10 @@
         <div class="line">
           <strong>相对起点的偏移 · mm</strong>
           <button class="link" disabled={disabled || !session.ready}
-            title="将设备原点移到头显正前方 0.5 米" onclick={() => send({ action: "center", id: session.id })}>
+            data-tooltip="将设备原点移到头显正前方 0.5 米" onclick={() => send({ action: "center", id: session.id })}>
             <Locate size={15}/>移到眼前
           </button>
-          <button class="link" disabled={disabled} title="清除本轮微调，回到起点"
+          <button class="link" disabled={disabled} data-tooltip="清除本轮微调，回到起点"
             onclick={() => send({ action: "offset", id: session.id, offset_mm: [0, 0, 0] })}>
             <RotateCcw size={14}/>归零
           </button>

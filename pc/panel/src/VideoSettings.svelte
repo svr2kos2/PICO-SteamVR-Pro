@@ -1,5 +1,6 @@
 <script lang="ts">
   import { CircleAlert, Eye, Focus, Gauge, ScanLine } from "@lucide/svelte";
+  import type { Snippet } from "svelte";
   import Help from "./Help.svelte";
   import {
     applyingVideo, codecs, encoderPresets, gazeStatus, maxMbps, minMbps, picture, qualityLevels,
@@ -7,8 +8,9 @@
   } from "./model";
 
   let {
-    video, core, videoError, edit, commit,
+    video, core, videoError, edit, commit, children,
   }: {
+    children: Snippet;
     video: Video;
     core: Snapshot;
     videoError: string;
@@ -167,22 +169,25 @@
   </section>
 </div>
 
-<section class="settings-card quad">
-  <div class="title-line">
-    <h3 id="quad-label">OpenXR 四视图</h3>
-    <Help label="OpenXR 四视图" text="在支持的游戏中单独渲染注视区域，降低外围渲染负载。请将 SteamVR 设为默认 OpenXR 运行时，串流开始后再启动游戏。会话期间会临时注册四视图层，请避免同时启用其他四视图层。"/>
-  </div>
-  {#if active && core.phase === "streaming"}
-    <span class={["mode", { matched: stream?.quad_mode === "fixed" || stream?.quad_mode === "gaze" }]}>
-      {stream?.quad_mode === "gaze" ? "四视图 · 眼动跟随" : stream?.quad_mode === "fixed" ? "四视图 · 固定中心" : "普通双眼"}
+<div class="advanced">
+  <section class="settings-card quad">
+    <div class="title-line">
+      <h3 id="quad-label">OpenXR 四视图</h3>
+      <Help label="OpenXR 四视图" text="在支持的游戏中单独渲染注视区域，降低外围渲染负载。请将 SteamVR 设为默认 OpenXR 运行时，串流开始后再启动游戏。会话期间会临时注册四视图层，请避免同时启用其他四视图层。"/>
+    </div>
+    {#if active && core.phase === "streaming"}
+      <span class={["mode", { matched: stream?.quad_mode === "fixed" || stream?.quad_mode === "gaze" }]}>
+        {stream?.quad_mode === "gaze" ? "四视图 · 眼动跟随" : stream?.quad_mode === "fixed" ? "四视图 · 固定中心" : "普通双眼"}
+      </span>
+    {/if}
+    <span id="quad-note" class={{ pending: quadPending }}>
+      下次启动 SteamVR 时{quadPending ? (video.quad_views ? "开启" : "关闭") : "生效"}
     </span>
-  {/if}
-  <span id="quad-note" class={{ pending: quadPending }}>
-    下次启动 SteamVR 时{quadPending ? (video.quad_views ? "开启" : "关闭") : "生效"}
-  </span>
-  <button class="switch" role="switch" aria-labelledby="quad-label" aria-describedby="quad-note"
-    aria-checked={video.quad_views} onclick={() => selectOption({ quad_views: !video.quad_views })}></button>
-</section>
+    <button class="switch" role="switch" aria-labelledby="quad-label" aria-describedby="quad-note"
+      aria-checked={video.quad_views} onclick={() => selectOption({ quad_views: !video.quad_views })}></button>
+  </section>
+  {@render children()}
+</div>
 
 <div class="next" role="status">
   {#if active && core.phase === "streaming" && stream?.encoder_active}
@@ -223,18 +228,32 @@
   .stats small { color: #c2d6f8; margin-left: 10px; font-size: 12px; white-space: nowrap }
   .controls {
     --control-height: 54px; --row-gap: 14px;
+  }
+  .controls, .advanced {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px;
   }
   .controls .settings-card { padding-block: 16px 20px; margin: 0 }
   .quad {
-    display: flex; align-items: center; gap: 10px; padding-block: 12px; margin-top: 14px;
-    font-size: 13px;
+    display: grid; grid-template-columns: auto 1fr auto; align-items: center;
+    grid-template-areas: "label note toggle";
+    gap: 4px 10px; padding-block: 8px; min-height: 50px;
   }
+  .quad:only-child { grid-column: 1 / -1 }
+  .quad:has(.mode) { grid-template-areas: "label mode toggle" "note note toggle" }
   .quad h3 { font-size: 14px }
-  .quad .switch { margin-left: 0 }
-  .quad .mode, #quad-note { color: var(--secondary) }
-  #quad-note { margin-left: auto }
+  .quad .title-line { grid-area: label }
+  .quad .switch { grid-area: toggle; margin: 0 }
+  .quad .mode, #quad-note { color: var(--secondary); font-size: 12px }
+  .quad .mode { grid-area: mode }
+  #quad-note { grid-area: note }
   .quad .mode.matched, #quad-note.pending { color: var(--blue) }
+  @container page (min-width: 781px) {
+    .quad:not(:has(.mode)) #quad-note { justify-self: end }
+  }
+  @container page (max-width: 780px) {
+    .quad { grid-template-areas: "label label toggle" "note note toggle"; padding-inline: 14px }
+    .quad:has(.mode) { grid-template-areas: "label label toggle" "mode mode toggle" "note note toggle" }
+  }
   .heading { justify-content: space-between; margin-bottom: var(--row-gap); flex-wrap: wrap }
   .heading .tile { width: 30px; height: 30px }
   .shading { font-size: 12px; color: var(--secondary) }
@@ -293,26 +312,22 @@
   .next strong { font-weight: 550; color: var(--blue) }
   @media (max-width: 820px) {
     .metrics { padding: 16px 18px }
-    .controls { gap: 12px; margin-top: 12px }
+    .controls, .advanced { gap: 12px; margin-top: 12px }
     .controls .settings-card { padding-inline: 14px }
     .stats small { margin-left: 0; display: block; margin-top: 3px }
   }
   @media (max-width: 700px) {
-    .quad { font-size: 12px; padding-inline: 14px }
     .line { font-size: 13px; gap: 5px }
     .shading span { margin-left: 0 }
   }
   @media (max-width: 600px) {
-    .quad { flex-wrap: wrap }
-    .quad .switch { margin-left: auto }
-    #quad-note { order: 1; width: 100% }
-    .controls { grid-template-columns: 1fr }
+    .controls, .advanced { grid-template-columns: 1fr }
     .stats { grid-template-columns: 1fr 1fr; gap: 14px }
     .stats > div:last-child { border: none; padding: 0; grid-column: 1 / -1 }
     .stats small { display: inline-block; margin-left: 10px }
   }
   @media (max-height: 640px) {
-    .quad { padding-block: 7px; margin-top: 10px }
+    .advanced { margin-top: 10px }
     .metrics { padding-block: 10px }
     .headline { margin-bottom: 8px }
     .controls { --row-gap: 9px; margin-top: 12px }
@@ -334,7 +349,7 @@
     .choices span { gap: 0 }
   }
   @media (max-height: 540px) {
-    .quad { padding-block: 4px; margin-top: 6px }
+    .advanced { margin-top: 6px }
     .metrics { padding-block: 6px }
     .headline { margin-bottom: 5px }
     .controls { --row-gap: 5px }

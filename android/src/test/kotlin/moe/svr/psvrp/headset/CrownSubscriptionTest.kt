@@ -6,6 +6,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CrownSubscriptionTest {
+    @Test fun oldCompanionCanConfirmCaptureButCannotClaimPassiveSupport() {
+        val sub = CrownSubscription()
+        sub.change(InputProtocol.OBSERVE)
+        assertTrue(sub.status(sub.token, 0, 100, 101))
+        assertFalse(sub.armed(101))
+        sub.change(InputProtocol.OBSERVE or 2)
+        assertFalse(sub.status(sub.token, 1, 102, 103))
+        assertTrue(sub.status(sub.token, 2, 102, 103))
+        assertTrue(sub.armed(103))
+        assertFalse(sub.observing(103))
+        sub.change(InputProtocol.OBSERVE)
+        assertTrue(sub.status(sub.token, InputProtocol.OBSERVE, 104, 105))
+        assertTrue(sub.observing(105))
+        assertFalse(sub.observing(354))
+    }
+
     @Test fun onlyTheCurrentBridgeAndExactSelectionCanArmCapture() {
         val sub = CrownSubscription()
         sub.change(16)

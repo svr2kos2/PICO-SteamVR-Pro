@@ -259,6 +259,7 @@ void laserTrigger() {
     input.select(1,true);
     input.UpdateBooleanComponent(host.paths.at({left,"/input/trigger/touch"}),true,0);
     input.UpdateBooleanComponent(host.paths.at({right,"/input/a/click"}),true,0);
+    check(input.buttonState()==0x80018000u,"only right A clicked, left trigger touch is not a press");
     input.UpdateScalarComponent(axis,.64f,-.012);
     check(input.pressed(0) && host.values.at(axis)==.64f && host.lastOffset==-.012,
           "ordinary input unchanged below laser switch threshold");
@@ -268,9 +269,11 @@ void laserTrigger() {
     input.UpdateScalarComponent(axis,.65f,0);
     expect(0,true,1);
     input.UpdateBooleanComponent(click,true,-.003);
+    check(input.buttonState()==0x80018004u,"two independent physical click masks");
     check(host.values.at(click)==1 && host.lastOffset==-.003,"click forwarded independently of analog");
     input.UpdateScalarComponent(axis,1.f,0);
     input.UpdateBooleanComponent(click,false,0);
+    check(input.buttonState()==0x80018000u,"analog trigger pressure does not retain click");
     input.UpdateScalarComponent(axis,.61f,0);
     expect(0,true,1);
     input.UpdateBooleanComponent(otherClick,true,0);

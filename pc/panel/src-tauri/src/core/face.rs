@@ -13,6 +13,8 @@ pub(super) struct Report {
     route: Route,
     eye_active: Option<bool>,
     face_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameter_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -52,7 +52,7 @@ struct Bridge final : Receiver {
         floorUpdate=method("floorUpdate","(IIF)V");
         floorPlanesAllowed=method("floorPlanesAllowed","()Z");
         supportArms=method("supportArmPassthrough","()Z");
-        passthroughShown=method("passthroughShown","(ZZZ)V");
+        passthroughShown=method("passthroughShown","(ZZZZ)V");
         meta=env->NewFloatArray(metaCount);
         sample=env->NewFloatArray(11);
         joints=env->NewFloatArray(2*HandSample::stride);
@@ -216,6 +216,7 @@ struct Client {
     ArmLayer arms;
     size_t armGate=0;
     bool armFailed=false, allowClearMask=true;
+    bool samplingEyes=false;
     int64_t retryArmStop=0;
     VideoMix mix;
     bool controls=false,alphaBlend=false;
@@ -620,8 +621,9 @@ struct Client {
         auto get=[&](XrTime t) {
             return xrLocateSpace(head,world,t,&sample)==XR_SUCCESS && valid(sample.locationFlags);
         };
+        samplingEyes=focused && gaze.active() && bridge.eyeAllowed();
         if (get(time+predictionMs*1000000LL) || (predictionMs && get(time))) {
-            const bool eyes=focused && gaze.active() && bridge.eyeAllowed();
+            const bool eyes=samplingEyes;
             const bool trackHands=focused && handsReady && bridge.handsAllowed();
             XrActiveActionSet sets[2]{};
             XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO,nullptr,0,sets};
@@ -791,12 +793,13 @@ struct Client {
             // Report accepted submissions, not the requested mix or merely a created layer.
             const bool shown=focused && result==XR_SUCCESS && end.layerCount && end.layers==headers;
             const bool armShown=shown && arms.active();
-            const int report=int(shown) | (int(armShown)<<1) | (int(armFailed)<<2);
+            const bool sampling=focused && samplingEyes;
+            const int report=int(shown) | (int(armShown)<<1) | (int(armFailed)<<2) | (int(sampling)<<3);
             if (previousPassthrough!=report) {
                 INFO("XR presentation shown=%d arms=%d clearMask=%d result=%d",shown,armShown,
                      shown && !armShown && armGate && allowClearMask && !armFailed,int(result));
                 bridge.env->CallVoidMethod(bridge.activity,bridge.passthroughShown,jboolean(shown),
-                                           jboolean(armShown),jboolean(armFailed));
+                                           jboolean(armShown),jboolean(armFailed),jboolean(sampling));
                 bridge.check();
                 previousPassthrough=report;
             }

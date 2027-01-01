@@ -83,6 +83,9 @@ fn projection_request_and_receipt_are_independent_of_optics_and_socket_reset() {
 fn fusion_sources_share_one_word_after_the_shutdown_request() {
     fixture(|mem, _| {
         assert_eq!(mem.fusion_sources(), [0, 0]);
+        assert_eq!(mem.controller_buttons(), [None, None]);
+        mem.word(TRAILER + 684).store(0x8004_8000, Release);
+        assert_eq!(mem.controller_buttons(), [Some(0), Some(4)]);
         mem.word(QUIT_PID).store(1234, Release);
         for (word, expected) in [(0xfedc_0201, [1, 2]), (0x0304, [4, 3]), (0x0500, [0, 5])] {
             mem.word(TRAILER + 620).store(word, Release);

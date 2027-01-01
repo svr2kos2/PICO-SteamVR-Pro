@@ -1,15 +1,23 @@
 <script lang="ts">
-  import { ChevronRight, Hand, Headphones, Monitor, Scan, Settings } from "@lucide/svelte";
+  import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+  import { ChevronRight, Eye, Hand, Monitor, Scan, Mic, Volume2, RectangleGoggles, ScanFace, BicepsFlexed } from "@lucide/svelte";
   import {
-    alignmentPhase, alignmentPhases, audioSummary, codecs, direction, encoderPresets, fusionOptions,
-    picture, qualityLevels, type headsetReport, type Snapshot, type steamVrMode,
+    alignmentPhase, alignmentPhases, audioSummary, codecs, direction, encoderPresets, faceStatus, gazeIndicator,
+    picture, qualityLevels, type headsetReport, type Snapshot,
   } from "./model";
 
-  type Destination = "video" | "audio" | "input" | "environment" | "settings";
-  let { core, headset, steamVr, navigate }: {
+  import { fade } from "svelte/transition";
+  import Performance from "./Performance.svelte";
+  import type { Sample } from "./streamMetrics";
+
+  import { faceSummary, gestureStatus, handStatus, keys, type InputUpdate } from "./inputStatus";
+
+  type Destination = "video" | "audio" | "input" | "environment";
+  let { core, headset, history, visible, navigate }: {
     core: Snapshot;
+    visible: boolean;
+    history: Sample[];
     headset: ReturnType<typeof headsetReport> | null;
-    steamVr: ReturnType<typeof steamVrMode>;
     navigate: (page: Destination) => void;
   } = $props();
 
@@ -22,199 +30,264 @@
   const outputState = $derived(direction(core, "downlink"));
 
   const live = $derived(core.phase === "streaming" ? core.stream : null);
-  const fusion = $derived.by(() => {
-    const preset = core.stream?.fusion_preset ?? core.fusion_preset;
-    if (preset) return fusionOptions(core).names.get(preset) ?? "预设不可用";
-    return core.index_fusion == null ? "—" : core.index_fusion ? "已开启" : "已关闭";
-  });
   const modules = $derived(core.gestures?.modules);
   const alignment = $derived(core.alignment);
-  const privateMode = $derived(steamVr.active ?? steamVr.saved);
-  const alignmentState = $derived.by(() => {
-    if (!alignment) return "—";
-    if (!alignment.enabled) return "已关闭";
-    if (privateMode) return "私有实例不支持";
-    return alignmentPhases[alignmentPhase(alignment)] ?? "未知";
+  const micState = $derived(direction(core, "uplink"));
+  const resolution = $derived(quality ? picture(quality).render : "—");
+
+  let input = $state.raw<InputUpdate | null>(null);
+  const peer = $derived(visible && live ? core.peer : null);
+  const face = $derived(input?.face ?? core.face);
+  const gaze = $derived(gazeIndicator(input?.gaze_active ?? live?.gaze_active ?? false,
+    input ? input.gaze_sampling : headset?.report?.gaze_sampling));
+  const gestures = $derived(gestureStatus(live?.hands_enabled ? core.gestures : undefined, input));
+  const headsetKeys = $derived(keys(input ? input.headset_buttons :
+    live?.headset_input?.live && live.headset_input.intercept ? live.headset_input.held : null, true));
+  const dialPressed = $derived(headsetKeys?.includes("旋钮") ?? false);
+  const turn = $derived(input?.dial_turn ?? 0);
+  const dialLabel = $derived(turn > 0 ? "旋钮顺时针" : turn < 0 ? "旋钮逆时针" : "旋钮");
+  const opacity = $derived(input?.passthrough_pct ?? (headset?.active === false ? 0 : null));
+  const arms = $derived(input ? input.arm_active : headset?.report?.arm_active);
+  const shown = $derived(input ? input.passthrough_shown : headset?.active);
+  const armFailed = $derived(input?.arm_unavailable || headset?.armIssue);
+  const armStage = $derived(input?.arm_only || (arms && !opacity));
+  const inactive = $derived(armStage ? !arms && armFailed : opacity && shown === false);
+  const stage = $derived.by(() => {
+    if (armStage) {
+      if (arms) return "手臂透视";
+      return armFailed ? "手臂透视未生效" : "手臂透视待确认";
+    }
+    if (opacity) return shown === false ? "全景未生效" : "全景透视";
+    if (shown) return "透视已开启";
+    return opacity === 0 ? "透视关闭" : "透视度未知";
   });
-  const passthrough = $derived.by(() => {
-    if (!core.passthrough) return "—";
-    if (headset?.report?.arm_active) return "手臂透视";
-    if (headset?.active) return "全景透视";
-    if (!core.passthrough.enabled) return "已关闭";
-    if (headset?.supported === false) return "不支持";
-    if (headset?.active === false) return "全虚拟画面";
-    return live ? "未回报" : "已启用";
+  const gestureError = $derived(core.gestures?.error || modules?.find(m => m.error)?.error);
+
+  // A separate, change-only channel keeps input feedback off the 1 Hz charts.
+  $effect(() => {
+    const address = peer;
+    if (!address || !isTauri()) return;
+    let disposed = false;
+    let retry: number | undefined;
+    function disconnected() {
+      if (disposed) return;
+      input = null;
+      retry = window.setTimeout(connect, 3000);
+    }
+    function connect() {
+      const channel = new Channel<InputUpdate | null>(next => {
+        if (disposed) return;
+        if (!next) return disconnected();
+        input = next.peer === address ? next : null;
+      });
+      void invoke("watch_inputs", { channel }).catch(disconnected);
+    }
+    connect();
+    return () => {
+      disposed = true;
+      input = null;
+      window.clearTimeout(retry);
+      void invoke("unwatch_inputs").catch(() => {});
+    };
   });
 </script>
 
-{#snippet heading(page: Destination, Icon: typeof Monitor, title: string, note = "")}
-  <h2>
-    <button id={"open-" + page} aria-label={page === "settings" ? title : title + "设置"} onclick={() => navigate(page)}>
-      <span class="icon"><Icon size={18} /></span>
-      {title}{#if note}<small>{note}</small>{/if}
-      <ChevronRight size={17} />
-    </button>
-  </h2>
+{#snippet feedback(pressed: string[] | null, side: number | null)}
+  <span class="feedback">
+    {#each pressed ?? [] as key (key)}
+      <kbd out:fade={{ duration: 350 }}>{key}</kbd>
+    {/each}
+    {#each gestures.filter(g => g.side === side) as g (g.id)}
+      <span class={["gesture", { released: g.released }]}>{g.label}</span>
+    {/each}
+  </span>
 {/snippet}
 
-<div class="overview">
-  <section id="overview-video" aria-label="画面">
-    {@render heading("video", Monitor, "画面", active ? "本次会话" : "已保存")}
-    <dl>
-      <dt title="SteamVR 推荐渲染尺寸">单眼分辨率</dt>
-      <dd>{#if quality}{picture(quality).render}<span class="detail">{quality.name}</span>{:else}—{/if}</dd>
-      <dt>目标码率</dt><dd>{video.mbps} Mbps</dd>
-      <dt>编码格式</dt><dd>{codec?.name}<span class="detail">{codec?.detail}</span></dd>
-      <dt>编码质量</dt><dd>{preset?.name}<span class="detail">{preset?.detail}</span></dd>
-    </dl>
-  </section>
+{#snippet sound(label: string, name: string, state: string, mode = "")}
+  <span class={["sound", { online: state === "传输中", warning: state === "设备不可用" || state === "未传输" }]}
+    data-tooltip={[label, name, mode, state].filter(Boolean).join(" · ")} aria-label={label + " · " + state} role="img">
+    {#if mode}<Mic size={17}/>{:else}<Volume2 size={17}/>{/if}
+    <i class="dot"></i>
+    {#if state === "设备不可用" || state === "未传输"}{state}{/if}
+  </span>
+{/snippet}
 
-  <section id="overview-audio" aria-label="音频">
-    {@render heading("audio", Headphones, "音频")}
-    <dl>
-      <dt>输出设备</dt>
-      <dd title={audio.output + " · " + outputState}>
-        {#if core.downlink_active}<span class="online" role="img" aria-label={outputState}><i class="dot"></i></span>{/if}
-        <span class="name">{audio.output}</span>
-        {#if !core.downlink_active && (!core.downlink || live) && outputState !== audio.output}
-          <span class="detail">{outputState}</span>
-        {/if}
-      </dd>
-      <dt>输入设备</dt><dd><span class="name" title={audio.input}>{audio.input}</span></dd>
-      <dt>麦克风</dt>
-      <dd class={{ online: core.uplink_active }}>{#if core.uplink_active}<i class="dot"></i>{/if}{direction(core, "uplink")}</dd>
-      <dt>处理模式</dt><dd>{audio.mode}</dd>
-    </dl>
-  </section>
-
-  <section id="overview-input" aria-label="输入">
-    {@render heading("input", Hand, "输入")}
-    <dl>
-      <dt>手部追踪</dt>
-      <dd title="显示头显的手部追踪状态。手柄接管情况见输入页的「手柄自动融合」。">
-        {#if !live}等待串流
-        {:else if !live.hands_enabled}<span title="请在头显上允许手部追踪后重新连接">未启用</span>
-        {:else}
+{#if live}
+  <div class="overview">
+    <div class="performance"><Performance stream={live} {history} /></div>
+    <div class="devices">
+      <button id="overview-input" aria-label="输入设置" onclick={() => navigate("input")}>
+        <span class="hands">
           {#each ["左手", "右手"] as hand, side}
-            {const tracked = $derived(live.hands_active[side])}
-            <span class={["badge", { online: tracked }]}><i class="dot"></i>{hand}{tracked ? "已追踪" : "未追踪"}</span>
+            {const info = $derived(handStatus(live, input, side))}
+            {const description = $derived(hand + " · " + info.label)}
+            <span class="hand">
+              <span class={["source", { tracked: info.tracked, warning: info.physical && !info.tracked }]}
+                role="img" data-tooltip={description} aria-label={description}>
+                {#if info.physical}
+                  <svg viewBox="0 0 36 36" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.8" aria-hidden="true">
+                    <g transform="rotate(-24 18 18)">
+                      <path d="M11 17C4 8 10 3 18 3s14 5 7 14l-3 12c-1 5-7 5-8 0Z"/>
+                      <path d="M11 17q7 5 14 0"/>
+                      <circle cx="15" cy="10" r="3"/><circle cx="22" cy="10" r="1"/><circle cx="20" cy="14" r="1"/>
+                    </g>
+                  </svg>
+                {:else}<Hand size={15} strokeWidth={2.2}/>{/if}
+              </span>
+              {@render feedback(info.buttons, side)}
+            </span>
           {/each}
-        {/if}
-      </dd>
-      <dt>眼动追踪</dt>
-      <dd>
-        {#if !live}等待串流
-        {:else}
-          <span class={["badge", { online: live.gaze_active }]} title={live.gaze_active ? undefined : "请在头显上允许眼动追踪后重新连接"}>
-            <i class="dot"></i>{live.gaze_active ? "已就绪" : "暂无数据"}
+          <span class="headset">
+            <span data-tooltip={headsetKeys == null ? "头显按键 · 无回报" : "头显按键"}><RectangleGoggles size={24}/></span>
+            {#if dialPressed || turn}
+              <span class={["dial", { turning: turn, reverse: turn < 0, pressed: dialPressed }]}
+                role="img" aria-label={dialPressed ? dialLabel + "，已按下" : dialLabel} data-tooltip={dialLabel} out:fade={{ duration: 350 }}>
+                <svg width="26" height="26" viewBox="0 0 28 28" fill="none" stroke="currentColor"
+                  stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="14" cy="15" r="8"/>
+                  <path class="scale" d="m4 9 1 .6M8 4.6l.6 1M14 3v1.2m6 .4-.6 1M24 9l-1 .6"/>
+                  <path class="tick" d="M14 10v3"/>
+                  <path class="direction" d="M3 11a12 12 0 0 1 21-2m-5-1 5 1 1-5"/>
+                </svg>
+              </span>
+            {/if}
+            {@render feedback(headsetKeys?.filter(key => key !== "旋钮") ?? null, null)}
           </span>
+        </span>
+        {#if gestureError}<span class="warning">{gestureError}</span>{/if}
+      </button>
+      <button id="overview-environment" aria-label="环境设置" onclick={() => navigate("environment")}>
+        <span class={["meter", { warning: inactive }]}
+          data-tooltip={opacity ? "PC 下发的全景透视度" + (arms ? " · 手臂透视已生效" : armFailed ? " · 手臂透视未生效" : "") : stage}>
+          {#if arms}<span data-tooltip="手臂透视" role="img" aria-label="手臂透视"><BicepsFlexed size={17}/></span>{/if}
+          <span>{stage}</span>
+          {#if opacity}
+            <span class="ring" role="progressbar" aria-label="全景透视度" aria-valuenow={opacity}>
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke-width="3" aria-hidden="true">
+                <circle cx="10" cy="10" r="8.5" stroke="#e6ecf6"/>
+                <circle cx="10" cy="10" r="8.5" stroke="var(--blue)" pathLength="100"
+                  stroke-dasharray="100" stroke-dashoffset={100 - opacity} transform="rotate(-90 10 10)"/>
+              </svg>
+              <span>{opacity}%</span>
+            </span>
+          {/if}
+        </span>
+        {#if alignment?.applied}
+          <span class="aligned online" data-tooltip="空间对齐"><Scan size={17}/>{alignmentPhases[alignmentPhase(alignment)]}</span>
         {/if}
-      </dd>
-      <dt>手柄融合</dt><dd><span class="name" title={fusion}>{fusion}</span></dd>
-      <dt>手势模块</dt>
-      <dd>{#if modules}已启用 {modules.filter(m => m.enabled).length} / {modules.length}{:else}—{/if}</dd>
-    </dl>
-  </section>
-
-  <section id="overview-environment" aria-label="环境">
-    {@render heading("environment", Scan, "环境")}
-    <dl>
-      <dt>透视</dt><dd>{passthrough}</dd>
-      <dt>空间对齐</dt><dd class={{ online: alignment?.applied }}>{alignmentState}</dd>
-      <dt>空间锚点</dt>
-      <dd>
-        {#if alignment && (alignment.cached || alignment.catalog_ready)}
-          {#if alignment.cached}<span class="detail">上次同步</span>{/if}
-          已绑定 {alignment.saved} 个
-        {:else}—{/if}
-      </dd>
-      <dt>基站</dt>
-      <dd>
-        {#if alignment?.station_status_known}
-          {alignment.online_stations} 台在线<span class="detail">{alignment.valid_stations} 台位姿有效</span>
-        {:else}—{/if}
-      </dd>
-    </dl>
-  </section>
-
-  <section id="overview-settings" aria-label="通用设置">
-    {@render heading("settings", Settings, "通用设置")}
-    <dl>
-      <dt>SteamVR 环境</dt>
-      <dd>{privateMode ? "私有实例" : "个人环境"}{#if steamVr.pending}<span class="detail">下次切换</span>{/if}</dd>
-      <dt>共享输入数据</dt><dd>{core.sharing_error ? "异常" : core.share_inputs ? "已开启" : "已关闭"}</dd>
-    </dl>
-  </section>
-</div>
+      </button>
+      <button class="sensors" aria-label="眼动与面部追踪设置" onclick={() => navigate("input")}>
+        <span class={["sensor", gaze.color]} role="img" aria-label={gaze.label}
+          data-tooltip={gaze.label}><Eye size={20}/><i class="dot"></i></span>
+        <span class={["sensor", { warning: face?.route === "error" || face?.state === "permission" }]}
+          data-tooltip={face ? faceStatus(face) : "面部追踪"}>
+          <ScanFace size={19}/>{faceSummary(face)}
+        </span>
+      </button>
+    </div>
+    <div class="summary">
+      <button id="overview-video" aria-label="画面设置" onclick={() => navigate("video")}>
+        <Monitor size={17}/>
+        <span data-tooltip={"单眼分辨率 · " + (quality?.name ?? "")}>{resolution}</span>
+        <span>{codec?.name} · {preset?.name}</span>
+        <ChevronRight size={16}/>
+      </button>
+      <button id="overview-audio" aria-label="音频设置" onclick={() => navigate("audio")}>
+        {@render sound("扬声器", audio.output, outputState)}
+        {@render sound("麦克风", audio.input, micState, audio.mode)}
+        <ChevronRight size={16}/>
+        {#if core.audio_error}<span class="warning issue">{core.audio_error}</span>{/if}
+      </button>
+    </div>
+  </div>
+{/if}
 
 <style>
   .overview {
-    --gap: clamp(10px, 4vh - 14px, 18px);
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--gap); margin-top: var(--gap); font-variant-numeric: tabular-nums;
+    --inset: clamp(18px, 2.8cqi, 30px); --strip: clamp(48px, 7.8vh, 62px);
+    display: grid; gap: var(--card-gap); margin-top: var(--card-gap);
+    font-variant-numeric: tabular-nums;
   }
-  section {
-    padding: clamp(12px, 5vh - 20px, 21px) clamp(16px, 2.2vw, 27px);
-    border: 1px solid var(--border); border-radius: 16px; background: white;
-    box-shadow: 0 2px 5px #10265004;
+  .performance, .devices, .summary {
+    background: white; border: 1px solid var(--border); border-radius: 16px; min-width: 0;
   }
-  h2 { font-size: 16px }
-  button { width: 100%; gap: 10px; border-radius: 6px }
-  button > :global(svg) { color: #8997af; margin-left: auto }
-  button:hover, button:hover > :global(svg) { color: var(--blue) }
-  .icon {
-    width: 30px; height: 30px; display: grid; place-items: center;
-    border-radius: 9px; color: var(--blue); background: #eaf1ff;
+  button {
+    width: 100%; text-align: left; justify-content: start; font-weight: 500; padding: 0 var(--inset);
+    min-width: 0; overflow-wrap: anywhere; color: #455b7d; gap: 14px;
   }
-  #overview-audio .icon { color: #7651c2; background: #f2eeff }
-  #overview-input .icon { color: #087d75; background: #e2f7f3 }
-  #overview-environment .icon { color: #b3600e; background: #fff2dd }
-  #overview-settings .icon { color: #546683; background: #edf1f8 }
-  small, .detail { color: var(--secondary); font-size: 12px; font-weight: 400; flex: none }
-  dl {
-    display: grid; align-items: center; grid-template-columns: auto minmax(0, 1fr);
-    gap: clamp(6px, 1vh, 10px) 14px; margin: 12px 0 0; line-height: 20px;
+  button:focus-visible { outline-offset: -3px }
+  button:hover { background: #f8faff; color: var(--blue) }
+  .devices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  #overview-input { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0,1fr); gap: 0; border-radius: 16px 16px 0 0 }
+  .hands { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)) minmax(0,1.1fr); padding-block: 7px; min-height: 44px }
+  .hand, .sensor, .sound, .feedback, .meter, .aligned { display: flex; align-items: center; gap: 8px }
+  .hand { gap: 10px; padding-right: 8px }
+  .hand + .hand, .headset { border-left: 1px solid var(--border); padding-left: var(--inset) }
+  .source { flex: none; color: #8998b0 }
+  .source.tracked { color: #007c65 }
+  .sensor.waiting { color: var(--blue) }
+  .waiting .dot { background: currentColor }
+  .sensor.stopped { color: #8998b0 }
+  .hand:first-child .source :global(svg) { transform: scaleX(-1) }
+  .feedback { flex-wrap: wrap; gap: 6px }
+  kbd, .gesture { color: #1648ba; font: inherit; border-radius: 6px; padding: 3px 9px; background: #e9f0ff }
+  kbd { border: 1px solid #cbdafa }
+  .released { animation: release 360ms ease-out forwards }
+  @keyframes release { to { opacity: 0 } }
+  .sensors, #overview-environment {
+    border-top: 1px solid #e6ebf4; min-height: 44px; padding-block: 6px;
   }
-  dt { color: var(--secondary) }
-  dd { display: flex; align-items: center; justify-content: end; gap: 8px; margin: 0; font-weight: 500 }
-  .name { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
-  #overview-settings { grid-column: 1 / -1; padding-block: 12px }
-  @media (min-width: 601px) {
-    #overview-settings { display: grid; align-items: center }
-    #overview-settings h2, #overview-settings dl { grid-area: 1 / 1 }
-    #overview-settings dl {
-      margin: 0 34px 0 auto; grid-template-columns: repeat(4, auto); pointer-events: none;
-    }
-    #overview-settings dt:nth-of-type(2) {
-      margin-left: 18px; padding-left: 32px; border-left: 1px solid var(--border);
-    }
+  .headset {
+    display: flex; align-items: center; gap: 8px;
   }
-  @media (max-width: 805px) {
-    dl { column-gap: 8px; font-size: 13px }
-    dd { gap: 5px }
-    section { padding-inline: 14px }
-    #overview-settings dt:nth-of-type(2) { margin-left: 6px; padding-left: 14px }
+  .headset .feedback:not(:has(> *)) { display: none }
+  .dial { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px;
+    transition: background .3s, color .3s }
+  .dial.turning { background: #e9f0ff; color: var(--blue); transition-duration: 0s }
+  .dial.pressed { background: var(--blue); color: white; transition-duration: 0s }
+  .dial.reverse svg { transform: scaleX(-1) }
+  .direction { opacity: 0; transition: opacity .3s }
+  .turning .scale { opacity: 0 }
+  .turning .direction { opacity: 1; transition-duration: 0s }
+  .tick { transform-origin: 14px 15px }
+  @media (prefers-reduced-motion: no-preference) {
+    .turning .tick { animation: turn .75s linear infinite }
+    @keyframes turn { to { transform: rotate(360deg) } }
   }
-  @media (max-width: 700px) {
-    .name { font-size: 12px }
-    section { padding-inline: 12px }
-    #overview-settings dl { margin-right: 23px }
+  .sensors, #overview-environment { justify-content: center; gap: clamp(12px, 2.5cqi, 28px) }
+  #overview-environment { border-radius: 0 0 0 16px }
+  .headset .feedback { gap: 4px }
+  .headset kbd { padding: 2px 6px; font-size: 13px; white-space: nowrap }
+  .sensors { border-radius: 0 0 16px 0; border-left: 1px solid #e6ebf4 }
+  .sensor, .sound { font-size: 13px; gap: 6px; white-space: nowrap }
+  .meter, .aligned { white-space: nowrap }
+  .ring { display: inline-flex; align-items: center; gap: 6px; color: #21395f; font-size: 13px; font-weight: 600 }
+  .ring span { min-width: 3em; text-align: left }
+  .summary { display: flex }
+  .summary button { min-height: var(--strip); flex-wrap: wrap; border-radius: 16px 0 0 16px; padding-block: 6px }
+  .summary button:last-child { border-left: 1px solid var(--border); width: auto; min-width: 30%; border-radius: 0 16px 16px 0 }
+  .summary button > :global(svg:last-of-type) { margin-left: auto; color: #8191ad }
+  .warning { color: #975009 }
+  .issue { width: 100% }
+  @container page (max-width: 710px) {
+    .overview { --inset: 14px }
+    .hands { grid-template-columns: repeat(2, minmax(0,1fr)) minmax(0,1.25fr) }
+    .hand, .meter, .summary button { gap: 9px; font-size: 13px }
+    .sensors, #overview-environment { gap: 8px; padding-inline: 10px; font-size: 13px }
+    .hand + .hand, .headset { padding-left: 9px }
+    .headset { gap: 4px }
+    .meter, .aligned { gap: 5px }
+    .headset kbd { padding-inline: 3px; word-spacing: -2px }
+    .summary button:last-child { min-width: 34% }
   }
-  @media (max-width: 600px) {
-    .overview { grid-template-columns: minmax(0, 1fr) }
+  @media (max-height: 630px) {
+    .overview { --strip: 40px; --inset: 14px }
+    .hands { padding-block: 5px; min-height: 40px }
   }
-  @media (max-height: 650px) {
-    .overview { --gap: 10px }
-    section { padding-block: 11px }
-    dl { margin-top: 8px; row-gap: 4px }
-    .icon { height: 26px; width: 26px; border-radius: 7px }
-    #overview-settings { padding-block: 9px }
-  }
-  @media (max-height: 540px) {
-    .overview { --gap: 8px }
-    section, #overview-settings { padding-block: 7px }
-    dl { row-gap: 2px; margin-top: 5px; line-height: 18px }
-    h2 { font-size: 15px }
-    .icon { width: 24px; height: 24px }
+  @media (max-height: 545px) {
+    .overview { --strip: 34px; --inset: 12px; gap: 8px; margin-top: 8px }
+    .hands { padding-block: 3px; min-height: 36px }
+    .sensors, #overview-environment, .summary button { padding-block: 3px; min-height: var(--strip) }
+    kbd, .gesture { padding-block: 1px }
   }
 </style>

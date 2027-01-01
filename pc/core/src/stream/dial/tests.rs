@@ -22,6 +22,141 @@ fn packet(seq: u32) -> Sample {
 }
 
 #[test]
+fn overview_distinguishes_stopped_sampling_and_legacy_until_expiry() {
+    let now = Instant::now();
+    for (code, expected) in [(0, None), (1, Some(false)), (2, Some(true))] {
+        let mut link = Link::default();
+        let s = Sample {
+            extra: Some(Extra {
+                bits: (code << 26) | (1 << 13) | (2 << 9) | 1,
+                ..Default::default()
+            }),
+            ..packet(1)
+        };
+        link.receive(s, now).unwrap();
+        let mut update = super::super::InputUpdate::default();
+        link.update_overview(now, &mut update);
+        assert_eq!(update.gaze_sampling, expected);
+        assert_eq!(link.status(now).gaze_sampling, expected);
+        assert_eq!(update.arm_active, Some(true));
+        assert_eq!(update.passthrough_shown, Some(true));
+        let mut stale = super::super::InputUpdate::default();
+        link.update_overview(now + IDLE, &mut stale);
+        assert_eq!(stale.gaze_sampling, None);
+        assert_eq!(stale.arm_active, None);
+    }
+}
+
+#[test]
+fn panel_turn_direction_is_independent_of_clicks_and_does_not_consume_motion() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    let mut s = Sample {
+        flags: 5,
+        report: 0x9003,
+        ..packet(1)
+    };
+    link.receive(s, now).unwrap();
+    assert_eq!(link.turn_direction(now), Some(0));
+    for delta in [16i64, -9] {
+        s.seq += 1;
+        s.events += 1;
+        s.total += delta;
+        let at = now + Duration::from_millis(180 * (s.events - 1));
+        link.receive(s, at).unwrap();
+        let later = at + Duration::from_millis(90);
+        assert_eq!(link.turn_direction(later), Some(delta.signum() as i8));
+        assert_eq!(link.button_state(later), None);
+        assert_eq!(link.steam_input(later), (0, 0));
+        let (_, turns, pressed) = link.outbound(later).1.unwrap();
+        assert_eq!((turns, pressed), (delta, false));
+        assert_eq!(
+            link.turn_direction(at + Duration::from_millis(150)),
+            Some(0)
+        );
+    }
+    assert_eq!(link.turn_direction(now + Duration::from_millis(500)), None);
+}
+
+#[test]
+fn passive_buttons_are_only_for_display_even_with_no_capture() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    link.remap(MAPPING);
+    let mut s = Sample {
+        flags: 4,
+        report: 0x8003,
+        extra: Some(Extra {
+            bits: 1 | 1 << 17,
+            ..Default::default()
+        }),
+        ..packet(1)
+    };
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now), Some(0));
+    s.seq += 1;
+    s.extra.as_mut().unwrap().bits |= (15 << 18) | (15 << 22);
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now), Some(15));
+    assert_eq!(link.steam_input(now), (0, 0));
+    assert_eq!(link.status(now).held, 0);
+    assert_eq!(link.status(now).intercept, 0);
+    s.seq += 1;
+    s.extra.as_mut().unwrap().bits &= !(15 << 18);
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now + Duration::from_millis(50)), Some(15));
+    assert_eq!(link.button_state(now + Duration::from_millis(90)), Some(0));
+    assert!(link.outbound(now).1.is_none());
+
+    // A complete crown tap in one packet still lights up the panel.
+    let now = now + Duration::from_millis(100);
+    s.seq += 1;
+    s.extra.as_mut().unwrap().bits ^= 2 << 22;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now), Some(2));
+    assert!(link.outbound(now).1.is_none());
+    let now = now + ACTIVE;
+    assert_eq!(link.button_state(now), None);
+    assert_eq!(link.steam_input(now), (0, 0));
+    s.seq += 1;
+    s.epoch += 1;
+    s.flags = 0;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now), None);
+    s.flags = 4;
+    for report in [0x8000, 0x8001, 0xa003] {
+        s.seq += 1;
+        s.epoch += 1;
+        s.report = report;
+        link.receive(s, now).unwrap();
+        assert_eq!(link.button_state(now), None);
+    }
+}
+
+#[test]
+fn mixed_keys_only_forward_selected_actions_and_old_peers_still_work() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    let mut s = packet(1);
+    s.extra = Some(Extra {
+        bits: 1 | 1 << 17,
+        ..Default::default()
+    });
+    link.receive(s, now).unwrap();
+    s.seq += 1;
+    s.flags |= 2 << 4;
+    s.presses[1] += 1;
+    s.extra.as_mut().unwrap().bits |= 15 << 18;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now), Some(15));
+    assert_eq!(link.steam_input(now), (2, 0));
+    s.seq += 1;
+    s.extra.as_mut().unwrap().bits = 1;
+    link.receive(s, now).unwrap();
+    assert_eq!(link.button_state(now), Some(2));
+}
+
+#[test]
 fn steam_keys_require_new_edges_and_expire() {
     let mut link = Link::default();
     let at = Instant::now();

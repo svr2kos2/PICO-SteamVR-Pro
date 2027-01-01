@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub mod face;
+pub mod feed;
 pub mod gestures;
 mod manual;
 pub use manual::Change as ManualChange;
@@ -316,6 +317,8 @@ struct HeadsetInput {
     #[serde(default)]
     arm_supported: bool,
     #[serde(default)]
+    gaze_sampling: Option<bool>,
+    #[serde(default)]
     arm_active: bool,
     #[serde(default)]
     arm_unavailable: bool,
@@ -443,6 +446,8 @@ pub struct Audio {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Status,
+    WatchStream,
+    WatchInputs,
     StartStream,
     StopStream,
     SetAudio(Audio),
@@ -1408,7 +1413,7 @@ mod tests {
                 json!({
                     "extended":true,"allow_input":true,"accessibility":true,"service_bound":false,
                     "can_open_by_app":false,"mask_enabled":true,"home":true,"passthrough":null,
-                    "arm_supported":true,"arm_active":false,"arm_unavailable":false
+                    "arm_supported":true,"arm_active":false,"arm_unavailable":false,"gaze_sampling":true
                 })
                 .as_object()
                 .unwrap()

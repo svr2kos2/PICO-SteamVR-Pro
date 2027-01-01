@@ -253,6 +253,7 @@ fn migrate_preview(items: &mut Vec<Value>) -> Result<(), String> {
 #[derive(Clone, Copy, Default)]
 struct Indicator {
     last: Option<Instant>,
+    active: bool,
     value: f32,
 }
 struct Loaded {
@@ -342,10 +343,12 @@ impl Pipeline {
                     self.graph.relay(index, &signals, &mut inputs);
                     for (i, o) in m.manifest.outputs.iter().enumerate() {
                         let signal = signals[i];
+                        m.indicators[i].active = signal.active;
                         if signal.active {
                             // Linger only on the panel so short pulses are visible between polls.
                             m.indicators[i] = Indicator {
                                 last: Some(now),
+                                active: true,
                                 value: signal.values[usize::from(matches!(
                                     o.kind,
                                     Kind::Joystick | Kind::Trackpad
@@ -397,6 +400,32 @@ impl Library {
             error,
             pipeline: Arc::new(Mutex::new(pipeline)),
         }
+    }
+    // Per module: current outputs and short pulses that have already ended.
+    // The ID prevents attributing a pulse to a different module after edits.
+    pub fn activity(&self) -> Vec<(String, u16, u16)> {
+        let pipeline = self.pipeline.lock().unwrap();
+        let fresh = pipeline
+            .last_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+        let mut result = Vec::new();
+        for m in &pipeline.loaded {
+            let (mut active, mut recent) = (0, 0);
+            for (i, s) in m.indicators.iter().enumerate() {
+                if fresh && s.active {
+                    active |= 1 << i;
+                } else if s
+                    .last
+                    .is_some_and(|t| t.elapsed() <= Duration::from_millis(420))
+                {
+                    recent |= 1 << i;
+                }
+            }
+            if active | recent != 0 {
+                result.push((m.manifest.id.clone(), active, recent));
+            }
+        }
+        result
     }
     pub fn status(&self) -> Value {
         let pipeline = self.pipeline.lock().unwrap();

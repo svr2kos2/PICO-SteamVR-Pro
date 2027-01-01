@@ -2,20 +2,28 @@
   font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-size: 14px;
   color: #15203a;
-  background: #f4f6fb;
+  background: white;
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
   --secondary: #637089;
   --blue: #245cdf;
   --border: #dfe5ef;
-  --pad: clamp(24px, 4.4vw, 56px);
+  --pad: clamp(12px, 4vw - 17px, 36px);
   --card-pad: clamp(16px, 2.2vw, 27px);
   --card-gap: clamp(12px, 2vh, 18px);
-  --bar-height: 72px;
-  scroll-padding-top: calc(var(--bar-height) + 1px);
+  --bar-height: 52px;
 }
 * { box-sizing: border-box }
 body, p, h1, h2, h3 { margin: 0 }
+[role="tooltip"] {
+  position: fixed; inset: auto; margin: 0; padding: 10px 13px;
+  width: max-content; max-width: min(350px, 100vw - 16px); max-height: calc(100vh - 16px);
+  border: 0; border-radius: 10px;
+  color: white; background: #182b4d; box-shadow: 0 5px 18px #10265024;
+  font-size: 13px; font-weight: 400; line-height: 1.65; text-align: left;
+  white-space: pre-line; overflow-wrap: anywhere; user-select: text;
+}
+.quick-tip { padding: 5px 10px; border-radius: 7px; pointer-events: none; user-select: none }
 h1, h2, h3, button { font-weight: 600 }
 svg { display: block; flex-shrink: 0 }
 button, select { font: inherit; cursor: pointer; color: inherit }
@@ -27,52 +35,60 @@ button {
 button:disabled, select:disabled { cursor: default }
 button:focus-visible, select:focus-visible { outline: 3px solid #6ca6ff; outline-offset: 3px }
 button:active:not(:disabled) { transform: translateY(1px) }
-.bar, main { max-width: 1240px; margin: auto; padding: 0 var(--pad) }
-header { position: sticky; top: 0; z-index: 10; background: white; border-bottom: 1px solid var(--border) }
-.bar, .brand, nav, .connection, .row, .badge, .actions, .notice,
-.section-title, .option {
+#app {
+  display: grid;
+  /* Keep the full menu until the page reaches its 640 - 64 px minimum. */
+  grid-template-columns: clamp(64px, 100% - 576px, 152px) minmax(0, 1fr);
+  grid-template-rows: var(--bar-height) minmax(0, 1fr);
+  height: 100vh;
+}
+header { grid-column: 1 / -1 }
+.bar, .brand, nav, .window-controls, .row, .badge, .actions, .notice,
+.option {
   display: flex; align-items: center;
 }
-.bar { height: var(--bar-height); gap: clamp(18px, 3vw, 48px); white-space: nowrap }
-.brand { font-size: 18px; font-weight: 650; letter-spacing: -.45px; gap: 11px }
-.back {
-  height: 34px; min-width: 34px; padding: 0 9px; gap: 5px; margin-right: 5px;
-  border: 1px solid var(--border); border-radius: 9px; font-size: 13px;
-  font-weight: 500; color: #425575;
+.bar { height: 100%; padding-left: 12px; white-space: nowrap; user-select: none }
+.window-controls { margin-left: auto; height: 100% }
+.window-controls button {
+  width: 48px; height: 100%; color: #425575; cursor: default; outline-offset: -3px;
 }
-.back:disabled { color: #a7b3c7; background: #f8f9fc }
-.back:hover:enabled { background: #eaf1ff; color: var(--blue); border-color: #cfddfa }
-nav { gap: 20px; height: 100% }
+.window-controls button:hover { background: #edf1f7 }
+.window-controls .close:hover { background: #c42b1c; color: white }
+.window-controls button:active { transform: none; filter: brightness(.92) }
+.brand { margin-left: 6px; font-size: 16px; font-weight: 650; letter-spacing: -.45px; gap: 11px }
+.back-slot { width: 39px; overflow: clip }
+.back-slot[inert] { width: 0; opacity: 0; transform: translateX(-8px) }
+@media (prefers-reduced-motion: no-preference) {
+  .back-slot {
+    transition: width 180ms cubic-bezier(.2, .75, .3, 1), opacity 140ms ease, transform 180ms ease-out;
+  }
+}
+.back { height: 34px; width: 34px; border-radius: 8px; color: #425575 }
+.back:focus-visible { outline-offset: -3px }
+.back:hover { background: #eaf1ff; color: var(--blue) }
+nav {
+  overflow-y: auto; flex-direction: column; align-items: stretch;
+  gap: 6px; padding: 12px clamp(6px, 10%, 12px);
+}
 nav button {
-  position: relative; height: 100%; padding: 0 8px; color: var(--secondary);
-  border-radius: 0; font-weight: 500;
+  position: relative; min-height: 46px; justify-content: flex-start;
+  padding: 0 clamp(8px, 20vw - 130px, 16px); gap: 10px; color: var(--secondary);
+  border-radius: 10px; font-size: 15px; font-weight: 500;
 }
-nav button:hover, nav button[aria-current] { color: var(--blue) }
-nav button[aria-current]::after {
-  content: ""; position: absolute; bottom: -1px; height: 3px;
-  background: var(--blue); width: 100%; border-radius: 4px;
-}
-.pending { width: 6px; height: 6px; border-radius: 50%; background: var(--blue); position: absolute; right: -4px }
-.pending.warning { background: #c46a06 }
-.connection { margin-left: auto; color: var(--secondary); gap: 9px; font-size: 13px }
+nav button:hover { color: var(--blue); background: #f4f6fb }
+nav button[aria-current] { color: var(--blue); background: #eaf1ff; font-weight: 600 }
+nav .pending { width: 7px; height: 7px; border-radius: 50%; background: var(--blue); position: absolute; right: 12px }
+nav .pending.warning { background: #c46a06 }
 .dot { display: inline-block; width: 7px; height: 7px; background: #92a0b7; border-radius: 50% }
-.connection .dot { box-shadow: 0 0 0 4px #edf0f6 }
 .online { color: #0b7b5c }
 .online .dot { background: #19b389 }
-.online.connection .dot { box-shadow: 0 0 0 4px #daf6ed }
-main { padding-top: clamp(16px, 3.2vh, 32px) }
-@media (max-height: 510px) {
-  .overview + footer, .settings + footer { display: none }
+main {
+  container: page / inline-size;
+  overflow: auto; scrollbar-width: thin; scrollbar-color: #bbc5d6 transparent;
+  border: 1px solid var(--border); border-right: 0; border-radius: 16px 0 0 16px;
+  background: #f4f6fb;
+  padding: clamp(16px, 3.2vh, 32px) max(var(--pad), 50% - 600px + var(--pad)) var(--card-gap);
 }
-.section-title { justify-content: space-between; margin-bottom: var(--card-gap) }
-.settings h1 { font-size: 22px }
-.read-status {
-  color: #50617f; background: white; border: 1px solid var(--border);
-  height: 34px; width: 34px; border-radius: 9px;
-}
-.read-status:hover:enabled { color: var(--blue); border-color: #bfd3f8; background: #eef4ff }
-.read-status:disabled { opacity: .6; transition-delay: .15s }
-.read-status .spin { animation-delay: .15s }
 .card-title, .title-line { display: flex; align-items: center; gap: 7px; min-width: 0 }
 .card-title { gap: 9px; font-size: 16px; font-weight: 600 }
 h2 { font-size: 16px }
@@ -100,7 +116,7 @@ h2 { font-size: 16px }
 h3 { font-size: 16px; font-weight: 600 }
 .badge { color: var(--secondary); gap: 7px; font-size: 12px; white-space: nowrap }
 .badge.online { color: #0a805d }
-footer { text-align: right; margin-top: clamp(12px, 2.5vh, 24px); padding-bottom: 10px;
+.panel-version { text-align: center; margin-top: var(--card-gap);
   color: #6e7991; font-size: 12px; font-variant-numeric: tabular-nums }
 .spin { animation: rotate 1s linear infinite }
 @keyframes rotate { to { transform: rotate(360deg) } }
@@ -138,44 +154,20 @@ footer { text-align: right; margin-top: clamp(12px, 2.5vh, 24px); padding-bottom
 .secondary { border: 1px solid #c9d2e2; background: white }
 .secondary:hover:not(:disabled) { background: #eaf1ff }
 .actions button:disabled { opacity: .55 }
-@media (max-width: 970px) {
-  .back { padding: 0; margin-right: 2px }
-  .back span { display: none }
-}
-@media (min-width: 891px) and (max-width: 1060px) {
-  .bar { gap: 18px }
-  nav { gap: 12px }
-  nav button { padding: 0 5px }
-}
-@media (min-width: 636px) and (max-width: 890px) {
-  .bar { gap: 12px }
-  .brand { font-size: 16px; gap: 8px }
-  nav { gap: 8px }
-  nav button { padding: 0 4px; gap: 5px }
-  .connection { font-size: 12px }
-}
-@media (max-width: 805px) {
-  nav button svg { display: none }
-  nav .pending { right: -2px; top: calc(50% - 13px) }
+@media (max-width: 690px) {
+  nav { padding: 12px 6px; gap: 4px }
+  nav button {
+    flex-direction: column; justify-content: center; gap: 3px;
+    min-height: 54px; padding: 0; font-size: 12px;
+  }
+  nav .pending { top: 7px; right: 6px }
 }
 @media (max-width: 635px) {
-  :root { scroll-padding-top: 98px }
-  .bar { flex-wrap: wrap; gap: 0; height: auto; padding-top: 12px }
-  nav { order: 3; height: 50px; width: 100%; justify-content: space-evenly; gap: 6px }
   .actions { flex-wrap: wrap }
 }
 @media (max-height: 600px) {
-  :root { --bar-height: 58px; --card-gap: 10px }
-  .bar { height: auto; min-height: 58px }
-  nav { height: 58px }
-  main, footer { padding-top: 10px }
-  footer { margin: 0 }
+  :root { --card-gap: 10px }
+  main { padding-top: 10px }
   .settings .option { padding: 12px 0 }
-  .section-title { margin-bottom: 8px }
-  .settings h1 { font-size: 19px }
-  .read-status { width: 30px; height: 30px }
   .actions > button { padding: 5px 16px; min-height: 32px }
-}
-@media (max-height: 600px) and (max-width: 635px) {
-  :root { scroll-padding-top: 106px }
 }

@@ -559,8 +559,8 @@ class StreamActivity : Activity() {
 
     private fun supportArmPassthrough() = client?.handshake != null
 
-    private fun passthroughShown(shown: Boolean, armsActive: Boolean, armsUnavailable: Boolean) {
-        client?.passthroughShown = PassthroughReport(shown, armsActive, armsUnavailable)
+    private fun passthroughShown(shown: Boolean, armsActive: Boolean, armsUnavailable: Boolean, samplingEyes: Boolean) {
+        client?.passthroughShown = PassthroughReport(shown, armsActive, armsUnavailable, samplingEyes)
     }
 
     private fun optics(values: FloatArray, peripheralVrs: Boolean, handsReady: Boolean) =

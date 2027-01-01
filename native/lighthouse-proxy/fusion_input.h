@@ -29,7 +29,18 @@ inline constexpr const char* skeletons[]{"/input/skeleton/left","/input/skeleton
 struct Control {
     Handle handle{};
     float value{};
+    unsigned clickBit{};
 };
+// Stable panel labels across learned profiles. Never classify touch or
+// arbitrary analog motion as a click. Unknown buttons share the last bit.
+inline unsigned clickBit(std::string_view path) {
+    if (!path.ends_with("/click")) return 0;
+    constexpr std::string_view paths[]={"/input/a/click","/input/b/click","/input/trigger/click",
+        "/input/grip/click","/input/thumbstick/click","/input/trackpad/click","/input/system/click",
+        "/input/application_menu/click","/input/x/click","/input/y/click"};
+    for (unsigned i=0;i<std::size(paths);++i) if (path==paths[i]) return 1u<<i;
+    return 1u<<10;
+}
 // Dashboard clicks use each controller's thresholds without changing the
 // application's analog stream.
 // A physical click may arrive before or after its analog report.
@@ -66,6 +77,7 @@ struct Hand {
         controls.resize(layout.components.size());
         for (size_t i=0;i<controls.size();++i) {
             const auto& c=layout.components[i];
+            controls[i].clickBit=c.kind==Kind::Button ? clickBit(c.path) : 0;
             auto& h=controls[i].handle;
             const auto units=c.kind==Kind::Axis?VRScalarUnits_NormalizedTwoSided:VRScalarUnits_NormalizedOneSided;
             const auto error=c.kind==Kind::Button?api->CreateBooleanComponent(props,c.path,&h):
@@ -201,6 +213,19 @@ public:
     bool pressed(int side) const {
         std::lock_guard guard(lock);
         return hands[side].pressed();
+    }
+    unsigned buttonState() const {
+        std::lock_guard guard(lock);
+        unsigned result=0;
+        for (int side=0;side<2;++side) {
+            const auto& hand=hands[side];
+            if (!hand.physical || !hand.props) continue;
+            unsigned bits=0x8000u;
+            for (const auto& control:hand.controls)
+                if (control.value!=0) bits|=control.clickBit;
+            result|=bits<<(16*side);
+        }
+        return result;
     }
     LaserTrigger trigger(int side) const {
         std::lock_guard guard(lock);
@@ -381,6 +406,7 @@ public:
     void select(int side,bool physical) { state.select(side,physical); }
     void joystick(int side,float x,float y) { state.joystick(side,x,y); }
     bool pressed(int side) const { return state.pressed(side); }
+    unsigned buttonState() const { return state.buttonState(); }
     struct Trigger { bool down{}; uint64_t sequence{}; };
     Trigger trigger(int side) const {
         const auto t=state.trigger(side);

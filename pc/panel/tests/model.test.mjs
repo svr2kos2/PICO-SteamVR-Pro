@@ -21,7 +21,7 @@ test("face capture, output and avatar support are independent", () => {
   }
   assert.match(faceStatus(report), /发送原生面捕/);
   assert.match(faceStatus({ ...report, settings: { output: "paused" } }), /暂停输出.*仍在采集/);
-  assert.match(faceStatus({ ...report, route: "parameters" }), /发送头像 v2 参数/);
+  assert.match(faceStatus({ ...report, route: "parameters" }), /发送 avatar v2 参数/);
   assert.match(faceStatus({ ...report, route: "eyes" }), /未启用完整面捕.*未发现兼容的 v2 参数.*仅发送原生眼动/);
   assert.match(faceStatus({ ...report, route: "waiting" }), /开启 OSC/);
   assert.match(faceStatus({ ...report, route: "error" }), /发送失败/);
@@ -520,6 +520,6 @@ test("gaze tracking and centre fallback reflect the live session", () => {
   assert.equal(gazeStatus({ active_video: video, gaze_active: true }), "眼动跟随");
   assert.equal(gazeStatus({ active_video: video, gaze_active: false }), "暂无眼动数据 · 固定中心");
   const quad = { ...video, quad_views: true };
-  assert.equal(gazeStatus({ active_video: quad, quad_mode: "fixed", gaze_active: true }), "眼动已就绪");
-  assert.equal(gazeStatus({ active_video: quad, quad_mode: "fixed", gaze_active: false }), "暂无眼动数据");
+  assert.equal(gazeStatus({ active_video: quad, quad_mode: "fixed", gaze_active: true }), "眼动正在捕获");
+  assert.equal(gazeStatus({ active_video: quad, quad_mode: "fixed", gaze_active: false }), "眼动无数据");
 });

@@ -31,6 +31,16 @@ fn non_native_v2_uses_shapes_and_only_fills_missing_eyes() {
             let (dst, route) = vrchat(&avatar, CAPTURE | DATA, toggle);
             assert!(matches!(route, Route::Parameters));
             assert_eq!(dst.channels, channels, "{name}");
+            let mut sender = Sender::default();
+            sender.last = Some(dst);
+            assert_eq!(
+                sender.parameter_count(),
+                tree["CONTENTS"]["v2"]["CONTENTS"]
+                    .as_object()
+                    .map(|v| v.len())
+            );
+            sender.last = None;
+            assert_eq!(sender.parameter_count(), None);
         }
     }
 }

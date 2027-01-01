@@ -37,7 +37,7 @@
     </div>
     <label for="output">Windows 播放设备</label>
     <div class="select-wrap">
-      <select id="output" title={core?.outputs.find(d => d.id === audio.output_id)?.name} disabled={disabled} value={core ? audio.output_id ?? "" : ""}
+      <select id="output" data-tooltip={core?.outputs.find(d => d.id === audio.output_id)?.name} disabled={disabled} value={core ? audio.output_id ?? "" : ""}
         onchange={(e) => edit({ output_id: e.currentTarget.value || null })}>
         <option value="">{core ? "系统默认播放设备" : "等待核心连接"}</option>
         {#if core && missingOutput}<option value={audio.output_id} disabled>原播放设备不可用</option>{/if}
@@ -66,7 +66,7 @@
       <div>
         <div class="title-line">
           <h2 id="mic-label">音频输入</h2>
-          <Help label="音频输入" text="在头显上允许录音，并在 VRChat 或 Discord 中选择同名录音设备。可启用 PICO 或 Steam 虚拟麦克风，也可安装 VB-CABLE 后刷新设备列表。&#10;https://vb-audio.com/Cable/" />
+          <Help label="音频输入" text="在头显上允许录音，并在 VRChat 或 Discord 中选择同名录音设备。可启用 PICO 或 Steam 虚拟麦克风，也可安装 VB-CABLE。设备列表会自动更新。&#10;https://vb-audio.com/Cable/" />
         </div>
         <p>头显 → 电脑</p>
       </div>
@@ -76,7 +76,7 @@
     </div>
     <label for="device">Windows 录音设备</label>
     <div class="select-wrap">
-      <select id="device" title={core?.devices.find(d => d.id === audio.device_id)?.name}
+      <select id="device" data-tooltip={core?.devices.find(d => d.id === audio.device_id)?.name}
         disabled={disabled || !core?.devices.length}
         value={core ? audio.device_id ?? "" : ""}
         onchange={(e) => edit({ device_id: e.currentTarget.value || null })}>
@@ -94,7 +94,7 @@
     </div>
     <p id="input-note" class={{ warning: core && !chosen && (audio.device_id || !core.devices.length) }}>
       {#if !core}等待连接
-      {:else if !core.devices.length}请启用虚拟麦克风后刷新
+      {:else if !core.devices.length}请启用虚拟麦克风，设备列表会自动更新
       {:else if !chosen}{audio.device_id ? "录音设备已离线，请重新选择" : "请先选择虚拟麦克风"}
       {:else}需在头显上允许录音{/if}
     </p>
@@ -103,7 +103,7 @@
       <Help label="处理模式" text="原始采集会请求未经处理的声音。其他模式使用头显系统对应的音频处理，实际效果取决于系统。&#10;所选模式 · {audio.mic_source}" />
     </div>
     <div class="select-wrap">
-      <select id="mic-source" title={audio.mic_source} disabled={disabled} value={audio.mic_source}
+      <select id="mic-source" data-tooltip={audio.mic_source} disabled={disabled} value={audio.mic_source}
         onchange={(e) => edit({ mic_source: e.currentTarget.value as Audio["mic_source"] })}>
         {#each Object.entries(micSources) as [value, label]}
           <option {value}>{label}</option>

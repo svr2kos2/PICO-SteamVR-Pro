@@ -43,12 +43,12 @@
         <dt>格式版本</dt>
         <dd class="version">
           <span>{info.format ?? (info.revision === 0 ? "未写入" : "无")}</span>
-          <span title="每次写入锚点数据时加 1">修订号 {info.revision}</span>
+          <span data-tooltip="每次写入锚点数据时加 1">修订号 {info.revision}</span>
         </dd>
         {#if info.format === "calibration_v2"}
           <dt>坐标系</dt><dd>锚点空间 · 位置单位为米</dd>
           <dt>校准中心</dt>
-          <dd class="center" title="优先使用保存时的头显位置，无法获取时用创建锚点时的头显位置估计。">
+          <dd class="center" data-tooltip="优先使用保存时的头显位置，无法获取时用创建锚点时的头显位置估计。">
             {#if info.center_m}
               {#each positionPreview(info.center_m) as value, i}
                 <span>{"XYZ"[i]} {value}</span>
@@ -62,7 +62,7 @@
           <dt>原点基站</dt><dd>{info.origin ?? "未记录"}</dd>
         {/if}
         {#if info.anchor_from_lighthouse || info.stations.length}
-          <dt>欧拉角</dt><dd title="偏航绕 Y，俯仰绕 X，滚转绕 Z">Y-X-Z 内旋</dd>
+          <dt>欧拉角</dt><dd data-tooltip="偏航绕 Y，俯仰绕 X，滚转绕 Z">Y-X-Z 内旋</dd>
         {/if}
       </dl>
       {#if info.anchor_from_lighthouse}

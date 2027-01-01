@@ -100,6 +100,11 @@ extern "C" __declspec(dllexport) unsigned PSVRPFusionPulseV1(const psvrp::hands:
     return active ? active->pulse(frame,sample,now,visibility) : 0;
 }
 
+extern "C" __declspec(dllexport) unsigned PSVRPFusionButtonsV1() {
+    std::shared_lock guard(pulseLock);
+    return active ? active->buttonState() : 0;
+}
+
 extern "C" __declspec(dllexport) void* HmdDriverFactory(const char* version,int* error) {
     if (version && !std::strcmp(version,vr::IServerTrackedDeviceProvider_Version)) {
         static Proxy proxy;

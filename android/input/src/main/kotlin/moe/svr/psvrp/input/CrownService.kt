@@ -33,7 +33,7 @@ class CrownService : AccessibilityService() {
     /** A stale service after device sleep may have lost its connection without onUnbind. */
     private fun configure(target: InputBridge?, settings: Int): Boolean {
         val filter = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-        val keys = settings and 15 != 0 || settings and InputProtocol.HOME != 0
+        val keys = settings and (15 or InputProtocol.HOME or InputProtocol.OBSERVE) != 0
         val sources = if (settings and InputProtocol.ROTATE != 0) InputDevice.SOURCE_ROTARY_ENCODER else 0
         owner = null
         selection = 0

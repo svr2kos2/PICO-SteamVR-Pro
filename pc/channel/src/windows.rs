@@ -186,6 +186,10 @@ impl Host {
         self.mapping.shared().fusion_sources()
     }
 
+    pub fn controller_buttons(&self) -> [Option<u16>; 2] {
+        self.mapping.shared().controller_buttons()
+    }
+
     /// Authorized XHI keys and signed crown motion, independent of hand tracking.
     pub fn publish_lab(&mut self, control: u32) {
         self.mapping.shared().lab_control(control);

@@ -46,8 +46,8 @@ class InputBridge : Service() {
 
     private fun receive(message: Message) {
         val caller = message.replyTo ?: return
-        val selection = message.arg2
-        if (selection !in 0..63) return
+        if (message.arg2 !in 0..63) return
+        val selection = message.arg2 or (if (message.data.getBoolean(Wire.OBSERVE_KEY)) Wire.OBSERVE else 0)
         val now = SystemClock.elapsedRealtime()
         val sent = message.data.getLong(Wire.SENT)
         if (sent <= 0 || now - sent !in 0 until Wire.TIMEOUT) return
@@ -119,12 +119,18 @@ class InputBridge : Service() {
 
     fun key(scan: Int, down: Boolean, repeat: Boolean): Boolean {
         val now = SystemClock.elapsedRealtime()
-        if (!lease.active(now) || !lease.buttons.key(scan, down, repeat, now)) return false
-        if (!repeat && scan == CrownButtons.CROWN_SCAN) {
+        if (!lease.active(now)) return false
+        val buttons = lease.buttons
+        val previous = buttons.observed
+        val escapeAt = buttons.escapeAt
+        val consume = buttons.key(scan, down, repeat, now)
+        if (escapeAt != buttons.escapeAt) {
             main.removeCallbacks(escape)
-            if (down) main.postDelayed(escape, Wire.HOLD)
-            if (lease.buttons.privateGuard) return true
+            if (buttons.escapeAt != 0L) main.postDelayed(escape, Wire.HOLD)
         }
-        return repeat || emit(Wire.KEY, if (down) scan else -scan)
+        val forward = if (buttons.observing) previous != buttons.observed
+            else consume && !repeat && !(scan == CrownButtons.CROWN_SCAN && buttons.privateGuard)
+        if (forward && !emit(Wire.KEY, if (down) scan else -scan)) return false
+        return consume
     }
 }

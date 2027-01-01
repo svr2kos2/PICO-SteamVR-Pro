@@ -173,7 +173,7 @@ pub fn request(enabled: bool) -> [u8; 8] {
     bytes
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Default, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Route {
     #[default]
@@ -186,7 +186,7 @@ enum Route {
     Error,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize, PartialEq)]
 pub struct Status {
     settings: Settings,
     state: &'static str,
@@ -196,6 +196,7 @@ pub struct Status {
     route: Route,
     eye_active: Option<bool>,
     face_active: Option<bool>,
+    parameter_count: Option<usize>,
 }
 
 #[derive(Default)]
@@ -208,6 +209,7 @@ struct State {
     route: Route,
     eye_active: Option<bool>,
     face_active: Option<bool>,
+    parameter_count: Option<usize>,
     revision: u64,
 }
 
@@ -223,6 +225,7 @@ impl State {
         self.route = Route::None;
         self.eye_active = None;
         self.face_active = None;
+        self.parameter_count = None;
     }
 }
 
@@ -308,6 +311,11 @@ impl Control {
             },
             eye_active: s.eye_active,
             face_active: s.face_active,
+            parameter_count: if state == "tracking" && matches!(s.route, Route::Parameters) {
+                s.parameter_count
+            } else {
+                None
+            },
         }
     }
 
@@ -398,6 +406,7 @@ impl Control {
                     s.route = route;
                     s.eye_active = eye;
                     s.face_active = face;
+                    s.parameter_count = output.parameter_count();
                 }
             }
             s = if let Some(t) = previous {

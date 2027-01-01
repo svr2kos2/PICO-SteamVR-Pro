@@ -1,4 +1,5 @@
-//! One newline-terminated JSON command per connection. The pipe is a local
+//! One newline-terminated JSON command per connection. Only subscriptions
+//! keep sending replies until the client disconnects. The pipe is a local
 //! control surface only. Never route media through the UI.
 mod owner;
 
@@ -113,6 +114,8 @@ enum Request {
         action: owner::Action,
     },
     Status,
+    WatchStream,
+    WatchInputs,
     StartStream,
     StopStream,
     SetLab(crate::stream::lab::Settings),
@@ -188,15 +191,12 @@ enum Request {
 }
 
 fn dispatch(
-    data: &[u8],
+    req: Request,
     audio: &mut Audio,
     path: &Path,
     stream: &mut Controller,
     panel: Option<&mut owner::Panel>,
 ) -> Value {
-    let Ok(req) = serde_json::from_slice::<Request>(data) else {
-        return json!({"ok":false,"error":"无法识别控制面板命令。"});
-    };
     if let Request::PanelOwner { nonce, action } = req {
         return match panel
             .ok_or("此核心不支持控制面板交接。")
@@ -226,7 +226,10 @@ fn dispatch(
         Request::SetVideo(next) => stream.save_video(next),
         Request::SetDial(next) => stream.save_dial(next),
         Request::SetFace(next) => stream.save_face(next),
-        Request::PanelOwner { .. } | Request::FacePreview => unreachable!(),
+        Request::PanelOwner { .. }
+        | Request::FacePreview
+        | Request::WatchStream
+        | Request::WatchInputs => unreachable!(),
         Request::ConfigureHeadset {} => stream.configure_headset(),
         Request::RebindHeadset {} => stream.rebind_headset(),
         Request::SetHomeCapture { enabled } => stream.set_home_capture(enabled),
@@ -304,6 +307,23 @@ fn dispatch(
     }})
 }
 
+async fn watch<T: Clone + serde::Serialize>(
+    mut pipe: NamedPipeServer,
+    mut updates: tokio::sync::watch::Receiver<T>,
+) -> io::Result<()> {
+    loop {
+        // Drop the watch guard before serialization or any await.
+        let sample = updates.borrow_and_update().clone();
+        let mut bytes = serde_json::to_vec(&sample)?;
+        bytes.push(b'\n');
+        timeout(Duration::from_secs(2), pipe.write_all(&bytes)).await??;
+        tokio::select! {
+            _ = pipe.read_u8() => return Ok(()),
+            changed = updates.changed() => if changed.is_err() { return Ok(()); },
+        }
+    }
+}
+
 async fn respond(
     mut pipe: NamedPipeServer,
     audio: &mut Audio,
@@ -318,7 +338,23 @@ async fn respond(
     if !line.ends_with(b"\n") {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut bytes = serde_json::to_vec(&dispatch(&line, audio, path, stream, panel))?;
+    let reply = match serde_json::from_slice(&line) {
+        Ok(Request::WatchStream) => {
+            if let Some(updates) = stream.subscribe() {
+                tokio::spawn(watch(pipe, updates));
+            }
+            return Ok(());
+        }
+        Ok(Request::WatchInputs) => {
+            if let Some(updates) = stream.subscribe_inputs() {
+                tokio::spawn(watch(pipe, updates));
+            }
+            return Ok(());
+        }
+        Ok(req) => dispatch(req, audio, path, stream, panel),
+        Err(_) => json!({"ok":false,"error":"无法识别控制面板命令。"}),
+    };
+    let mut bytes = serde_json::to_vec(&reply)?;
     bytes.push(b'\n');
     pipe.write_all(&bytes).await?;
     pipe.flush().await?;
@@ -343,9 +379,21 @@ async fn listen(
     println!("READY {name}");
     let mut usb = tokio::time::interval(Duration::from_secs(3));
     usb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut performance = tokio::time::interval(Duration::from_secs(1));
+    performance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut inputs = tokio::time::interval(Duration::from_millis(50));
+    inputs.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             connected = pending.connect() => connected?,
+            _ = inputs.tick(), if stream.watching_inputs() => {
+                stream.publish_inputs();
+                continue;
+            }
+            _ = performance.tick() => {
+                stream.publish_performance();
+                continue;
+            }
             _ = usb.tick(), if stream.auto_wireless_adb() => {
                 stream.poll_wireless_adb();
                 continue;
@@ -419,6 +467,17 @@ mod tests {
         let job = tokio::spawn(async move { listen(&n, &p, false, None).await });
         tokio::task::yield_now().await;
         assert!(instance(&name, &local_acl()?, true).is_err());
+        let mut subscription = ClientOptions::new().open(&name)?;
+        subscription
+            .write_all(b"{\"op\":\"watch_stream\"}\n")
+            .await?;
+        let mut feed = BufReader::new(subscription);
+        let mut initial = String::new();
+        timeout(Duration::from_secs(2), feed.read_line(&mut initial)).await??;
+        let initial: Value = serde_json::from_str(&initial)?;
+        assert_eq!(initial["phase"], "idle");
+        assert!(initial.get("devices").is_none());
+        // Holding the subscription must not block commands or ownership changes.
         for action in ["attach", "detach", "stop"] {
             let command = json!({"op":"panel_owner","action":action,"nonce":"00".repeat(16)});
             let reply = exchange(&name, format!("{command}\n").as_bytes()).await?;

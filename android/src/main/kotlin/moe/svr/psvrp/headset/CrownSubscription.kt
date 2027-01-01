@@ -12,7 +12,8 @@ internal class CrownSubscription {
     private var expires = 0L
 
     fun bound(now: Long) = confirmed >= 0 && now < expires
-    fun armed(now: Long) = requested != 0 && confirmed == requested && bound(now)
+    fun armed(now: Long) = confirmed > 0 && bound(now)
+    fun observing(now: Long) = armed(now) && confirmed and Wire.OBSERVE != 0
 
     fun change(selection: Int) {
         token++
@@ -29,7 +30,7 @@ internal class CrownSubscription {
     }
 
     fun status(id: Int, selection: Int, sent: Long, now: Long): Boolean {
-        if (id != token || selection != requested && selection != Wire.UNBOUND) return false
+        if (id != token || selection != requested && selection != (requested and 63) && selection != Wire.UNBOUND) return false
         if (selection != Wire.UNBOUND && (sent <= 0 || now - sent !in 0 until Wire.TIMEOUT)) return false
         val changed = confirmed != selection || !bound(now) && selection >= 0
         confirmed = selection

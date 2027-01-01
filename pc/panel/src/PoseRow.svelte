@@ -16,7 +16,7 @@
 </script>
 
 <details>
-  <summary class={{ components }} title="展开查看原始 3 × 4 矩阵">
+  <summary class={{ components }} data-tooltip="展开查看原始 3 × 4 矩阵">
     {#if components}
       <span class="source">平移（米）</span>
       <span class="source">旋转</span>

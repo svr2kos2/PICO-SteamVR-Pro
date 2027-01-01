@@ -96,6 +96,7 @@ export type FaceReport = {
   route: "none" | "waiting" | "native" | "parameters" | "eyes" | "external" | "error";
   eye_active: boolean | null;
   face_active: boolean | null;
+  parameter_count?: number | null;
 };
 
 export type FaceSample = { blob: number[]; pitch: number; yaw: number };
@@ -115,10 +116,10 @@ export function faceStatus(face: FaceReport) {
   if (face.settings.output === "paused") return "已暂停输出，仍在采集并可预览";
   switch (face.route) {
     case "none": return "正在采集，尚未输出";
-    case "waiting": return "等待 VRChat，请开启 OSC 并加载头像";
+    case "waiting": return "等待 VRChat，请开启 OSC 并加载 avatar";
     case "native": return "正在向 VRChat 发送原生面捕";
-    case "parameters": return "正在向 VRChat 发送头像 v2 参数";
-    case "eyes": return "头像未启用完整面捕，未发现兼容的 v2 参数，仅发送原生眼动";
+    case "parameters": return "正在向 VRChat 发送 avatar v2 参数";
+    case "eyes": return "avatar 未启用完整面捕，未发现兼容的 v2 参数，仅发送原生眼动";
     case "external": return "正在转发至本机 VRCFT 端口";
     case "error": return "发送失败，请检查本机输出程序";
   }
@@ -171,6 +172,7 @@ export type HeadsetInput = {
   home: boolean;
   passthrough: boolean | null;
   arm_supported: boolean;
+  gaze_sampling?: boolean | null;
   arm_active: boolean;
   arm_unavailable: boolean;
 };
@@ -727,10 +729,16 @@ export function picture({ size, color }: typeof qualityLevels[number], hfov?: nu
   };
 }
 
+export function gazeIndicator(active: boolean, sampling?: boolean | null) {
+  if (sampling === false) return { label: "眼动已停止", color: "stopped" };
+  return active ? { label: "眼动正在捕获", color: "online" } : { label: "眼动无数据", color: "waiting" };
+}
+
 export function gazeStatus(stream: Snapshot["stream"]): string {
   if (!stream?.active_video) return "未连接头显";
   // The game's per-frame foveation request can differ from sensor availability.
-  if (stream.active_video.quad_views) return stream.gaze_active ? "眼动已就绪" : "暂无眼动数据";
+  const gaze = gazeIndicator(stream.gaze_active, stream.headset_input?.gaze_sampling);
+  if (stream.active_video.quad_views || gaze.color === "stopped") return gaze.label;
   return stream.gaze_active ? "眼动跟随" : "暂无眼动数据 · 固定中心";
 }
 

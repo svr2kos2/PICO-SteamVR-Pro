@@ -77,6 +77,12 @@ pub struct Status {
     fusion_preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fusion_sources: Option<[Option<u8>; 2]>,
+    #[serde(skip)]
+    controller_buttons: [Option<u16>; 2],
+    #[serde(skip)]
+    passthrough_pct: u8,
+    #[serde(skip)]
+    arm_only: bool,
     active_video: Option<Video>,
     dynamic_supported: bool,
     hevc_supported: bool,
@@ -99,6 +105,15 @@ pub struct Status {
 }
 
 impl Status {
+    fn refresh_tracking(&mut self) {
+        self.gaze_active = self
+            .gaze_at
+            .is_some_and(|t| t.elapsed() <= Duration::from_millis(90));
+        self.hands_active = self
+            .hand_at
+            .map(|at| at.is_some_and(|t| t.elapsed() <= Duration::from_millis(150)));
+    }
+
     fn active_telemetry(&self) -> Option<telemetry::Telemetry> {
         self.telemetry.filter(|_| {
             self.phase == "streaming"
@@ -148,6 +163,39 @@ impl Status {
     }
 }
 
+/// A bounded, latest-value feed. Never serialize or write to a pipe on a
+/// tracking or video thread. The full settings snapshot stays on demand.
+#[derive(Clone, Copy, Serialize)]
+pub struct StreamUpdate {
+    phase: &'static str,
+    peer: Option<IpAddr>,
+    fps: f32,
+    encode_us: u32,
+    frames: u64,
+    dropped: u64,
+    telemetry: Option<telemetry::Telemetry>,
+}
+
+impl From<&Status> for StreamUpdate {
+    fn from(s: &Status) -> Self {
+        Self {
+            phase: if s.phase.is_empty() { "idle" } else { s.phase },
+            peer: s.peer,
+            fps: s.fps,
+            encode_us: s.encode_us,
+            frames: s.frames,
+            dropped: s.dropped,
+            telemetry: s.active_telemetry(),
+        }
+    }
+}
+
+impl Default for StreamUpdate {
+    fn default() -> Self {
+        Self::from(&Status::default())
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     alignment: Arc<alignment::Control>,
@@ -156,6 +204,7 @@ struct Shared {
     audio: Arc<audio_live::Control>,
     face: Arc<face::Control>,
     snapshot: Mutex<Status>,
+    updates: tokio::sync::watch::Sender<StreamUpdate>,
     preferences: Mutex<Preferences>,
     preference_file: Mutex<PathBuf>,
     headset: Mutex<Option<dial::Link>>,
@@ -190,7 +239,19 @@ impl Shared {
     }
 
     fn update(&self, f: impl FnOnce(&mut Status)) {
-        f(&mut self.snapshot.lock().unwrap_or_else(|e| e.into_inner()))
+        let mut s = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let before = (s.phase, s.peer);
+        f(&mut s);
+        if before != (s.phase, s.peer) {
+            self.publish(&s);
+        }
+    }
+    fn publish(&self, status: &Status) {
+        let mut update = StreamUpdate::from(status);
+        if self.stopped() && !matches!(update.phase, "idle" | "error") {
+            update.phase = "stopping";
+        }
+        self.updates.send_replace(update);
     }
     fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
@@ -359,7 +420,27 @@ impl Shared {
     }
 }
 
+#[derive(Default, Clone, PartialEq, Serialize)]
+pub struct InputUpdate {
+    peer: Option<IpAddr>,
+    fusion_sources: Option<[Option<u8>; 2]>,
+    controller_buttons: [Option<u16>; 2],
+    headset_buttons: Option<u8>,
+    dial_turn: Option<i8>,
+    passthrough_pct: Option<u8>,
+    arm_only: bool,
+    arm_active: Option<bool>,
+    arm_unavailable: Option<bool>,
+    passthrough_shown: Option<bool>,
+    gaze_sampling: Option<bool>,
+    hands_active: [bool; 2],
+    gaze_active: bool,
+    gestures: Vec<(String, u16, u16)>,
+    face: Option<face::Status>,
+}
+
 pub struct Controller {
+    input_updates: tokio::sync::watch::Sender<InputUpdate>,
     pub gestures: Library,
     wireless: wireless::Control,
     fusion_presets: Vec<FusionPreset>,
@@ -371,6 +452,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(path: PathBuf, managed: bool, audio: Audio) -> Self {
         let mut this = Self {
+            input_updates: Default::default(),
             gestures: Library::load(path.with_file_name("gestures-v1.json")),
             wireless: wireless::Control::default(),
             fusion_presets: crate::steamvr::fusion_presets()
@@ -610,6 +692,86 @@ impl Controller {
         Ok(())
     }
 
+    pub fn subscribe(&self) -> Option<tokio::sync::watch::Receiver<StreamUpdate>> {
+        if self.shared.updates.receiver_count() >= 4 {
+            return None;
+        }
+        let subscriber = self.shared.updates.subscribe();
+        // The timer skips samples while no panel is open.
+        if self.shared.updates.receiver_count() == 1 {
+            self.publish_performance();
+        }
+        Some(subscriber)
+    }
+
+    pub fn publish_performance(&self) {
+        if self.shared.updates.receiver_count() == 0 || self.shared.stopped() {
+            return;
+        }
+        let s = self
+            .shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if s.phase == "streaming" {
+            self.shared.publish(&s);
+        }
+    }
+
+    pub fn subscribe_inputs(&self) -> Option<tokio::sync::watch::Receiver<InputUpdate>> {
+        if self.input_updates.receiver_count() >= 4 {
+            return None;
+        }
+        let rx = self.input_updates.subscribe();
+        self.publish_inputs();
+        Some(rx)
+    }
+
+    pub fn watching_inputs(&self) -> bool {
+        self.input_updates.receiver_count() > 0
+    }
+
+    pub fn publish_inputs(&self) {
+        let mut next = InputUpdate::default();
+        let streaming = {
+            let mut s = self
+                .shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if s.phase == "streaming" && !self.shared.stopped() {
+                s.refresh_tracking();
+                next.peer = s.peer;
+                next.fusion_sources = s.fusion_sources;
+                next.controller_buttons = s.controller_buttons;
+                next.passthrough_pct = s.passthrough_supported.then_some(s.passthrough_pct);
+                next.arm_only = s.arm_only;
+                next.gaze_active = s.gaze_active;
+                next.hands_active = s.hands_active;
+                true
+            } else {
+                false
+            }
+        };
+        if streaming {
+            if let Some(link) = self.shared.headset().as_ref() {
+                let now = Instant::now();
+                next.headset_buttons = link.button_state(now);
+                next.dial_turn = link.turn_direction(now);
+                link.update_overview(now, &mut next);
+            }
+            next.gestures = self.gestures.activity();
+            next.face = Some(self.face().status());
+        }
+        self.input_updates.send_if_modified(|previous| {
+            if *previous == next {
+                return false;
+            }
+            *previous = next;
+            true
+        });
+    }
+
     pub fn status(&self) -> Status {
         let mut current = self
             .shared
@@ -617,12 +779,7 @@ impl Controller {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        current.gaze_active = current
-            .gaze_at
-            .is_some_and(|t| t.elapsed() <= Duration::from_millis(90));
-        current.hands_active = current
-            .hand_at
-            .map(|at| at.is_some_and(|t| t.elapsed() <= Duration::from_millis(150)));
+        current.refresh_tracking();
         if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
             if !matches!(current.phase, "" | "idle" | "error") {
                 current.error = Some("串流服务意外结束，请重新启动。".into());
@@ -645,7 +802,7 @@ impl Controller {
             current.rotation_supported = false;
             current.vrs_supported = false;
             current.quad_mode = QuadMode::Stereo;
-        } else if self.shared.stopped() {
+        } else if self.shared.stopped() && !matches!(current.phase, "idle" | "error") {
             current.phase = "stopping";
             current.dynamic_supported = false;
             current.hevc_supported = false;
@@ -686,6 +843,7 @@ impl Controller {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok());
         let shared = Arc::new(Shared {
+            updates: self.shared.updates.clone(),
             setup: Arc::clone(&self.shared.setup),
             alignment: Arc::clone(&self.shared.alignment),
             pipeline: Arc::clone(&self.gestures.pipeline),
@@ -697,12 +855,12 @@ impl Controller {
             video: Mutex::new(self.video()),
             ..Default::default()
         });
-        shared.update(|s| {
-            s.phase = "listening";
-            s.address = preferred_ip();
-        });
         shared.set_sharing(self.share_inputs());
         let state = Arc::clone(&shared);
+        // Publish only after spawn succeeds, before the worker can connect.
+        let mut initial = state.snapshot.lock().unwrap();
+        initial.phase = "listening";
+        initial.address = preferred_ip();
         let worker = thread::Builder::new()
             .name("steamvr-stream".into())
             .spawn(move || {
@@ -720,12 +878,23 @@ impl Controller {
                     };
                 });
             })?;
+        state.publish(&initial);
+        drop(initial);
         self.shared = state;
         self.worker = Some(worker);
         Ok(())
     }
     pub fn stop(&self) {
-        self.shared.stop.store(true, Relaxed);
+        if !self.shared.stop.swap(true, Relaxed)
+            && self.worker.as_ref().is_some_and(|w| !w.is_finished())
+        {
+            let s = self
+                .shared
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.shared.publish(&s);
+        }
         self.shared.audio.cancel();
         self.shared.face.disconnect();
         self.shared.set_sharing(false);
@@ -1872,15 +2041,23 @@ fn pump(
                     if let Some((mapping, turns, pressed)) = motion {
                         controls.dial(mapping, turns, pressed);
                     }
-                    controls.take()
+                    controls
+                        .take()
+                        .map(|packet| (packet, controls.passthrough_pct(), controls.arm_only()))
                 } else {
                     None
                 };
-                if let Some(change) = change
-                    && let Err(e) = writer.write_all(&change)
-                {
-                    eprintln!("Headset control send failed: {e}");
-                    return;
+                if let Some((change, pct, arm_only)) = change {
+                    if let Err(e) = writer.write_all(&change) {
+                        eprintln!("Headset control send failed: {e}");
+                        return;
+                    }
+                    if change[4] & 3 != 0 {
+                        shared.update(|s| {
+                            s.passthrough_pct = pct;
+                            s.arm_only = arm_only;
+                        });
+                    }
                 }
                 let frame = match packet {
                     Output::Frame(frame) => frame,
@@ -1972,6 +2149,14 @@ fn pump(
                     shared.update(|s| s.active_video = Some(run.video));
                 }
                 if samples.iter().any(Option::is_some) {
+                    if ready {
+                        let sources = run.host.fusion_sources();
+                        let buttons = run.host.controller_buttons();
+                        shared.update(|s| {
+                            s.observe_fusion(sources);
+                            s.controller_buttons = buttons;
+                        });
+                    }
                     let settings = shared.lab();
                     event_requested = settings.flags & lab::SCHEDULING != 0;
                     run.host.publish_lab(settings.driver_word());
@@ -2054,10 +2239,8 @@ fn pump(
                         shared.update(|s| s.server_pid = Some(pid));
                     }
                     if ready {
-                        let sources = run.host.fusion_sources();
                         let mode = run.host.projection_mode();
                         shared.update(|s| {
-                            s.observe_fusion(sources);
                             s.observe_projection(mode);
                             s.encoder_active = match encoder {
                                 1 => Some(settings::Encoder::Nvenc),
@@ -2186,6 +2369,74 @@ mod resume_tests;
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn connection_changes_push_immediately_but_frames_wait_for_a_sample() {
+        let dir = std::env::temp_dir().join(format!("psvrp-feed-{}", std::process::id()));
+        let core = Controller::new(dir.join("video-v1.json"), false, Audio::default());
+        let mut rx = core.subscribe().unwrap();
+        assert_eq!(rx.borrow_and_update().phase, "idle");
+        core.shared.listening(None);
+        assert_eq!(rx.borrow_and_update().phase, "listening");
+        core.publish_performance();
+        assert!(!rx.has_changed().unwrap());
+        core.shared.update(|s| {
+            s.phase = "connected";
+            s.peer = Some(Ipv4Addr::LOCALHOST.into());
+        });
+        assert_eq!(rx.borrow_and_update().phase, "connected");
+        core.shared.update(|s| s.phase = "streaming");
+        assert_eq!(rx.borrow_and_update().phase, "streaming");
+        core.shared.update(|s| s.fps = 90.0);
+        assert!(!rx.has_changed().unwrap());
+        core.publish_performance();
+        assert_eq!(rx.borrow_and_update().fps, 90.0);
+        core.shared.reconnecting(Video::default());
+        assert_eq!(rx.borrow_and_update().phase, "reconnecting");
+        core.publish_performance();
+        assert!(!rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn input_feed_is_independent_and_clears_on_standby() {
+        let dir = std::env::temp_dir().join(format!("psvrp-input-feed-{}", std::process::id()));
+        let core = Controller::new(dir.join("video-v1.json"), false, Audio::default());
+        let mut inputs = core.subscribe_inputs().unwrap();
+        core.shared.update(|s| {
+            s.phase = "streaming";
+            s.peer = Some(Ipv4Addr::LOCALHOST.into());
+            s.index_fusion = Some([FusionState::Matched, FusionState::Preset]);
+            s.observe_fusion([1, 2]);
+            s.controller_buttons = [None, Some(5)];
+            s.passthrough_supported = true;
+            s.passthrough_pct = 62;
+        });
+        let mut stream = core.subscribe().unwrap();
+        assert_eq!(stream.borrow_and_update().phase, "streaming");
+        core.publish_inputs();
+        assert_eq!(
+            inputs.borrow_and_update().fusion_sources,
+            Some([Some(1), Some(2)])
+        );
+        assert_eq!(inputs.borrow().controller_buttons, [None, Some(5)]);
+        assert_eq!(inputs.borrow().passthrough_pct, Some(62));
+        core.publish_inputs();
+        assert!(!inputs.has_changed().unwrap());
+        core.shared
+            .update(|s| s.controller_buttons = [None, Some(0)]);
+        core.publish_inputs();
+        assert!(inputs.has_changed().unwrap());
+        assert_eq!(
+            inputs.borrow_and_update().controller_buttons,
+            [None, Some(0)]
+        );
+        assert!(!stream.has_changed().unwrap());
+        core.shared.reconnecting(Video::default());
+        core.publish_inputs();
+        assert!(*inputs.borrow_and_update() == InputUpdate::default());
+        drop(inputs);
+        assert!(!core.watching_inputs());
+    }
 
     #[test]
     fn video_stall_refreshes_only_negotiated_state_between_frames() -> io::Result<()> {

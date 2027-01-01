@@ -17,6 +17,7 @@ fn open_panel(app: &AppHandle) -> tauri::Result<()> {
     }
     WebviewWindowBuilder::new(app, "panel", WebviewUrl::default())
         .title("PICO SteamVR Pro")
+        .decorations(false)
         .inner_size(1024.0, 700.0)
         .min_inner_size(640.0, 480.0)
         .center()
@@ -75,6 +76,10 @@ fn main() -> tauri::Result<()> {
             }
         }))
         .invoke_handler(tauri::generate_handler![
+            core::feed::watch_stream,
+            core::feed::unwatch_stream,
+            core::feed::watch_inputs,
+            core::feed::unwatch_inputs,
             core_independent,
             set_core_independent,
             core::status,
@@ -108,6 +113,12 @@ fn main() -> tauri::Result<()> {
             core::gestures::reset_gestures,
             core::restart_core
         ])
+        .manage(core::feed::Feed::default())
+        .on_window_event(|window, event| {
+            if window.label() == "panel" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<core::feed::Feed>().stop();
+            }
+        })
         .setup(|app| {
             if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
                 if let Err(e) = lifecycle::Core::quit_background() {

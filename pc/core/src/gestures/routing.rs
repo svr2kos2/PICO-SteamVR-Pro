@@ -272,6 +272,8 @@ pub struct Controls {
     extension: u32,
     mask: u32,
     sent: u32,
+    room_visible: Option<bool>,
+    room_opacity: Option<f32>,
     values: [f32; 5],
     absolute: [f32; 3],
     held: [bool; 5],
@@ -291,6 +293,8 @@ impl Default for Controls {
             extension: 0,
             mask: 0,
             sent: 0,
+            room_visible: None,
+            room_opacity: None,
             values: [0., 1., 1., 1., 0.],
             absolute: [0.; 3],
             held: [false; 5],
@@ -462,6 +466,24 @@ impl Controls {
         }
         self.initialized = true;
     }
+    pub fn arm_only(&self) -> bool {
+        self.environment.arms && self.stage == Stage::Arms
+    }
+
+    // Mirror VideoMix after the arm-only detent and partial CTL1 updates.
+    pub fn passthrough_pct(&self) -> u8 {
+        let amount = match self.room_visible {
+            Some(false) => 0.,
+            Some(true) => self.room_opacity.unwrap_or(1.),
+            None => self.room_opacity.unwrap_or(0.),
+        };
+        if amount > 0. {
+            (amount.min(1.) * 100.).round().max(1.) as u8
+        } else {
+            0
+        }
+    }
+
     pub fn take(&mut self) -> Option<[u8; 28]> {
         let mut values = self.values;
         let mut mask = self.mask;
@@ -489,6 +511,12 @@ impl Controls {
         }
         if mask == 0 {
             return None;
+        }
+        if mask & 1 != 0 {
+            self.room_visible = Some(values[0] == 1.);
+        }
+        if mask & 2 != 0 {
+            self.room_opacity = Some(values[1]);
         }
         let mut packet = [0; 28];
         packet[..4].copy_from_slice(b"CTL1");

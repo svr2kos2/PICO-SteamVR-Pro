@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { FlaskConical, RotateCcw } from "@lucide/svelte";
   import { labDefaults, type Lab, type Snapshot } from "./model";
 
@@ -17,6 +18,15 @@
     + Number(!!(settings.flags & 16)));
   let error = $state("");
   let expanded = $state(false);
+  async function toggle(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
+    const trigger = event.currentTarget;
+    expanded = !expanded;
+    if (expanded) {
+      await tick();
+      trigger.scrollIntoView({ block: "start" });
+    }
+  }
+
   async function update(change: Partial<Lab>) {
     error = "";
     try { await setLab({ ...settings, ...change }); }
@@ -24,14 +34,15 @@
   }
 </script>
 
-<details class="settings-card lab" bind:open={expanded}>
-  <summary>
-    <FlaskConical size={17}/> 串流实验室
-    <small>{total ? total + " 项优化" : "优化已关闭"}</small>
-    {#if t}<span>{t.fresh_fps.toFixed(1)} 新帧/秒 · 复用 {t.reuse_pct.toFixed(1)}%</span>{/if}
-    <b aria-hidden="true">{expanded ? "−" : "+"}</b>
-  </summary>
-  {#if expanded}
+<button type="button" class="settings-card lab-toggle" aria-expanded={expanded}
+  aria-controls={expanded ? "lab-settings" : undefined} onclick={toggle}>
+  <FlaskConical size={17}/> 串流实验室
+  <small>{total ? total + " 项优化" : "优化已关闭"}</small>
+  {#if t}<span>{t.fresh_fps.toFixed(1)} 新帧/秒 · 复用 {t.reuse_pct.toFixed(1)}%</span>{/if}
+  <b aria-hidden="true">{expanded ? "−" : "+"}</b>
+</button>
+{#if expanded}
+  <section id="lab-settings" class="settings-card lab" aria-label="串流实验室">
     {#if t}
       <dl>
         {#each [
@@ -92,16 +103,25 @@
       </div>
     </fieldset>
     {#if error}<p role="alert">{error}</p>{/if}
-  {/if}
-</details>
+  </section>
+{/if}
 
 <style>
-  .lab {margin-bottom: var(--card-gap)}
-  summary {display:flex; align-items:center; gap:10px; min-height:48px; cursor:pointer; font-weight:600}
-  b, button {color:var(--blue)}
-  summary span, em, dt {font-size:12px; font-style:normal; color:var(--secondary); font-weight:400}
+  .lab {grid-column:1 / -1; padding-top:16px}
+  .lab-toggle {
+    display:grid; grid-template-columns:auto auto 1fr auto; justify-items:start;
+    gap:4px 10px; min-height:50px; padding-block:8px; font-weight:600; scroll-margin-top:14px;
+  }
+  .lab-toggle:hover, .lab-toggle[aria-expanded=true] {border-color:#b5caf9; background:#f8faff}
+  b, .bottom button {color:var(--blue)}
+  .lab-toggle span, em, dt {font-size:12px; font-style:normal; color:var(--secondary); font-weight:400}
+  .lab-toggle span {grid-column:1 / 4; font-variant-numeric:tabular-nums}
   small {background:#eaf1ff; color:#2154bf; padding:3px 9px; border-radius:9px}
-  b {margin-left:auto; font-size:18px}
+  b {grid-column:4; grid-row:1; font-size:18px}
+  .lab-toggle:has(span) b {grid-row:1 / 3}
+  @container page (max-width:780px) {
+    .lab-toggle {padding-inline:14px; column-gap:7px}
+  }
   dl, .options {display:grid; grid-template-columns: repeat(auto-fit,minmax(168px,1fr)); gap:14px}
   dl {padding:16px; margin:0; background:#f4f7fd; border-radius:10px}
   dd {font-variant-numeric:tabular-nums; font-size:16px; font-weight:600; margin:4px 0 0}
@@ -113,6 +133,6 @@
   em {display:block; margin-top:3px}
   select {display:block; width:100%; margin-top:6px; background:white; border:1px solid #ced6e5; border-radius:7px; padding:7px}
   .bottom {justify-content:space-between; padding-bottom:16px}
-  button {white-space:nowrap; padding:7px 10px; background:#edf3ff; border-radius:8px}
+  .bottom button {white-space:nowrap; padding:7px 10px; background:#edf3ff; border-radius:8px}
   .lab p[role=alert] {color:#b12630; margin-bottom:12px}
 </style>
