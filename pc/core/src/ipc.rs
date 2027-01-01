@@ -132,8 +132,9 @@ enum Request {
         enabled: bool,
         arms: bool,
         protect_overlay: bool,
-        // A legacy panel changing opacity options must not switch projection.
+        // Keep newer preferences intact when a legacy panel sends a partial update.
         projection_correction: Option<bool>,
+        vrchat_osc: Option<bool>,
     },
     HeadsetControl {
         action: u8,
@@ -241,12 +242,14 @@ fn dispatch(
             arms,
             protect_overlay,
             projection_correction,
+            vrchat_osc,
         } => stream.set_passthrough(crate::settings::Passthrough {
             enabled,
             arms,
             protect_overlay,
             projection_correction: projection_correction
                 .unwrap_or_else(|| stream.passthrough().projection_correction),
+            vrchat_osc: vrchat_osc.unwrap_or_else(|| stream.passthrough().vrchat_osc),
         }),
         Request::HeadsetControl { action } => stream.headset_control(action),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
@@ -515,7 +518,7 @@ mod tests {
         assert_eq!(r["status"]["capture"], json!({"settings":0,"home":false}));
         assert_eq!(
             r["status"]["passthrough"],
-            json!({"enabled":false,"arms":false,"protect_overlay":false,"projection_correction":false})
+            json!({"enabled":false,"arms":false,"protect_overlay":false,"projection_correction":false,"vrchat_osc":false})
         );
         assert_eq!(
             r["status"]["stream"].get("headset_input"),
@@ -700,8 +703,10 @@ mod tests {
             let mut request = pass.clone();
             if let Some(value) = correction {
                 request["projection_correction"] = json!(value);
+                request["vrchat_osc"] = json!(value);
             }
             pass["projection_correction"] = json!(expected);
+            pass["vrchat_osc"] = json!(expected);
             request["op"] = json!("set_passthrough");
             let response = exchange(&name, format!("{request}\n").as_bytes()).await?;
             assert_eq!(response["status"]["passthrough"], pass);

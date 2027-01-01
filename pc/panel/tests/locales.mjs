@@ -56,7 +56,7 @@ try {
         },
         dial: { enabled: true, rotation: "passthrough", press: "off" },
         capture: { settings: 0, home: false },
-        passthrough: { enabled: true, arms: false, protect_overlay: false, projection_correction: false },
+        passthrough: { enabled: true, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false },
         alignment: {
           enabled: false, catalog_ready: false, cached: false, phase: "disabled", message: "", devices: 0,
           saved: 0, applied: false, can_add: false, can_cancel: false, current: null,

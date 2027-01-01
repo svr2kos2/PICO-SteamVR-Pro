@@ -357,6 +357,10 @@ impl Link {
         (now.duration_since(when) < age).then_some(s)
     }
 
+    pub(super) fn xr_focused(&self, now: Instant) -> Option<bool> {
+        self.live(now)?.extra?.check(28)
+    }
+
     pub(super) fn update_overview(&self, now: Instant, next: &mut super::InputUpdate) {
         if let Some(x) = self.live(now).and_then(|s| s.extra) {
             next.gaze_sampling = x.check(26);

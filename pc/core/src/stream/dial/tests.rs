@@ -42,6 +42,8 @@ fn xr_focus_changes_without_resetting_physical_input_and_expires() {
         link.update_overview(now, &mut update);
         let expected = [None, Some(false), Some(true), None][code as usize];
         assert_eq!(status.xr_focused, expected);
+        assert_eq!(link.xr_focused(now), expected);
+        assert_eq!(link.xr_focused(now + ACTIVE), None);
         assert_eq!(update.xr_focused, expected);
         assert_eq!(update.gaze_sampling, Some(true));
         assert!(status.focused && status.rotating);
@@ -515,6 +517,7 @@ fn only_segmentation_requires_both_fresh_mask_flags() {
         arms: true,
         protect_overlay: true,
         projection_correction: false,
+        vrchat_osc: false,
     };
     shared.preferences().passthrough = all;
     let legacy = Environment::new(all, false, false);
@@ -589,6 +592,7 @@ fn ctl1_keeps_the_arm_interval_private_and_resumes_at_the_same_position() {
         arms: true,
         protect_overlay: true,
         projection_correction: false,
+        vrchat_osc: false,
     };
     let mut c = Controls::default();
     link.receive(input, now).unwrap();
@@ -628,6 +632,7 @@ fn legacy_ctl1_never_uses_extension_bits_and_keeps_ordinary_passthrough() {
         arms: false,
         protect_overlay: true,
         projection_correction: true,
+        vrchat_osc: false,
     };
     c.environment(shared.environment());
     assert!(c.take().is_none());
@@ -664,6 +669,7 @@ fn offline_environment_can_be_enabled_edited_and_reactivated() {
         arms: true,
         protect_overlay: true,
         projection_correction: true,
+        vrchat_osc: false,
     };
     controller.set_passthrough(pass).unwrap();
     assert_eq!(Preferences::load(&path).passthrough, pass);

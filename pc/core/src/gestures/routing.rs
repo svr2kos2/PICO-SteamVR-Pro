@@ -471,12 +471,16 @@ impl Controls {
     }
 
     // Mirror VideoMix after the arm-only detent and partial CTL1 updates.
-    pub fn passthrough_pct(&self) -> u8 {
-        let amount = match self.room_visible {
+    pub fn room_amount(&self) -> f32 {
+        match self.room_visible {
             Some(false) => 0.,
             Some(true) => self.room_opacity.unwrap_or(1.),
             None => self.room_opacity.unwrap_or(0.),
-        };
+        }
+    }
+
+    pub fn passthrough_pct(&self) -> u8 {
+        let amount = self.room_amount();
         if amount > 0. {
             (amount.min(1.) * 100.).round().max(1.) as u8
         } else {

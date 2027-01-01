@@ -77,6 +77,14 @@
     <button class="switch" role="switch" aria-labelledby="overlay-title"
       aria-checked={settings.protect_overlay} disabled={busy} onclick={() => toggle("protect_overlay")}></button>
   </div>
+  <div class="option sub">
+    <div class="title-line">
+      <h3 id="vrchat-osc-title">{msg("passthrough_vrchat")}</h3>
+      <Help label={msg("passthrough_vrchat")} text={msg("passthrough_vrchat_help")}/>
+    </div>
+    <button class="switch" role="switch" aria-labelledby="vrchat-osc-title"
+      aria-checked={settings.vrchat_osc} disabled={busy} onclick={() => toggle("vrchat_osc")}></button>
+  </div>
   <div class="option">
     <span class="tile"><ScanLine size={18}/></span>
     <div>

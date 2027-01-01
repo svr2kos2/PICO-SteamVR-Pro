@@ -132,6 +132,7 @@ export type Passthrough = {
   arms: boolean;
   protect_overlay: boolean;
   projection_correction: boolean;
+  vrchat_osc: boolean;
 };
 
 export type HeadsetSetup = {

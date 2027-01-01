@@ -794,6 +794,8 @@ export const messages = {
   "eye_face_settings": ["Eye and face tracking settings", "眼动与面部追踪设置", "視線と顔の追跡設定", "시선 및 얼굴 추적 설정"],
   "speakers": ["Speakers", "扬声器", "スピーカー", "스피커"],
   "exclude_overlay": ["Exclude overlays", "排除浮窗", "オーバーレイを除外", "오버레이 제외"],
+  "passthrough_vrchat": ["Sync passthrough to VRChat", "同步透视挡位到 VRChat", "透過レベルを VRChat に同期", "패스스루 단계를 VRChat에 동기화"],
+  "passthrough_vrchat_help": ["Enable OSC in VRChat and add the Float parameter PICO_Passthrough to your avatar. When the headset app loses focus, VRChat receives the hands-only value (0.1). Your headset view stays unchanged.", "请在 VRChat 中开启 OSC，并为模型添加 Float 参数 PICO_Passthrough。头显应用失焦时发送仅手部挡位（0.1），不改变头显画面。", "VRChat で OSC を有効にし、アバターに Float パラメーター PICO_Passthrough を追加してください。ヘッドセットアプリが非アクティブになると、手のみの値（0.1）を送信します。ヘッドセットの表示は変わりません。", "VRChat에서 OSC를 켜고 아바타에 Float 파라미터 PICO_Passthrough를 추가하세요. 헤드셋 앱이 포커스를 잃으면 손만 보이는 단계(0.1)를 전송합니다. 헤드셋 화면은 바뀌지 않습니다."],
   "pass_projection": ["Passthrough projection", "透视投影", "透過投影", "패스스루 투영"],
   "overlay_unsupported": ["Headset app cannot exclude overlays", "当前头显应用不支持排除浮窗", "ヘッドセットアプリは除外に非対応です", "헤드셋 앱이 오버레이 제외를 지원하지 않습니다"],
   "measured_rate": ["Bitrate", "实际码率", "実測レート", "실제 비트레이트"],

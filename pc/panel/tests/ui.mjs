@@ -2380,6 +2380,7 @@ async function checkHeadsetSetup(page, text) {
   const arms = switchFor("手臂透视");
   const overlay = switchFor("排除浮窗");
   const projection = switchFor("透视投影");
+  const vrchat = switchFor("同步透视挡位到 VRChat");
   const home = switchFor("接管返回主菜单");
   const back = page.getByRole("button", { name: "返回", exact: true });
   const armWarning = page.locator(".arm-alert");
@@ -2461,8 +2462,8 @@ async function checkHeadsetSetup(page, text) {
   assert.equal(await powerReady.count(), 0);
   assert(await home.isEnabled());
   assert.deepEqual(await changes(), [
-    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false, projection_correction: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false, projection_correction: false, vrchat_osc: false }],
   ]);
   await configure.click();
   await text("正在开启…").waitFor();
@@ -2596,16 +2597,16 @@ async function checkHeadsetSetup(page, text) {
   await text("概览").click();
   assert.equal(await armWarning.count(), 0);
   assert.deepEqual((await changes()).slice(4), [
-    ["set_passthrough", { enabled: false, arms: true, protect_overlay: false, projection_correction: false }],
-    ["set_passthrough", { enabled: false, arms: true, protect_overlay: true, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false }],
-    ["set_passthrough", { enabled: false, arms: false, protect_overlay: false, projection_correction: false }],
-    ["set_passthrough", { enabled: false, arms: false, protect_overlay: true, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: false, protect_overlay: true, projection_correction: false }],
-    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false }],
+    ["set_passthrough", { enabled: false, arms: true, protect_overlay: false, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: false, arms: true, protect_overlay: true, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: false, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: false, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: false, arms: false, protect_overlay: true, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: false, protect_overlay: true, projection_correction: false, vrchat_osc: false }],
+    ["set_passthrough", { enabled: true, arms: true, protect_overlay: true, projection_correction: false, vrchat_osc: false }],
   ]);
   await page.evaluate(() => { window.testState.phase = "streaming"; });
   await page.evaluate(() => { window.testState.headset_setup.arm_sync_needs_adb = true; });
@@ -2649,10 +2650,14 @@ async function checkHeadsetSetup(page, text) {
   await passthrough.click();
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await driver(null);
+  assert(!(await vrchat.isChecked()));
+  await vrchat.click();
+  assert(await vrchat.isChecked());
+  assert.equal((await changes()).at(-1)[1].vrchat_osc, true);
   await projection.click();
   assert(await projection.isChecked());
   assert.deepEqual((await changes()).at(-1), ["set_passthrough", {
-    enabled: false, arms: false, protect_overlay: true, projection_correction: true,
+    enabled: false, arms: false, protect_overlay: true, projection_correction: true, vrchat_osc: true,
   }]);
   await text("已选透视投影，等待驱动回报。").waitFor();
   await page.evaluate(() => { window.testState.phase = "streaming"; });
@@ -2847,7 +2852,7 @@ async function checkDial(page, text) {
     Object.assign(window.testState, {
       phase: "idle", stream: null, dial: { enabled: true, rotation: "passthrough", press: "off" },
       capture: { settings: 0, home: false },
-      passthrough: { enabled: false, arms: false, protect_overlay: false, projection_correction: false },
+      passthrough: { enabled: false, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false },
       headset_setup: { can_configure: false, busy: false, arm_sync_busy: false, error: null, arm_sync_error: null, message: null },
     });
   });

@@ -282,6 +282,8 @@ struct Passthrough {
     protect_overlay: bool,
     #[serde(default)]
     projection_correction: bool,
+    #[serde(default)]
+    vrchat_osc: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -917,6 +919,7 @@ pub async fn set_passthrough(
     arms: bool,
     protect_overlay: bool,
     projection_correction: bool,
+    vrchat_osc: bool,
 ) -> Result<Status, String> {
     send(
         core.pid(false)?,
@@ -925,6 +928,7 @@ pub async fn set_passthrough(
             arms,
             protect_overlay,
             projection_correction,
+            vrchat_osc,
         }),
     )
     .await
@@ -1481,7 +1485,9 @@ mod tests {
         assert!(
             saved.enabled && !saved.arms && saved.protect_overlay && !saved.projection_correction
         );
+        assert!(!saved.vrchat_osc);
         status["passthrough"]["projection_correction"] = json!(true);
+        status["passthrough"]["vrchat_osc"] = json!(true);
         status["headset_setup"] = json!({
             "busy":false, "arm_sync_busy":false, "arm_sync_pending":true, "can_configure":true,
             "error":null, "arm_sync_error":null, "message":"等待头显应用确认"
@@ -1555,7 +1561,7 @@ mod tests {
         assert!(legacy.stream.unwrap().projection_mode.is_none());
         for saved in [false, true] {
             status["passthrough"] = json!({
-                "enabled":false, "arms":false, "protect_overlay":true, "projection_correction":saved
+                "enabled":false, "arms":false, "protect_overlay":true, "projection_correction":saved, "vrchat_osc":!saved
             });
             for mode in [
                 None,
@@ -1597,11 +1603,12 @@ mod tests {
                                 arms,
                                 protect_overlay,
                                 projection_correction,
+                                vrchat_osc: !projection_correction,
                             }))
                             .unwrap(),
                             json!({
                                 "op":"set_passthrough", "enabled":enabled, "arms":arms,
-                                "protect_overlay":protect_overlay, "projection_correction":projection_correction
+                                "protect_overlay":protect_overlay, "projection_correction":projection_correction, "vrchat_osc":!projection_correction
                             })
                         );
                     }

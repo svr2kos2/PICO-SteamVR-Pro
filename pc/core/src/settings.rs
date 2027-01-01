@@ -75,6 +75,8 @@ pub struct Passthrough {
     pub protect_overlay: bool,
     #[serde(default)]
     pub projection_correction: bool,
+    #[serde(default)]
+    pub vrchat_osc: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -347,6 +349,7 @@ mod tests {
         let p: Preferences = serde_json::from_slice(old)?;
         assert!(p.share_inputs && p.passthrough.enabled && p.passthrough.arms);
         assert!(p.passthrough.protect_overlay && !p.passthrough.projection_correction);
+        assert!(!p.passthrough.vrchat_osc);
         Ok(())
     }
 

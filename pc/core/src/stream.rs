@@ -4,6 +4,7 @@ mod dial;
 mod floor;
 pub mod lab;
 mod network;
+mod passthrough_osc;
 mod setup;
 pub mod telemetry;
 mod wireless;
@@ -2143,6 +2144,7 @@ fn pump(
             let mut sampled = None;
             let mut last_id = 0;
             let mut last_opaque = false;
+            let mut mirror = passthrough_osc::Mirror::default();
             let mut heartbeat = VideoHeartbeat {
                 sent: caps.face,
                 last_write: Instant::now(),
@@ -2161,7 +2163,11 @@ fn pump(
                 }
                 let packet = match packet {
                     Ok(packet) => packet,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Focus may change while SteamVR is not producing frames.
+                        mirror.tick(shared, Instant::now());
+                        continue;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 if caps.spatial.available()
@@ -2193,24 +2199,31 @@ fn pump(
                     if let Some((mapping, turns, pressed)) = motion {
                         controls.dial(mapping, turns, pressed);
                     }
-                    controls
-                        .take()
-                        .map(|packet| (packet, controls.passthrough_pct(), controls.arm_only()))
+                    controls.take().map(|packet| {
+                        (
+                            packet,
+                            controls.passthrough_pct(),
+                            controls.arm_only(),
+                            controls.room_amount(),
+                        )
+                    })
                 } else {
                     None
                 };
-                if let Some((change, pct, arm_only)) = change {
+                if let Some((change, pct, arm_only, amount)) = change {
                     if let Err(e) = writer.write_all(&change) {
                         eprintln!("Headset control send failed: {e}");
                         return;
                     }
                     if change[4] & 3 != 0 {
+                        mirror.set_level(arm_only, amount);
                         shared.update(|s| {
                             s.passthrough_pct = pct;
                             s.arm_only = arm_only;
                         });
                     }
                 }
+                mirror.tick(shared, Instant::now());
                 let frame = match packet {
                     Output::Frame(frame) => frame,
                     Output::Change(layout) => {
