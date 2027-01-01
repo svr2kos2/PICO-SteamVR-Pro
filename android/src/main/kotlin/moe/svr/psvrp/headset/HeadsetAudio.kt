@@ -20,8 +20,15 @@ private const val AUDIO_TAG = "PVS-Audio"
 private const val PLAY = 1
 private const val RECORD = 2
 
-internal data class MicGate(val resumed: Boolean = false, val focused: Boolean = false, val muted: Boolean = false) {
-    val open get() = resumed && focused && !muted
+internal data class MicGate(val resumed: Boolean = false, val xrActive: Boolean = false, val muted: Boolean = false) {
+    val open get() = resumed && xrActive && !muted
+
+    // Require initial focus. A system window may then share the visible session.
+    fun presentation(state: XrPresentation) = copy(xrActive = when (state) {
+        XrPresentation.FOCUSED -> true
+        XrPresentation.VISIBLE -> xrActive
+        XrPresentation.HIDDEN -> false
+    })
 }
 
 /** One per video connection. Never reuse a recorder, audio key or PCM queue across sessions. */
@@ -52,7 +59,7 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
     }
 
     fun setResumed(value: Boolean) = synchronized(lock) { changeGate(gate.copy(resumed = value)) }
-    fun setFocused(value: Boolean) = synchronized(lock) { changeGate(gate.copy(focused = value)) }
+    fun setPresentation(state: XrPresentation) = synchronized(lock) { changeGate(gate.presentation(state)) }
     fun setMuted(value: Boolean) = synchronized(lock) { changeGate(gate.copy(muted = value)) }
     val muted: Boolean get() = synchronized(lock) { gate.muted }
 
@@ -101,7 +108,7 @@ internal class HeadsetAudio(private val synthetic: (() -> ByteArray)?) : AutoClo
                         synchronized(lock) {
                             if (link === socket) {
                                 link = null
-                                // A temporarily unfocused session can negotiate again on focus.
+                                // Renegotiate when the session can record again.
                                 if (!recordingAllowed || failed.get() and RECORD != 0 || gate.open) return
                                 while (!closed && !gate.open) lock.wait()
                             }

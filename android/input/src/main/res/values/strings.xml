@@ -1,4 +1,4 @@
 <resources>
   <string name="crown_service">PSVRP headset input</string>
-  <string name="crown_description">With permission, the selected PC receives four button states and selected dial rotation during foreground streaming only. It can take over the dial, AI, volume and Home controls. Other buttons remain under system control. Losing focus or disconnecting returns control. No screen content is read. When dial presses or Home are captured, hold the dial for 3 seconds to suspend control.</string>
+  <string name="crown_description">With permission, the selected PC receives four button states and selected dial rotation during foreground streaming only. It can take over the dial, AI, volume and Home controls. Other buttons remain under system control. The dial and buttons stay active over menus and floating windows while streaming remains visible. Home is released on focus loss. Hiding or disconnecting the stream releases all controls. No screen content is read. When dial presses or Home are captured, hold the dial for 3 seconds to suspend control.</string>
 </resources>

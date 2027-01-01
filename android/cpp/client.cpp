@@ -19,7 +19,7 @@ struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
     jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
-    jmethodID xrTiming,passthroughShown,supportArms,faceEpoch,faceStatus,floorUpdate,floorPlanesAllowed;
+    jmethodID xrTiming,passthroughShown,supportArms,faceEpoch,faceStatus,floorUpdate,floorPlanesAllowed,streamForeground;
     jfloatArray meta,sample,joints,expressions;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
 
@@ -48,7 +48,8 @@ struct Bridge final : Receiver {
         handPermission=method("handPermission","()Z");
         faceEpoch=method("faceEpoch","()I");
         faceStatus=method("faceStatus","()I");
-        xrFocus=method("xrFocus","(Z)V");
+        xrFocus=method("xrFocus","(ZZ)V");
+        streamForeground=method("streamForeground","()Z");
         floorUpdate=method("floorUpdate","(IIF)V");
         floorPlanesAllowed=method("floorPlanesAllowed","()Z");
         supportArms=method("supportArmPassthrough","()Z");
@@ -142,6 +143,11 @@ struct Bridge final : Receiver {
         check();
         return allowed;
     }
+    bool foreground() {
+        bool value=env->CallBooleanMethod(activity,streamForeground);
+        check();
+        return value;
+    }
     bool publish(int64_t time,const XrPosef& pose,int64_t sensorNs,XrQuaternionf gaze,
                  const HandSample* hands,const FaceSample& face) {
         const auto p=pose.position;
@@ -227,6 +233,7 @@ struct Client {
     PFN_xrConvertTimeToTimespecTimeKHR monotonic{};
     XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     bool running=false,focused=false,refresh=false,localFloor=false,handsReady=false;
+    bool visible=false,retryPassthroughOnFocus=false;
     Client(JNIEnv* env,jobject activity):bridge(env,activity) {}
     ~Client() {
         face.stop();
@@ -243,7 +250,7 @@ struct Client {
         renderer.close(session);
         if (xr) xrDestroyInstance(xr);
     }
-    void updatePassthrough() {
+    void updatePassthrough(bool presenting) {
         const auto previous=mix;
         bridge.nextMix(mix);
         if (previous.arms!=mix.arms || previous.protectOverlay!=mix.protectOverlay ||
@@ -270,9 +277,12 @@ struct Client {
             if (stopping && !retryArmStop) INFO("XR arm stop result=%d",int(result));
             retryArmStop=XR_FAILED(result)?nowNs()+1'000'000'000:0;
         }
-        const bool room=focused && mix.passthrough>0;
+        const bool room=presenting && mix.passthrough>0;
         const auto result=passthrough.update(xr,session,world,room || (request && arms.available()));
-        if (XR_FAILED(result)) WARN("XR passthrough unavailable result=%d, continuing video",int(result));
+        if (XR_FAILED(result)) {
+            retryPassthroughOnFocus=!focused;
+            WARN("XR passthrough unavailable result=%d, continuing video",int(result));
+        }
         if (request && !armFailed) {
             arms.tick(passthrough.active(),nowNs());
             if (!arms.active()) {
@@ -560,8 +570,14 @@ struct Client {
             }
             if (focused!=(state==XR_SESSION_STATE_FOCUSED)) floor.refresh();
             focused=state==XR_SESSION_STATE_FOCUSED;
+            visible=focused || state==XR_SESSION_STATE_VISIBLE;
+            // A rejection during a system overlay must not disable the rest of the session.
+            if (focused && retryPassthroughOnFocus) {
+                passthrough.allow(true);
+                retryPassthroughOnFocus=false;
+            }
             if (!focused) face.stop();
-            bridge.env->CallVoidMethod(bridge.activity,bridge.xrFocus,jboolean(focused));
+            bridge.env->CallVoidMethod(bridge.activity,bridge.xrFocus,jboolean(focused),jboolean(visible));
             bridge.check();
             if (state==XR_SESSION_STATE_READY && !running) {
                 XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO,nullptr,stereo};
@@ -603,7 +619,7 @@ struct Client {
             ts.tv_sec>(INT64_MAX-ts.tv_nsec)/1000000000LL) return 0;
         return ts.tv_sec*1000000000LL+ts.tv_nsec;
     }
-    void pose(int predictionMs,XrTime display) {
+    void pose(int predictionMs,XrTime display,bool presenting) {
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC,&now);
         XrTime time{};
@@ -627,11 +643,11 @@ struct Client {
         samplingEyes=focused && gaze.active() && bridge.eyeAllowed();
         if (get(time+predictionMs*1000000LL) || (predictionMs && get(time))) {
             const bool eyes=samplingEyes;
-            const bool trackHands=focused && handsReady && bridge.handsAllowed();
+            const bool trackHands=presenting && handsReady && bridge.handsAllowed();
             XrActiveActionSet sets[2]{};
             XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO,nullptr,0,sets};
             if (eyes) sets[sync.countActiveActionSets++]={gaze.actionSet(),XR_NULL_PATH};
-            if (trackHands && hands.actionSet()) sets[sync.countActiveActionSets++]={hands.actionSet(),XR_NULL_PATH};
+            if (focused && trackHands && hands.actionSet()) sets[sync.countActiveActionSets++]={hands.actionSet(),XR_NULL_PATH};
             const auto result=sync.countActiveActionSets?xrSyncActions(session,&sync):XR_SUCCESS;
             bool synced=result==XR_SUCCESS;
             if (XR_FAILED(result) && sync.countActiveActionSets==2) {
@@ -647,10 +663,10 @@ struct Client {
                 expression.gaze(local.direction,local.measured,time);
             }
             // Locate unpredicted joints at the monotonic POS1 sample time in
-            // the same floor-adjusted space. Publish zero masks on lost focus.
+            // the same floor-adjusted space. VISIBLE permits a joint query without actions.
             HandSample sampleHands;
-            if (trackHands && result!=XR_SESSION_NOT_FOCUSED && result!=XR_SESSION_LOSS_PENDING) {
-                sampleHands=hands.sample(session,world,time,result==XR_SUCCESS);
+            if (trackHands && result!=XR_SESSION_LOSS_PENDING) {
+                sampleHands=hands.sample(session,world,time,focused && result!=XR_SESSION_NOT_FOCUSED,result==XR_SUCCESS);
                 for (int i=0;i<2;++i) if (sampleHands.mask[i]) ++handSamples[i];
             }
             const auto measured=sensorNs(eye.measured);
@@ -688,7 +704,8 @@ struct Client {
         int previousPassthrough=-1;
         while (!bridge.stopping() && events(videoCount>0)) {
             if (!running) { usleep(5000); continue; }
-            if (controls && opticsSent) updatePassthrough();
+            const bool presenting=focused || (visible && bridge.foreground());
+            if (controls && opticsSent) updatePassthrough(presenting);
             VideoLayout replacement{};
             if (legend && bridge.nextVideo(replacement)) {
                 renderer.setup(xr,system,session,bridge,replacement,3000,probe);
@@ -752,7 +769,7 @@ struct Client {
                     if (focused && floor.poll(world,fs.predictedDisplayTime)) reportFloor();
                     if (focused) checkFloor(fs.predictedDisplayTime);
                     anchors.tick(world,head,fs.predictedDisplayTime,focused);
-                    pose(predictionMs,fs.predictedDisplayTime);
+                    pose(predictionMs,fs.predictedDisplayTime,presenting);
                 }
                 const bool hasSource=displayed || pending;
                 const bool drawEnabled=fs.shouldRender && profile!=0;
@@ -794,7 +811,7 @@ struct Client {
             const int64_t drawn=trace?nowNs():0;
             auto result=xrEndFrame(session,&end);
             // Report accepted submissions, not the requested mix or merely a created layer.
-            const bool shown=focused && result==XR_SUCCESS && end.layerCount && end.layers==headers;
+            const bool shown=presenting && result==XR_SUCCESS && end.layerCount && end.layers==headers;
             const bool armShown=shown && arms.active();
             const bool sampling=focused && samplingEyes;
             const int report=int(shown) | (int(armShown)<<1) | (int(armFailed)<<2) | (int(sampling)<<3);
@@ -820,6 +837,7 @@ struct Client {
                     continue;
                 }
                 WARN("XR rejected passthrough result=%d, continuing video",int(result));
+                retryPassthroughOnFocus=!focused;
                 passthrough.disable();
                 continue;
             }
@@ -878,9 +896,9 @@ struct Client {
                 pending=false;
             }
             if (!last || submitted-last>=2000000000) {
-                INFO("XR submitted=%d fresh=%d reuse=%d periodNs=%lld gazeValid=%d gazeTimed=%d dual=%d handL=%d handR=%d",
+                INFO("XR submitted=%d fresh=%d reuse=%d periodNs=%lld gazeValid=%d gazeTimed=%d dual=%d handL=%d handR=%d focused=%d presenting=%d roomLayer=%d",
                     videoCount,freshCount,videoCount-freshCount,(long long)fs.predictedDisplayPeriod,gazeSamples,gazeTimed,
-                    dualCount,handSamples[0],handSamples[1]);
+                    dualCount,handSamples[0],handSamples[1],focused,presenting,shown);
                 last=submitted;
             }
         }

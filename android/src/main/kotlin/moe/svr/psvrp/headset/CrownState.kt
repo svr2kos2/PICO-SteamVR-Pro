@@ -18,6 +18,10 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
         const val LEASE_MS = InputProtocol.TIMEOUT
 
         fun fresh(now: Long, frame: Long) = frame > 0 && now - frame in 0 until LEASE_MS
+        fun canCapture(presentation: XrPresentation, now: Long, frame: Long) =
+            presentation != XrPresentation.HIDDEN && fresh(now, frame)
+        fun canGuardHome(presentation: XrPresentation, windowFocused: Boolean) =
+            presentation == XrPresentation.FOCUSED && windowFocused
         fun navigation(settings: Int) = settings and HOME != 0
     }
 
@@ -67,13 +71,14 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
     }
 
     /** Return true for the start of an epoch, whose first packet must precede its input. */
-    fun configure(focused: Boolean, armed: Boolean, navigating: Boolean = false, observe: Boolean = false): Boolean {
-        val selected = requested(focused && armed)
+    fun configure(eligible: Boolean, armed: Boolean, navigating: Boolean = false, observe: Boolean = false): Boolean {
+        val selected = requested(eligible && armed)
         val keys = selected and 15
-        val next = (if (focused) 4 else 0) or (if (keys != 0) 2 else 0) or
+        // XHI1 bit 2 enables physical input. Eye sampling has its own XHI2 bit.
+        val next = (if (eligible) 4 else 0) or (if (keys != 0) 2 else 0) or
             (if (selected and ROTATE != 0) 1 else 0) or (keys shl 8)
-        val guard = navigating && focused && armed && home && !paused
-        val watch = observe && focused && armed && !paused
+        val guard = navigating && eligible && armed && home && !paused
+        val watch = observe && eligible && armed && !paused
         if (status == next && guard == guardingHome && watch == buttons.observing) return false
         status = next
         guardingHome = guard

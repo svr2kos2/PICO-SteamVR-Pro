@@ -8,7 +8,7 @@
   <string name="data_stream">电脑会收到头部位置和朝向、双眼视锥、地面高度修正和定位参考变更。\n电脑开启「共享输入数据」后，其他本机应用也可读取头姿、瞳距和已授权的眼动、手部追踪数据。</string>
   <string name="data_sensors">按需授权</string>
   <string name="sensor_summary">眼动、手部、表情和麦克风</string>
-  <string name="data_tracking">授权后，电脑可接收眼动、手部和面部追踪数据。表情和视线也以明文传输。\n面部追踪需要录音权限。麦克风回传单独控制，开启并授权后才会传送声音。</string>
+  <string name="data_tracking">授权后，电脑可接收眼动、手部和面部追踪数据。表情和视线也以明文传输。\n面部追踪需要录音权限。麦克风回传单独控制，开启并授权后才会传送声音。\n串流仍可见时，即使打开菜单或其他窗口，麦克风和手部追踪数据也可能继续回传。</string>
   <string name="data_keys">头显控制</string>
   <string name="key_summary">按键、旋钮和透视</string>
   <string name="data_input">连接后，电脑会收到本次连接的随机标识、透视设置和显示状态，以及本应用的无障碍授权和服务状态。\n授权后，前台串流时电脑可查看旋钮、AI 键和音量键的按下状态。未拦截的按键仍由系统处理。\n旋转和返回主菜单可单独接管。接管旋钮按下或返回主菜单时，长按旋钮 3 秒可暂停本次接管。</string>

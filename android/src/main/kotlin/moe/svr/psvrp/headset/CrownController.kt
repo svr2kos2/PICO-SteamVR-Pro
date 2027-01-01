@@ -72,8 +72,8 @@ internal class CrownController(
         return CrownHandshake(newState(), SessionMarker.create(directory, trusted), snapshot)
     }
 
-    private fun focused(video: VideoClient) =
-        video === current() && video.crownReady() && foreground() && activity.hasWindowFocus() &&
+    private fun canCapture(video: VideoClient) =
+        video === current() && video.crownReady() && foreground() &&
             !activity.isFinishing && !activity.isDestroyed
 
     private fun processCommand(video: VideoClient) {
@@ -131,10 +131,12 @@ internal class CrownController(
         }
         if (input.armed(now) && state.escape(now)) nextReport = 0
         processCommand(video)
-        val focused = !blur && !state.paused && (lease == 0L || now < lease) && focused(video)
-        val selected = state.requested(focused && setup.authorized,
-            video.handshake != null && navigation.available)
-        val watch = focused && setup.authorized && video.handshake != null
+        val eligible = !state.paused && (lease == 0L || now < lease) && canCapture(video)
+        // The dial and physical keys are independent of the PICO Home window flag.
+        val allowHome = video.handshake != null && navigation.available &&
+            CrownState.canGuardHome(video.xrPresentation, !blur && activity.hasWindowFocus())
+        val selected = state.requested(eligible && setup.authorized, modern = allowHome)
+        val watch = eligible && setup.authorized && video.handshake != null
         if (setup.authorized) input.update(selected or (if (watch) InputProtocol.OBSERVE else 0), now)
         else input.close()
         val bound = input.bound(now)
@@ -144,14 +146,14 @@ internal class CrownController(
         }
         val armed = input.armed(now)
         navigation.update(armed && CrownState.navigation(selected))
-        val reset = state.configure(focused, armed, navigation.active, input.observing(now))
+        val reset = state.configure(eligible, armed, navigation.active, input.observing(now))
         lease = if (armed) now + CrownState.LEASE_MS else 0
         if (reset || now >= nextReport) publish(reset)
     }
 
     private fun publish(reset: Boolean = false) {
         val video = link ?: return
-        val shown = video.passthroughShown?.withFocus(video.crownFocused)
+        val shown = video.passthroughShown?.forPresentation(video.xrPresentation)
         val packet = video.handshake?.packet(setup, navigation.active, shown)
             ?: state.packet(setup.authorized, setup.bound == true, false)
         video.reportCrown(packet, reset)
@@ -167,7 +169,7 @@ internal class CrownController(
     private fun ready(now: Long): Boolean {
         val video = link ?: return false
         if (now < lease && setup.authorized && input.armed(now) &&
-            focused(video) && !state.escape(now)) return true
+            canCapture(video) && !state.escape(now)) return true
         refresh()
         return false
     }

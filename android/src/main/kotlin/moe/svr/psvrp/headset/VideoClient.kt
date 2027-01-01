@@ -136,12 +136,12 @@ internal class VideoClient(
     var handshake: CrownHandshake? = null
     @Volatile var passthroughShown: PassthroughReport? = null
     val crownCommands = ArrayBlockingQueue<Int>(8)
-    @Volatile var crownFocused = false
+    @Volatile var xrPresentation = XrPresentation.HIDDEN
     @Volatile private var lastVideoMs = 0L
     val crownLive get() = sent > 0 && !stopped.get() && offer.version?.crown == true
     fun crownReady(): Boolean {
         val frame = lastVideoMs
-        return crownLive && crownFocused && CrownState.fresh(SystemClock.elapsedRealtime(), frame)
+        return crownLive && CrownState.canCapture(xrPresentation, SystemClock.elapsedRealtime(), frame)
     }
     fun reportCrown(packet: ByteArray, reset: Boolean) {
         crownReports.offer(packet, reset)

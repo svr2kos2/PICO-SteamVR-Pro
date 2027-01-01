@@ -51,6 +51,10 @@ void handSamples() {
     assert(frame.mask[0]==0x3ffffff && frame.mask[1]==0);
     assert(frame.data[0]==1 && frame.data[1]==.1f && frame.data[2]==1.5f && frame.data[3]==-.25f);
     assert(std::abs(frame.data[7]-1)<1e-6f);
+    HandSample menu;
+    menu.set(0,joints,0.f);
+    assert(menu.mask[0]==frame.mask[0] && menu.data[0]==0.f);
+    assert(std::equal(menu.data.begin()+1,menu.data.end(),frame.data.begin()+1));
     joints[10].pose.position.x=.20f;
     frame.set(1,joints,.8f);
     assert(frame.mask[1]==0x3ffffff && frame.data[HandSample::stride]==.8f);

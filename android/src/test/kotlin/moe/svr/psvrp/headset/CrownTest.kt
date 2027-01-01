@@ -11,7 +11,7 @@ class CrownTest {
         val eyes = PassthroughReport(false, false, false, true)
         assertEquals(0, setup.flags(false, null) ushr 26)
         assertEquals(2, setup.flags(false, eyes) ushr 26)
-        assertEquals(1, setup.flags(false, eyes.withFocus(false)) ushr 26)
+        assertEquals(1, setup.flags(false, eyes.forPresentation(XrPresentation.VISIBLE)) ushr 26)
         val state = CrownState()
         state.configure(true, true, observe = true)
         state.key(114, true, false, 101)
@@ -118,6 +118,43 @@ class CrownTest {
         assertThrows(IllegalStateException::class.java) { CrownNavigation.changed(0x5123, true) }
     }
 
+    @Test fun visibleStreamKeepsDialAndButtonObservationButDoesNotBlockHome() {
+        val state = CrownState(CrownState.ROTATE)
+        fun update(presentation: XrPresentation, now: Long, frame: Long) =
+            state.configure(CrownState.canCapture(presentation, now, frame), armed = true, observe = true)
+        assertTrue(update(XrPresentation.FOCUSED, 110, 100))
+        assertTrue(state.turn(12))
+        assertFalse(update(XrPresentation.VISIBLE, 120, 100))
+        assertTrue(state.turn(-3))
+        assertEquals(9L, state.report().getLong(16))
+        for ((i, scan) in listOf(212, 172, 115, 114).withIndex()) {
+            assertTrue(state.key(scan, true, false, 121))
+            assertEquals(1 shl i, state.observation ushr 18 and 15)
+            assertEquals(0, state.report().getInt(4) and 0xff0)
+            assertTrue(state.key(scan, false, false, 122))
+        }
+        assertTrue(update(XrPresentation.HIDDEN, 130, 100))
+        assertFalse(state.turn(1))
+        assertEquals(0, state.observation)
+        assertFalse(CrownState.canCapture(XrPresentation.VISIBLE, 100, 0))
+        assertFalse(CrownState.canCapture(XrPresentation.VISIBLE, 100 + CrownState.LEASE_MS, 100))
+    }
+
+    @Test fun overlayReleasesOnlyHomeAndPreservesTheSavedSelection() {
+        val state = CrownState(63)
+        for (xr in XrPresentation.entries) for (window in listOf(false, true)) {
+            val mask = state.requested(CrownState.canCapture(xr, 101, 100), CrownState.canGuardHome(xr, window))
+            assertEquals(when {
+                xr == XrPresentation.HIDDEN -> 0
+                xr == XrPresentation.FOCUSED && window -> 63
+                else -> 31
+            }, mask)
+        }
+        assertEquals(63, state.selection)
+        state.paused = true
+        assertEquals(0, state.requested(true, false))
+    }
+
     @Test fun theMenuPreferenceIsIndependentAndLegacySessionsDoNotActivateIt() {
         for (initial in 0..31) {
             val state = CrownState(initial)
@@ -206,8 +243,11 @@ class CrownTest {
     @Test fun armSubmissionAndFailureAreDistinctFromVisibilityAndSupport() {
         val checked = SetupSnapshot(true, true, 10)
         val arms = PassthroughReport(true, true, false)
-        assertEquals(0x3555, checked.flags(false, arms.withFocus(true)))
-        assertEquals(0x1355, checked.flags(false, arms.withFocus(false)))
+        assertEquals(0x3555, checked.flags(false, arms.forPresentation(XrPresentation.FOCUSED)))
+        assertEquals(0x1355, checked.flags(false, arms.forPresentation(XrPresentation.VISIBLE)))
+        val room = PassthroughReport(true, false, false, true)
+        assertEquals(room.copy(samplingEyes = false), room.forPresentation(XrPresentation.VISIBLE))
+        assertEquals(room.copy(shown = false, samplingEyes = false), room.forPresentation(XrPresentation.HIDDEN))
         assertEquals(0x5355, checked.flags(false, PassthroughReport(false, false, true)))
         assertEquals(0x5555, checked.flags(false, PassthroughReport(true, false, true)))
     }

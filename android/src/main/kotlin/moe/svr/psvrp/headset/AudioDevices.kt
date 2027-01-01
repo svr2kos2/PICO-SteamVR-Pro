@@ -29,7 +29,7 @@ internal fun speaker(): AudioTrack {
         .setBufferSizeInBytes(maxOf(minimum, PCM_MONO_BYTES * 2 * 3)).build()
 }
 
-// Permission is checked in StreamActivity. Only a negotiated input on a focused
+// Permission is checked in StreamActivity. Only a negotiated input on a visible
 // session reaches this function. The platform may adapt the selected preset.
 @SuppressLint("MissingPermission")
 internal fun microphone(source: MicSource): AudioRecord {

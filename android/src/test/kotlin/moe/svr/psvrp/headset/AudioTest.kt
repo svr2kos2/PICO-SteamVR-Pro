@@ -22,14 +22,28 @@ class AudioTest {
 
     private fun parse(bytes: ByteArray) = AudioOffer.read(DataInputStream(bytes.inputStream()))
 
+    @Test fun visibleOverlayKeepsMicOnlyAfterFocusAndUntilHidden() {
+        val startup = MicGate(resumed = true).presentation(XrPresentation.VISIBLE)
+        assertFalse(startup.open)
+        val live = startup.presentation(XrPresentation.FOCUSED)
+        val menu = live.presentation(XrPresentation.VISIBLE)
+        assertEquals(live, menu)
+        assertTrue(menu.open)
+        assertFalse(menu.copy(resumed = false).open)
+        val hidden = menu.presentation(XrPresentation.HIDDEN)
+        assertFalse(hidden.open)
+        assertFalse(hidden.presentation(XrPresentation.VISIBLE).open)
+        assertTrue(hidden.presentation(XrPresentation.FOCUSED).open)
+    }
+
     @Test fun muteSurvivesFocusChangesAndUnmuteDoesNotGrantFocus() {
-        val live = MicGate(resumed = true, focused = true)
+        val live = MicGate(resumed = true).presentation(XrPresentation.FOCUSED)
         assertTrue(live.open)
         val muted = live.copy(muted = true)
         assertFalse(muted.open)
-        assertFalse(muted.copy(focused = false).copy(focused = true).open)
+        assertFalse(muted.presentation(XrPresentation.VISIBLE).presentation(XrPresentation.FOCUSED).open)
         assertFalse(muted.copy(resumed = false, muted = false).open)
-        assertFalse(muted.copy(focused = false, muted = false).open)
+        assertFalse(muted.presentation(XrPresentation.HIDDEN).copy(muted = false).open)
         assertFalse(MicGate().open)
         assertTrue(muted.copy(muted = false).open)
     }

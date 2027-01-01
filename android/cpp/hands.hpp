@@ -9,6 +9,7 @@ class Hands {
     PFN_xrDestroyHandTrackerEXT destroy{};
     XrActionSet actions{};
     XrAction pinch[2]{};
+    XrTime nextVisibleLog{};
 
     void bind(XrInstance xr) {
         XrActionSetCreateInfo set{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -76,16 +77,23 @@ public:
         INFO("XR hand trackers left=%d right=%d pinch=%d",!!tracker[0],!!tracker[1],!!actions);
     }
 
-    HandSample sample(XrSession session,XrSpace world,XrTime now,bool synced) const {
+    HandSample sample(XrSession session,XrSpace world,XrTime now,bool focused,bool synced) {
         HandSample frame;
+        if (focused) nextVisibleLog=0;
+        const bool report=!focused && now>=nextVisibleLog;
+        if (report) nextVisibleLog=now+2'000'000'000;
         XrHandJointsLocateInfoEXT info{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT,nullptr,world,now};
         for (int i=0;i<2;++i) {
             if (!tracker[i]) continue;
             XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
             XrHandJointLocationsEXT out{XR_TYPE_HAND_JOINT_LOCATIONS_EXT,nullptr,XR_FALSE,XR_HAND_JOINT_COUNT_EXT,joints};
-            if (locate(tracker[i],&info,&out)!=XR_SUCCESS || !out.isActive) continue;
-            float strength=NAN;
-            if (actions && synced) {
+            const auto result=locate(tracker[i],&info,&out);
+            if (report) INFO("XR visible hand=%d result=%d active=%d",i,int(result),int(out.isActive));
+            if (result!=XR_SUCCESS || !out.isActive) continue;
+            // NAN enables the fingertip-distance fallback. Keep the explicit
+            // pinch channel neutral while the user operates system windows.
+            float strength=focused?NAN:0.f;
+            if (focused && actions && synced) {
                 XrActionStateGetInfo input{XR_TYPE_ACTION_STATE_GET_INFO,nullptr,pinch[i]};
                 XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
                 if (xrGetActionStateFloat(session,&input,&state)==XR_SUCCESS && state.isActive)

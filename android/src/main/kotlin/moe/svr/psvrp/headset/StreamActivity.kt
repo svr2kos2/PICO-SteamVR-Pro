@@ -542,16 +542,23 @@ class StreamActivity : Activity() {
         crown?.refresh(blur = !hasFocus)
     }
 
+    private fun streamForeground() = !closed && wake.active() && generation == wake.generation
+
     private fun updateForeground() {
-        client?.audio?.setResumed(wake.active() && generation == wake.generation)
+        client?.audio?.setResumed(streamForeground())
         crown?.updateForeground()
     }
 
-    private fun xrFocus(focused: Boolean) {
+    private fun xrFocus(focused: Boolean, visible: Boolean) {
         client?.let {
-            it.crownFocused = focused
+            val state = when {
+                focused -> XrPresentation.FOCUSED
+                visible -> XrPresentation.VISIBLE
+                else -> XrPresentation.HIDDEN
+            }
+            it.xrPresentation = state
+            it.audio.setPresentation(state)
             runOnUiThread { if (it === client) crown?.refresh(blur = !focused) }
-            it.audio.setFocused(focused)
         }
     }
 

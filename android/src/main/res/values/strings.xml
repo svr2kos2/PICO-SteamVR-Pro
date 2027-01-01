@@ -9,7 +9,7 @@
   <string name="data_stream">The PC receives head position and orientation, both eye frusta, floor height corrections and tracking origin changes.\nWith input sharing enabled on the PC, other local apps can read head pose, IPD and authorized eye and hand tracking data.</string>
   <string name="data_sensors">Permissions</string>
   <string name="sensor_summary">Eyes, hands, face and mic</string>
-  <string name="data_tracking">With permission, the PC receives eye, hand and face tracking data. Expressions and gaze are also unencrypted.\nFace tracking requires recording permission. Microphone audio is sent only when separately enabled and authorized.</string>
+  <string name="data_tracking">With permission, the PC receives eye, hand and face tracking data. Expressions and gaze are also unencrypted.\nFace tracking requires recording permission. Microphone audio is sent only when separately enabled and authorized.\nWhile the stream is visible, microphone audio and hand tracking may continue even with menus or other windows open.</string>
   <string name="data_keys">Headset controls</string>
   <string name="key_summary">Buttons, dial and passthrough</string>
   <string name="data_input">The PC receives a random session ID, passthrough settings and display status, and accessibility permission and service status.\nWith permission, the PC sees dial, AI and volume button presses during foreground streaming. The system still handles buttons that are not intercepted.\nDial rotation and Home can be captured separately. If dial presses or Home are captured, hold the dial for 3 seconds to suspend control for this session.</string>

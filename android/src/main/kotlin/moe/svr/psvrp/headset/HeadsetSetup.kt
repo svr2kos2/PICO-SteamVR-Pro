@@ -12,13 +12,19 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 
+internal enum class XrPresentation { HIDDEN, VISIBLE, FOCUSED }
+
 /** One XR submission result. Do not combine flags from different frames. */
 internal data class PassthroughReport(
     val shown: Boolean, val armsActive: Boolean, val armsUnavailable: Boolean,
     val samplingEyes: Boolean? = null,
 ) {
-    fun withFocus(focused: Boolean) = if (focused || (!shown && samplingEyes != true)) this
-        else copy(shown = false, armsActive = false, samplingEyes = samplingEyes?.let { false })
+    fun forPresentation(state: XrPresentation): PassthroughReport {
+        if (state == XrPresentation.FOCUSED) return this
+        val room = state == XrPresentation.VISIBLE && shown && !armsActive
+        if (shown == room && !armsActive && samplingEyes != true) return this
+        return copy(shown = room, armsActive = false, samplingEyes = samplingEyes?.let { false })
+    }
 }
 
 /** No property values, device identifiers or lists of other services leave the headset. */
