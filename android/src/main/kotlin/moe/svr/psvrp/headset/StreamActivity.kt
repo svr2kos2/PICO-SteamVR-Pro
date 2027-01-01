@@ -11,9 +11,9 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
@@ -91,12 +91,11 @@ class StreamActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setContentView(TextView(this).apply {
-            text = getString(if (intent.hasExtra("previewAnchor")) R.string.anchor_preview_start else R.string.xr_start)
-            gravity = Gravity.CENTER
-            textSize = 23f
-        })
+        setContentView(R.layout.startup)
+        val progress = requireViewById<TextView>(R.id.progress_text)
+        progress.setText(if (intent.hasExtra("previewAnchor")) R.string.anchor_preview_start else R.string.xr_start)
         intent.getStringExtra("previewAnchor")?.let { id ->
+            requireViewById<View>(R.id.progress_bar).visibility = View.GONE
             // A local preview never constructs a network connection or consumes stream consent.
             val target = runCatching { UUID.fromString(id) }.getOrNull()
             if (target == null || state != null) {
@@ -165,8 +164,13 @@ class StreamActivity : Activity() {
             var problem: Exception? = null
             try {
                 streamUntilExit(synthetic, resumable) attempt@{ video, resumeId ->
+                    if (resuming) runOnUiThread {
+                        progress.setText(R.string.reconnecting)
+                        requireViewById<View>(R.id.progress_bar).visibility = View.VISIBLE
+                    }
                     val offer = video.negotiate(anchors, resumable, resumeId, allowCrown,
                         liveAnchors = granted, face = allowFace)
+                    runOnUiThread { progress.setText(R.string.starting_video) }
                     val layout = requireNotNull(offer.layout)
                     val gaze = layout.eyeTracking && !forceCenter &&
                         allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
@@ -225,6 +229,7 @@ class StreamActivity : Activity() {
                         File(filesDir, "pick.csv").absolutePath
                     } else null
                     deadline = System.nanoTime() + 100_000_000_000L
+                    runOnUiThread { progress.setText(R.string.waiting_video) }
                     render(prediction, probe, gaze, hands, offer.config.width, offer.config.height,
                         layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend, layout.codec.tenBit,
                         offer.config.fps, timing, pairs, threshold, layers, offer.version?.controls == true, face)
@@ -244,10 +249,17 @@ class StreamActivity : Activity() {
                 if (problem != null) Log.e(TAG, "XR session failed", problem)
                 runOnUiThread {
                     if (!isDestroyed) {
-                        releaseLauncher()
-                        if (problem != null && !closed) {
-                            Toast.makeText(this, getString(R.string.xr_failed,
-                                problem.message ?: problem.javaClass.simpleName), Toast.LENGTH_LONG).show()
+                        val message = problem?.takeUnless { closed }?.let {
+                            val endpoint = connection.address.let { addr -> "${addr.hostString}:${addr.port}" }
+                            when (it) {
+                                is java.net.ConnectException -> getString(R.string.connection_refused, endpoint)
+                                is java.net.SocketTimeoutException, is java.net.NoRouteToHostException ->
+                                    getString(R.string.no_response, endpoint)
+                                else -> getString(R.string.xr_failed, it.message ?: it.javaClass.simpleName)
+                            }
+                        }
+                        if (!releaseLauncher(message) && message != null) {
+                            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                         }
                         if (launcherClosed && !closed && !isFinishing && wake.active()) {
                             // Only return after the entire stream ends in the foreground.
@@ -362,7 +374,7 @@ class StreamActivity : Activity() {
             anchorPreviews.reject(id)
             return
         }
-        launcherHandoff.take(intent.getStringExtra(LAUNCHER_TICKET))?.resumeLauncher()
+        launcherHandoff.take(intent.getStringExtra(LAUNCHER_TICKET))?.resumeLauncher(getString(R.string.busy_stream))
         Log.w(TAG, "A stream is already active")
     }
 
@@ -591,6 +603,7 @@ class StreamActivity : Activity() {
         Log.i(TAG, "FIRST id=$currentFrame pose=$currentPose renderer=Vulkan")
         runOnUiThread {
             if (closed || isFinishing || isDestroyed) return@runOnUiThread
+            requireViewById<View>(R.id.progress_bar).visibility = View.GONE
             val launcher = launcherHandoff.take(launcherTicket) ?: return@runOnUiThread
             launcherTicket = null
             if (!launcher.isFinishing && !launcher.isDestroyed && launcher.taskId != taskId) {
@@ -601,9 +614,11 @@ class StreamActivity : Activity() {
         }
     }
 
-    private fun releaseLauncher() {
-        launcherHandoff.take(launcherTicket)?.resumeLauncher()
+    private fun releaseLauncher(error: String? = null): Boolean {
+        val launcher = launcherHandoff.take(launcherTicket)
         launcherTicket = null
+        launcher?.resumeLauncher(error)
+        return launcher != null
     }
 
     private fun stopping(): Boolean {

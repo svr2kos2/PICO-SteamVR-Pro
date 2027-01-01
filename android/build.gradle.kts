@@ -5,6 +5,7 @@ import org.gradle.api.tasks.testing.Test
 plugins {
     id("com.android.application") version "8.13.2"
     id("org.jetbrains.kotlin.android") version "2.1.20"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.1.20"
 }
 
 val probeFiles = listOf("pvs9.hex", "pos1.hex", "xrf2.hex", "frm9.hex")
@@ -103,6 +104,7 @@ android {
     namespace = "moe.svr.psvrp.headset"
     sourceSets["main"].java.srcDir("shared/src/main/kotlin")
     compileSdk = 35
+    buildFeatures.compose = true
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
@@ -134,7 +136,20 @@ kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 }
 
+// PICO supplies the spatial variants of these Compose libraries.
+configurations.configureEach {
+    for (module in listOf("ui", "ui-graphics", "ui-text")) exclude(group = "androidx.compose.ui", module = module)
+    exclude(group = "androidx.compose.foundation", module = "foundation")
+}
+
 dependencies {
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation(platform("com.pico.spatial:bom:6.3.4"))
+    implementation("com.pico.spatial.core:core")
+    implementation("com.pico.spatial.ui:platform")
+    implementation("com.pico.spatial.ui:foundation")
+    implementation("com.pico.spatial.ui:design")
+
     testImplementation("junit:junit:4.13.2")
     // The device supplies org.json. JVM tests need a non-stub implementation.
     testImplementation("org.json:json:20180813")

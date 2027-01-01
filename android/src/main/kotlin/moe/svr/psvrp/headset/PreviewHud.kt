@@ -22,25 +22,30 @@ internal class PreviewHud(anchor: PreviewAnchor, private val resume: Boolean) {
         try {
             val canvas = Canvas(bitmap)
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG)
-            paint.color = 0xe5101927.toInt()
+            paint.color = 0xef101621.toInt()
             canvas.drawRoundRect(0f, 0f, 896f, 152f, 32f, 32f, paint)
-            paint.color = if (located) 0xff65efcc.toInt() else 0xffffcb80.toInt()
+            val signal = if (located) 0xff71E0CA.toInt() else 0xffffcb80.toInt()
+            val state = if (located) "已定位 · $stations" else "定位中 · 请环顾房间"
+            paint.color = signal
             canvas.drawCircle(44f, 49f, 10f, paint)
-            paint.textSize = 33f
             paint.typeface = Typeface.DEFAULT_BOLD
+            paint.textSize = 28f
+            val available = 860f - 70f - 28f - paint.measureText(state)
+            paint.textSize = 34f
             paint.color = 0xfff6f9ff.toInt()
-            val title = TextUtils.ellipsize(name, paint, 452f, TextUtils.TruncateAt.END)
+            val title = TextUtils.ellipsize(name, paint, available.coerceAtLeast(0f), TextUtils.TruncateAt.END)
             canvas.drawText(title.toString(), 70f, 60f, paint)
-            paint.textSize = 27f
+            paint.textSize = 28f
             paint.textAlign = Paint.Align.RIGHT
-            paint.color = if (located) 0xff65efcc.toInt() else 0xffffcb80.toInt()
-            canvas.drawText(if (located) stations else "定位中 · 请环顾锚点所在房间", 860f, 59f, paint)
+            paint.color = signal
+            canvas.drawText(state, 860f, 59f, paint)
             paint.typeface = Typeface.DEFAULT
-            paint.textAlign = Paint.Align.LEFT
-            paint.color = 0xffccdbea.toInt()
+            paint.color = 0xffdbe7fb.toInt()
             val exit = if (resume) "恢复串流" else "返回列表"
-            val mode = if (passthrough) "透视预览" else "透视不可用"
-            canvas.drawText("$mode    ·    按返回键或低头看向地面 1.5 秒可$exit", 34f, 112f, paint)
+            canvas.drawText("按返回键或低头看向地面 1.5 秒可$exit", 860f, 113f, paint)
+            paint.textAlign = Paint.Align.LEFT
+            paint.color = if (passthrough) 0xffa4c9ff.toInt() else 0xffffcb80.toInt()
+            canvas.drawText(if (passthrough) "透视预览" else "透视不可用", 34f, 113f, paint)
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
         } finally {
             bitmap.recycle()
