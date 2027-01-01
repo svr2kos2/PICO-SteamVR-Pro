@@ -3,6 +3,7 @@
 mod dial;
 mod floor;
 pub mod lab;
+mod network;
 mod setup;
 pub mod telemetry;
 mod wireless;
@@ -20,9 +21,11 @@ use psvrp_channel::{Host, MAPPING_NAME, input::Writer as Inputs};
 use psvrp_protocol::{AadtProfile, Codec, Gaze, Hands, Optics, Pose};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
+#[cfg(test)]
+use std::net::{Ipv4Addr, TcpListener};
 use std::{
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Shutdown, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -245,6 +248,8 @@ impl LastFov {
 #[derive(Default)]
 struct Shared {
     last_fov: Arc<LastFov>,
+    inventory: Arc<network::Inventory>,
+    active_interface: Option<network::Interface>,
     alignment: Arc<alignment::Control>,
     pipeline: Arc<Mutex<Pipeline>>,
     stop: AtomicBool,
@@ -407,7 +412,6 @@ impl Shared {
         self.update(|s| {
             *s = Status {
                 phase: "listening",
-                address: s.address,
                 listen_port: s.listen_port,
                 error,
                 ..Status::default()
@@ -440,7 +444,6 @@ impl Shared {
             }
             *s = Status {
                 phase: "connected",
-                address: s.address,
                 listen_port: s.listen_port,
                 peer: Some(peer),
                 peer_port,
@@ -518,6 +521,9 @@ impl Controller {
                 .collect(),
             worker: None,
             shared: Arc::new(Shared {
+                inventory: Arc::new(network::Inventory::load(
+                    path.with_file_name("last-address-v1.json"),
+                )),
                 last_fov: Arc::new(LastFov::load(path.with_file_name("last-hfov-v1.json"))),
                 face: Arc::new(face::Control::load(&path.with_file_name("face-v1.json"))),
                 setup: Arc::new(setup::Control::default()),
@@ -637,6 +643,29 @@ impl Controller {
             }
         }
         Ok(())
+    }
+    pub fn save_listen_interface(&mut self, id: String) -> Result<(), String> {
+        let selected = network::selection(&self.shared.inventory, id)?;
+        self.save_preferences(|prefs| prefs.listen_interface = selected)
+    }
+    pub fn panel_status(&self) -> (Status, network::Report) {
+        let mut status = self.status();
+        let network = self.network();
+        if matches!(status.phase, "listening" | "reconnecting") {
+            status.address = network.primary().map(Into::into);
+        }
+        (status, network)
+    }
+    pub fn network(&self) -> network::Report {
+        network::Report {
+            adapters: self.shared.inventory.list(false),
+            selected: self.shared.preferences().listen_interface.clone(),
+            active: self
+                .shared
+                .active_interface
+                .clone()
+                .filter(|_| self.running()),
+        }
     }
     pub fn private_steamvr(&self) -> bool {
         self.shared.preferences().private_steamvr
@@ -904,14 +933,12 @@ impl Controller {
         }
         let driver = driver_dir()?;
         crate::steamvr::cleanup_layer(&driver);
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT))
-            .map_err(|e| io::Error::other(format!("无法监听 TCP {PORT}，请检查端口占用。{e}")))?;
-        tcp.set_nonblocking(true)?;
-        let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT))
-            .ok()
-            .filter(|s| s.set_nonblocking(true).is_ok());
+        let active_interface = self.shared.preferences().listen_interface.clone();
+        let sockets = network::Listeners::start(&self.shared.inventory, active_interface.as_ref())?;
         let shared = Arc::new(Shared {
             last_fov: Arc::clone(&self.shared.last_fov),
+            active_interface,
+            inventory: Arc::clone(&self.shared.inventory),
             updates: self.shared.updates.clone(),
             setup: Arc::clone(&self.shared.setup),
             alignment: Arc::clone(&self.shared.alignment),
@@ -929,12 +956,11 @@ impl Controller {
         // Publish only after spawn succeeds, before the worker can connect.
         let mut initial = state.snapshot.lock().unwrap();
         initial.phase = "listening";
-        initial.address = preferred_ip();
         initial.listen_port = Some(PORT);
         let worker = thread::Builder::new()
             .name("steamvr-stream".into())
             .spawn(move || {
-                let result = serve(&shared, &driver, tcp, udp);
+                let result = serve(&shared, &driver, sockets);
                 shared.set_sharing(false);
                 shared.update(|s| {
                     let error = result
@@ -1001,13 +1027,6 @@ fn driver_dir() -> io::Result<PathBuf> {
 
 fn lan(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v) if v.is_private() || v.is_loopback() || v.is_link_local())
-}
-
-fn preferred_ip() -> Option<IpAddr> {
-    // UDP connect only asks Windows to resolve a route. No packet is sent.
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect("192.168.0.1:9").ok()?;
-    Some(socket.local_addr().ok()?.ip()).filter(|ip| lan(*ip))
 }
 
 fn discovery(socket: &UdpSocket) {
@@ -1670,12 +1689,7 @@ fn horizontal_fov(optics: Optics) -> f32 {
         / 2.
 }
 
-fn serve(
-    shared: &Shared,
-    driver: &Path,
-    tcp: TcpListener,
-    udp: Option<UdpSocket>,
-) -> io::Result<()> {
+fn serve(shared: &Shared, driver: &Path, mut sockets: network::Listeners) -> io::Result<()> {
     let mut live: Option<Live> = None;
     let mut pending: Vec<Pending> = vec![];
     let mut resume_caps = Capabilities::default();
@@ -1700,10 +1714,15 @@ fn serve(
                 let _ = run.host.try_frame();
             }
         }
-        if let Some(socket) = &udp {
+        if let Some(choice) = &shared.active_interface
+            && sockets.refresh(&shared.inventory, choice)?
+        {
+            pending.drain(..).for_each(Pending::cancel);
+        }
+        if let Some(socket) = &sockets.udp {
             discovery(socket);
         }
-        match tcp.accept() {
+        match sockets.accept() {
             Ok((socket, addr)) => {
                 if lan(addr.ip())
                     && pending.len() < MAX_PENDING
@@ -1833,7 +1852,14 @@ fn serve(
             )
         });
         run.host.set_overlay(shared.environment().protect_overlay);
-        let result = pump(shared, run, client.socket, first, &tcp, client.caps);
+        let local = client.socket.local_addr().ok();
+        let result = pump(shared, run, client.socket, first, &sockets, client.caps);
+        // Persist off the frame path, only after successful video delivery.
+        if let Some(std::net::SocketAddr::V4(addr)) = local
+            && shared.snapshot.lock().unwrap().phase == "streaming"
+        {
+            shared.inventory.remember(*addr.ip());
+        }
         shared.connect_headset(false, None);
         // Publish unworn immediately, before waiting on any audio/IPC teardown.
         run.host.reset();
@@ -1921,7 +1947,7 @@ fn pump(
     run: &mut Live,
     stream: TcpStream,
     first: Tracking,
-    tcp: &TcpListener,
+    tcp: &network::Listeners,
     caps: Capabilities,
 ) -> io::Result<()> {
     // SAFETY: process-local timing request for the PVR1 polling loop.
@@ -3434,7 +3460,8 @@ mod tests {
         let addr = tcp.local_addr()?;
         let shared = Arc::new(Shared::default());
         let server = shared.clone();
-        let worker = thread::spawn(move || serve(&server, Path::new(""), tcp, None));
+        let worker =
+            thread::spawn(move || serve(&server, Path::new(""), network::Listeners::test(tcp)));
         let mut clients = Vec::new();
         let mut manual = TcpStream::connect(addr)?;
         manual.set_read_timeout(Some(Duration::from_secs(2)))?;

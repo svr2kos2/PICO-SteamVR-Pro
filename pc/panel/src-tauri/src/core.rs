@@ -14,7 +14,23 @@ pub struct Device {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct Adapter {
+    id: String,
+    name: String,
+    addresses: Vec<std::net::Ipv4Addr>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Network {
+    adapters: Vec<Adapter>,
+    selected: Option<Device>,
+    active: Option<Device>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<Network>,
     phase: String,
     peer: Option<String>,
     stream: Option<Stream>,
@@ -484,6 +500,9 @@ enum Request {
         enabled: bool,
     },
     EnableWirelessAdb,
+    SetListenInterface {
+        id: String,
+    },
     SetPrivateSteamvr {
         enabled: bool,
     },
@@ -802,6 +821,14 @@ pub async fn enable_wireless_adb(
 }
 
 #[tauri::command]
+pub async fn set_listen_interface(
+    core: tauri::State<'_, crate::lifecycle::Core>,
+    id: String,
+) -> Result<Status, String> {
+    send(core.pid(false)?, Request::SetListenInterface { id }).await
+}
+
+#[tauri::command]
 pub async fn set_private_steamvr(
     core: tauri::State<'_, crate::lifecycle::Core>,
     enabled: bool,
@@ -980,6 +1007,31 @@ mod tests {
                 "output_id":"playback-1", "mic_source":"VOICE_RECOGNITION"
             })
         );
+    }
+
+    #[test]
+    fn network_round_trip_keeps_saved_and_running_interfaces_separate() {
+        use serde_json::json;
+        let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
+        let status = &mut raw["status"];
+        let old: Status = serde_json::from_value(status.clone()).unwrap();
+        assert!(old.network.is_none());
+        status["network"] = json!({
+            "adapters":[{"id":"eth","name":"LAN","addresses":["10.0.0.1","10.0.0.2"]}],
+            "selected":{"id":"eth","name":"LAN"}, "active":null
+        });
+        let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["network"],
+            status["network"]
+        );
+        for id in ["", "eth"] {
+            let request = Request::SetListenInterface { id: id.into() };
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                json!({"op":"set_listen_interface","id":id})
+            );
+        }
     }
 
     #[test]

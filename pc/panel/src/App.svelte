@@ -7,7 +7,7 @@
   import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
   import {
     ArrowLeft, ArrowRight, Box, CircleAlert, Check, LayoutDashboard,
-    Hand, Languages, Minus, Monitor, Scan, Server, Settings, Share2, SlidersHorizontal, SunMoon, Wifi, X,
+    Hand, Languages, Minus, Monitor, Network, Scan, Server, Settings, Share2, SlidersHorizontal, SunMoon, Wifi, X,
   } from "@lucide/svelte";
   import {
     alignmentPhase, applyingVideo, canApply, changed, headsetReport, preferences, projectionStatus, steamVrExitReminder, steamVrMode,
@@ -77,6 +77,10 @@
     const text = state.phase === "conflict" ? msg("anchor_conflict") : msg("check_anchors_and_stations");
     return { text: state.applied ? text + msg("alignment_active") : text, detail: warning };
   });
+  const network = $derived(core?.network);
+  const selected = $derived(network?.selected);
+  const offline = $derived(selected && !network?.adapters.some(a => a.id === selected?.id));
+  let listenError = $state("");
   let gestureError = $state("");
   let dialError = $state("");
   let faceError = $state("");
@@ -132,6 +136,7 @@
     const sync = reset || !dirty;
     if (core && changed(core, value) && saved) clearMessage();
     if (core && videoChanged(core.video, value.video)) videoError = "";
+    if (core?.network?.selected?.id !== value.network?.selected?.id) listenError = "";
     if (core?.share_inputs !== value.share_inputs) settingErrors.share_inputs = "";
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
     if (core?.wireless_adb?.automatic !== value.wireless_adb?.automatic) wirelessAdbError = "";
@@ -230,6 +235,21 @@
     } finally {
       if (writing) switching = false;
       independentBusy = false;
+    }
+  }
+
+  async function saveInterface(id: string) {
+    if (saving || switching || !core?.network) return;
+    switching = true;
+    ++ticket;
+    loading = false;
+    listenError = "";
+    try {
+      applySnapshot(await invoke<Snapshot>("set_listen_interface", { id }));
+    } catch (error) {
+      listenError = diagnostic(error, msg("retry_setting"));
+    } finally {
+      switching = false;
     }
   }
 
@@ -787,6 +807,36 @@
           </div>
         {/if}
       </div>
+      {#if network}
+        <details class="settings-card appearance network">
+          <summary>{msg("advanced_settings")}</summary>
+          <div class="option">
+            <span class="tile"><Network size={18}/></span>
+            <label for="listen-interface">{msg("listen_interface")}</label>
+            <select id="listen-interface" value={selected?.id ?? ""} disabled={saving || switching}
+              aria-describedby="listen-note" onchange={e => {
+                const id = e.currentTarget.value;
+                e.currentTarget.value = selected?.id ?? "";
+                void saveInterface(id);
+              }}>
+              <option value="">{msg("all_interfaces")}</option>
+              {#if selected && offline}
+                <option value={selected.id} disabled>{msg("interface_offline", selected.name)}</option>
+              {/if}
+              {#each network.adapters as adapter (adapter.id)}
+                <option value={adapter.id}>{adapter.name} · {adapter.addresses.join(", ")}</option>
+              {/each}
+            </select>
+          </div>
+          <p id="listen-note">{msg("listen_note")}</p>
+          {#if !canStart && network.active?.id !== selected?.id}
+            <p class="pending" role="status">{msg("listen_pending", network.active?.name ?? msg("all_interfaces"))}</p>
+          {/if}
+          {#if listenError}
+            <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={listenError} action={msg("retry_setting")}/></div>
+          {/if}
+        </details>
+      {/if}
       <p class="panel-version">PICO SteamVR Pro · v{version}</p>
     </section>
   {:else}

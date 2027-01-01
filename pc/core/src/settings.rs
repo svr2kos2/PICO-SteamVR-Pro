@@ -87,6 +87,8 @@ pub struct Preferences {
     pub openxr_rotation: bool,
     #[serde(default)]
     pub private_steamvr: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_interface: Option<ListenInterface>,
     #[serde(default)]
     pub index_fusion: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +102,12 @@ pub struct Preferences {
     pub capture: Option<Capture>,
     #[serde(default)]
     pub passthrough: Passthrough,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenInterface {
+    pub id: String,
+    pub name: String,
 }
 
 impl Preferences {

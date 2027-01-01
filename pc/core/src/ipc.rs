@@ -145,6 +145,9 @@ enum Request {
         enabled: bool,
     },
     EnableWirelessAdb {},
+    SetListenInterface {
+        id: String,
+    },
     SetPrivateSteamvr {
         enabled: bool,
     },
@@ -249,6 +252,7 @@ fn dispatch(
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
         Request::SetAutoWirelessAdb { enabled } => stream.set_auto_wireless_adb(enabled),
         Request::EnableWirelessAdb {} => stream.enable_wireless_adb(),
+        Request::SetListenInterface { id } => stream.save_listen_interface(id),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
         Request::SetIndexFusion { enabled } => stream.save_index_fusion(enabled),
         Request::SetFusionPreset { preset } => stream.save_fusion_preset(preset),
@@ -283,11 +287,11 @@ fn dispatch(
     if let Err(reason) = result {
         return json!({"ok":false,"error":reason});
     }
-    let active = stream.status();
+    let (active, network) = stream.panel_status();
     let sound = stream.audio().status();
     json!({"ok":true,"status":{
         "phase":active.phase,"peer":active.peer,"devices":inventory.devices,"outputs":inventory.outputs,
-        "stream":active,"lab":stream.lab(),"video":stream.video(),"dial":stream.dial(),
+        "network":network,"stream":active,"lab":stream.lab(),"video":stream.video(),"dial":stream.dial(),
         "capture":stream.capture(),"passthrough":stream.passthrough(),
         "face":stream.face().status(),
         "headset_setup":stream.headset_setup(),
@@ -578,6 +582,8 @@ mod tests {
         );
         assert_eq!(r["status"]["openxr_rotation"], true);
         assert_eq!(r["status"]["private_steamvr"], false);
+        assert_eq!(r["status"]["network"]["selected"], Value::Null);
+        assert!(r["status"]["network"]["adapters"].is_array());
         assert_eq!(r["status"]["index_fusion"], false);
         assert_eq!(r["status"]["fusion_preset"], "off");
         assert_eq!(
@@ -636,6 +642,9 @@ mod tests {
             r#"{"op":"set_fusion_preset","preset":true}"#,
             r#"{"op":"set_fusion_preset"}"#,
             r#"{"op":"set_fusion_preset","preset":"../unknown"}"#,
+            r#"{"op":"set_listen_interface"}"#,
+            r#"{"op":"set_listen_interface","id":"unknown"}"#,
+            r#"{"op":"set_listen_interface","id":null}"#,
             r#"{"op":"set_private_steamvr"}"#,
             r#"{"op":"set_private_steamvr","enabled":1}"#,
             r#"{"op":"set_private_steamvr","enabled":true,"restart":true}"#,
@@ -655,6 +664,16 @@ mod tests {
         assert_eq!(enabled["status"]["phase"], "idle");
         assert!(enabled["status"]["sharing_error"].is_null());
         let saved = || Controller::new(dir.join("video-v1.json"), false, Audio::default());
+        if let Some(adapter) = r["status"]["network"]["adapters"].get(0) {
+            let cmd = json!({"op":"set_listen_interface","id":adapter["id"]});
+            let reply = exchange(&name, format!("{cmd}\n").as_bytes()).await?;
+            assert_eq!(reply["status"]["network"]["selected"]["id"], adapter["id"]);
+            assert_eq!(json!(saved().network().selected)["id"], adapter["id"]);
+            let cmd = json!({"op":"set_listen_interface","id":""});
+            let reply = exchange(&name, format!("{cmd}\n").as_bytes()).await?;
+            assert_eq!(reply["ok"], true);
+            assert!(saved().network().selected.is_none());
+        }
         assert!(saved().share_inputs());
         let dial = exchange(&name, b"{\"op\":\"set_dial\",\"enabled\":false,\"rotation\":\"brightness\",\"press\":\"passthrough_toggle\"}\n").await?;
         let expected = json!({"enabled":true,"rotation":"brightness","press":"passthrough_toggle"});

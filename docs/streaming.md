@@ -160,7 +160,7 @@
 | 现象 | 检查项 |
 | --- | --- |
 | 无法开启会话 | `dist\psvrp_pro` 是否完整、TCP `9944` 是否被占、面板与核心是否同次构建 |
-| 找不到电脑 | 广播发现走 UDP `9944`；多网卡尝试手动输入 IPv4 并检查专用网络防火墙 |
+| 找不到电脑 | 广播发现走 UDP `9944`。在概览展开本机地址，选与头显同网段的 IPv4 手动连接。检查「设置 → 高级设置 → 监听接口」和专用网络防火墙 |
 | 一直等待连接 | 两端版本是否配套；眼动弹窗是否已确认（PC 等视锥最多 90 s） |
 | 卡在启动 SteamVR | 查 `%LOCALAPPDATA%\PSVRP-Pro\steamvr\run-*\logs\vrserver.txt` 与 `vrcompositor.txt`（`driver_psvrp_pro.dll` / Direct Mode），或切私有实例对照 |
 | 卡顿、黑屏或复用率高 | 面板「详细统计」与「串流实验室」看丢帧、重传、解码耗时；`adb logcat -s PVS` 查 `PVS9 XRF2 accepted`、`left/right ready`、`FIRST`、`XR submitted` |

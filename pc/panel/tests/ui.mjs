@@ -101,6 +101,10 @@ try {
           window.testState.phase = "idle";
           window.testState.stream = null;
           window.testState.peer = null;
+        } else if (command === "set_listen_interface") {
+          const network = window.testState.network;
+          const adapter = network.adapters.find(a => a.id === args.id);
+          network.selected = adapter ? { id: adapter.id, name: adapter.name } : null;
         } else if (command === "set_lab") {
           window.testState.lab = args.settings;
         } else if (command === "set_video") {
@@ -471,6 +475,52 @@ try {
   assert.match(await page.locator("main").innerText(), /Wi-Fi/);
   assert.equal(await page.locator("main footer, .panel-version").count(), 0);
   assert.equal(await page.getByText(/上次检测/).count(), 0);
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: async value => { window.copied = value; } } });
+    window.testState.network = {
+      selected: null, active: null,
+      adapters: [
+        { id: "eth", name: "以太网", addresses: ["192.168.1.2"] },
+        { id: "vr", name: "VR 热点", addresses: ["192.168.137.1", "10.0.0.1"] },
+      ],
+    };
+  });
+  await pollStatus(page);
+  const addresses = page.locator(".session details");
+  await addresses.locator("summary").click();
+  assert.equal(await addresses.locator("li").count(), 3);
+  await page.getByRole("button", { name: "复制 192.168.137.1:9944" }).click();
+  assert.equal(await page.evaluate(() => window.copied), "192.168.137.1:9944");
+  await text("设置").click();
+  await text("高级设置").click();
+  const listener = page.getByLabel("监听接口", { exact: true });
+  assert.equal(await listener.inputValue(), "");
+  await listener.selectOption("vr");
+  await page.getByText(/请在概览中关闭服务再重新开启/).waitFor();
+  assert.equal(await listener.inputValue(), "vr");
+  await page.evaluate(() => { window.testState.network.active = window.testState.network.selected; });
+  await pollStatus(page);
+  await text("概览").click();
+  await addresses.locator("summary").click();
+  assert.equal(await addresses.locator("li").count(), 2);
+  assert.doesNotMatch(await addresses.innerText(), /以太网/);
+  await page.evaluate(() => { window.testState.network.adapters.pop(); });
+  await pollStatus(page);
+  await text("等待 VR 热点 恢复可用的 IPv4 地址").waitFor();
+  assert.doesNotMatch(await page.locator(".session").innerText(), /192\.168\.1\.2/);
+  await text("设置").click();
+  await text("高级设置").click();
+  assert.equal(await listener.inputValue(), "vr");
+  await listener.selectOption("");
+  await page.getByText(/当前使用「VR 热点」/).waitFor();
+  await page.evaluate(() => { window.testState.network.active = null; });
+  await pollStatus(page);
+  await text("概览").click();
+  await page.getByRole("button", { name: "复制 192.168.1.2:9944" }).waitFor();
+  assert.equal(await addresses.count(), 0);
+  await page.evaluate(() => { delete window.testState.network; });
+  await pollStatus(page);
+  await text("概览").click();
   // No interval tick or manual refresh is needed to show the new session.
   await page.evaluate(() => {
     const s = window.testState;

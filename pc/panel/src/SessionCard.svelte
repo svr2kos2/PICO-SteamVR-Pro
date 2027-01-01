@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ListenAddresses from "./ListenAddresses.svelte";
   import Diagnostic from "./Diagnostic.svelte";
   import { msg, locale } from "./i18n.ts";
   import { ChevronRight, CircleAlert, Play, RectangleGoggles, RefreshCw, Square, Wifi } from "@lucide/svelte";
@@ -78,7 +79,9 @@
   </div>
   {#if core}
     <div class="connection">
-      {#if address}
+      {#if !connected && core.network && port && (phase === "listening" || phase === "reconnecting")}
+        <ListenAddresses network={core.network} {port}/>
+      {:else if address}
         <div><Wifi size={16} /> Wi-Fi <span>{connected ? msg("headset_ip") : msg("pc_address")}</span><strong>{address}</strong></div>
       {/if}
       {#if phase === "streaming" && steamVr.pending}<div>{msg("session_next", steamVr.saved ? msg("private") : msg("personal"))}</div>{/if}
@@ -176,7 +179,7 @@
   .session:not(.live) i { right: 3px; bottom: 3px }
   .session:not(.live) h1 { font-size: clamp(24px, 4cqi, 30px) }
   .session:not(.live) p { margin-top: 8px; font-size: 15px }
-  .session:not(.live) .connection { margin: 0 }
+  .session:not(.live) .connection { margin: 0; max-width: 100% }
   .connection:empty { display: none }
   .session:not(.live) button { margin-top: 8px }
   .setup-issue { height: auto; padding: 10px 14px; max-width: min(100%, 480px); margin: 0; text-align: left }

@@ -687,6 +687,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "wasmi",
  "windows",

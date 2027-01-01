@@ -213,6 +213,11 @@ h3 { font-size: 16px; font-weight: 600 }
   border: 1px solid var(--control-border); background: var(--surface);
 }
 .appearance select:hover { border-color: var(--hover-border) }
+.network summary { padding: 16px 0; font-size: 16px; font-weight: 600; cursor: pointer }
+.network[open] { padding-bottom: 16px }
+.network .option { border-top: 1px solid var(--divider); padding-bottom: 6px; flex-wrap: wrap }
+.network select { max-width: min(100%, 52cqi); text-overflow: ellipsis }
+.network .pending { color: var(--warning); overflow-wrap: anywhere }
 .appearance label { font-weight: 600; font-size: 16px }
 :lang(ja):root { font-family: "Segoe UI", "Yu Gothic UI", sans-serif }
 :lang(ko):root { font-family: "Segoe UI", "Malgun Gothic", sans-serif }

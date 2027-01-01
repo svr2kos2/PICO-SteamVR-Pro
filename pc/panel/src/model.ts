@@ -580,7 +580,14 @@ export type Telemetry = {
   phase_spread_us: number;
 };
 
+export type Network = {
+  adapters: (Device & { addresses: string[] })[];
+  selected: Device | null;
+  active: Device | null;
+};
+
 export type Snapshot = Audio & {
+  network?: Network;
   lab?: Lab;
   phase: string;
   peer: string | null;

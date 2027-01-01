@@ -121,6 +121,7 @@ fn main() -> tauri::Result<()> {
             core::set_input_sharing,
             core::set_auto_wireless_adb,
             core::enable_wireless_adb,
+            core::set_listen_interface,
             core::set_private_steamvr,
             core::set_index_fusion,
             core::set_fusion_preset,
