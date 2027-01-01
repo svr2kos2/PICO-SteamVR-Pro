@@ -1,8 +1,8 @@
 <script lang="ts">
   import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
-  import { ChevronRight, Eye, Hand, Monitor, Scan, Mic, Volume2, RectangleGoggles, ScanFace, BicepsFlexed } from "@lucide/svelte";
+  import { ChevronRight, Eye, Hand, Monitor, Scan, Mic, Volume2, RectangleGoggles, ScanFace, CircleAlert } from "@lucide/svelte";
   import {
-    alignmentPhase, alignmentPhases, audioSummary, codecs, direction, encoderPresets, faceStatus, gazeIndicator,
+    overviewAlignment, audioSummary, codecs, direction, encoderPresets, faceStatus, gazeIndicator,
     picture, qualityLevels, type headsetReport, type Snapshot,
   } from "./model";
 
@@ -31,7 +31,7 @@
 
   const live = $derived(core.phase === "streaming" ? core.stream : null);
   const modules = $derived(core.gestures?.modules);
-  const alignment = $derived(core.alignment);
+  const alignment = $derived(overviewAlignment(core.alignment, live?.private_steamvr ?? core.private_steamvr));
   const micState = $derived(direction(core, "uplink"));
   const resolution = $derived(quality ? picture(quality).render : "—");
 
@@ -159,7 +159,14 @@
       <button id="overview-environment" aria-label="环境设置" onclick={() => navigate("environment")}>
         <span class={["meter", { warning: inactive }]}
           data-tooltip={opacity ? "PC 下发的全景透视度" + (arms ? " · 手臂透视已生效" : armFailed ? " · 手臂透视未生效" : "") : stage}>
-          {#if arms}<span data-tooltip="手臂透视" role="img" aria-label="手臂透视"><BicepsFlexed size={17}/></span>{/if}
+          {#if arms}
+            <span data-tooltip="手臂透视" role="img" aria-label="手臂透视">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path transform="rotate(32 12 12)" d="M9 23v-4c0-2-2-2-3-4l-2-4c-.7-1.6 1.1-2.6 2.2-1.3L8 12V5a1.4 1.4 0 0 1 2.8 0v4-6.4a1.4 1.4 0 0 1 2.8 0V9 4a1.4 1.4 0 0 1 2.8 0v6-3a1.4 1.4 0 0 1 2.8 0v5c0 4-3.2 4.7-3.2 7v4"/>
+              </svg>
+            </span>
+          {/if}
           <span>{stage}</span>
           {#if opacity}
             <span class="ring" role="progressbar" aria-label="全景透视度" aria-valuenow={opacity}>
@@ -172,8 +179,12 @@
             </span>
           {/if}
         </span>
-        {#if alignment?.applied}
-          <span class="aligned online" data-tooltip="空间对齐"><Scan size={17}/>{alignmentPhases[alignmentPhase(alignment)]}</span>
+        {#if alignment}
+          <span class={["aligned", alignment.tone]} role="status"
+            data-tooltip={["空间对齐 · " + alignment.label, alignment.detail].filter(Boolean).join("\n")}>
+            {#if alignment.tone === "warning"}<CircleAlert size={17}/>{:else}<Scan size={17}/>{/if}
+            {alignment.label}
+          </span>
         {/if}
       </button>
       <button class="sensors" aria-label="眼动与面部追踪设置" onclick={() => navigate("input")}>
@@ -261,6 +272,7 @@
   .sensors { border-radius: 0 0 16px 0; border-left: 1px solid #e6ebf4 }
   .sensor, .sound { font-size: 13px; gap: 6px; white-space: nowrap }
   .meter, .aligned { white-space: nowrap }
+  .aligned.external { color: var(--blue) }
   .ring { display: inline-flex; align-items: center; gap: 6px; color: #21395f; font-size: 13px; font-weight: 600 }
   .ring span { min-width: 3em; text-align: left }
   .summary { display: flex }
@@ -271,6 +283,7 @@
   .issue { width: 100% }
   @container page (max-width: 710px) {
     .overview { --inset: 14px }
+    .devices { grid-template-columns: 56% 44% }
     .hands { grid-template-columns: repeat(2, minmax(0,1fr)) minmax(0,1.25fr) }
     .hand, .meter, .summary button { gap: 9px; font-size: 13px }
     .sensors, #overview-environment { gap: 8px; padding-inline: 10px; font-size: 13px }

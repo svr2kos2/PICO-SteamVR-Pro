@@ -1501,6 +1501,25 @@ async function checkAlignment(page, text) {
   await text("概览").click();
   assert.equal(await page.locator("#overview-environment .aligned").count(), 0);
   assert.doesNotMatch(await page.locator("#overview-environment").innerText(), /基站|台在线|空间锚点|空间对齐/);
+  await page.evaluate(() => {
+    window.disabledAlignment = structuredClone(window.testState.alignment);
+    Object.assign(window.testState.alignment, { enabled: true, applied: false, phase: "waiting", devices: 0, message: "" });
+  });
+  await pollStatus(page);
+  const align = page.locator("#overview-environment .aligned");
+  assert.equal(await align.innerText(), "等待设备");
+  await page.evaluate(() => Object.assign(window.testState.alignment, { phase: "external", external_active: true }));
+  await pollStatus(page);
+  assert.equal(await align.innerText(), "外部校准生效");
+  await align.hover();
+  assert.match(await page.getByRole("tooltip").innerText(), /其他驱动/);
+  await page.evaluate(() => Object.assign(window.testState.alignment,
+    { phase: "blocked", external_active: false, message: "请检查驱动冲突。" }));
+  await pollStatus(page);
+  assert.equal(await align.innerText(), "暂时不可用");
+  assert.match(await align.getAttribute("data-tooltip"), /驱动冲突/);
+  await page.evaluate(() => { window.testState.alignment = window.disabledAlignment; });
+  await pollStatus(page);
   await text("环境").click();
   await toggle.click();
   assert(await toggle.isChecked());
@@ -1532,7 +1551,8 @@ async function checkAlignment(page, text) {
   const alignmentAlert = page.getByRole("alert").filter({ hasText: "对齐仍生效" });
   assert(await alignmentAlert.isVisible());
   assert.equal(await alignmentAlert.getAttribute("data-tooltip"), "此锚点与其他锚点的对齐结果冲突。");
-  assert(await page.locator("#overview-environment").getByText("已对齐").isVisible());
+  const indicator = page.locator("#overview-environment .aligned");
+  assert.equal(await indicator.innerText(), "已校准");
   await text("查看锚点").click();
   assert.equal(await page.evaluate(() => document.activeElement.id), "anchors-title");
   assert.equal(await page.getByRole("button", { name: "返回", exact: true }).count(), 0);

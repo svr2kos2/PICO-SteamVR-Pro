@@ -277,7 +277,7 @@ export function captureStatus(input: HeadsetInput | null | undefined, streaming:
 }
 
 export const alignmentPhases = {
-  external: "外部校准生效",
+  external: "外部校准生效", paused: "已暂停",
   disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
   creating: "正在创建锚点", applying: "正在应用变换",
   conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
@@ -462,6 +462,29 @@ export function alignmentPhase(alignment: Alignment) {
       alignment.current?.source === "manual" &&
       ["syncing", "waiting", "error"].includes(alignment.phase)) return "active";
   return alignment.phase;
+}
+
+export function overviewAlignment(state?: Alignment, privateMode = false) {
+  if (!state?.enabled) return null;
+  if (privateMode) return { label: "暂不可用", tone: "warning", detail: "私有 SteamVR 实例不支持空间对齐" };
+
+  const phase = alignmentPhase(state);
+  const external = phase === "external" || state.external_active || state.current?.external;
+  const issue = ["conflict", "blocked", "error"].includes(state.phase);
+  const detail = [
+    external && "其他驱动的校准正在生效，PSVRP 已暂停自动对齐和手动校准。",
+    state.message,
+    issue && state.applied && "当前校准仍然生效。",
+  ].filter(Boolean).join("\n");
+  if (issue && state.applied) return { label: "已校准", tone: "warning", detail };
+  if (issue) return { label: alignmentPhases[state.phase], tone: "warning", detail };
+  if (external) return { label: alignmentPhases.external, tone: "external", detail };
+  if (phase === "active") return { label: "已校准", tone: "online", detail };
+  if (phase === "ready" || phase === "waiting") {
+    const label = !state.devices ? "等待设备" : phase === "ready" ? "待校准" : "等待就绪";
+    return { label, tone: "pending", detail };
+  }
+  return { label: alignmentPhases[phase] ?? "状态未知", tone: "pending", detail };
 }
 
 export type AlignmentChange =

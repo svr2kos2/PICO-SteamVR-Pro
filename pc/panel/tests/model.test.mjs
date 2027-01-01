@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  alignmentPhase, applyingVideo, armFlagRequirements, audioSummary, canApply, captureOptions, captureStatus, currentFusionSources, direction, faceStatus, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
+  alignmentPhase, overviewAlignment, applyingVideo, armFlagRequirements, audioSummary, canApply, captureOptions, captureStatus, currentFusionSources, direction, faceStatus, fusionNote, fusionOptions, gazeStatus, micSources, pendingAudio, picture, posePreview, preferences,
   headsetReport, labDefaults, projectionStatus, qualityLevels, stationSource, stationUncertainty, steamVrExitReminder, steamVrMode, validVideo, videoChanged,
 } from "../src/model.ts";
 
@@ -40,6 +40,23 @@ test("session alignment and anchor synchronization report independent states", (
   assert.equal(alignmentPhase({ ...state, current: null }), "error");
   assert.equal(alignmentPhase({ ...state, current: { source: "identity" } }), "error");
   assert.equal(alignmentPhase({ ...state, phase: "blocked", current: { source: "manual" } }), "blocked");
+});
+
+test("overview distinguishes waiting, local, external and failed alignment", () => {
+  const on = { enabled: true, devices: 0, phase: "waiting", message: "" };
+  assert.equal(overviewAlignment({ ...on, enabled: false }), null);
+  assert.equal(overviewAlignment(on).label, "等待设备");
+  assert.equal(overviewAlignment({ ...on, devices: 1, phase: "ready" }).label, "待校准");
+  assert.equal(overviewAlignment({ ...on, phase: "active", applied: true }).tone, "online");
+  assert.equal(overviewAlignment({ ...on, external_active: true }).label, "外部校准生效");
+  assert.equal(overviewAlignment({ ...on, phase: "manual" }).label, "手动校准中");
+  assert.equal(overviewAlignment(on, true).tone, "warning");
+  for (const phase of ["blocked", "error", "conflict"]) {
+    const problem = { ...on, phase, message: "检查驱动" };
+    assert.equal(overviewAlignment(problem).tone, "warning");
+    assert.match(overviewAlignment(problem).detail, /检查驱动/);
+    assert.match(overviewAlignment({ ...problem, applied: true }).detail, /仍然生效/);
+  }
 });
 
 const base = {
