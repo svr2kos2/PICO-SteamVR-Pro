@@ -13,6 +13,7 @@ export type InputUpdate = {
   arm_unavailable?: boolean | null;
   passthrough_shown?: boolean | null;
   gaze_sampling?: boolean | null;
+  xr_focused?: boolean | null;
   hands_active: [boolean, boolean];
   gaze_active: boolean;
   gestures: [string, number, number][];

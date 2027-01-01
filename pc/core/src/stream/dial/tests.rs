@@ -22,6 +22,37 @@ fn packet(seq: u32) -> Sample {
 }
 
 #[test]
+fn xr_focus_changes_without_resetting_physical_input_and_expires() {
+    let bytes = fixture(include_str!("../../../../../protocol/fixtures/xhi2.hex"));
+    let now = Instant::now();
+    let mut link = Link {
+        serial: 7,
+        ..Default::default()
+    };
+    for (i, code) in [0u8, 2, 1, 3, 2].into_iter().enumerate() {
+        let mut wire = bytes.clone();
+        wire[8..12].copy_from_slice(&(11 + i as u32).to_be_bytes());
+        wire[52] = (code << 4) | (2 << 2);
+        let HeadsetPacket::Dial(s) = HeadsetPacket::read(&mut wire.as_slice()).unwrap() else {
+            panic!()
+        };
+        link.receive(s, now).unwrap();
+        let status = link.status(now);
+        let mut update = super::super::InputUpdate::default();
+        link.update_overview(now, &mut update);
+        let expected = [None, Some(false), Some(true), None][code as usize];
+        assert_eq!(status.xr_focused, expected);
+        assert_eq!(update.xr_focused, expected);
+        assert_eq!(update.gaze_sampling, Some(true));
+        assert!(status.focused && status.rotating);
+        let mut stale = super::super::InputUpdate::default();
+        link.update_overview(now + ACTIVE, &mut stale);
+        assert_eq!(stale.xr_focused, None);
+    }
+    assert_eq!(link.status(now + ACTIVE).xr_focused, None);
+}
+
+#[test]
 fn overview_distinguishes_stopped_sampling_and_legacy_until_expiry() {
     let now = Instant::now();
     for (code, expected) in [(0, None), (1, Some(false)), (2, Some(true))] {

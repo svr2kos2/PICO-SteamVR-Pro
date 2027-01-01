@@ -494,6 +494,7 @@ pub struct InputUpdate {
     arm_unavailable: Option<bool>,
     passthrough_shown: Option<bool>,
     gaze_sampling: Option<bool>,
+    xr_focused: Option<bool>,
     hands_active: [bool; 2],
     gaze_active: bool,
     gestures: Vec<(String, u16, u16)>,

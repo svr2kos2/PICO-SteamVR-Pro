@@ -51,11 +51,14 @@ internal data class SetupSnapshot(
             (if (passthrough?.armsUnavailable == true) 1 shl 14 else 0) or
             (tri(powerAllowlisted) shl 15) or (tri(passthrough?.samplingEyes) shl 26)
 
-    fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray): ByteArray {
+    fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray,
+               presentation: XrPresentation? = null): ByteArray {
         require(nonce.size == 16)
         val base = state.packet(authorized, bound == true, navigation)
+        // The initial handshake precedes XR. Do not infer focus from input capture.
+        val focus = tri(presentation?.let { it == XrPresentation.FOCUSED }) shl 28
         return ByteBuffer.allocate(72).put(base).putInt(0, 0x58484932)
-            .putInt(flags(state.home, passthrough) or state.observation).put(nonce).array()
+            .putInt(flags(state.home, passthrough) or state.observation or focus).put(nonce).array()
     }
 }
 
@@ -154,11 +157,11 @@ internal class CrownHandshake(
 
     init {
         state.configure(false, false)
-        initial = packet(setup, false, null)
+        initial = setup.packet(state, false, null, marker.nonce)
     }
 
-    fun packet(setup: SetupSnapshot, navigation: Boolean, passthrough: PassthroughReport?) =
-        setup.packet(state, navigation, passthrough, marker.nonce)
+    fun packet(setup: SetupSnapshot, navigation: Boolean, passthrough: PassthroughReport?, presentation: XrPresentation) =
+        setup.packet(state, navigation, passthrough?.forPresentation(presentation), marker.nonce, presentation)
 
     override fun close() = marker.close()
 }

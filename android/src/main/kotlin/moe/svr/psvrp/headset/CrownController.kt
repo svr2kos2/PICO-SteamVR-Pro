@@ -31,6 +31,7 @@ internal class CrownController(
     private val input = CrownLink(activity, this)
     private var nextCheck = 0L
     private var nextReport = 0L
+    private var reportedPresentation: XrPresentation? = null
     private var lease = 0L
     private val heartbeat: CrownHeartbeat = CrownHeartbeat(
         post = { task, delay -> main.postDelayed(task, delay) },
@@ -148,15 +149,16 @@ internal class CrownController(
         navigation.update(armed && CrownState.navigation(selected))
         val reset = state.configure(eligible, armed, navigation.active, input.observing(now))
         lease = if (armed) now + CrownState.LEASE_MS else 0
-        if (reset || now >= nextReport) publish(reset)
+        if (reset || now >= nextReport || video.xrPresentation != reportedPresentation) publish(reset)
     }
 
     private fun publish(reset: Boolean = false) {
         val video = link ?: return
-        val shown = video.passthroughShown?.forPresentation(video.xrPresentation)
-        val packet = video.handshake?.packet(setup, navigation.active, shown)
+        val presentation = video.xrPresentation
+        val packet = video.handshake?.packet(setup, navigation.active, video.passthroughShown, presentation)
             ?: state.packet(setup.authorized, setup.bound == true, false)
         video.reportCrown(packet, reset)
+        reportedPresentation = presentation
         nextReport = SystemClock.elapsedRealtime() + if (state.active) 50 else 250
     }
 

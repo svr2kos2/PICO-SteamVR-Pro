@@ -6,6 +6,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CrownTest {
+    @Test fun xrFocusIsIndependentOfPhysicalCaptureAndGaze() {
+        val setup = SetupSnapshot(true, true, 0)
+        val state = CrownState(CrownState.ROTATE)
+        state.configure(true, true, observe = true)
+        val nonce = ByteArray(16) { it.toByte() }
+        val eyesOff = PassthroughReport(false, false, false, false)
+        fun report(presentation: XrPresentation?) =
+            ByteBuffer.wrap(setup.packet(state, false, eyesOff, nonce, presentation))
+        val initial = report(null)
+        assertEquals(0, initial.getInt(52) ushr 28)
+        for ((xr, code) in listOf(XrPresentation.FOCUSED to 2, XrPresentation.VISIBLE to 1,
+            XrPresentation.HIDDEN to 1, XrPresentation.FOCUSED to 2)) {
+            val sample = report(xr)
+            assertEquals(72, sample.capacity())
+            assertEquals(code, sample.getInt(52) ushr 28)
+            assertEquals(initial.getInt(52), sample.getInt(52) and 0x0fffffff)
+            assertEquals(initial.getInt(4), sample.getInt(4))
+            assertEquals(initial.getInt(12), sample.getInt(12))
+            assertArrayEquals(nonce, sample.array().copyOfRange(56, 72))
+        }
+        state.configure(false, false)
+        assertEquals(2, report(XrPresentation.FOCUSED).getInt(52) ushr 28)
+    }
+
     @Test fun gazeSamplingIsIndependentOfPassthroughAndKeyObservation() {
         val setup = SetupSnapshot(true, true, 0)
         val eyes = PassthroughReport(false, false, false, true)
@@ -222,7 +246,9 @@ class CrownTest {
         assertEquals(0x8003, first.getInt(48))
         assertEquals(0x1155, first.getInt(52))
         assertArrayEquals(ByteArray(16), report.initial.copyOfRange(56, 72))
-        assertEquals(2, ByteBuffer.wrap(report.packet(checked, false, null)).getInt(8))
+        val visible = ByteBuffer.wrap(report.packet(checked, false, null, XrPresentation.VISIBLE))
+        assertEquals(2, visible.getInt(8))
+        assertEquals(0x10001155, visible.getInt(52))
         report.close()
     }
 

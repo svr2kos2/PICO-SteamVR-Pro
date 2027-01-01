@@ -174,6 +174,7 @@ export type HeadsetInput = {
   passthrough: boolean | null;
   arm_supported: boolean;
   gaze_sampling?: boolean | null;
+  xr_focused?: boolean | null;
   arm_active: boolean;
   arm_unavailable: boolean;
 };

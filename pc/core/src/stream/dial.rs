@@ -32,6 +32,7 @@ pub(super) struct Status {
     passthrough: Option<bool>,
     arm_supported: bool,
     gaze_sampling: Option<bool>,
+    xr_focused: Option<bool>,
     arm_active: bool,
     arm_unavailable: bool,
     home: bool,
@@ -359,6 +360,7 @@ impl Link {
     pub(super) fn update_overview(&self, now: Instant, next: &mut super::InputUpdate) {
         if let Some(x) = self.live(now).and_then(|s| s.extra) {
             next.gaze_sampling = x.check(26);
+            next.xr_focused = x.check(28);
             next.arm_active = Some(x.bits & (1 << 13) != 0);
             next.arm_unavailable = Some(x.arm_unavailable());
             next.passthrough_shown = x.check(9);
@@ -530,6 +532,7 @@ impl Link {
             mask_enabled: x.check(7),
             passthrough: x.check(9),
             gaze_sampling: x.check(26),
+            xr_focused: x.check(28),
             arm_supported: x.arm_supported(),
             arm_active: x.bits & (1 << 13) != 0,
             arm_unavailable: x.arm_unavailable(),

@@ -334,6 +334,7 @@ struct HeadsetInput {
     arm_supported: bool,
     #[serde(default)]
     gaze_sampling: Option<bool>,
+    xr_focused: Option<bool>,
     #[serde(default)]
     arm_active: bool,
     #[serde(default)]
@@ -1498,7 +1499,8 @@ mod tests {
                 json!({
                     "extended":true,"allow_input":true,"accessibility":true,"service_bound":false,
                     "can_open_by_app":false,"mask_enabled":true,"home":true,"passthrough":null,
-                    "arm_supported":true,"arm_active":false,"arm_unavailable":false,"gaze_sampling":true
+                    "arm_supported":true,"arm_active":false,"arm_unavailable":false,"gaze_sampling":true,
+                    "xr_focused":false
                 })
                 .as_object()
                 .unwrap()
