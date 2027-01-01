@@ -1,23 +1,52 @@
-# Windows 桌面预览
+# Windows 桌面包
 
-运行环境为 Windows x64 和 WebView2。[构建](../docs/build.md#从源码构建)完成后保留 `dist` 下的 `PSVRP.exe`、`psvrp-core.exe` 和 `psvrp_pro`、`psvrp_lighthouse` 两个完整目录，双击 **PSVRP.exe**。单独打开面板无需 SteamVR，实际串流需要已安装并初始化的 SteamVR 与 NVIDIA NVENC 或 AMD AMF（实验）的双路硬件编码支持。
+运行需要 Windows x64、WebView2、已完成首次设置的 SteamVR，以及支持 NVIDIA NVENC API 13 或 AMD AMF（实验）的显卡。
 
 ## 运行
 
-- 主程序 `PSVRP.exe` 管理托盘、控制面板和同目录的 `psvrp-core.exe`。重复打开时使用现有实例。
-- `PSVRP.exe --tray` 允许在后台启动。关闭窗口后可从托盘重新打开，或再次运行主程序。
-- 「设置 → 核心独立运行」默认关闭，面板进程结束时核心一起退出。开启后，可从托盘选「仅退出控制面板」或执行 `PSVRP.exe --panel-only-quit`。面板和托盘会退出，串流及原有的监听状态保持不变。面板进程异常退出时也会保留核心。再次打开同目录的主程序即可接回。
-- 完整退出请在托盘选择「退出 PSVRP」，或运行 `PSVRP.exe --quit`。即使只剩后台核心，该命令也有效。手动启动的诊断服务由启动者管理。更新整包前请先完整退出。
-- 面板可选择音频输出、音频输入设备和麦克风处理模式，保存在 `%LOCALAPPDATA%\PSVRP-Pro\audio-v1.json`。默认共享系统播放设备的声音，音频输入默认关闭。使用头显麦克风时，在「音频」中选择虚拟录音设备，开启音频输入并保存，再从头显点选电脑连接，按系统提示授予[录音权限](../android/README.md#音频)。程序不会切换 Windows 默认设备或改变静音状态。
+构建后，`dist` 目录须完整保留以下内容：
 
-此版本用于可信局域网开发。驱动可用时，主程序启动后自动监听 9944 端口，局域网设备可直接连接。可在概览手动关闭或开启服务。画面设置保存在 `%LOCALAPPDATA%\PSVRP-Pro\video-v1.json`。头显上报有效视锥和首个位姿后，核心以独立配置启用本次驱动。无需修改全局驱动注册或登录项。详见[实测说明](../docs/streaming.md)。
+- `PSVRP.exe`：托盘和控制面板主程序（单实例）。
+- `psvrp-core.exe`：串流核心进程，由主程序托管启动。
+- `psvrp_pro\`：OpenVR 头显驱动、OpenXR 四视图层、默认配置和许可文件。
+- `psvrp_lighthouse\`：Lighthouse 代理与对齐助手。
 
-## 构建与检查
+双击 `PSVRP.exe` 即可打开面板。驱动可用时默认自动监听局域网 `9944` 端口（可在「概览」手动启停）。
 
-在项目根目录运行 `.\build.ps1`。如果工具链和包缓存已齐备，可运行 `.\build.ps1 -Offline`。两种方式都只构建桌面程序。常规构建按锁文件安装前端依赖，快速迭代时可用 `-DesktopOnly -Incremental` 复用现有依赖。前端依赖发生变化后请重新运行常规构建。
+### 启动参数
 
-构建会校验文件清单、Windows x64 程序头、主程序的图形界面子系统和本机路径残留，输出两份程序与驱动 DLL 的 SHA-256。可单独执行 `.\packaging\check.ps1` 复查。哈希供本地比对，预览程序尚未签名。
+| 参数 | 作用 |
+| --- | --- |
+| `PSVRP.exe --tray` | 仅启动到系统托盘，不弹出窗口。 |
+| `PSVRP.exe --panel-only-quit` | 仅退出面板和托盘，保留核心和串流（需先开启「设置 → 核心独立运行」）。 |
+| `PSVRP.exe --quit` | 完整退出主程序、核心和本次启动的 SteamVR（仅剩后台核心时同样生效）。 |
 
-[文件清单](layout.ps1)列出两个 EXE、驱动和 OpenXR 层的 DLL、清单、默认设置及 OpenVR、NVENC、AMF 的许可。构建使用与头显端相同的 Khronos OpenXR 头文件，不依赖安装 Android 工具链。首次离线构建前应准备缓存。若文件被占用，请退出桌面程序和已加载该层的游戏，确认同目录没有单独运行的核心，再重试。其他文件请移到别处保留。构建脚本不会停止应用或清理用户文件。
+- 开启「设置 → 核心独立运行」后，面板退出或崩溃都不会终止核心，重新打开同目录 `PSVRP.exe` 即可接回。
+- 完整更新 `dist` 前，请先彻底退出 PSVRP 及已加载 OpenXR 层的游戏。
 
-完整验证命令为 `.\build.ps1 -Full`。它会额外构建和检查调试 APK，并运行[音视频协议联测](../protocol/README.md)。APK 留在 Android 构建目录。需要复查时，向 `.\packaging\check.ps1` 传入 `-ApkPath` 和 APK 路径。
+## 配置文件位置
+
+保存在 `%LOCALAPPDATA%\PSVRP-Pro\`：
+
+- `video-v1.json`：画质档位、码率、编码格式与预设
+- `audio-v1.json`：音频输入/输出设备与麦克风处理模式
+- `panel-v1.json`：面板偏好（含核心独立运行）
+- `settings-v1.json`：共享输入数据、无线 ADB 等开关
+- `face-v1.json`：面部追踪开关、输出目标与校准参数
+- `last-hfov-v1.json`：最近一次有效视场角缓存
+- `anchor-preview-v1.json`：最近一次同步的锚点只读预览
+
+## 构建与校验
+
+在仓库根目录执行：
+
+```powershell
+.\build.ps1                # 默认仅构建桌面端并校验 dist
+.\build.ps1 -Offline       # 依赖缓存齐全时离线构建
+.\build.ps1 -Full          # 同时构建调试 APK 并运行联测
+.\packaging\check.ps1      # 只读检查 dist 目录并输出 SHA-256
+```
+
+- 快速迭代可加 `-DesktopOnly -Incremental` 复用已安装的前端依赖；依赖变更后请重新运行常规构建。
+- [layout.ps1](layout.ps1) 定义了 `dist` 白名单；如果目录下有多余文件或文件被占用，脚本会报错中止，不会强删或强杀进程。
+- 复查 APK 可使用 `.\packaging\check.ps1 -ApkPath <APK 路径>`。

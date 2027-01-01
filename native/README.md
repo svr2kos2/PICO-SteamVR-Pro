@@ -1,265 +1,121 @@
-# 原版 SteamVR 虚拟头显与 PVR1
+# 原生驱动、Lighthouse 代理与 PVR1
 
-`pc/channel` 中的 Rust 主机写入头显位姿并读取编码帧。`include/pvr1.hpp` 定义 C++20 生产端和布局检查，`include/pvr1_windows.hpp` 负责独占生产端及 Win32 映射。`driver/` 实现外部 OpenVR 头显驱动 `psvrp_pro`，依靠 SteamVR Direct Mode 接收纹理，通过 D3D11 合成并使用 NVIDIA NVENC 或 AMD AMF（实验）编码。
+- `pc/channel`（Rust）负责创建映射、写头姿、读编码帧。
+- `include/pvr1.hpp` / `include/pvr1_windows.hpp`（C++20）定义布局检查和独占生产端。
+- `driver/` 编译为 OpenVR 驱动 `psvrp_pro`：通过 SteamVR Direct Mode 收纹理，D3D11 合成后用 NVENC 或 AMF（实验）双路编码。
+- `lighthouse-proxy/` 编译为 `psvrp_lighthouse`：仅在个人 SteamVR 环境按需加载，负责空间对齐与手柄融合。
 
-### 实验室事件唤醒
+## 构建与测试
 
-核心在发布 PVR1 前创建一个自动重置的本地事件，名称为 `Local\PSVRP_Pro_Frame_<PID>_<QPC>`，两个值分别为 8 和 16 位大写十六进制。trailer+668、+672、+676 分别存放核心 PID、QPC 低字和高字。驱动获取发送句柄后将 +680 设为 1，停止后清零。每个新映射独立命名，若名称冲突则回退到原轮询。
-
-启用后，编码线程在一对视频帧发布成功后通知核心。空轮询的 1 ms 休眠替换为最长请求 1 ms 的事件等待，以便在没有新画面时继续处理姿态、控制和超时。实际唤醒时间受 Windows 调度影响。事件是可合并的提示，读取和释放仍严格依赖 frame_seq 和 ACK。旧驱动、旧核心或句柄错误沿用原轮询。
-
-### VID4 姿态节拍
-
-桌面 VID4 在 PVR1 的 trailer+524 到 +579 字节中存上一份连续样本。前 48 字节为和头部相同的小端位姿记录，最后 8 字节为该样本原始 PC 发布 QPC。当前值与上一份共用 pose_seq，读写时使用原子字和同一次序号检查。首份、断号、reset 或未支持此扩展的旧核心均可缺少上一份。本扩展未移动辅助图或变更 POS1、FRM9。
-
-旧布局按 RunFrame 更新。VID4 在 PostPresent 里以刷新边界前 1 ms 为目标发布，然后等到原刷新边界。提前发布会预占下一拍的编号。RunFrame 负责启动和停顿时的状态维护。若刚发布过 N，当前已有 N+1 与 N+2，且二者到达共享区还分别不到两个和一个刷新周期，则先用 N+1。若上次发布重复了 N，也允许从同样新鲜的 N+2 与 N+3 中先用 N+2。出现更大缺口直接跟上最新姿态。发布到 SteamVR 的姿态及其 ID 一同入历史，SubmitLayer 继续匹配真实渲染姿态。参见[桌面串流](../docs/streaming.md)。
-
-## Lighthouse 透明代理与空间对齐
-
-构建头显驱动时会单独生成 `target/native/psvrp_lighthouse` 和模拟测试。代理只在个人环境中按需加载。使用方法和 OpenHouse 实测结果见[透明代理对照](../tools/lighthouse-probe/README.md)。
-
-代理实现 `IServerTrackedDeviceProvider_004`，通过用户已安装驱动的 `HmdDriverFactory` 获取上游实例。关闭融合时只包装 `IVRServerDriverHost_006`。注册时交给 SteamVR 的仍是上游的设备对象，允许同步激活。按版本原样返回输入接口、属性和资源，每次上游轮询只消费一次事件。代理复用同一个定位会话，保留上游绑定和输入。
-
-桌面构建将该模块放在 `dist/psvrp_lighthouse`。使用代理时，核心为本次 SteamVR 会话启动 `alignment-agent.exe`。关闭[空间对齐](../docs/alignment.md)后，助手继续为手柄融合监测外部变换。仅当正式对齐代理所用的定位驱动被识别为 OpenHouse，核心才为本次会话配置 [OpenHouse 独立房间](../docs/alignment.md#openhouse-独立房间)。仍加载用户已安装的驱动，沿用个人 SteamVR 设置。原版 Lighthouse 和单独的透明代理测试不切换房间地图。
-
-手动添加、绑定或更新锚点时，至少需要一台基站上报有效位姿。助手对照基站原始位姿和 SteamVR 去除 Standing 后的实际位姿，核对同一轮的完整变换。只有确认回读一致后才保存。临时定位参考点 `PSVRP-LH-ORIGIN-1` 仅用于独立诊断。
-
-代理上报实体基站的序列号与校准前的有效位姿。核心将各站位姿转换到锚点空间保存。恢复时至少需要一台有效共同基站，多台时[等权联合求解](../docs/alignment.md#多基站联合求解)。基站布局变化或锚点结果不一致时只触发告警。OpenHouse 独立房间从驱动和 OpenHouse 地图识别房间与原点，不查询 SteamVR 数据库。原版 Lighthouse 可用 SteamVR 数据库识别房间和原点，历史位姿只供查看。虚拟原点不计入基站列表。
-
-接管需确认房间和至少一只已连接的实体手柄或 Tracker。助手核对房间、设备身份与许可。检测到外部变换时，核心撤销本地变换并暂停自动对齐和手动校准。房间或定位设备身份改变、许可失效或租约超时会撤销变换。
-
-代理对这些设备和已确认身份且驱动位姿有效的实体基站使用同一个世界变换。OpenHouse 独立房间仅在原点站有效时用它补偿整体调平。原点站暂时失效时，接管若仍有效便保持最后的补偿，恢复有效后继续。原始快照保留校准前的坐标。基站上线、下线或变换改变时，代理按最新状态补发受影响且仍有效的基站位姿，撤销时补发原始位姿。基站断开或失去定位后不再补发旧位置。独立诊断工具与正式接管的区别见[虚拟原点与接管](../tools/lighthouse-probe/README.md#虚拟原点与接管)。
-
-## 构建头显驱动
-
-在 Windows x64 的 PowerShell 7.3+ 中从仓库根目录运行。需要 CMake 3.20+、Visual Studio 2022 的 C++ 桌面开发工具和 Windows SDK。
+在 Windows x64（PowerShell 7.3+、CMake 3.20+、VS 2022 C++、Windows SDK）仓库根目录运行：
 
 ```powershell
-.\native\build-driver.ps1
-.\native\build-driver.ps1 -Offline -TestGpu
-.\native\build-driver.ps1 -Offline -TestAmf
+.\native\build-driver.ps1                    # 编译驱动/代理并跑 WARP 合成、位姿与接口测试
+.\native\build-driver.ps1 -Offline -TestGpu  # 真实 D3D11 + NVENC 双路编码测试（不启动 SteamVR）
+.\native\build-driver.ps1 -Offline -TestAmf  # AMD AMF 双路编码与热切换测试（不启动 SteamVR）
+.\native\test.ps1                            # C++ ↔ Rust 真实跨进程共享内存与模拟场景测试
 ```
 
-第一条命令编译并测试位姿、D3D11 WARP 合成和 DLL 接口。首次构建按脚本锁定的 SHA-256 下载 [OpenVR v2.18.4](https://github.com/ValveSoftware/openvr/tree/v2.18.4) 驱动头文件及其许可、[nv-codec-headers n13.0.19.0](https://github.com/FFmpeg/nv-codec-headers/tree/n13.0.19.0) 的 `nvEncodeAPI.h` 以及 [AMD AMF v1.4.36](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/tree/16f7d73e0b45c473e903e46981ed0b91efc4c091) 的头文件和许可。默认缓存为 `target/native/driver-sdk`，可用 `-SdkDirectory` 指定目录。`-Offline` 只允许使用校验通过的缓存。
+首次构建会按脚本锁定的 SHA-256 下载 OpenVR `v2.18.4`、`nv-codec-headers n13.0.19.0` 与 AMD AMF `v1.4.36` 头文件到 `target/native/driver-sdk`（可用 `-SdkDirectory` 指定）。`-Offline` 仅使用校验通过的缓存。
 
-第三条命令在 AMD 显卡上执行 1080p 和 3840 × 1776 的 HEVC 合成图测试，再通过模拟 OpenVR 主机验证双眼 AVC / HEVC、IDR、帧归属和在线切换。样本在 `target/native/driver-build/amf/`。用 `ffmpeg -v error -xerror -i <样本路径> -f null NUL` 可以逐个验证解码。[测量范围](../docs/streaming.md#硬件编码器)。
+打包时须完整保留 `psvrp_pro\`（清单、`resources/`、`bin/win64/driver_psvrp_pro.dll` 与三份许可）和 `psvrp_lighthouse\`。NVENC / AMF 运行库从系统目录按需加载。
 
-第二条命令额外运行真实 NVENC 编码测试，需要支持 HEVC 和 NVENC API 13 的 NVIDIA 显卡及驱动。测试以模拟 OpenVR 主机和独立映射驱动头显代码，在第二个 D3D11 设备上写入左右眼纹理，检查位姿、IDR、辅助数据、眼动与追踪超时。AVC 与 HEVC 样本保存在 `target/native/driver-build/`。脚本不会注册驱动或启动 SteamVR。真实合成器与头显的验证方法见[联调记录](../docs/streaming.md)。
+## 进程间约定（PVR1）
 
-| 测试文件 | 预设 | 单眼渲染配置 | 双眼编码 | 检查内容 |
-| --- | --- | --- | --- | --- |
-| `legend-left.h264` | P1 | 5184² | 2176 × 3136 / 眼 | 桌面 AADT，双路 AVC、含透明度带 |
-| `legend-left.h265` | P1 | 5184² | 2176 × 3136 / 眼 | 双路 HEVC Main，每眼独立解码 |
-| `legend-p3-left.h264`、`legend-p5-left.h265` 等 | P3、P5 | 5184² | 2176 × 3136 / 眼 | 两种格式各两个预设，均有对应的 `-right` 文件 |
-| `aadt-square-left.h264` | P1 | 5184² | 2176² / 眼 | 对照用 AADT，双路 AVC |
-| `aadt-<边长>-left.h264`、`aadt-<边长>-square-left.h264` | P1 | 1728² 至 4320² 的七档 | [各档画布](../docs/streaming.md#画面设置)及同宽方形 | 两种画布均生成对应的 `-right.h264` |
-| `stereo-test.h265` | P1 | 1920 × 1776 | 3840 × 1776 | 旧路径，91 帧，第 1、20、91 帧 IDR |
-| `gaze-p3.h265` | P3 | 2560 × 2368 | 2240 × 1040 | 区内 100%，周边 25%，10 帧 |
-| `gaze-p5.h265` | P5 | 960 × 888 | 720 × 336 | 区内 75%，周边 25%，10 帧 |
-| `gaze-125.h265` | P1 | 4800 × 4440 | 5040 × 2328 | 125% 渲染，区内 87%，周边 41%，10 帧 |
-| `fixed-center.h265` | P5 | 960 × 888 | 720 × 336 | 关闭眼动后的固定中心 |
-| `gaze-without-input.h265` | P5 | 960 × 888 | 720 × 336 | 缺少 OpenVR 输入接口时保留眼动编码 |
-| `uniform-eyes.h265` | P1 | 960 × 888 | 1920 × 888 | 均匀编码与 OpenVR 眼动并用 |
-| `quad.h265` | P1 | 960 × 888 | 720 × 336 | 四视图横排纹理、四张独立纹理、随后恢复普通双眼 |
-| `quad-1728-left.h264`、`quad-5184-left.h265` 及对应的右眼 | P1 | 1728²、5184² | VID4 双路 AVC、HEVC | 固定、跟随、无效矩形回退和普通双眼。运行 `node native/tests/check-quad-aadt.mjs` 用 FFmpeg 核对双眼实际像素。 |
+映射名默认 `Local\PSVRP_Pro_Stream_1`（带独立生产者互斥量，每次只允许一个主机和一个生产者）。整块映射为 `256 + 7680 × 3552 × 4` 字节，Windows x64 小端。
 
-第三方应用如需使用 [PIN1 只读接口](../docs/inputs.md)，请在桌面端「设置」中开启「共享输入数据」。桌面版请求眼动，驱动尝试注册 OpenVR 眼动组件。非均匀编码在视线无效时固定中心。
+1. **启动与回执**：主机发布 `XRF1` 后再加载驱动（头显序列号 `PSVRP-PRO-HMD-1`，空间 ID `0x50565231`）。驱动初始化 D3D11 和编码器后回填 `vrserver` PID 与双眼参数；主机必须核对回执 PID 和原请求一致。
+2. **位姿发布**：`publish_pose` 用奇偶序号保护（`release` 写、`acquire` 读），250 ms 超时视为过期。
+3. **帧发布与 ACK**：编码线程仅在 `ack == frame_seq` 且为偶数时写帧槽；写齐元数据、码流和辅助平面后 `release` 发布下一偶数。Rust 复制完成后 `release` 回写 ACK（包括过期/非法帧，避免卡死生产端）。
+4. **VID4 姿态节拍**：`trailer+524..579` 存上一份连续位姿与 PC QPC。`PostPresent` 在刷新边界前 1 ms 发布下一拍，`RunFrame` 仅负责启动/停顿维护。
+5. **事件唤醒（实验室）**：核心在 `trailer+668/672/676` 填 PID 与 QPC，创建自动重置事件 `Local\PSVRP_Pro_Frame_<PID>_<QPC>`；驱动就绪后将 `+680` 置 `1`，发帧后通知。失败自动回退 1 ms 轮询。
+6. **AUX1 常量辅助图**：核心在 `trailer+652` 写 `AUX1`。若本帧 RG8 恒为 `(255, 0)`，驱动可在 `trailer+656` 写 `frame_seq - 1`（奇数）跳过拷贝。
 
-眼动测试依次模拟正前方、左边缘、右边缘、过期和无效样本，重复两轮。在 `Present` 后立即写入另一个眼动样本，检查待编码帧仍携带绘制时的左右眼区域与时间戳。WARP 测试还会把已知渐变图的结果逐像素代入头显端的正向公式，检查图像边缘、过渡带与多层叠加。另用 15360 像素宽的左右眼图集检查超采样滤波是否跨眼取色。
+### 关键偏移表（`T = 256 + 8 MiB + 32`）
 
-GPU 测试还会在同一次激活中保留游戏的 1728² 交换链，依次切换全部八档、AVC 和 HEVC 以及 P1、P3、P5，原地调整码率到 20 和 1000 Mbps。测试检查错误请求、旧帧 ACK、切换前已提交的画面、SteamVR 推荐尺寸通知、双眼焦点和首对关键帧。长画布与方形画布各独立执行一轮。生成的 AADT 样本文件只记录各档固定配置的前 10 帧，第 1 和第 6 帧均为带参数集的 IDR。
+| 偏移 | 内容 |
+| --- | --- |
+| `0` / `4` / `8` | `PVR1` 标记 / 位姿序号 / 48 字节位姿 |
+| `56` / `60` | 码率 / 帧率（90 Hz） |
+| `64` / `68` / `72` / `76` / `80` / `88` / `96` | 帧序号 / 编码宽 / 高（VID4 为每眼）/ 视频长度 / 位姿 ID / 本机时刻 / 姿态与瞳距 |
+| `128` / `132` / `136` / `140` | 编码模式 / 编码耗时 µs / ACK / 打包模式 |
+| `144` / `148` / `152` / `160` | 眼动奇偶序号 / 接收 ms 低 32 位 / 眼动 ns / 世界坐标四元数 `xyzw` |
+| `176` / `184` / `192` / `196` / `200` | 注视采样时刻 / 左眼焦区 / 投影参数 / Direct Mode 标志 / `quad_mode`（`0` 双眼，`1` 固定四视图，`2` 眼动四视图） |
+| `256` / `256 + 8 MiB` | 视频载荷（左眼 + 右眼 + 小端 `u32` 左眼长度）/ 位姿到达 QPC |
+| `T+4` / `T+224` | `PVS6` 标记 / 实时深度标志 |
+| `T+256` / `T+352` / `T+368` / `T+460` | `XRF1` 请求 / 右眼焦区 / 视锥回执 / 生产者 PID |
+| `T+484` / `T+488` | 焦区标志 / 主机请求 IDR 标志 |
+| `T+492..516` | 单眼渲染宽高 / 双眼编码宽高 / 内外密度千分比 / 编码预设 |
+| `T+520` | 输入标志：位 `0` EYE1、位 `1` OpenVR 输出、位 `2` VID3、位 `3` VID4 |
+| `T+524..579` | 上一份连续位姿与发布 QPC |
+| `T+580` | VID4 在线调整能力位（基础 `3`，按 NVENC 增加 AV1/10-bit/打包位 `2..5`） |
+| `T+584` / `588` / `592` / `608` / `612` | 请求编号 / 单眼参考边长 `R` / 总码率 Mbps / 预设 / 格式（`0` AVC、`1` HEVC、`2` AV1、`3` HEVC10、`4` AV1_10、`5..8` 打包模式） |
+| `T+596` / `600` / `604` | 回复编号 / HRESULT（非法参数 `0x80070057`，NVENC `0x80040200+status`，AMF `0x80040300+res`）/ 当前帧配置编号 |
+| `T+616` | 主机请求退出的 `vrserver` PID（驱动发一次 `VREvent_DriverRequestedQuit`） |
+| `T+620` | 融合输入来源原子 `u32`（低字节左、次低字节右：`0` 未激活、`1` 手追、`2` Index、`3` 无追踪、`4` 仅输入、`5` 回退） |
+| `T+624` | 浮窗保护开关（`1` 时在 VID4 长画布灰度带写未覆盖比例） |
+| `T+628` / `T+632` | 透视投影请求（`0` 原始、`1` Space Pro 标定）/ 驱动回报（`0` 无、`1` 原始、`2` 标定、`3` 不可用回退） |
+| `T+636` / `T+640` / `T+644` | 编码器偏好（`0` 自动、`1` NVENC、`2` AMF）/ 实际启用回报 / 失败 HRESULT |
+| `T+648` | 头显输入原子字（字节 `0` 四键位图、字节 `1` 有符号旋转） |
+| `T+652` / `T+656` | `AUX1` 标记 / 常量辅助图帧序号标记 |
+| `T+668..680` | 事件唤醒 PID、QPC 低/高字与启用标记 |
+| `T+4096` | `1920 × 888` RG8 辅助平面 |
 
-打包时保留整个 `target/native/psvrp_pro` 目录，包括清单、`resources/settings`、`resources/input`、`resources/rendermodels`、`bin/win64/driver_psvrp_pro.dll` 及三份依赖许可。NVENC 和 AMF 运行库由显卡驱动提供，只在对应设备上从 Windows 系统目录按需加载。
+## AADT 编码与会话内切换
 
-## 双手骨骼与 SteamVR Dashboard
+档位与网格参数由驱动和头显共用 [aadt_profile.hpp](include/aadt_profile.hpp)（各档尺寸见[画面设置](../docs/streaming.md#画面设置)）。启动 `VideoConfig.input_flags`：`11` AVC、`27` HEVC、`43` AV1、`59` HEVC10、`75` AV1_10、`91` 打包 HEVC10、`107` 打包 HEVC8、`123` 打包 AV1_8、`139` 打包 AV1_10。`preset` 取 `1/3/5`。
 
-头显协商手追且主机创建内部 PHN1 映射成功后，核心在本次 SteamVR 配置中开启 `driver_psvrp_pro.hands`。默认注册左、右两个控制器 `PSVRP-PRO-LEFT-1`、`PSVRP-PRO-RIGHT-1`，已融合的手由代理注册。旧客户端和未启用手追的会话只注册头显。驱动通过 [PHN1 读取器](include/psvrp_hands.h) 读取当前双手、对应头姿和头部局部视线，不依赖桌面端对第三方的输入共享开关。
+- 左右眼各一个低延迟单遍 CBR 会话（关闭前瞻与 B 帧，GOP `500`，VBV 2 帧预算，码率各半）。
+- **码率调整**：直接调用 `nvEncReconfigureEncoder`（不重建解码器）。
+- **预设调整**：同画布重建编码器，从双路关键帧恢复。
+- **档位 / 格式 / 色深 / 打包调整**：编码线程先准备新画布与新一对编码器（需同时容纳新旧两对会话，失败保持旧配置），完成后发 `frame_config_id` 并输出带参数集的关键帧。驱动调 `SetRecommendedRenderTargetSize` 通知 SteamVR；`VREvent_LensDistortionChanged` 用于刷新透视投影。
+- **浮窗保护**：游戏首层透明度忽略，后续图层与系统单层（归属 `vrcompositor.exe`）的 alpha 累积写入 VID4 灰度带。
 
-两只手分别以掌心为 `/pose/raw`，把 26 个 OpenXR 关节换算为 OpenVR 的 31 个骨骼，同时提交持握和空手两种运动范围。缺少关节、旋转无效或样本超时（150 毫秒）时，受影响的手保留设备角色并报告失去追踪。零面积模型避免 SteamVR 在手掌上显示通用手柄。VRChat 的普通手追默认绑定包含双手位姿与骨骼。左右手内置摇杆的 `position` 分别绑定到 `/actions/global/in/move` 和 `/actions/global/in/rotate`。
+## 手追、融合与 Dashboard 光标
 
-### Lighthouse 手柄融合
+协商手追并创建内部 `PHN1` 后，核心启用 `driver_psvrp_pro.hands`，默认注册 `PSVRP-PRO-LEFT-1` / `PSVRP-PRO-RIGHT-1`（已融合侧由代理注册）。每手将 26 个 OpenXR 关节转为 31 根 SteamVR 骨骼（超过 150 ms 判失追）。
 
-[核心](../pc/core/src/steamvr/fusion.rs)按侧将唯一匹配的型号 ID 和序列号传给本次 vrserver。核心从用户 SteamVR 安装目录读取预设，仅在必要时补充注册信息。预设和学习结果共用[会话布局](include/controllers/learned.h)。[观察器](lighthouse-proxy/observation.h)独立记录上游控制器注册的属性和组件声明。代理为匹配侧预注册常驻的手柄，实体上线时用相同的设备编号调用原驱动的 `Activate`。头显驱动在首次 RunFrame 查询本进程中的 `PSVRPFusionPulseV1`，只为未接管的一侧补注册普通手追。之后将同一帧的 PHN1、PRT1 和菜单可见性交给代理，不额外采集。
-
-新增手柄请读[手柄融合适配指南](../docs/controller-fusion.md)。[核心的 Index 配置](../pc/core/src/steamvr/controllers/index.rs)负责识别设备、定位 SteamVR 资源。[驱动的 Index 配置](include/controllers/index.h)定义输入路径、接管阈值、骨骼等级、握点和激光变换。
-
-[输入代理](lighthouse-proxy/fusion_input.h)分别转发 OpenVR 输入接口 004 和 005。融合手预建实体输入、可用的震动输出和两套骨骼范围。骨骼等级在注册时固定，Index 为 Partial。无原生骨骼的手柄使用 Estimated 和[固定握姿](lighthouse-proxy/estimated_grip.h)，实体驱动复用同一批组件。回到手追时清零实体按钮及模拟量，重新拿起时重放最新值。仅合并本机 Dashboard 操作，游戏沿用实体手柄绑定。[本地生成器](../pc/core/src/steamvr/fusion_profile.rs)从用户安装的 SteamVR 读取操作和模型组件变换，使用项目自带的透明网格，不把用户的 SteamVR 资源装入发布包。
-
-[选择器](lighthouse-proxy/fusion_selection.h)用校准后的实体握点与原始掌心判断交接。观察器只记录校准前的上游实体回调，忽略仅靠手追维持的设备。超过 150 毫秒未更新的实体位姿视为无效，超过 500 毫秒没有回调时释放缓存按键。见[使用和实机复测](../docs/streaming.md#手柄自动融合)。
-
-[Dashboard 激光归属](include/laser_focus.h)与游戏位姿选择分开。握持成立时接管激光，仅因光学遮挡回退到实体位姿不会从另一侧抢走激光。放下手柄保留左右归属。扳机按下或有效捏合可切换左右，拖动或滚动期间保留当前目标。两侧都用 `/pose/psvrp_gaze`，持握时改用对应侧的手柄尖端变换。
-
-合成器优先使用自身的 Knuckles 绑定。核心在本次 PSVRP 驱动副本的 `default.vrsettings` 提供合成器绑定 URL，保留用户显式设置。融合侧的切手动作由 `psvrp_claim` 发出，实体扳机的 Dashboard 主点击走 `psvrp_primary`。同帧切手和点击会丢失首次按下，因此换手或在同一只手上切换实体和视线射线时等待 35 毫秒，再发出已锁定目标的点击。主手切换不修改应用读取的实体扳机值。
-
-双手的内置食指、中指识别状态互相独立。手势按钮和摇杆由 PRT1 分手传给驱动。菜单外，裸手中指摇杆通过已融合侧的 `/input/thumbstick` 提交 X、Y 轴，保留实际手柄缓存，不合成触摸和按压。菜单内仅滚动，关菜单时尚未松开的手必须先松开再操作。左右手的融合滚动通过专用 `psvrp_smooth` 和 `psvrp_steps` 分别给合成器提供平滑增量与整格脉冲，原有物理摇杆和触摸板仍走原版滚动动作。
-
-### 应用输入
-
-应用通过 SteamVR Input 读取这些组件。左右手分别绑定 `/user/hand/left` 和 `/user/hand/right`，头显绑定 `/user/head`。按钮的 source 路径为 `/input/<名称>`，输入为 `click`。这些组件没有默认游戏按键映射。
-
-| 设备 | 名称 | 语义 |
-| --- | --- | --- |
-| 每只手 | `psvrp_optical` | 当前使用有效的光学手追 |
-| 每只手 | `psvrp_held` | 当前使用已判定握持且位姿有效的实体手柄 |
-| 每只手 | `psvrp_index_pinch`、`psvrp_middle_pinch` | 光学手追下内置食指、中指模块的识别结果，独立于 Dashboard 点击、滚动和用户路由。停用对应模块时清零 |
-| 头显 | `psvrp_ai`、`psvrp_crown`、`psvrp_volume_up`、`psvrp_volume_down` | 已授权并接管的 AI、旋钮按压、音量加减键 |
-| 头显 | `psvrp_turn` | 旋钮旋转，按 joystick 的 position 绑定。X 为最近一次增量除以 127，限幅 ±1，60 毫秒后回零，Y 恒为 0 |
-
-左右手分别判断输入源。手追有效时用视线和捏合，握持有效时用手柄射线和扳机。两者都为零或动作未激活时释放当前拖动，暂停该手交互。手追被遮挡时可能回退到桌上手柄的位姿，不能单凭位姿有效判定握持。融合需要成功加载 PSVRP 的扩展控制器配置，应用也需为对应的控制器类型提供绑定。
-
-头显输入沿用 XHI1/XHI2，独立于手追和公共数据共享。PVR1 尾部偏移 648 的原子字节 0 为四键位图，字节 1 为有符号旋转。短按至少维持 40 毫秒，快速连按可能合并。暂停接管、焦点丢失、心跳过期或断线时清零。现有旋钮功能与这些组件可同时生效。
+- **融合代理**：通过 `PSVRPFusionPulseV1` 与头显驱动共享 `PHN1`、`PRT1` 和菜单可见性。匹配逻辑与适配方法见[手柄融合适配指南](../docs/controller-fusion.md)。
+- **输入代理**（[fusion_input.h](lighthouse-proxy/fusion_input.h)）：转发 OpenVR 输入接口 004/005，切回手追时清零实体按键模拟量，重新拿起重放最新值。仅合并本机 Dashboard 操作（`psvrp_claim` / `psvrp_primary` / `psvrp_smooth` / `psvrp_steps`）；切手或换射线时延 35 ms 发点击避免丢首次按下。
+- **激光归属**（[laser_focus.h](include/laser_focus.h) 与 [dashboard.hpp](include/dashboard.hpp)）：左右手独立，握手时 `PSVRP_PRO` 控制器在 `PostPresent` 同步提交掌心与 `/pose/psvrp_gaze`（射线原点在头部中心，参考点 1.5 m，拖动期间丢追保留一帧射线避免 `(0, 0)` 松开）。私有实例手追会话将 `dashboard.laserRayWidthScale` 设为 `0`。
+- **临时空间**：用户配置无 `0x50565231` 记录时，驱动通过 `Prop_DriverProvidedChaperoneJson_String` 提供原地占位空间。
 
 ### 手势输出与光标
 
-PC 核心运行手势识别，根据「输入」页的设置生成本次 SteamVR 会话的设备描述和默认绑定。模块代码在 SteamVR 进程之外执行。驱动在注册设备前读取 [PRT1](include/psvrp_routes.h)，激活时为头显、左手和右手分别创建输入组件。启用或停用已有输入时只需更新值。更改组件清单后要重新启动 SteamVR，避免已注册的路径与新组件错配。
+核心在 SteamVR 进程外跑 Wasm 手势，写入私有映射 `Local\PSVRP_Pro_Routes_1`（**`PRT1`，9248 字节**）：
 
-私有映射 `Local\PSVRP_Pro_Routes_1` 共 9248 字节，32 字节头部含序列号、PRT1 标识、版本 1、总长度、组件数量、左右手捏合位图（各一字节，低两位分别为食指和中指，随后两字节保留）及 64 位 `pose_id`。其后最多 96 条记录，每条 96 字节。手势数据不占用 PHN1 保留字。核心先写 PRT1 再写 PHN1，驱动只处理 `pose_id` 相同的新鲜样本。发生并发写入或帧号错位时最多保留上个输入至该样本发布后 25 毫秒。清空映射、超时、关闭组件或设备停用会释放对应输入。
+- **32 字节头**：序号、`PRT1`、版本 `1`、长度、`component_count`、左右手捏合位图（各 1 字节，低两位食/中指，2 字节预留）、`pose_id: u64`。
+- **最多 96 条记录**（每条 96 字节）：驱动仅消费与 `PHN1` 匹配同一 `pose_id` 的新鲜样本。更改组件清单后需重启 SteamVR。
 
 | 类型 | OpenVR 组件 | 取值 |
 | --- | --- | --- |
-| 按钮 | `/input/<name>/click` | 0 或 1 |
-| 扳机 | `/input/<name>/value` | 0 到 1 |
-| 摇杆 | `/input/<name>/x`、`y` | 各轴 −1 到 1 |
-| 触控板 | `/input/<name>/x`、`y`、`touch` | 两轴及触摸状态 |
-| 位姿 | `/pose/<name>` | PICO 追踪空间中的绝对位置 xyz（米）与四元数 xyzw |
+| 按钮 | `/input/<name>/click` | `0` / `1` |
+| 扳机 | `/input/<name>/value` | `0..1` |
+| 摇杆 | `/input/<name>/x`, `y` | `−1..1` |
+| 触控板 | `/input/<name>/x`, `y`, `touch` | 两轴 + 触摸状态 |
+| 位姿 | `/pose/<name>` | 按 `inverse(设备位姿) × 模块位姿` 转成局部偏移 |
 
-PRT1 的位姿和 PHN1 使用同一追踪空间。SteamVR 会把 `UpdatePoseComponent` 的矩阵叠加在设备的 `/pose/raw` 上，因此驱动按同帧的 `inverse(设备位姿) × 模块位姿` 计算局部变换。头显以 PHN1 中的头部中心为准，双手分别以实际发布的掌心为准。手腕和手指的骨骼坐标修正不参与这个计算。设备失去追踪、位姿无效或停用时，驱动发布单位变换，清除上一次的偏移。
+### 应用输入
 
-[Dashboard 光标](include/dashboard.hpp) 使用当前控制器的 `/pose/psvrp_gaze` 和 `/input/psvrp_claim/click`。普通手追和融合模式共用左右手归属逻辑，启动时双手均有效则优先右手。射线从头部中心发出。驱动用同帧 PHN1 的掌心、头姿和头部局部视线计算 `inverse(掌心位姿) × 头姿 × 视线旋转`，把起点和朝向转换到掌心坐标系。合成器叠加这侧的 `/pose/raw` 后恢复头部射线。掌心追踪、骨骼、头显 `/eyetracking` 和其他模块组件各自独立。冷启动时在第一次收到 Dashboard 显隐事件前，由合成器决定是否使用激光。
+应用可在 SteamVR Input 绑定以下组件（默认无游戏映射）：
 
-掌心和光标偏移通过两个 OpenVR 调用提交。仅交换调用顺序仍可能让合成器读到不同帧的位姿。驱动在 `PostPresent` 的头姿更新阶段一起提交双手和光标。`RunFrame` 负责菜单显隐事件，并在启动时或显示更新中断 24 ms 后接管输入。两个调用仍非原子操作。
+| 设备 | 组件路径（`/input/<名称>`） | 语义 |
+| --- | --- | --- |
+| 左/右手 | `psvrp_optical` | 当前为有效光学手追 |
+| 左/右手 | `psvrp_held` | 当前为已握持且位姿有效的实体手柄 |
+| 左/右手 | `psvrp_index_pinch`、`psvrp_middle_pinch` | 内置食/中指模块识别结果（停用模块时清零） |
+| 头显 | `psvrp_ai`、`psvrp_crown`、`psvrp_volume_up`、`psvrp_volume_down` | 已授权并接管的实体按键（短按至少保持 40 ms） |
+| 头显 | `psvrp_turn` | 旋钮旋转（`joystick.position.x = delta / 127` 限幅 `±1`，60 ms 回零） |
 
-PRT1 中左右手按钮均可带捕获标志。标志 1 请求食指按住，标志 2 请求锁定光标。触发时驱动在沿视线 1.5 米处固定参考点，并随头姿变化更新激光方向。食指拖动时用操作侧指尖中点的位移移动参考点。这个距离只用于拖动和锁定，瞄准时无需预先求出面板交点。实际面板深度与参考距离不同时，横向移动头部仍可能产生视差。
+## OpenXR 四视图驱动侧
 
-两种手势互斥。松手、操作侧失去追踪、视线失效或关闭 Dashboard 时解除捕获。食指拖动中收到操作侧消失的明确报告时，驱动立即松开按钮，保留上一帧的射线一个更新周期，避免 SteamVR 把松开位置报成 `(0, 0)`。随后若仍未恢复追踪，驱动将掌心标为无效。追踪恢复时仍按住的手势需要先松开再触发。
+仅当环境变量 `PSVRP_QUAD_VIEWS=1` 且为非均匀采样时，驱动才发布 `Local\PSVRP_Pro_Quad5_<vrserver PID>` 并声明 `Prop_SupportsXrTextureSets_Bool`。
 
-其余按钮、轴及换算后的位姿交给 SteamVR，由绑定决定用途。普通手追默认通过 `LockMousePosition` 和操作侧的 `joystick` 控制滚动，合成器根据悬停面板选择 `scroll_discrete` 或 `scroll_smooth`。驱动不会向 Windows 桌面发送鼠标事件。
+- `PVQ5` 的 `activeRender` 在双路编码器切换成功后原子更新。驱动按应用提交的 `render`、PID、交换链句柄、尺寸、格式、焦区和 90 ms 超时校验。
+- **D3D11**：直读单采样 `RGBA8` / `BGRA8` typeless（按 sRGB 采样，兼容 SteamVR 2.19.7 传入的 `nSampleCount = 9`），用共享 fence 保护读完成。
+- **D3D12 / Vulkan**：通过 Windows 共享纹理传递单采样 `RGBA8` / `BGRA8`（UNORM/sRGB）或线性 `RGBA16F`，用 D3D11 fence 同步读写。
+- 详情与回归测试见 [tools/quad-views/README.md](../tools/quad-views/README.md)。
 
-个人环境沿用 SteamVR 的激光设置。仅在私有实例的手追会话启动前，核心把专用配置中的 `dashboard.laserRayWidthScale` 设为 0。单独把 `laserLength` 调到最小，指向空白时仍可能出现光束。
+## Lighthouse 透明代理
 
-在用户配置中找不到 PSVRP 的 `0x50565231` 空间时，驱动通过 `Prop_DriverProvidedChaperoneJson_String` 提供临时初始空间。它声明原地站立的活动范围，附带供 `IVRChaperoneSetup` 使用的闭合占位轮廓。此时 SteamVR 能应用偏移，无法把偏移保存到其他头显的房间记录中。
-
-驱动把有效的串流位姿视为虚拟头显在用，通过 `/proximity` 报告状态。此值不代表真实佩戴传感器的读数。断线后，主机清空姿态，驱动保持虚拟头显已连接、位姿无效，清除佩戴状态并允许 SteamVR 待机。私有实例设置 `power.pauseCompositorOnStandby = true`，个人环境沿用用户的设置。主机保留映射和设备注册，不按断线时长关闭 SteamVR。[自动恢复和手动重连](../docs/streaming.md#待机与重连)由桌面核心处理。头显在休眠期间更换 IP 后，核心可按临时恢复标识接回同一会话，驱动无需重新加载。
-
-`native/build-driver.ps1` 的模拟主机使用独立映射检查设备角色、左右手骨骼坐标、运动范围、五类组件、帧号同步和失联释放。测试还会快速移动和旋转右掌，用实际提交的掌心与光标偏移重建射线，核对起点及朝向。`native/test.ps1` 另检查捏合拖动、光标锁定、手势冲突与追踪中断。两项测试均不会打开真实 SteamVR。
-
-## 运行约定
-
-- Rust 主机先创建默认映射并发布 XRF1，再由启动器加载驱动。头显序列号为 `PSVRP-PRO-HMD-1`，空间 ID 为 `0x50565231`。设备激活并完成 D3D11 和硬件编码器初始化后，驱动回填当前 vrserver 进程 ID 与双眼参数。
-- 虚拟显示刷新率为 90 Hz。旧布局默认每眼 1920 × 1776，左右并排，顶行在前。HEVC Main 使用 BT.709 有限范围。每隔配置的帧率数值（45 或 90 帧）发送一次带 VPS、SPS、PPS 的 IDR，首帧也是 IDR。主机在重连或队列丢帧时可提前请求 IDR，编码器在下一次提交前读取并清除标志。
-- 均匀采样对应 PVR1 `focus_flags = 1` 与 FRM9 `flags & 2`。PSP4 的旋转模式位由 PC 核心在发送 FRM9 时添加，驱动输出不变。辅助平面恒为 RG8 `(255, 0)`，全虚拟、不透明，关闭实时深度。
-- 驱动按提交的 `mHmdPose` 匹配历史位姿。无法匹配时保留提交矩阵中的实际位姿，最近样本 ID 仅作为时间参考。驱动日志 `psvrp_pro:` 的 `matched` 和 `matrix` 分别统计两种情况。切入游戏时，若提交的源位姿编号小于同一追踪周期上次成功入队的编号，驱动丢弃这一帧，计入 `regressed`。同一编号可以重复使用。
-
-## OpenXR 四视图
-
-正式驱动在头显激活时检查本次 vrserver 的环境变量。只有 `PSVRP_QUAD_VIEWS` 的值恰好为 `1` 且本次会话采用非均匀采样，才准备四视图着色器和共享队列。关闭时只编译普通着色器，不发布队列，也不声明 `Prop_SupportsXrTextureSets_Bool`。实验驱动通过 `PSVRP_QUAD_LAB` 复用[同一份实现](../tools/quad-views/quad_driver.h)，保留实验专用的 `PSVRP_QUAD_OBSERVE`。驱动构建只需仓库内的四视图头文件，不依赖 OpenXR SDK。
-
-- 队列名为 `Local\PSVRP_Pro_Quad5_<vrserver PID>`。驱动通过队列中的独立快照向 OpenXR 层提供头部局部视线方向与采样时刻，超过 90 毫秒的视线无效。该路径不依赖 PIN1。驱动检查应用 PID、交换链句柄、尺寸、格式、焦区与 90 毫秒时限。通过后在 AADT 彩色绘制中按眼睛原始 UV 采样高清图、混合边缘，再叠加普通 SteamVR 图层。浮窗覆盖率仍单独绘制。
-- PVQ5 的 `activeRender` 在双路编码器成功切换后、答复调整请求前原子更新。每个 OpenXR 实例在创建时读取一次，随帧提交自己的 `render`、高清视锥实际矩形和未量化眼动目标。驱动根据该帧的档位校验纹理，按当前编码档位量化采样中心。`quad_mode` 随同一帧的双眼视频、焦点、时间戳和位姿在本机 PVR1 中发布，未匹配时为 0。网络侧沿用 VID4 与 FRM9。
-- 启用交换链分配后，普通双眼应用也可能向驱动请求任意尺寸的颜色和深度纹理。已在双设备测试中验证六种常见无类型颜色格式及 D16、D24S8、D32、D32S8 的无类型资源。对这些格式兼容单采样的 `nSampleCount = 1`，以及 SteamVR 2.19.7 在单采样下实际传入的 `9`。深度资源仅用于应用绘制。
-- D3D11 直读路径接受单采样 RGBA8 无类型纹理，按 sRGB 读取。横排底图分别生成 mip，避免相邻视图串色。驱动提交 GPU 读完成标记后释放队列锁，应用重新取得对应图像时才检查是否需要等待。日志中的 `readFence=shared` 表示共享 fence 已生效，互操作不可用时回退到同步保护。
-- D3D12 和 Vulkan 的高清区通过同一显卡上的 Windows 共享纹理传递，接受单采样 RGBA8 或 BGRA8 的 UNORM 和 sRGB 格式，以及线性 RGBA16F。半浮点纹理在合成前保持原精度。驱动在线性空间叠加浮窗后转换到现有 SDR 编码目标。应用先在 OpenXR 队列中安排复制，再在转交双眼投影期间发布对应的资源编号。驱动使用 D3D11 fence 等待写入并通知读完。应用重新创建全部高清区交换链时更换共享资源标识。驱动和 OpenXR 层需配套更新。
-- 三条路径均支持横排图集或四张独立纹理，未匹配时使用双眼底图。尚未支持数组交换链或多重采样四视图。[整体验证记录](../tools/quad-views/README.md#正式链路验证)包含实际游戏与解码后帧号比对。
-
-## 桌面版 AADT 编码
-
-PVR1 按[画质档位](../docs/streaming.md#画面设置)设置每眼推荐渲染、采样密度和编码画布。启动时 `VideoConfig.input_flags` 为 11 时采用 AVC/H.264 High、CAVLC，设为 27 时采用 HEVC/H.265 Main，设为 43 时采用 AV1 Main。59、75、91 分别为 HEVC Main10、AV1 Main 10-bit 和全色度打包 HEVC Main10。107、123、139 分别为全色度打包的 HEVC 8 位、AV1 8 位和 AV1 10 位。AV1、10 位和全色度打包要求 NVENC。`VideoConfig.preset` 取 1、3 或 5，对应 NVENC P1、P3、P5 或 AMF Speed、Balanced、Quality。默认使用 AVC P1。
-
-左右眼各使用一个硬件编码会话，均为 4:2:0、BT.709 有限范围，启用超低延迟、单遍 CBR，关闭前瞻和 B 帧，GOP 500。每路获得总码率的一半，VBV 容量按每路两帧预算设置。先提交两路，再等待两路编码完成，最后一起发布并按整对恢复。码流依次存放左眼访问单元、右眼访问单元和小端 32 位左眼字节数。AVC 与 HEVC 使用 Annex B，AV1 使用自带长度的低开销 OBU。
-
-驱动与头显共用[档位定义](include/aadt_profile.hpp)。每眼有效彩色区的映射由 31 × 31 节点网格决定，高清区的像素相位由该档焦点步长和偏置保持。正式画布中彩色区下方的透明度带初始化为全不透明。开发对照用的方形画布沿用同一彩色区，通过 FRM9 保留辅助数据。详见[协议说明](../protocol/README.md)。
-
-### 会话内切换画质、编码和码率
-
-10 位模式使用 R10G10B10A2_UNORM 纹理和 NVENC ABGR10 输入，输入和输出位深均为 10。全色度模式将每眼画布宽度扩大三倍，着色器将三个等尺寸分量分别写入中性灰图块，见[画面设置](../docs/streaming.md#画面设置)。切换位深或打包布局时即便参考边长不变也要换纹理。
-
-VID4 驱动激活后把 PVR1 trailer+580 的 `capability` 基础位设为 3，按 NVENC 能力增加位 2（AV1）、位 3（HEVC Main10，含打包）、位 4（AV1 10-bit）和位 5（新增的三种打包布局），停用时清零。位 0 表示可调整分辨率和码率，位 1 表示可调整编码预设与格式。主机写入单眼参考边长（+588）、总码率（+592）、预设（+608，1、3 或 5）、格式（+612，0 为 AVC、1 为 HEVC、2 为 AV1、3 为 HEVC Main10、4 为 AV1 10-bit、5 至 8 为全色度打包的 HEVC 10 位、HEVC 8 位、AV1 8 位和 AV1 10 位），最后以 release 发布递增的非零请求编号（+584）。旧主机的预设和格式均为零时沿用当前编码设置。每次只允许一个未回复请求，主机等待回复期间仍须读取并确认旧帧。启动时写入的 `VideoConfig` 和码率保持不变。
-
-编码线程在上一帧已被确认、双眼均已完成编码时处理请求。没有新姿态或游戏提交时，线程仍会轮询。换档会在原 D3D11 设备上准备新画布和两路硬件编码器，保留游戏交换链、纹理句柄和视锥，沿用长画布或方形画布模式。双眼准备成功后才丢弃待编码的旧尺寸画面。只换编码格式或预设时沿用原画布及待编码画面，保持 SteamVR 推荐尺寸不变。
-
-替换编码器时需同时容纳新旧两对编码会话，资源不足时继续使用旧配置。切换成功后，AV1 双眼首帧包含序列头和可显示关键帧。AVC 和 HEVC 双眼首帧都携带 SPS、PPS 和 IDR，HEVC 另带 VPS。仅调整码率时通过 `nvEncReconfigureEncoder` 更新两眼的码率和 VBV。
-
-驱动先写入 HRESULT（+600），再以 release 发布回复编号（+596）。成功为 0，非法档位、预设、格式或超出 20–1000 Mbps 为 `0x80070057`，NVENC 异常为 `0x80040200 + NVENCSTATUS`，AMF 组件错误为 `0x80040300 + AMF_RESULT`。失败时继续使用上次成功的配置及编号。每帧通过 `frame_config_id`（+604）标记实际配置，初始为 0，码率单独变更也更新编号。编号和双眼码流共用帧序号及 ACK。
-
-切换后显示接口立即报告新尺寸，驱动在 `RunFrame` 调用 `SetRecommendedRenderTargetSize` 通知 SteamVR。应用可能持续提交原尺寸的纹理，驱动会按实际输入尺寸采样并输出新档位的画面。此时游戏自身的渲染负载取决于它是否重新分配交换链。
-
-## 旧版渲染、注视区域和视频编码
-
-Rust 在发布 PVR1 标记前写入会话参数。单眼渲染尺寸是 SteamVR 推荐尺寸，实际提交的纹理由应用与合成器决定。双眼编码尺寸决定 D3D11 合成目标与码流尺寸。修改这些参数需要新会话。
-
-- 100% 对应每眼 3840 × 3552，默认 50% 对应 1920 × 1776。每眼渲染宽度 960–7680，高度 888–7104，两轴均为 8 的倍数。SteamVR 的双眼显示窗口最大为 15360 × 7104，D3D11 直接模式按实际提交的纹理尺寸采样。
-- 双眼注视点编码在 PVR1 的 `VideoConfig.input_flags` 加入位 2。只接受标志 7、每眼渲染 7680 × 7104、双眼编码 4448 × 2056 和参考密度 1000/250。实际外围为中心的 1/6，按 [VID3](../protocol/README.md) 映射。失去眼动时各眼投影头部正前方，时间戳保持为零。此布局不支持 Quad Views。
-- 普通布局的编码尺寸逐轴计算。将单眼渲染尺寸乘以 `0.25 × 区内密度 + 0.75 × 周边密度`，就近对齐到 8，再将单眼宽、高分别限制为最多 3840、3552，最后横向合并。PVR1 存储双眼编码总宽和单眼高度。旧映射的渲染宽度为零时采用均匀采样默认值。
-- 125% 渲染时每眼 4800 × 4440。区内 87%、周边 41% 得到平均密度 52.5%，每眼编码为 2520 × 2328，双眼为 5040 × 2328。若改为均匀采样，同样的渲染尺寸会缩小到双眼 7680 × 3552。驱动在初始化时检查硬件编码器支持的最小和最大尺寸。实际帧率还受 GPU、头显解码能力与链路速度影响。
-- 均匀采样的两个密度字段均为 1000。动态采样的区内千分比接受 750–1000 的整数，周边接受 250–670 的整数。编码预设为 P1、P3 或 P5，采用低延迟 CBR，码率由主机提供。
-- 动态采样时 `focus_flags = 0`。驱动以每帧实际渲染头姿的逆旋转，将世界坐标中的注视方向转到头部坐标，再分别按双眼旋转和视锥投影。区域坐标固定使用每眼 3840 × 3552 的逻辑网格，左上角按 36 像素取整，区域为 960 × 888。常规布局下，读取冲突、无效或超过 90 毫秒的眼动回退到双眼 `(1440, 1332)`，时间戳归零，密度保持不变。
-- 着色器把每个编码像素反算回渲染纹理。每轴源坐标为 `x`，区域起点为 `a`，两端过渡半宽分别取 `min(0.035, a)` 与 `min(0.035, 0.75 - a)`。过渡带内采样密度线性变化，积分得到连续的二次映射。着色器用解析逆函数完成定位，压缩处对底层图像取四个双线性样本，叠加层共用同一逆映射。左右眼各自限制采样范围，避免跨眼取色。
-
-## 验证共享内存与模拟输入
-
-在仓库根目录运行。需要 Windows x64、Rust stable MSVC、CMake 3.20+、Visual Studio 2022 的 C++ 桌面开发工具与 Windows SDK。
-
-```powershell
-.\native\test.ps1
-```
-
-脚本将两个 C++ 程序编译到 `target/native/Release`，运行合成场景、Rust 单测和两个进程间的真实共享内存测试。单独运行 Rust 测试可用 `cargo test --locked -p psvrp-channel`。
-
-- `reference-scene.exe` 检查 [参考场景](tests/reference_scene.hpp)。它用非连续的模拟设备索引注册两台基站、左右 Index 和一个腰部 Tracker。右手先注册，输入和震动分别验证左右路由。基站 0 的位置与原点不同。已知刚体变换将原始追踪坐标映射到站姿空间，右手系绕 +Y 转 90° 后平移，单位为米。参考坐标逐点列出，满足 `(x, y, z) → (z + 1.25, y - 0.125, -x - 2)`。这里验证的是测试数据和模拟接口，真实驱动兼容性与空间变换读取仍待实测。
-- [Rust 联调程序](../pc/channel/examples/check_pvr1.rs) 启动 `pvr1-probe.exe --interop <映射名>`。两端校验双眼视锥、回执进程 ID、姿态、焦区、时间戳与两组独立的 HEVC、RG8 数据。第一次 ACK 前生产端必须拒绝覆盖。测试帧只含合成 NAL 头和标记字节，不能解码成图像。
-- `pvr1-probe.exe --probe <映射名> <HEVC 文件>` 供 PC 回环测试使用。Rust 先创建映射并写入编号 1 的位姿。探针读取一个完整 Annex B 访问单元，构造对应的辅助平面，写入一帧后等待确认。探针回填的视锥只证明双方按同一布局读写。
-
-### 默认空间投影切换实测
-
-2026-12-29 在 SteamVR 2.19.7 默认空间接入模拟头显，固定头姿，在头显前方 1.35 米放置双色标记。分别以原始投影和 B3110 标定投影启动，每轮往返切换两次。除读取双眼视锥、投影矩阵和眼位外，还要解码检查标记位置。仅更新驱动参数时，接口读数已变，合成器仍可能沿用启动时的视锥。驱动更新双眼参数后发送 `VREvent_LensDistortionChanged`，让合成器刷新。
-
-两轮共收到 1,652 对画面。8 次切换均有 1–2 对过渡帧。自发出切换请求到模拟端收到首对符合新投影和眼位的画面用时 37–51 毫秒，不含头显解码和显示。稳定后，同一模式各阶段的双眼色标平均坐标在 864 × 864 色彩区内相差不到 0.02 像素。这项测试只检查切换的可重复性，未验证实机佩戴效果或游戏内切换。
-
-## 进程间约定
-
-1. Rust 在串流工作线程创建 `Host`，默认名常量为 `Local\PSVRP_Pro_Stream_1`。原生端使用同名映射和附加的生产者互斥量。每个映射只允许一个协作主机和一个生产者。新主机遇到已有映射立即失败。测试使用带进程 ID 的独立名字。
-2. 实际驱动要求在启动生产者前调用一次 `set_optics`。原生端读取 XRF1 双眼数据，采用后填入 PID 和参数，最后发布回执标签。主机须将 `applied_optics` 的两个字段与目标进程和原请求逐一核对。更换头显原始参数需要新映射。VID4 的[透视投影](../docs/streaming.md#透视投影)由驱动从原始参数派生，切换时保留 XRF1 回执和头显 OpenXR 显示参数。
-3. `publish_pose` 用奇偶序号保护位姿与接收时刻。每个 32 位数据字都按 release 写入、acquire 读取。原生端单次读取前后检查序号。生产代码应使用 `fresh` 在本机毫秒时钟下检查 250 ms 有效期。QPC 和头显时钟不可直接相减。
-4. 编码线程仅在 `ack == frame_seq` 且序号为偶数时复用帧槽。数据准备完成后才将序号置奇，写齐元数据、码流和辅助平面，再以 release 发布下个偶数。Rust 以 acquire 观察发布，复制完同一帧的所有内容后以 release 回写 ACK。生产端以 acquire 检查 ACK。压缩和网络发送使用 Rust 已持有的数据副本。
-5. `try_frame` 单次轮询。过期帧及格式错误的已发布帧也会被确认，防止卡住生产端。首次接收、调用 `reset`、序号跳变或丢帧后，恢复点要求同一访问单元内的 VPS、SPS、PPS 和 IDR。`reset` 清除已有位姿，丢弃已发布或正在写入的旧帧。上层负责按会话隔离排队中的网络数据和编码任务。
-
-## 布局与来源
-
-Win64 本机小端。整块映射保留 `256 + 7680 × 3552 × 4` 字节。高分辨率的输入纹理留在 GPU 上，超采样无需扩大映射。下表以映射起点为 0，`T = 256 + 8 MiB + 32`。偏移由 C++ 静态断言和跨进程读写共同检查。
-
-| 字节偏移 | 内容 |
-| --- | --- |
-| 0、4、8 | PVR1 标记、位姿序号、48 字节位姿 |
-| 56、60 | 码率与帧率 |
-| 64、68、72、76、80、88、96 | 帧序号、编码宽、高（VID4 为每眼）、视频载荷长度、位姿 ID、本机时刻、姿态与瞳距 |
-| 128、132、136、140 | 编码模式、编码微秒数、ACK、打包模式 |
-| 144、148、152、160 | 眼动奇偶序号、接收毫秒低 32 位、眼动纳秒时间戳、世界坐标四元数 xyzw（共 8 个原子字） |
-| 176、184、192、196 | 注视采样时刻、左眼焦区、投影视角参数、Direct Mode 标志 |
-| 200 | `quad_mode`，普通双眼或回退为 0，四视图固定或暂无眼动为 1，四视图采用有效眼动为 2 |
-| 232、240、248 | 三个本机 QPC 计数 |
-| 256、256 + 8 MiB | 视频载荷、位姿到达 QPC |
-| T + 4、T + 224 | PVS6 扩展标记、实时深度标志 |
-| T + 256、T + 352、T + 368、T + 460 | XRF1 请求、右眼焦区、视锥回执、生产进程 ID |
-| T + 484、T + 488 | 当前帧的焦区标志、主机请求 IDR 的原子标志 |
-| T + 492、496、500、504 | 单眼渲染宽、高，双眼编码宽、高（各偏移均相对 T） |
-| T + 508、512、516 | 区内和周边密度千分比、编码预设（各偏移均相对 T） |
-| T + 520 | 输入标志。位 0 启用 EYE1，位 1 启用 OpenVR 输出并要求位 0 已置位，位 2 为 VID3，位 3 为 VID4 |
-| T + 524 到 579 | 上一份连续位姿和发布 QPC |
-| T + 580 | VID4 在线调整能力，支持且已激活时为 1 |
-| T + 584、588、592 | 请求编号、单眼参考边长、总码率 Mbps |
-| T + 596、600 | 回复编号、错误码 |
-| T + 604 | 当前帧对应的配置编号 |
-| T + 608、612 | 在线调整的编码预设和编码格式 |
-| T + 616 | 主机请求退出的 vrserver PID，默认为 0。仅在当前 PID 与 XRF1 回执匹配时写入。头显驱动消费后清零，发送一次 `VREvent_DriverRequestedQuit`，让定位驱动在会话结束前释放设备。 |
-| T + 620 | 驱动写入的原子 u32。低字节为左手，次低字节为右手。0 未激活，1 PICO 手追，2 Index，3 暂无有效追踪，4 Index 仅输入有效，5 回退普通手追。 |
-| T + 624 | PC 写入的原子 u32。1 表示请求在 VID4 长画布下方的灰度带写入每眼浮窗未覆盖比例。关闭或浮窗消失后，复用编码表面时清回白色。 |
-| T + 628 | PC 写入的原子 u32。0 选择头显原始投影，1 选择 B3110 标定直渲。 |
-| T + 632 | 驱动写入的原子 u32。0 尚无回报，1 原始投影，2 标定投影，3 无法应用并使用原始投影。退出时清零。 |
-| T + 636 | PC 在启动前写入编码器偏好。0 自动，1 NVENC，2 AMF。 |
-| T + 640 | 驱动成功初始化后回报 1 或 2。0 表示尚无回报。 |
-| T + 644 | 驱动回报初始化失败的 HRESULT。成功时为 0。 |
-| T + 4096 | 1920 × 888 RG8 原始辅助平面 |
-
-启用浮窗保护后，普通游戏首层的透明度不参与覆盖率计算，后续图层按各自的 alpha 累积。若 SteamVR 在默认空间或仪表板中只提交一层，驱动会检查两眼纹理是否都归属 `vrcompositor.exe`，符合条件时取这一层的 alpha。场景和仪表板事件的处理独立于手追。日志中的 `system` 和 `protected` 分别统计系统单层帧和请求保护的界面帧。
-
-协议依据 PICO-SteamVR-Pro-Lab 的 `61db09dfdccfee9fe9934be6d8b7a4be2e48e0cc`，主要参考 `streaming/driver/{channel.h,eye_projection.h,foveation.h,nvenc.h}` 和 `streaming/host/{sources.py,desk_wire.py,optics.py}` 的字段、时序和取值范围。头显驱动与测试还改编了同一版本 `streaming/driver/` 里的 `driver.cpp`、`display.h`、`direct_display.h`、`direct_pose.h`、`direct_composite.h`、`test_direct_pose.cpp` 和 `direct_composite_test.cpp`。构建和测试均无需访问旧仓。
+`psvrp_lighthouse` 实现 `IServerTrackedDeviceProvider_004`，通过上游 `HmdDriverFactory` 复用用户已安装的定位驱动，并由 `alignment-agent.exe` 协调。完整机制与排查见[空间对齐](../docs/alignment.md)和[代理对照工具](../tools/lighthouse-probe/README.md)。
