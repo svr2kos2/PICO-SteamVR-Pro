@@ -2,6 +2,8 @@
 
 主 APK 使用 `moe.svr.psvrp.headset`，面向 Android 15（API 35）的 PICO arm64 设备。共享空间连接页使用 PICO Spatial UI，窗口默认横向 16∶9。视线悬停由 PICO OS 根据控件声明的 `SpatialHoverStyle.Highlight` 绘制，浏览连接页无需申请眼动权限。串流在独立的 OpenXR Activity 中运行。头显接收双路 H.264（AVC）、H.265（HEVC）或 AV1 视频，完成 AADT 逆映射，通过一个双眼投影层提交给 OpenXR。支持头部位姿、眼动、[面部追踪](#面部追踪)、双手关节与捏合、电脑声音播放和头显麦克风采集。
 
+在头显首页右上角点「语言」，可选择简体中文、English、日本語、한국어或跟随系统。主应用使用 Android 应用语言，默认跟随系统，未支持的语言回退到英语。独立输入组件的无障碍说明始终跟随系统。可从仓库根目录运行 `python tools/check_locales.py` 检查资源和格式参数。
+
 ## 连接与退出
 
 1. 在电脑端设置画面、音频输出设备、音频输入设备和麦克风处理模式，保存后启用串流。

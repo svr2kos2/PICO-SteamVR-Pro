@@ -1,0 +1,4 @@
+<resources>
+  <string name="crown_service">PSVRP 헤드셋 입력</string>
+  <string name="crown_description">허용하면 포그라운드 스트리밍 중에만 선택한 PC로 버튼 4개의 상태와 선택한 다이얼 회전을 전송합니다. 다이얼, AI, 음량 및 홈 조작을 제어할 수 있습니다. 가로채지 않는 버튼은 시스템이 처리하며 초점을 잃거나 연결이 끊어지면 제어를 반환합니다. 화면을 읽지 않습니다. 다이얼 누름 또는 홈 제어 중에는 다이얼을 3초간 길게 눌러 제어를 일시 정지할 수 있습니다.</string>
+</resources>

@@ -1,0 +1,4 @@
+<resources>
+  <string name="crown_service">PSVRP 头显输入</string>
+  <string name="crown_description">在头显上点选电脑连接后，电脑可接管旋转、旋钮按下、AI 键、音量键和返回主菜单。仅在前台串流时发送四个按键的按下状态和已选的旋转输入，未勾选拦截的按键仍交给系统，失焦或断开后归还系统。不读取屏幕内容。接管旋钮按下或返回主菜单时，长按旋钮 3 秒可暂停本次接管。</string>
+</resources>

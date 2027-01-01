@@ -28,7 +28,7 @@ class HeadsetApplication : Application() {
 }
 
 internal enum class Page(val title: Int) {
-    HOME(R.string.app_name), MANUAL(R.string.manual), ANCHORS(R.string.spatial_anchors),
+    HOME(R.string.app_name), LANGUAGE(R.string.language), MANUAL(R.string.manual), ANCHORS(R.string.spatial_anchors),
     OFFLINE(R.string.offline), PRIVACY(R.string.privacy),
 }
 
@@ -152,7 +152,8 @@ class MainActivity : SpatialLaunchActivity() {
             startActivity(stream)
         } catch (error: RuntimeException) {
             launcherHandoff.take(ticket)
-            resumeLauncher(getString(R.string.xr_failed, error.message ?: error.javaClass.simpleName))
+            android.util.Log.e("PSVRP", "Cannot open stream activity", error)
+            resumeLauncher(getString(R.string.xr_failed, getString(R.string.retry_app)))
         }
     }
 }

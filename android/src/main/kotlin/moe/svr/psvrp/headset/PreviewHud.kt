@@ -10,11 +10,11 @@ import android.text.TextPaint
 import android.text.TextUtils
 
 /** Upload only on a change of tracking/room visibility. The XR thread owns the bound texture. */
-internal class PreviewHud(anchor: PreviewAnchor, private val resume: Boolean) {
-    private val name = anchor.name.ifBlank { "锚点 " + anchor.id.toString().take(8) }
+internal class PreviewHud(private val context: android.content.Context, anchor: PreviewAnchor, private val resume: Boolean) {
+    private val name = anchor.name.ifBlank { context.getString(R.string.anchor_label) + " " + anchor.id.toString().take(8) }
     private val stations = when (val count = anchor.stations.size) {
-        0 -> "未绑定基站"
-        else -> "已保存 $count 台基站"
+        0 -> context.getString(R.string.stations_none)
+        else -> context.getString(R.string.stations_saved, count)
     }
 
     fun upload(located: Boolean, passthrough: Boolean) {
@@ -25,7 +25,7 @@ internal class PreviewHud(anchor: PreviewAnchor, private val resume: Boolean) {
             paint.color = 0xef101621.toInt()
             canvas.drawRoundRect(0f, 0f, 896f, 152f, 32f, 32f, paint)
             val signal = if (located) 0xff71E0CA.toInt() else 0xffffcb80.toInt()
-            val state = if (located) "已定位 · $stations" else "定位中 · 请环顾房间"
+            val state = if (located) context.getString(R.string.located, stations) else context.getString(R.string.locating)
             paint.color = signal
             canvas.drawCircle(44f, 49f, 10f, paint)
             paint.typeface = Typeface.DEFAULT_BOLD
@@ -41,11 +41,15 @@ internal class PreviewHud(anchor: PreviewAnchor, private val resume: Boolean) {
             canvas.drawText(state, 860f, 59f, paint)
             paint.typeface = Typeface.DEFAULT
             paint.color = 0xffdbe7fb.toInt()
-            val exit = if (resume) "恢复串流" else "返回列表"
-            canvas.drawText("按返回键或低头看向地面 1.5 秒可$exit", 860f, 113f, paint)
+            val exit = context.getString(if (resume) R.string.resume_stream else R.string.back_list)
+            val mode = context.getString(if (passthrough) R.string.pass_on else R.string.pass_off)
+            val hint = context.getString(R.string.hud_exit, exit)
+            paint.textScaleX = minOf(1f, (800f - paint.measureText(mode)) / paint.measureText(hint))
+            canvas.drawText(hint, 860f, 113f, paint)
+            paint.textScaleX = 1f
             paint.textAlign = Paint.Align.LEFT
             paint.color = if (passthrough) 0xffa4c9ff.toInt() else 0xffffcb80.toInt()
-            canvas.drawText(if (passthrough) "透视预览" else "透视不可用", 34f, 113f, paint)
+            canvas.drawText(mode, 34f, 113f, paint)
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
         } finally {
             bitmap.recycle()

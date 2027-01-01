@@ -169,7 +169,7 @@ void PreviewScene::init(JNIEnv* env,jobject activity,const std::vector<XrPosef>&
     const Vertex c{{-2.4f,-.5f,0},{},{0,1}}, d{{2.4f,-.5f,0},{},{1,1}};
     label={end(),6};
     mesh.insert(mesh.end(),{a,b,c,c,b,d});
-    auto text=env->GetStaticMethodID(helper,"label","(ILjava/lang/String;)V");
+    auto text=env->GetStaticMethodID(helper,"label","(Landroid/content/Context;ILjava/lang/String;)V");
     require(text,"Station label method");
     tags.resize(stations.size()+1);
     objects.resize(tags.size());
@@ -179,7 +179,7 @@ void PreviewScene::init(JNIEnv* env,jobject activity,const std::vector<XrPosef>&
         texture(tags[i]);
         auto serial=env->NewStringUTF(i ? serials[i-1].c_str() : "");
         require(serial,"Station serial");
-        env->CallStaticVoidMethod(helper,text,jint(i),serial);
+        env->CallStaticVoidMethod(helper,text,activity,jint(i),serial);
         env->DeleteLocalRef(serial);
         require(!env->ExceptionCheck(),"Rendering preview label");
         glGenerateMipmap(GL_TEXTURE_2D);

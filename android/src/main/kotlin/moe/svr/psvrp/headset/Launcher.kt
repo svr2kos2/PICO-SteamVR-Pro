@@ -1,5 +1,7 @@
 package moe.svr.psvrp.headset
 
+import android.app.LocaleManager
+import android.os.LocaleList
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -109,6 +111,9 @@ internal fun Launcher(window: MainActivity) {
                 Label(stringResource(if (pending == null) page.title else R.string.app_name),
                     modifier = Modifier.weight(1f).semantics { heading() }, size = 22)
                 if (home) {
+                    Action(onClick = { window.navigate(Page.LANGUAGE) }) {
+                        Label(stringResource(R.string.language))
+                    }
                     Action(description = stringResource(R.string.discover), enabled = !searching, onClick = {
                         window.failure = null
                         refresh++
@@ -132,6 +137,7 @@ internal fun Launcher(window: MainActivity) {
                             searching = it
                         }
                     }
+                    Page.LANGUAGE -> LanguageOptions(window)
                     Page.MANUAL -> AddressPad(window, host, port, { host = it }, { port = it })
                     Page.PRIVACY -> Permissions()
                     Page.ANCHORS -> Anchors(window)
@@ -149,6 +155,22 @@ internal fun Launcher(window: MainActivity) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LanguageOptions(window: MainActivity) {
+    val manager = requireNotNull(window.getSystemService(LocaleManager::class.java))
+    val currentTag = manager.applicationLocales.let { if (it.isEmpty) null else it[0]?.language }
+    val options = listOf(
+        "" to stringResource(R.string.automatic), "zh-Hans" to "简体中文",
+        "en" to "English", "ja" to "日本語", "ko" to "한국어",
+    )
+    for ((tag, label) in options) {
+        val current = currentTag.orEmpty() == tag.substringBefore('-')
+        Action(Modifier.fillMaxWidth().semantics { selected = current }, primary = current, onClick = {
+            if (!current) manager.applicationLocales = LocaleList.forLanguageTags(tag)
+        }) { Label(label, it) }
     }
 }
 
