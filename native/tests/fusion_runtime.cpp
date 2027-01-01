@@ -21,6 +21,7 @@ struct Server : Host {
     std::map<uint64_t,float> values;
     std::map<uint64_t,unsigned> presses;
     std::map<uint64_t,HmdMatrix34_t> offsets;
+    std::map<uint64_t,HmdMatrix34_t> beams;
     std::deque<VREvent_t> events;
     std::map<uint64_t,std::string> nativeSerials;
     unsigned partial=0;
@@ -58,6 +59,10 @@ struct Server : Host {
         return true;
     }
     ETrackedPropertyError WritePropertyBatch(uint64_t owner,PropertyWrite_t* v,uint32_t count) override {
+        for (uint32_t i=0;i<count;++i) if (v[i].prop==beam::tip) {
+            require(v[i].unTag==k_unHmdMatrix34PropertyTag && v[i].unBufferSize==sizeof(HmdMatrix34_t),"beam type");
+            beams[owner]=*static_cast<HmdMatrix34_t*>(v[i].pvBuffer);
+        }
         for (uint32_t i=0;i<count;++i) if (v[i].unTag==k_unStringPropertyTag)
             strings[{owner,v[i].prop}]=static_cast<const char*>(v[i].pvBuffer);
         return Host::WritePropertyBatch(owner,v,count);
@@ -368,6 +373,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     auto& pinchR=route.slots[0].values[0];
     require(tick()==0x0101 && host.values[claimR] && !host.values[claimL] &&
             host.offsets[aimR].m[0][3]==-.25f,"default right gaze laser");
+    require(!host.beams.at(21).m[2][2] && !host.beams.at(22).m[2][2],"gaze must not draw a beam");
     for (int i=0;i<4;++i) tick();
     pinchL=routes::Index;
     tick();
@@ -476,17 +482,20 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     frame.hands[1].valid=0;
     require(tick(1)==0x0201 && !host.values[optical] && !host.values[held],
             "fallback to unattended controller reported a pickup");
+    require(!host.beams.at(22).m[2][2],"occlusion must not light the unattended controller");
     frame.hands[1].valid=0x03ffffff;
     const auto beforeR=host.presses[claimR];
     right.input->UpdateScalarComponent(right.trigger,.9f,0);
     require(tick(10)==0x0201 && host.values[right.trigger]==.9f &&
             host.presses[claimR]>beforeR && host.offsets[aimR].m[2][3]==.020f,"right Index takeover");
+    require(host.beams.at(22).m[2][3]==.020f && !host.beams.at(21).m[2][2],"right beam only");
     right.input->UpdateScalarComponent(right.trigger,0,0);
     require(!host.values[optical] && host.values[held],"physical pickup did not reach application");
     const auto beforeL=host.presses[claimL];
     left.input->UpdateScalarComponent(left.trigger,.9f,0);
     require(tick(10)==0x0202 && host.values[left.trigger]==.9f &&
             host.presses[claimL]>beforeL && host.offsets[aimL].m[2][3]==.020f,"left Index takeover");
+    require(host.beams.at(21).m[2][3]==.020f && !host.beams.at(22).m[2][2],"left beam only");
     left.input->UpdateScalarComponent(left.trigger,0,0);
     tick(10);
     tick(60);
@@ -495,6 +504,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
             "putting down the inactive Index stole the laser");
     require(tick(10)==0x0101 && host.presses[claimR]==rightClaims && host.offsets[aimL].m[0][3]==.25f &&
             host.values[claimL] && !host.values[claimR],"active Index did not return to same-side gaze");
+    require(!host.beams.at(21).m[2][2] && !host.beams.at(22).m[2][2],"beam remained on gaze handoff");
     // First pinch during release used to disappear before the 100 ms
     // debounce expired. Only accept it after a neutral separated sample.
     const auto priorLeftClicks=host.presses[clickL];

@@ -73,6 +73,8 @@
 
 ## 手追、融合与 Dashboard 光标
 
+- **光束显示**　SteamVR 2.19.7 在初始化时读取线宽。个人模式有手追时，驱动通过 IVRSettings 临时将线宽置零，首次 PostPresent 后由 RunFrame 恢复原值，原来没有该键则移除。驱动清理时重试，核心在 vrserver 退出后检查残留零值。SteamVR 继续处理命中、光标和点击。融合驱动仅在当前手柄接管时发布尖端变换，托盘的 Dashboard 辅助进程用无输入的设备相对 Overlay 画光束。非融合手柄使用原生模型的 tip。
+
 协商手追并创建内部 `PHN1` 后，核心启用 `driver_psvrp_pro.hands`，默认注册 `PSVRP-PRO-LEFT-1` / `PSVRP-PRO-RIGHT-1`（已融合侧由代理注册）。每手将 26 个 OpenXR 关节转为 31 根 SteamVR 骨骼（超过 150 ms 判失追）。
 
 - **融合代理**：通过 `PSVRPFusionPulseV1` 与头显驱动共享 `PHN1`、`PRT1` 和菜单可见性。匹配逻辑与适配方法见[手柄融合适配指南](../docs/controller-fusion.md)。

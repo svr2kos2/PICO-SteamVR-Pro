@@ -4,6 +4,7 @@
 #include "hand_skeleton.h"
 #include "psvrp_fusion.h"
 #include "controllers/profile.h"
+#include "beam.h"
 #include <mutex>
 
 namespace pvr {
@@ -88,6 +89,15 @@ struct AppHand {
 // skeleton and /eyetracking remain the original tracking measurements.
 class DashboardLaser {
     VRInputComponentHandle_t pose{};
+    PropertyContainerHandle_t container{};
+    HmdMatrix34_t physicalTip{};
+    bool lit=false;
+    void beam(bool show) {
+        if (!container || lit==show) return;
+        auto offset=show ? physicalTip : HmdMatrix34_t{};
+        if (!VRProperties()->SetProperty(container,psvrp::beam::tip,&offset,sizeof(offset),k_unHmdMatrix34PropertyTag))
+            lit=show;
+    }
     InputComponent claim;
     psvrp::Dashboard dashboard;
     bool pointing=false;
@@ -133,8 +143,13 @@ class DashboardLaser {
         return !VRDriverInput()->UpdatePoseComponent(pose,&identity,0);
     }
 public:
-    void activate(PropertyContainerHandle_t props,int which=1) {
+    void activate(PropertyContainerHandle_t props,int which=1,bool fused=false) {
         side=which;
+        if (fused) {
+            container=props;
+            lit=true;
+            beam(false);
+        }
         if (VRDriverInput()->CreatePoseComponent(props,"/pose/psvrp_gaze",&pose) || !pose ||
             !claim.button(props,"/input/psvrp_claim/click") || !center()) {
             pose=0;
@@ -146,11 +161,14 @@ public:
     bool clicking() const { return dashboard.clicking() || sent; }
     bool pinching() const { return dashboard.clicking(); }
     bool physicalUpdate(const psvrp::fusion::LaserControl& control,uint64_t now) {
+        beam(control.owner);
         claim.set(control.claim);
         return click(control.trigger,control,now);
     }
     // Only change the local laser component. Never change /pose/raw.
     void setTip(const psvrp::controllers::Tip* offset) {
+        beam(false);
+        physicalTip={};
         if (!pose) return;
         cancel();
         claim.set(false);
@@ -165,7 +183,7 @@ public:
         XMFLOAT3X4 value;
         XMStoreFloat3x4(&value,tip);
         const auto transform=std::bit_cast<HmdMatrix34_t>(value);
-        VRDriverInput()->UpdatePoseComponent(pose,&transform,0);
+        if (!VRDriverInput()->UpdatePoseComponent(pose,&transform,0)) physicalTip=transform;
     }
     psvrp::DashboardInput update(const psvrp::hands::Snapshot* frame,
                                  const psvrp::routes::Snapshot* sample,uint64_t now,
@@ -190,6 +208,7 @@ public:
         if (!valid && pointing && center()) pointing=false;
     }
     void deactivate() {
+        beam(false);
         claim.set(false);
         releaseIfIdle(false);
         *this={};

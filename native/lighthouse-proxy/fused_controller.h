@@ -250,7 +250,7 @@ public:
             return VRInitError_Driver_Failed;
         }
         if (custom) {
-            laser.activate(c,side);
+            laser.activate(c,side,true);
             app.activate(c);
             if (!primary.button(c,"/input/psvrp_primary/click"))
                 VRDriverLog()->Log("PSVRP fusion: Dashboard trigger unavailable");

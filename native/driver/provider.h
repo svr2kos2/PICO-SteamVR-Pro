@@ -6,6 +6,7 @@
 #include "psvrp_alignment.h"
 #include "psvrp_fusion.h"
 #include "controllers/registry.h"
+#include <cmath>
 #include <cstdio>
 
 namespace pvr {
@@ -37,6 +38,7 @@ public:
 class Headset final : public Device, public IVRDisplayComponent {
     friend struct HeadsetFixture; // Offline OpenVR tests activate inputs without a graphics device.
 public:
+    float beamScale=0;
     explicit Headset(std::function<void()> handsTick={}):publishHands(std::move(handsTick)) {}
 private:
     uint32_t index = k_unTrackedDeviceIndexInvalid;
@@ -181,6 +183,7 @@ private:
         v->SetStringProperty(props,Prop_ManufacturerName_String,"PSVRP");
         v->SetStringProperty(props,Prop_ModelNumber_String,"PSVRP Pro HMD");
         v->SetStringProperty(props,Prop_SerialNumber_String,serial);
+        if (beamScale>0) v->SetFloatProperty(props,psvrp::beam::width,beamScale);
         // Only bootstrap a new PSVRP universe. Never attach another HMD's
         // standing transform to poses expressed in the PICO floor space.
         char room[512]{};
@@ -287,6 +290,7 @@ public:
         std::lock_guard lock(mutex);
         return fresh(submitted,GetTickCount64()) && !poseCleared(channel->header) ? firstId : 0;
     }
+    bool hasPresented() const { return direct.hasPresented(); }
 
     void update(uint64_t scheduled=0) {
         const bool present=scheduled!=0;
@@ -406,7 +410,40 @@ public:
     }
 };
 
+// SteamVR 2.19 samples the beam width once, when creating LaserMouse.
+// Restore the preference as soon as that compositor starts presenting.
+// Only the server thread touches settings, never the present callback.
+struct BeamWidth {
+    static constexpr auto key="laserRayWidthScale";
+    float original=0;
+    bool implicit=false, pending=false;
+    float start(IVRSettings& settings,bool missing) {
+        EVRSettingsError error{};
+        original=settings.GetFloat("dashboard",key,&error);
+        if (error || !std::isfinite(original) || original<0) return 0;
+        implicit=missing;
+        if (original>0) {
+            settings.SetFloat("dashboard",key,0,&error);
+            if (error) return 0;
+            pending=true;
+        }
+        return original>0 ? original : 1.f;
+    }
+    void restore(IVRSettings& settings) {
+        if (!pending) return;
+        EVRSettingsError error{};
+        const auto current=settings.GetFloat("dashboard",key,&error);
+        if (error) return;
+        if (current==0) {
+            if (implicit) settings.RemoveKeyInSection("dashboard",key,&error);
+            else settings.SetFloat("dashboard",key,original,&error);
+        }
+        pending=error!=VRSettingsError_None;
+    }
+};
+
 class Provider final : public IServerTrackedDeviceProvider {
+    BeamWidth beamWidth;
     const wchar_t *name,*handsName,*routesName;
     std::unique_ptr<pvr1::ProducerMapping> mapping;
     using Steady=std::chrono::steady_clock;
@@ -585,6 +622,11 @@ public:
             Cleanup();
             return VRInitError_Driver_Failed;
         }
+        wchar_t mode[2]{};
+        if (hands && GetEnvironmentVariableW(L"PSVRP_BEAM_WIDTH",mode,2)==1) {
+            hmd.beamScale=beamWidth.start(*VRSettings(),mode[0]==L'0');
+            if (hmd.beamScale>0) VRDriverLog()->Log("psvrp_pro: Dashboard beam follows physical laser owner");
+        }
         if (!VRServerDriverHost()->TrackedDeviceAdded(serial,TrackedDeviceClass_HMD,&hmd)) {
             Cleanup();
             return VRInitError_Driver_Failed;
@@ -598,6 +640,8 @@ public:
     }
 
     void Cleanup() override {
+        if (beamWidth.pending) beamWidth.restore(*VRSettings());
+        beamWidth={};
         {
             std::lock_guard guard(handPublisher);
             reader.reset();
@@ -615,6 +659,7 @@ public:
         right.Deactivate();
         retryAt=lastTick=0;
         hmd.Deactivate();
+        hmd.beamScale=0;
         layout.reset();
         routeReader.reset();
         mapping.reset();
@@ -623,6 +668,7 @@ public:
     const char *const *GetInterfaceVersions() override { return k_InterfaceVersions; }
     void RunFrame() override {
         if (!mapping) return;
+        if (beamWidth.pending && hmd.hasPresented()) beamWidth.restore(*VRSettings());
         if (pendingHands) finishHands();
         if (const auto failed=rejected.exchange(0)) registerHands(failed);
         auto quit=pvr1::Atomic(mapping->slot().quit_pid);

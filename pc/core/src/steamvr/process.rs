@@ -60,6 +60,7 @@ fn environment_from(
             // or settings file even when the registry and config are correct.
             !key.eq_ignore_ascii_case("VR_FORCE_TEST_DRIVER")
                 && !key.eq_ignore_ascii_case("VR_SETTINGS_FILE")
+                && !key.eq_ignore_ascii_case("PSVRP_BEAM_WIDTH")
                 // Only an explicitly isolated OpenHouse launch may set this.
                 && !key.eq_ignore_ascii_case("PSVRP_OPENHOUSE_ROOM")
                 // Serial, adapter and routing flags must all come from this
@@ -93,6 +94,7 @@ fn fusion_environment_replaces_inherited_serials_profiles_and_routes() {
         "PSVRP_FUSION_RIGHT",
         "PSVRP_FUSION_RIGHT_PROFILE",
         "Psvrp_Fusion_Routes",
+        "PSVRP_BEAM_WIDTH",
         "PSVRP_KEEP",
     ]
     .into_iter()

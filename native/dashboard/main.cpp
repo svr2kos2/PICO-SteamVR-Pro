@@ -1,6 +1,7 @@
 // One process per managed SteamVR session. The only input surface is a
 // dedicated WebView in the tray process, never the user's Windows desktop.
 #include "surface.h"
+#include "beam.h"
 #include <wincrypt.h>
 #include <charconv>
 #include <string_view>
@@ -42,6 +43,7 @@ int run(HANDLE server, Buffer& logo) {
     ULONGLONG nextFrame{};
     Buffer png, keyboard;
     Pointer pointer;
+    ControllerBeam beam(*api,*system);
     for (;;) {
         DWORD available{};
         if (!PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &available, nullptr)) break;
@@ -52,6 +54,7 @@ int run(HANDLE server, Buffer& logo) {
                 return 0;
             }
         }
+        const bool tracking=beam.tick();
         // Never fill stdout with laser motion while the other end is writing
         // a large frame to stdin. Drain the reply before the next event batch.
         if (pending && !available) {
@@ -91,7 +94,7 @@ int run(HANDLE server, Buffer& logo) {
             pending = true;
             nextFrame = now + 40;
         }
-        if (std::fflush(stdout) != 0 || WaitForSingleObject(server, visible ? 5 : 80) != WAIT_TIMEOUT) break;
+        if (std::fflush(stdout) != 0 || WaitForSingleObject(server, visible ? 5 : tracking ? 10 : 80) != WAIT_TIMEOUT) break;
     }
     api->DestroyOverlay(main);
     return 0;

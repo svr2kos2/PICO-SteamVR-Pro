@@ -64,7 +64,7 @@ class DirectDisplay final : public vr::IVRDriverDirectModeComponent {
     uint64_t nextTick=0, reportAt=0;
     unsigned count=0, matches=0, raw=0, invalid=0, dropped=0, stacked=0;
     unsigned systemFrames=0, protectedFrames=0;
-    std::atomic<bool> game{}, dashboard{};
+    std::atomic<bool> game{}, dashboard{}, presented{};
     uint64_t sourcePulse{}, sourceId{};
     unsigned repeats{}, jumps{}, pulseRepeats{}, pulseJumps{};
     Clock clock;
@@ -160,6 +160,7 @@ public:
     }
     void sceneChanged(uint32_t pid) { game=pid && !compositorProcess(pid); }
     void dashboardChanged(bool visible) { dashboard=visible; }
+    bool hasPresented() const { return presented.load(std::memory_order_relaxed); }
     explicit DirectDisplay(std::function<void(uint64_t)> tick={}):onPulse(std::move(tick)) {}
     DirectPoseHistory history;
     uint64_t refreshTick() const { return clock.count(); }
@@ -220,6 +221,7 @@ public:
     void stop() {
         std::lock_guard<std::mutex> guard(mutex);
         sampleOnPresent.store(false);
+        presented=false;
         resetLayers();
         sets.clear();
         channel=nullptr;
@@ -356,6 +358,7 @@ public:
         }
     }
     void PostPresent(const Throttling_t*) override {
+        presented.store(true,std::memory_order_relaxed);
         const auto target=clock.count()+1;
         if (sampleOnPresent.load()) {
             // Publish in time for the next application pose query. Keep

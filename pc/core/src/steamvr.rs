@@ -5,6 +5,7 @@ mod controllers;
 mod fusion;
 mod fusion_profile;
 mod inputs;
+mod laser;
 mod learn_assets;
 mod learning;
 mod lighthouse;
@@ -172,6 +173,7 @@ struct Launch {
     bin: PathBuf,
     directory: PathBuf,
     nonce: u128,
+    beam: Option<laser::Preference>,
     environment: Vec<u16>,
     alignment: Option<(PathBuf, PathBuf)>,
     index_fusion: [FusionState; 2],
@@ -375,11 +377,18 @@ impl Launch {
             }
             overrides.push(("PSVRP_FUSION_ROUTES", Path::new("1")));
         }
+        let beam = (hands && user_paths.is_some())
+            .then(|| laser::Preference::read(&config))
+            .flatten();
+        if let Some(pref) = &beam {
+            overrides.push(("PSVRP_BEAM_WIDTH", pref.mode()));
+        }
         let environment = process::environment(&overrides);
         Ok(Self {
             bin: runtime.join(r"bin\win64"),
             directory,
             nonce,
+            beam,
             environment,
             alignment,
             index_fusion: fusion.states,
@@ -499,7 +508,8 @@ pub struct Runtime {
     layer: Option<quad::Registration>,
     driver: PathBuf,
     job: Job,
-    server: Child,
+    // Job closes before the settings fallback waits for our exact process.
+    server: laser::Server,
     launch: Launch,
     started: Instant,
     startup_sent: bool,
@@ -541,7 +551,7 @@ impl Runtime {
         } else {
             driver.clone()
         };
-        let launch = Launch::prepare(
+        let mut launch = Launch::prepare(
             &root,
             &runtime,
             &prepared,
@@ -567,7 +577,7 @@ impl Runtime {
             layer: None,
             driver,
             job,
-            server,
+            server: laser::Server(server, launch.beam.take()),
             launch,
             started: Instant::now(),
             startup_sent: false,

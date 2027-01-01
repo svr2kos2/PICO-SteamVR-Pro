@@ -89,6 +89,34 @@ struct Mapping {
     }
 };
 
+void checkBeamWidth() {
+    struct Settings : Host {
+        float value=.85f;
+        unsigned removed=0;
+        float GetFloat(const char* section,const char* key,EVRSettingsError*) override {
+            require(!strcmp(section,"dashboard") && !strcmp(key,"laserRayWidthScale"),"wrong laser preference");
+            return value;
+        }
+        void SetFloat(const char*,const char*,float v,EVRSettingsError*) override { value=v; }
+        void RemoveKeyInSection(const char*,const char*,EVRSettingsError*) override { ++removed; value=1; }
+    } settings;
+    pvr::BeamWidth width;
+    require(width.start(settings,false)==.85f && !settings.value,"startup suppression");
+    width.restore(settings);
+    require(settings.value==.85f && !settings.removed,"custom width lost");
+    settings.value=1;
+    width.start(settings,true);
+    width.restore(settings);
+    width.restore(settings);
+    require(settings.value==1 && settings.removed==1,"default must stay implicit");
+    width.start(settings,true);
+    settings.value=.7f;
+    width.restore(settings);
+    require(settings.value==.7f && settings.removed==1,"concurrent width change lost");
+    settings.value=0;
+    require(width.start(settings,false)==1 && !width.pending,"existing zero must survive");
+}
+
 struct HandHost final : Host {
     pvr::HandController *hands[2]{};
     DriverPose_t palms[2]{};
@@ -1421,6 +1449,7 @@ static void checkSlowDashboard() {
 int wmain(int argc,wchar_t** argv) {
     try {
         checkSlowDashboard();
+        checkBeamWidth();
         testAmf=argc==4 && std::wstring_view(argv[3])==L"--amf";
         require(argc==2 || argc==3 || testAmf,"expected driver DLL and optional GPU test output path [--amf]");
         checkFactory(argv[1]);
