@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { Activity, ChevronDown } from "@lucide/svelte";
   import { sample, trend, type Sample } from "./streamMetrics";
   import type { Snapshot } from "./model";
@@ -7,22 +8,22 @@
     stream: NonNullable<Snapshot["stream"]>;
     history: Sample[];
   } = $props();
-  const metrics = [
-    { key: "fps", label: "发送帧率", unit: "fps", range: 6, color: "#245cdf" },
-    { key: "bitrate", label: "实际码率", unit: "Mbps", range: 40, color: "#008474" },
-    { key: "encode", label: "编码耗时", unit: "ms", range: 1, color: "#7955ca" },
-    { key: "decode", label: "解码耗时 P95", unit: "ms", range: 1, color: "#bb631e" },
-  ] as const;
+  const metrics = $derived([
+    { key: "fps", label: msg("frame_rate"), unit: "fps", range: 6, color: "#245cdf" },
+    { key: "bitrate", label: msg("measured_rate"), unit: "Mbps", range: 40, color: "#008474" },
+    { key: "encode", label: msg("encode_time"), unit: "ms", range: 1, color: "#7955ca" },
+    { key: "decode", label: msg("decode_p95"), unit: "ms", range: 1, color: "#bb631e" },
+  ] as const);
   const current = $derived(sample(stream));
   const t = $derived(stream.telemetry);
   let expanded = $state(false);
 </script>
 
-<section aria-label="串流性能">
+<section aria-label={msg("performance")}>
   <button aria-expanded={expanded} onclick={() => expanded = !expanded}>
-    <Activity size={20} />串流性能
-    <span>最近 30 秒</span>
-    <span class="action">{expanded ? "收起" : "详细统计"}<ChevronDown size={16} /></span>
+    <Activity size={20} />{msg("performance")}
+    <span>{msg("recent_seconds")}</span>
+    <span class="action">{expanded ? msg("collapse") : msg("statistics")}<ChevronDown size={16} /></span>
   </button>
   <dl>
     {#each metrics as metric}
@@ -44,10 +45,10 @@
   </dl>
   {#if expanded}
     <dl class="details">
-      <div><dt>当前帧序号</dt><dd>{stream.frames}</dd></div>
-      <div><dt>丢帧</dt><dd>{stream.dropped}</dd></div>
-      <div><dt>TCP 往返</dt><dd>{t?.tcp_rtt_ms == null ? "—" : t.tcp_rtt_ms.toFixed(1) + " ms"}</dd></div>
-      <div><dt>帧复用率</dt><dd>{t ? t.reuse_pct.toFixed(1) + "%" : "—"}</dd></div>
+      <div><dt>{msg("frame_number")}</dt><dd>{stream.frames}</dd></div>
+      <div><dt>{msg("drop_frames")}</dt><dd>{stream.dropped}</dd></div>
+      <div><dt>{msg("tcp_round_trip")}</dt><dd>{t?.tcp_rtt_ms == null ? "—" : t.tcp_rtt_ms.toFixed(1) + " ms"}</dd></div>
+      <div><dt>{msg("frame_reuse")}</dt><dd>{t ? t.reuse_pct.toFixed(1) + "%" : "—"}</dd></div>
     </dl>
   {/if}
 </section>

@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { showModal } from "./modal";
+  import Diagnostic from "./Diagnostic.svelte";
+  import { targetName } from "./gestureLabels";
+  import { msg } from "./i18n.ts";
   import { onMount, untrack } from "svelte";
   import { CircleAlert } from "@lucide/svelte";
   import Help from "./Help.svelte";
@@ -28,27 +32,27 @@
   const scrollHint = $derived.by(() => {
     if (module.id !== "psvrp.middle") return null;
     if (output.id === "left_pinch" || output.id === "left_movement")
-      return { hand: "左手", action: "移动（Move）" };
+      return { hand: msg("left"), action: msg("move") };
     if (output.id === "pinch" || output.id === "movement")
-      return { hand: "右手", action: "转向（Turn，动作名 Rotate）" };
+      return { hand: msg("right"), action: msg("turn_rotate") };
     return null;
   });
   const groups = $derived.by(() => {
     const groups = new Map([
-      ["SteamVR 设备", [] as Gestures["destinations"]],
-      ["PSVRP 功能", [] as Gestures["destinations"]],
-      ["模块输入", [] as Gestures["destinations"]],
+      [msg("steamvr_devices"), [] as Gestures["destinations"]],
+      [msg("psvrp_actions"), [] as Gestures["destinations"]],
+      [msg("module_inputs"), [] as Gestures["destinations"]],
     ]);
     for (const target of gestures.destinations) {
       if (!target.kinds.includes(output.kind) || target.id.startsWith("module:" + module.id + ":")) continue;
-      const section = isSteam(target.id) ? "SteamVR 设备" :
-        target.id.startsWith("module:") ? "模块输入" : "PSVRP 功能";
+      const section = isSteam(target.id) ? msg("steamvr_devices") :
+        target.id.startsWith("module:") ? msg("module_inputs") : msg("psvrp_actions");
       groups.get(section)!.push(target);
     }
     return [...groups].filter(([, group]) => group.length);
   });
   const steamCount = $derived(gestures.modules.reduce((sum, m) =>
-    sum + m.outputs.reduce((n, o) => n + (o === output ? 0 : o.targets.filter(isSteam).length), 0),
+    sum + m.outputs.reduce((n, o) => n + (m.id === module.id && o.id === output.id ? 0 : o.targets.filter(isSteam).length), 0),
   0) + targets.filter(isSteam).length);
 
   async function save() {
@@ -64,10 +68,10 @@
 
   onMount(() => {
     const element = dialog;
-    element.showModal();
+    const dismiss = showModal(element);
     // Keep focus on the choices instead of opening help as soon as the dialog appears.
     element.querySelector<HTMLInputElement>("input:enabled")?.focus({ preventScroll: true });
-    return () => element.close();
+    return dismiss;
   });
 </script>
 
@@ -76,9 +80,9 @@
   oncancel={(e) => { e.preventDefault(); if (!busy) close(); }}>
   <div class="heading">
     <div class="title-line">
-      <h2 id="route-title">选择输出目标</h2>
+      <h2 id="route-title">{msg("choose_output_targets")}</h2>
       {#if scrollHint}
-        <Help label="摇杆与滚动" text={`将「${scrollHint.hand}中指捏合」和「${scrollHint.hand}掌摇杆」都发给 SteamVR ${scrollHint.hand}，可在 Dashboard 锁定光标并按自然方向连续滚动。VRChat 默认用这只手${scrollHint.action}。可在 SteamVR Input 中改绑。`}/>
+        <Help label={msg("stick_and_scrolling")} text={msg("map_0_middle_pinch_and_1_palm", scrollHint.hand, scrollHint.hand, scrollHint.hand, scrollHint.action)}/>
       {/if}
     </div>
     <p id="route-description">{module.name} · {output.name} · {gestureKinds[output.kind]}</p>
@@ -94,25 +98,25 @@
           <label>
             <input type="checkbox" value={target.id} bind:group={targets}
               disabled={busy || !!source || blocked}/>
-            <span>{target.name}{#if source}<small>已连接到 {source}</small>{/if}</span>
+            <span>{targetName(target)}{#if source}<small>{msg("connected_to")} {source}</small>{/if}</span>
           </label>
         {/each}
       </fieldset>
     {:else}
-      <p>没有可接收此类型的目标。</p>
+      <p>{msg("no_compatible_targets")}</p>
     {/each}
   </div>
   {#if steamCount >= 96}
-    <p class="limit">已达到 SteamVR 的 96 个输出目标上限。</p>
+    <p class="limit">{msg("steamvr_limit_of_96_targets_reached")}</p>
   {/if}
   {#if failed && error}
-    <div role="alert" class="notice"><CircleAlert size={17} />{error}</div>
+    <div role="alert" class="notice"><CircleAlert size={17} /><Diagnostic raw={error} action={msg("gestures_unchanged_refresh")}/></div>
   {/if}
   <div class="actions">
-    <button class="link" disabled={busy || !targets.length} onclick={() => targets = []}>清空</button>
+    <button class="link" disabled={busy || !targets.length} onclick={() => targets = []}>{msg("clear")}</button>
     <small>{targets.length} / 12</small>
-    <button class="secondary" disabled={busy} onclick={close}>取消</button>
-    <button class="primary" disabled={busy || !changed} onclick={save}>应用</button>
+    <button class="secondary" disabled={busy} onclick={close}>{msg("cancel")}</button>
+    <button class="primary" disabled={busy || !changed} onclick={save}>{msg("apply")}</button>
   </div>
 </dialog>
 

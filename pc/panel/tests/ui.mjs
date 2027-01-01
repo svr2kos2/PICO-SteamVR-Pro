@@ -11,7 +11,7 @@ const server = await preview({
 let browser;
 try {
   browser = await chromium.launch({ channel: "msedge", headless: true });
-  const page = await browser.newPage({ viewport: { width: 1024, height: 680 } });
+  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1024, height: 680 } });
   page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -44,6 +44,7 @@ try {
       },
       unregisterCallback(id) { callbacks.delete(id); },
       invoke: async (command, args) => {
+        if (command === "tray_language") { window.tray = args; return; }
         if (command === "watch_inputs") {
           const callback = callbacks.get(args.channel.id);
           let index = 0;

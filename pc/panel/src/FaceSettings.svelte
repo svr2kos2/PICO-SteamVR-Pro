@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
+  import { msg } from "./i18n.ts";
   import { ChevronDown, CircleAlert, RotateCcw, ScanFace } from "@lucide/svelte";
   import { faceStatus, type FaceChange, type FaceReport, type FaceSettings } from "./model";
   import FacePreview from "./FacePreview.svelte";
@@ -17,14 +19,14 @@
   const native = $derived(live && settings.output === "vrchat" && report.route === "native");
   const parameters = $derived(live && settings.output === "vrchat" && report.route === "parameters");
   const eyeOnly = $derived(live && settings.output === "vrchat" && report.route === "eyes");
-  const channels = [["upper", "上半脸"], ["lower", "下半脸"], ["gaze", "视线"]] as const;
-  const gazeControls = [
-    ["gain_x", "水平倍率"], ["gain_up", "上视倍率"], ["gain_down", "下视倍率"],
-    ["yaw_offset", "水平偏移"], ["pitch_offset", "垂直偏移"],
-  ] as const;
-  const expressionControls = [
-    ["jaw_gain", "张嘴倍率"], ["smile_gain", "微笑倍率"], ["smoothing_ms", "表情平滑"],
-  ] as const;
+  const channels = $derived([["upper", msg("upper_face")], ["lower", msg("lower_face")], ["gaze", msg("gaze")]] as const);
+  const gazeControls = $derived([
+    ["gain_x", msg("horizontal_gain")], ["gain_up", msg("up_gain")], ["gain_down", msg("down_gain")],
+    ["yaw_offset", msg("horizontal_offset")], ["pitch_offset", msg("vertical_offset")],
+  ] as const);
+  const expressionControls = $derived([
+    ["jaw_gain", msg("mouth_gain")], ["smile_gain", msg("smile_gain")], ["smoothing_ms", msg("smoothing")],
+  ] as const);
   type Key = typeof gazeControls[number][0] | typeof expressionControls[number][0];
   let expanded = $state(false);
   let draft = $state<{ key: Key; value: number } | null>(null);
@@ -78,8 +80,8 @@
     <span class="tile"><ScanFace size={18}/></span>
     <div>
       <div class="title-line">
-        <h2 id="face-label">面部追踪</h2>
-        <Help label="面部追踪" text="首次使用请按头显系统提示授予面部追踪、录音和眼动权限。麦克风回传需单独开启。面部数据在局域网中明文传输，请仅连接可信电脑。暂停输出可继续本地预览，关闭此开关则同时停止采集和输出。"/>
+        <h2 id="face-label">{msg("face_tracking")}</h2>
+        <Help label={msg("face_tracking")} text={msg("allow_face_recording_and_eye_permissions_mic")}/>
       </div>
       <p id="face-status" role="status">{faceStatus(report)}</p>
     </div>
@@ -87,48 +89,48 @@
       disabled={busy} aria-checked={settings.enabled} onclick={() => save({ enabled: !settings.enabled })}></button>
   </div>
   {#if error}
-    <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
+    <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("retry_face")}/></div>
   {/if}
   {#if live}
-    <div class="channels" role="status" aria-label="追踪数据">
+    <div class="channels" role="status" aria-label={msg("tracking_data")}>
       {#each channels as [key, name]}
-        <span class={["badge", { online: report[key] }]}><i class="dot"></i>{name}{report[key] ? "有效" : "无数据"}</span>
+        <span class={["badge", { online: report[key] }]}><i class="dot"></i>{name}{report[key] ? msg("valid") : msg("missing")}</span>
       {/each}
       {#if (native || eyeOnly) && report.eye_active !== null}
-        <span class="badge">VRChat 眼动{report.eye_active ? "已激活" : "未激活"}</span>
+        <span class="badge">{msg("vrchat_eyes")}{report.eye_active ? msg("activated") : msg("not_active")}</span>
       {/if}
       {#if native && report.face_active !== null}
-        <span class="badge">VRChat 面捕{report.face_active ? "已激活" : "未激活"}</span>
+        <span class="badge">{msg("vrchat_face")}{report.face_active ? msg("activated") : msg("not_active")}</span>
       {/if}
     </div>
   {/if}
   <div class="options">
-    <label class="route">输出
-      <select aria-label="面捕输出" value={settings.output} disabled={busy} onchange={e => outputChanged(e.currentTarget)}>
-        <option value="paused">暂停输出</option>
-        <option value="vrchat">输出到 VRChat</option>
-        <option value="external">输出到 VRCFT</option>
+    <label class="route">{msg("output")}
+      <select aria-label={msg("face_output")} value={settings.output} disabled={busy} onchange={e => outputChanged(e.currentTarget)}>
+        <option value="paused">{msg("pause_output")}</option>
+        <option value="vrchat">{msg("to_vrchat")}</option>
+        <option value="external">{msg("to_vrcft")}</option>
       </select>
       <ChevronDown size={15}/>
     </label>
     {#if settings.output === "vrchat" && !parameters && !eyeOnly}
       <div class="title-line">
-        <span id="direct-label">独立视线</span>
-        <Help label="独立视线" text="仅对支持原生面捕的 avatar 生效。开启后额外发送相对头部的视线角度，关闭后仅用面部包中的 EyeLook 权重，可比较眼球骨骼和形态键的效果。"/>
+        <span id="direct-label">{msg("separate_gaze")}</span>
+        <Help label={msg("separate_gaze")} text={msg("gaze_help")}/>
         <button class="switch" role="switch" aria-labelledby="direct-label" aria-checked={settings.direct_gaze}
           disabled={busy} onclick={() => save({ direct_gaze: !settings.direct_gaze })}></button>
       </div>
     {/if}
     <button class="link" aria-expanded={expanded} onclick={() => expanded = !expanded}>
-      校准与预览<ChevronDown size={15}/>
+      {msg("calibration_and_preview")}<ChevronDown size={15}/>
     </button>
   </div>
   {#if external}
-    <p class="hint">请单独启动 VRCFT 并加载 PICO 1.0.1 模块。表情由外部模块校准，本机预览仅供参考。</p>
+    <p class="hint">{msg("run_vrcft_with_the_pico_1_0")}</p>
   {:else if parameters}
-    <p class="hint">优先使用 avatar 的视线和眼睑形态键。缺少相应参数时，自动补发独立眼动或合并眨眼。</p>
+    <p class="hint">{msg("use_shapes")}</p>
   {:else if native && !settings.direct_gaze}
-    <p class="hint">支持原生面捕的 avatar 仅使用 EyeLook 形态键权重。切换后，VRChat 可能需要约 10 秒释放独立视线。</p>
+    <p class="hint">{msg("only_shapes")}</p>
   {/if}
   {#if expanded}
     <div class="calibration">
@@ -136,20 +138,20 @@
       <div class="controls">
         <div class="row">
           <div class="title-line">
-            <strong>视线校准</strong>
-            <Help label="视线校准" text="水平正值向右，垂直正值向下。只调整面捕输出，不改变注视点编码和 SteamVR 中的视线。"/>
+            <strong>{msg("gaze_calibration")}</strong>
+            <Help label={msg("gaze_calibration")} text={msg("positive_is_right_or_down_face_output")}/>
           </div>
-          <button class="link" disabled={busy} onclick={reset}><RotateCcw size={14}/>恢复校准</button>
+          <button class="link" disabled={busy} onclick={reset}><RotateCcw size={14}/>{msg("reset_calibration")}</button>
         </div>
         {#each gazeControls as [key, name] (key)}
           {@render slider(key, name)}
         {/each}
         {#if !external}
           <div class="row expression">
-            <strong>表情校准</strong>
+            <strong>{msg("expression_calibration")}</strong>
             <div class="title-line">
-              <span id="wink-label">单眼眨眼保持</span>
-              <Help label="单眼眨眼保持" text="单眼闭合后，若双眼短暂被误判为同时半闭，维持上一帧的眨眼状态。表情平滑不影响眼睑与视线。"/>
+              <span id="wink-label">{msg("hold_wink")}</span>
+              <Help label={msg("hold_wink")} text={msg("keep_a_wink_during_brief_false_half")}/>
               <button class="switch" role="switch" aria-labelledby="wink-label" aria-checked={settings.wink_latch}
                 disabled={busy} onclick={() => save({ wink_latch: !settings.wink_latch })}></button>
             </div>

@@ -24,9 +24,9 @@ test("only the active avatar parameter route shows its writable parameter count"
 });
 
 test("gesture pulses are not held and continuous pinch strength is not a gesture", () => {
-  const gestures = { modules: [{ id:"psvrp.index", enabled:true, outputs:[
-    { kind:"button", name:"右手食指捏合" }, { kind:"trigger", name:"右手食指力度" },
-    { kind:"button", name:"左手食指捏合" },
+  const gestures = { modules: [{ id:"psvrp.index", builtin:true, enabled:true, outputs:[
+    { kind:"button", id:"pinch", name:"右手食指捏合" }, { kind:"trigger", name:"右手食指力度" },
+    { kind:"button", id:"left_pinch", name:"左手食指捏合" },
   ] }] };
   const input = { gestures:[["psvrp.index", 3, 4]] };
   assert.deepEqual(gestureStatus(gestures, input), [

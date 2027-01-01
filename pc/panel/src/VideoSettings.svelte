@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
+  import { msg } from "./i18n.ts";
   import { CircleAlert, Eye, Focus, Gauge, ScanLine } from "@lucide/svelte";
   import type { Snippet } from "svelte";
   import Help from "./Help.svelte";
@@ -51,16 +53,16 @@
   }
 </script>
 
-<section class="metrics" aria-label={active ? "当前会话" : "参数预览"}>
+<section class="metrics" aria-label={active ? msg("live_session") : msg("preview_settings")}>
   <div class="headline">
     <div class="title-line">
       <ScanLine size={16}/>
       {#if active}
-        <span>当前会话 · {current?.name} · {active.mbps} Mbps · {codecName(active.codec)} P{active.preset}</span>
+        <span>{msg("live_session")} · {current?.name} · {active.mbps} Mbps · {codecName(active.codec)} P{active.preset}</span>
       {:else}
-        <span>参数预览</span>
+        <span>{msg("preview_settings")}</span>
       {/if}
-      <Help label="画面指标" text="连接前显示所选参数，连接后显示当前会话的实际参数。单眼分辨率是 SteamVR 推荐值，游戏可自行调整。PPD 按推荐宽度和单眼水平视场估算。断开后沿用上次视场，首次连接前参考值为 95°。四视图游戏单独渲染底图和高清区，尺寸与此处的参考值不同。"/>
+      <Help label={msg("video_metrics")} text={msg("ppd_info")}/>
     </div>
     {#if active && core.phase === "streaming"}
       <span class="gaze"><Eye size={16}/>{gazeStatus(stream)}</span>
@@ -68,15 +70,15 @@
   </div>
   <div class="stats">
     <div>
-      <span>单眼推荐分辨率</span>
+      <span>{msg("recommended_per_eye")}</span>
       <strong>{live.render}</strong>
     </div>
     <div>
-      <span>单眼有效彩色区</span>
+      <span>{msg("color_area_per_eye")}</span>
       <strong>{live.color}</strong>
     </div>
     <div>
-      <span>估算 PPD</span>
+      <span>{msg("estimated_ppd")}</span>
       <strong>{live.ppd}</strong>
       <small>{live.source} {Number(live.degrees.toFixed(1))}°</small>
     </div>
@@ -86,19 +88,19 @@
 <div class="controls">
   <section class="settings-card">
     <div class="heading">
-      <h2 class="card-title"><span class="tile"><Focus size={18}/></span>画质与码率</h2>
-      <span class="shading">外围着色 <span>{core.phase === "streaming" ? (stream?.vrs_supported ? "VRS 2 × 2" : "逐像素") : "自动"}</span></span>
+      <h2 class="card-title"><span class="tile"><Focus size={18}/></span>{msg("quality_and_bitrate")}</h2>
+      <span class="shading">{msg("peripheral_shading")} <span>{core.phase === "streaming" ? (stream?.vrs_supported ? "VRS 2 × 2" : msg("per_pixel")) : msg("auto")}</span></span>
     </div>
     <div class="line target">
       <div class="title-line">
-        <label for="quality">画质档位</label>
-        <Help label="画质档位" text="松开滑块后自动保存，换档不改变码率。部分游戏会沿用原渲染尺寸。支持 VRS 时，外围每 2 × 2 像素共享一次着色。"/>
+        <label for="quality">{msg("quality_level")}</label>
+        <Help label={msg("quality_level")} text={msg("release_to_save_bitrate_stays_fixed_some")}/>
       </div>
       <strong>{quality.name} · {preview.render}</strong>
     </div>
     <div class="slider levels">
       <input id="quality" type="range" min="0" max={qualityLevels.length - 1} step="1"
-        list="levels" value={level} aria-valuetext={`${quality.name}，单眼 ${preview.render}`}
+        list="levels" value={level} aria-valuetext={msg("0_1_per_eye", quality.name, preview.render)}
         oninput={(e) => editQuality(e.currentTarget.valueAsNumber)} onchange={commit}
         onpointerup={commit} onpointercancel={commit}/>
       <datalist id="levels">
@@ -109,8 +111,8 @@
     </div>
     <div class="line target">
       <div class="title-line">
-        <label for="rate">目标码率</label>
-        <Help label="目标码率" text="左右眼平分总码率。实际传输量随画面内容变化。串流时可以实时调整码率。"/>
+        <label for="rate">{msg("target_bitrate")}</label>
+        <Help label={msg("target_bitrate")} text={msg("split_evenly_per_eye_traffic_varies_with")}/>
       </div>
       <strong>{video.mbps} Mbps</strong>
     </div>
@@ -121,7 +123,7 @@
         onpointerup={commit} onpointercancel={commit}/>
       <p class="line">
         <span>{minMbps}</span>
-        <span id="rate-note">每眼目标 {video.mbps / 2} Mbps</span>
+        <span id="rate-note">{msg("target_per_eye")} {video.mbps / 2} Mbps</span>
         <span>{maxMbps}</span>
       </p>
     </div>
@@ -129,21 +131,21 @@
 
   <section class="settings-card">
     <div class="heading">
-      <h2 class="card-title"><span class="tile"><Gauge size={18}/></span>视频编码</h2>
+      <h2 class="card-title"><span class="tile"><Gauge size={18}/></span>{msg("video_encoding")}</h2>
       <div class="title-line">
-        <select aria-label="硬件编码器" value={video.encoder ?? "auto"}
+        <select aria-label={msg("hardware_encoder")} value={video.encoder ?? "auto"}
           onchange={(event) => selectOption({ encoder: event.currentTarget.value as Video["encoder"] })}>
-          <option value="auto">自动选择</option>
+          <option value="auto">{msg("automatic_selection")}</option>
           <option value="nvenc">NVIDIA NVENC</option>
-          <option value="amf">AMD AMF（实验）</option>
+          <option value="amf">{msg("amd_amf_experimental")}</option>
         </select>
-        <Help label="硬件编码器" text="自动模式优先尝试 NVIDIA，其次是 AMD。选中的显卡同时负责 SteamVR 合成与双眼编码。指定厂商时不会切换到其他厂商。更改后下次启动 SteamVR 生效。"/>
+        <Help label={msg("hardware_encoder")} text={msg("auto_tries_nvidia_then_amd_for_composition")}/>
       </div>
     </div>
     <fieldset aria-labelledby="codec-label">
       <legend class="title-line">
-        <span id="codec-label">编码格式</span>
-        <Help label="编码格式" text="AV1、10-bit 与全色度打包需要支持对应格式的 NVIDIA 显卡和头显双路低延迟硬解。头显不支持所选格式时优先回退到 HEVC，其次为 AVC，保留原偏好。切换格式会重启解码器。"/>
+        <span id="codec-label">{msg("codec")}</span>
+        <Help label={msg("codec")} text={msg("codec_info")}/>
       </legend>
       <div class="choices">
         {#each codecs.filter(c => c.family === c.value) as codec}
@@ -157,8 +159,8 @@
     </fieldset>
     <fieldset aria-labelledby="preset-label">
       <legend class="title-line">
-        <span id="preset-label">编码质量</span>
-        <Help label="编码质量" text="编码预设独立于画质档位和码率，串流中可实时调整。较高的预设可能增加编码耗时。"/>
+        <span id="preset-label">{msg("quality")}</span>
+        <Help label={msg("quality")} text={msg("adjust_live_independently_of_quality_and_bitrate")}/>
       </legend>
       <div class="choices">
         {#each encoderPresets as preset}
@@ -173,24 +175,24 @@
     {#if family !== "avc"}
       <div class="precision">
         <div class="heading">
-          <span class="title-line">色深
-            <Help label="色深" text="10-bit 可以减少渐变色带，使用 BT.709 SDR。两种色深均可独立选择色度采样。"/>
+          <span class="title-line">{msg("bit_depth")}
+            <Help label={msg("bit_depth")} text={msg("depth_info")}/>
           </span>
-          <select aria-label="色深" value={mode.ten ? "10" : "8"}
+          <select aria-label={msg("bit_depth")} value={mode.ten ? "10" : "8"}
             onchange={(event) => selectOption({ codec: codecFor(family, event.currentTarget.value === "10", mode.planar) })}>
             <option value="8">8-bit</option>
             <option value="10">10-bit</option>
           </select>
         </div>
         <div class="heading">
-          <span class="title-line">色度采样
-            <Help label="色度采样" text="全色度模式将 Y、Cb、Cr 分区打包到亮度平面，保留每个彩色像素的色度。编码和解码开销更高，超过 3120 档时切回 4:2:0，保留色深。"/>
+          <span class="title-line">{msg("chroma")}
+            <Help label={msg("chroma")} text={msg("chroma_info")}/>
           </span>
-          <select aria-label="色度采样" value={mode.planar ? "444" : "420"}
+          <select aria-label={msg("chroma")} value={mode.planar ? "444" : "420"}
             onchange={(event) => selectOption({ codec: codecFor(family, mode.ten, event.currentTarget.value === "444") })}>
             <option value="420">4:2:0</option>
             <option value="444" disabled={video.render_size > 3120}>
-              4:4:4 打包{video.render_size > 3120 ? "（≤ 3120）" : "（实验）"}
+              {msg("packed_444")}{video.render_size > 3120 ? "（≤ 3120）" : msg("experimental_suffix")}
             </option>
           </select>
         </div>
@@ -202,16 +204,16 @@
 <div class="advanced">
   <section class="settings-card quad">
     <div class="title-line">
-      <h3 id="quad-label">OpenXR 四视图</h3>
-      <Help label="OpenXR 四视图" text="在支持的游戏中单独渲染注视区域，降低外围渲染负载。请将 SteamVR 设为默认 OpenXR 运行时，串流开始后再启动游戏。会话期间会临时注册四视图层，请避免同时启用其他四视图层。"/>
+      <h3 id="quad-label">{msg("openxr_quad_views")}</h3>
+      <Help label={msg("openxr_quad_views")} text={msg("render_focus_separately_in_supported_games_set")}/>
     </div>
     {#if active && core.phase === "streaming"}
       <span class={["mode", { matched: stream?.quad_mode === "fixed" || stream?.quad_mode === "gaze" }]}>
-        {stream?.quad_mode === "gaze" ? "四视图 · 眼动跟随" : stream?.quad_mode === "fixed" ? "四视图 · 固定中心" : "普通双眼"}
+        {stream?.quad_mode === "gaze" ? msg("quad_gaze") : stream?.quad_mode === "fixed" ? msg("quad_fixed") : msg("stereo")}
       </span>
     {/if}
     <span id="quad-note" class={{ pending: quadPending }}>
-      下次启动 SteamVR 时{quadPending ? (video.quad_views ? "开启" : "关闭") : "生效"}
+      {msg(quadPending ? (video.quad_views ? "quad_enable" : "quad_disable") : "applies_next_steamvr_launch")}
     </span>
     <button class="switch" role="switch" aria-labelledby="quad-label" aria-describedby="quad-note"
       aria-checked={video.quad_views} onclick={() => selectOption({ quad_views: !video.quad_views })}></button>
@@ -221,26 +223,26 @@
 
 <div class="next" role="status">
   {#if active && core.phase === "streaming" && stream?.encoder_active}
-    <strong>正在使用 {stream.encoder_active === "amf" ? "AMD AMF（实验）" : "NVIDIA NVENC"}</strong>
+    <strong>{msg("in_use_now")} {stream.encoder_active === "amf" ? msg("amd_amf_experimental") : "NVIDIA NVENC"}</strong>
   {/if}
-  {#if encoderPending}<strong>下次启动 SteamVR 时切换编码器</strong>{/if}
+  {#if encoderPending}<strong>{msg("encoder_switches_next_steamvr_launch")}</strong>{/if}
   {#if core.phase === "reconnecting"}
-    <span>自动保存，等待头显重新连接</span>
+    <span>{msg("saved_waiting_for_headset")}</span>
   {:else if !active}
-    自动保存，下次串流生效
+    {msg("autosaved_next_stream")}
   {:else if stream?.dynamic_supported}
-    切换画质或编码格式可能短暂黑屏
+    {msg("changing_quality_or_codec_may_briefly_blank")}
   {:else}
-    {fallback ? "画质档位" : "画质档位与编码格式"}下次新会话生效
+    {msg("apply_next_session", msg(fallback ? "quality_level" : "quality_and_codec"))}
   {/if}
-  {#if applying && !error}<strong>正在应用…</strong>{/if}
+  {#if applying && !error}<strong>{msg("applying")}</strong>{/if}
   {#if fallback && active}
-    <strong>{active.encoder === "amf" ? "AMF 暂不支持" : "头显不支持"} {codecName(video.codec)}，本次使用 {codecName(active.codec)}</strong>
+    <strong>{msg(active.encoder === "amf" ? "amf_format" : "headset_format", codecName(video.codec), codecName(active.codec))}</strong>
   {:else if (family === "av1" || family !== video.codec) && video.encoder === "amf"}
-    <strong>AMF 暂不支持所选格式，连接时将根据头显能力选择 HEVC 或 AVC</strong>
+    <strong>{msg("amf_fallback")}</strong>
   {/if}
 </div>
-{#if error}<p class="invalid" role="alert"><CircleAlert size={16}/>{error}</p>{/if}
+{#if error}<p class="invalid" role="alert"><CircleAlert size={16}/><Diagnostic raw={error} action={msg("cannot_save_video_settings_retry")}/></p>{/if}
 
 <style>
   .metrics {
@@ -301,6 +303,8 @@
   input[type="range"]:focus-visible, input[type="radio"]:focus-visible + span {
     outline: 3px solid #6ca6ff; outline-offset: 2px;
   }
+  .target { flex-wrap: wrap; row-gap: 4px }
+  .target strong { white-space: nowrap }
   .target, legend { min-height: 22px }
   .controls p { margin-top: 6px; font-size: 12px }
   fieldset { margin: 0; padding: 0; border: none; min-width: 0 }
@@ -332,6 +336,11 @@
   }
   .precision .heading { flex-direction: column; align-items: stretch; gap: 4px; min-width: 0 }
   .precision select { width: 100%; min-width: 0; text-overflow: ellipsis }
+  @container page (max-width: 640px) {
+    .precision:lang(en), .precision:lang(ja), .precision:lang(ko) { grid-template-columns: 1fr; gap: 0 }
+    .precision .heading:not(:lang(zh)) { flex-direction: row; align-items: center }
+    .precision select:not(:lang(zh)) { width: auto; max-width: 100% }
+  }
   .heading select {
     font: inherit; font-size: 13px; color: inherit; background: white;
     border: 1px solid #d4ddea; border-radius: 8px; padding: 5px 7px; cursor: pointer;

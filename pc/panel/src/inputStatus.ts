@@ -1,3 +1,4 @@
+import { msg } from "./i18n.ts";
 import type { FaceReport, Gestures, Snapshot } from "./model";
 
 export type InputUpdate = {
@@ -18,24 +19,24 @@ export type InputUpdate = {
   face: FaceReport | null;
 };
 
-const controllerKeys = ["A", "B", "扳机", "握把", "摇杆", "触控板", "系统", "菜单", "X", "Y", "其他"];
-const headsetKeys = ["AI", "旋钮", "音量 +", "音量 −"];
+const controllerKeys = () => ["A", "B", msg("trigger"), msg("grip"), msg("stick"), msg("touchpad"), msg("system_key"), msg("menu_key"), "X", "Y", msg("other_key")];
+const headsetKeys = () => ["AI", msg("dial_key"), msg("volume_plus"), msg("volume_minus")];
 
 export function keys(mask: number | null | undefined, headset = false) {
   if (mask == null) return null;
-  return (headset ? headsetKeys : controllerKeys).filter((_, i) => mask & (1 << i));
+  return (headset ? headsetKeys() : controllerKeys()).filter((_, i) => mask & (1 << i));
 }
 
 export function handStatus(stream: NonNullable<Snapshot["stream"]>, input: InputUpdate | null, side: number) {
   const source = (input ? input.fusion_sources : stream.fusion_sources)?.[side];
   const physical = source === 2 || source === 4;
   const seen = (input?.hands_active ?? stream.hands_active)?.[side];
-  const fallback = seen ? "PICO 手追" : stream.hands_enabled ? "未追踪" : "手追未启用";
-  const label = source === 4 ? "手柄 · 位姿无效" :
-    source === 2 ? "实体手柄" : source === 1 ? "PICO 手追" :
-    source === 3 ? "未追踪" : source === 0 ? "融合未激活" :
-    source === 5 && seen ? "手追 · 已回退" :
-    source != null && source !== 5 ? "未知来源" : fallback;
+  const fallback = seen ? msg("pico_hands") : stream.hands_enabled ? msg("lost") : msg("hands_off");
+  const label = source === 4 ? msg("invalid_pose") :
+    source === 2 ? msg("controller") : source === 1 ? msg("pico_hands") :
+    source === 3 ? msg("lost") : source === 0 ? msg("fusion_inactive") :
+    source === 5 && seen ? msg("hand_fallback") :
+    source != null && source !== 5 ? msg("unknown_source") : fallback;
   return {
     label, physical, tracked: source === 1 || source === 2 || ((source == null || source === 5) && !!seen),
     buttons: physical ? keys(input?.controller_buttons[side]) : null,
@@ -43,20 +44,20 @@ export function handStatus(stream: NonNullable<Snapshot["stream"]>, input: Input
 }
 
 export function faceSummary(face?: FaceReport | null) {
-  if (!face) return "未回报";
+  if (!face) return msg("no_report");
   if (face.state !== "tracking") return {
-    off: "已关闭", disconnected: "未连接", not_negotiated: "本次不可用", waiting: "等待确认",
-    permission: "需授权", unsupported: "不支持", unfocused: "已失焦", lost: "追踪中断",
+    off: msg("off"), disconnected: msg("disconnected"), not_negotiated: msg("unavailable_session"), waiting: msg("wait_confirm"),
+    permission: msg("permission_needed"), unsupported: msg("unsupported"), unfocused: msg("lost_focus"), lost: msg("lost_tracking"),
   }[face.state];
-  if (face.settings.output === "paused") return "已暂停输出";
+  if (face.settings.output === "paused") return msg("paused_output");
   switch (face.route) {
-    case "native": return "原生 · 102 通道";
-    case "parameters": return face.parameter_count == null ? "avatar v2" : "v2 · " + face.parameter_count + " 个参数";
-    case "eyes": return "仅眼动";
-    case "external": return "转发至 VRCFT";
-    case "error": return "输出失败";
-    case "waiting": return "等待 VRChat";
-    default: return "正在采集";
+    case "native": return msg("native_channels");
+    case "parameters": return face.parameter_count == null ? "avatar v2" : msg("parameters_count", face.parameter_count);
+    case "eyes": return msg("eyes_only");
+    case "external": return msg("forward_vrcft");
+    case "error": return msg("output_error");
+    case "waiting": return msg("wait_vrc");
+    default: return msg("capturing_now");
   }
 }
 
@@ -72,8 +73,12 @@ export function gestureStatus(gestures: Gestures | undefined, input: InputUpdate
       const held = !!(masks && (masks[1] & (1 << i)));
       const recent = input ? masks && (masks[2] & (1 << i)) : out.active;
       if (!held && !recent) return;
-      const side = out.name.startsWith("左手") ? 0 : out.name.startsWith("右手") ? 1 : null;
-      items.push({ id: module.id + ":" + i, side, label: out.name.replace(/^[左右]手/, "") || out.name, released: !held });
+      const pinch = module.builtin && (module.id === "psvrp.index" || module.id === "psvrp.middle");
+      const swipe = module.builtin && module.id === "psvrp.swipes";
+      const side = swipe || (pinch && out.id.startsWith("left_")) ? 0 : pinch ? 1 : null;
+      const label = pinch ? msg(module.id === "psvrp.index" ? "pinch_index" : "pinch_middle")
+        : swipe ? msg(out.id === "down" ? "swipe_down" : "swipe_up") : out.name;
+      items.push({ id: module.id + ":" + i, side, label, released: !held });
     });
   }
   return items;

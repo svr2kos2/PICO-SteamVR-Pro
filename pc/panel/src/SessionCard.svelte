@@ -1,6 +1,8 @@
 <script lang="ts">
+  import Diagnostic from "./Diagnostic.svelte";
+  import { msg, locale } from "./i18n.ts";
   import { ChevronRight, CircleAlert, Play, RectangleGoggles, RefreshCw, Square, Wifi } from "@lucide/svelte";
-  import { direction, phases, type Snapshot, type steamVrMode } from "./model";
+  import { directionKey, phases, type Snapshot, type steamVrMode } from "./model";
 
   let { core, steamVr, canStart, loading, busy, failed, streamError, exitReminder, toggleStream, refresh, navigate }: {
     core: Snapshot | null;
@@ -24,7 +26,7 @@
     phase === "listening" || phase === "reconnecting" ? core?.stream?.address : null);
   const port = $derived(connected ? core?.stream?.peer_port : core?.stream?.listen_port);
   const address = $derived(ip && port ? ip + ":" + port : ip);
-  const environment = $derived((steamVr.active ?? steamVr.saved) ? "私有实例" : "个人环境");
+  const environment = $derived((steamVr.active ?? steamVr.saved) ? msg("private") : msg("personal"));
   let confirmation: HTMLDialogElement;
   const stopTarget = $derived(!canStart && phase && phase !== "listening" && phase !== "stopping"
     ? phase + "/" + core?.peer : null);
@@ -47,8 +49,8 @@
   const issues = $derived.by(() => {
     if (!core || phase === "streaming") return [];
     const audio = core.audio_error ||
-      (direction(core, "uplink") === "设备不可用" ? "请为麦克风选择可用的录音设备" :
-        direction(core, "downlink") === "设备不可用" ? "请选择可用的播放设备" : "");
+      (directionKey(core, "uplink") === "device_unavailable" ? msg("mic_device") :
+        directionKey(core, "downlink") === "device_unavailable" ? msg("playback_device") : "");
     const input = core.headset_setup?.error || core.gestures?.error || core.gestures?.modules.find(m => m.error)?.error;
     return [
       { page: "video", message: core.stream?.video_error },
@@ -64,51 +66,51 @@
     {#if core && !canStart}<i></i>{/if}
   </div>
   <div class="state" role="status">
-    <h1 id="session-title">{core ? session?.[0] ?? "未知会话状态" : failed ? "尚未连接核心" : "正在连接核心"}</h1>
+    <h1 id="session-title">{core ? session?.[0] ?? msg("unknown_session") : failed ? msg("core_disconnected") : msg("connecting_to_core")}</h1>
     {#if !core}
-      <p>{failed || "正在读取状态"}</p>
+      <p>{#if failed}<Diagnostic raw={failed} action={msg("cannot_start_core")}/>{:else}{msg("reading_status")}{/if}</p>
     {:else if !error || phase === "reconnecting"}
       <p class={{ warning: exitReminder }}>
         {exitReminder || (phase === "streaming" ? "SteamVR · " + environment : session?.[1])}
       </p>
     {/if}
-    {#if core && error}<p class="warning" role="alert">{error}</p>{/if}
+    {#if core && error}<p class="warning" role="alert"><Diagnostic raw={error} action={msg("check_device_connection")}/></p>{/if}
   </div>
   {#if core}
     <div class="connection">
       {#if address}
-        <div><Wifi size={16} /> Wi-Fi <span>{connected ? "头显地址" : "本机地址"}</span><strong>{address}</strong></div>
+        <div><Wifi size={16} /> Wi-Fi <span>{connected ? msg("headset_ip") : msg("pc_address")}</span><strong>{address}</strong></div>
       {/if}
-      {#if phase === "streaming" && steamVr.pending}<div>下次切换到{steamVr.saved ? "私有实例" : "个人环境"}</div>{/if}
+      {#if phase === "streaming" && steamVr.pending}<div>{msg("session_next", steamVr.saved ? msg("private") : msg("personal"))}</div>{/if}
     </div>
     <button class={{ primary: canStart }} disabled={busy || phase === "stopping"} onclick={requestToggle}
-      data-tooltip={canStart ? "仅在可信局域网开启，同网段设备可直接连接" : phase === "listening" ? "停止接受头显连接" : "停止串流并关闭本次启动的 SteamVR"}>
+      data-tooltip={canStart ? msg("use_a_trusted_lan_only_any_device") : phase === "listening" ? msg("stop_accepting_connections") : msg("end_stream_and_close_this_steamvr_session")}>
       {#if canStart}
-        <Play size={16} />开启服务
+        <Play size={16} />{msg("start_service")}
       {:else}
-        <Square size={14} />{phase === "listening" ? "关闭服务" : "停止串流"}
+        <Square size={14} />{phase === "listening" ? msg("stop_service") : msg("stop_stream")}
       {/if}
     </button>
   {:else}
     <button class="primary" disabled={loading || busy} onclick={refresh}>
-      <span class={{ spin: loading }}><RefreshCw size={16} /></span>重新连接
+      <span class={{ spin: loading }}><RefreshCw size={16} /></span>{msg("reconnect")}
     </button>
   {/if}
   {#each issues as issue}
     {#if issue.message}
       <button class="notice setup-issue" onclick={() => navigate(issue.page)}>
-        <CircleAlert size={17}/>{issue.message}<ChevronRight size={16}/>
+        <CircleAlert size={17}/>{locale() === "zh" ? issue.message : msg(issue.page === "video" ? "video_settings_error" : issue.page === "audio" ? "audio_issue" : "input_issue")}<ChevronRight size={16}/>
       </button>
     {/if}
   {/each}
 </section>
 
 <dialog bind:this={confirmation} aria-labelledby="stop-title" aria-describedby="stop-note" onclose={() => pending = null}>
-  <h2 id="stop-title">停止串流？</h2>
-  <p id="stop-note">将断开头显连接并关闭本次启动的 SteamVR。<br/>请先保存游戏进度。</p>
+  <h2 id="stop-title">{msg("stop_question")}</h2>
+  <p id="stop-note">{msg("stop_effect")}<br/>{msg("save_progress")}</p>
   <div class="actions">
-    <button class="secondary" onclick={() => confirmation.close()}>取消</button>
-    <button class="primary" disabled={busy || !stopTarget} onclick={confirmStop}>确认停止</button>
+    <button class="secondary" onclick={() => confirmation.close()}>{msg("cancel")}</button>
+    <button class="primary" disabled={busy || !stopTarget} onclick={confirmStop}>{msg("stop_confirm")}</button>
   </div>
 </dialog>
 

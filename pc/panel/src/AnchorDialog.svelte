@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { showModal } from "./modal";
+  import Diagnostic from "./Diagnostic.svelte";
+  import { msg } from "./i18n.ts";
   import { onMount, tick } from "svelte";
   import { CircleAlert, MapPin } from "@lucide/svelte";
   import type { AlignmentChange, SpatialAnchor } from "./model";
@@ -19,18 +22,18 @@
     (!draft.trim() || Array.from(draft.trim()).length > 64 || /\p{Cc}/u.test(draft)));
   const deleting = $derived(action === "forget" || action === "delete");
   const labels = $derived({
-    rename: ["重命名锚点", "保存名称"],
-    update: anchor.saved ? ["更新锚点", "确认更新"] : ["绑定对齐", "确认绑定"],
-    forget: ["解除绑定", "确认解除绑定"],
-    delete: ["删除锚点", "确认删除锚点"],
+    rename: [msg("rename_anchor"), msg("save_name")],
+    update: anchor.saved ? [msg("update_anchor"), msg("confirm_update")] : [msg("link_alignment"), msg("confirm_link")],
+    forget: [msg("unlink"), msg("confirm_unlink")],
+    delete: [msg("delete_anchor"), msg("confirm_deletion")],
   }[action]);
 
   onMount(() => {
     const element = dialog;
     draft = anchor.name;
-    element.showModal();
+    const dismiss = showModal(element);
     if (action === "rename") void tick().then(() => element.querySelector("input")?.select());
-    return () => element.close();
+    return dismiss;
   });
 
   async function submit(event: SubmitEvent) {
@@ -56,31 +59,31 @@
     </div>
     <p class="identity">{anchor.name}{anchor.name ? " · " : ""}{anchor.anchor}</p>
     {#if action === "rename"}
-      <label for="anchor-name">锚点名称</label>
+      <label for="anchor-name">{msg("anchor_name")}</label>
       <input id="anchor-name" bind:value={draft} disabled={busy}
-        aria-describedby="anchor-dialog-note" aria-invalid={invalid} autocomplete="off" placeholder="例如，客厅靠窗处"/>
-      <p id="anchor-dialog-note" class={{ invalid }}>限 1 至 64 个字符，不含控制字符</p>
+        aria-describedby="anchor-dialog-note" aria-invalid={invalid} autocomplete="off" placeholder={msg("living_room_window")}/>
+      <p id="anchor-dialog-note" class={{ invalid }}>{msg("1_64_characters_no_control_codes")}</p>
     {:else}
       <p id="anchor-dialog-note">
         {#if action === "delete"}
           {#if anchor.saved}
-            将永久删除头显中的空间锚点、名称和校准数据，无法恢复。
+            {msg("permanently_delete_this_headset_anchor_name_and")}
           {:else}
-            此锚点尚未绑定对齐。将从头显永久删除，无法恢复。
+            {msg("permanently_delete_this_unlinked_anchor_from_the")}
           {/if}
         {:else if action === "forget"}
-          将清除锚点名称、校准数据和基站记录。空间锚点本身会保留，可重新绑定。
+          {msg("clear_the_name_calibration_and_station_records")}
         {:else}
-          {#if anchor.saved}将替换此锚点的对齐和基站记录。{/if}
-          将保存当前变换，以及位姿有效的基站相对锚点的位置和朝向。
+          {#if anchor.saved}{msg("replace_alignment_and_station_records_for_this")}{/if}
+          {msg("save_current_transform_and_valid_station_poses")}
         {/if}
       </p>
     {/if}
     {#if failed && error}
-      <div class="notice" role="alert"><CircleAlert size={17}/>{error}</div>
+      <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={error} action={msg("alignment_incomplete_refresh")}/></div>
     {/if}
     <div class="actions">
-      <button class="secondary" type="button" disabled={busy} onclick={close}>取消</button>
+      <button class="secondary" type="button" disabled={busy} onclick={close}>{msg("cancel")}</button>
       <button class={["primary", { deleting }]} type="submit" disabled={busy || invalid}>
         {labels[1]}
       </button>

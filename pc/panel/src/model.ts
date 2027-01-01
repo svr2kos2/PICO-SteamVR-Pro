@@ -1,8 +1,9 @@
+import { msg, locale } from "./i18n.ts";
 export const micSources = {
-  UNPROCESSED: "原始采集",
-  VOICE_COMMUNICATION: "语音通话",
-  VOICE_RECOGNITION: "语音识别",
-  MIC: "普通麦克风",
+  get UNPROCESSED() { return msg("raw"); },
+  get VOICE_COMMUNICATION() { return msg("voice_call"); },
+  get VOICE_RECOGNITION() { return msg("speech_recognition"); },
+  get MIC() { return msg("standard_mic"); },
 } as const;
 
 export type Audio = {
@@ -16,11 +17,11 @@ export type Audio = {
 type Device = { id: string; name: string };
 
 export const gestureKinds = {
-  button: "按键",
-  trigger: "扳机",
-  joystick: "摇杆",
-  trackpad: "触控板",
-  pose: "位姿",
+  get button() { return msg("button"); },
+  get trigger() { return msg("trigger"); },
+  get joystick() { return msg("stick"); },
+  get trackpad() { return msg("touchpad"); },
+  get pose() { return msg("pose"); },
 } as const;
 export type GesturePort = {
   id: string;
@@ -103,25 +104,25 @@ export type FaceSample = { blob: number[]; pitch: number; yaw: number };
 
 export function faceStatus(face: FaceReport) {
   switch (face.state) {
-    case "off": return "已关闭面部采集和输出";
-    case "disconnected": return "等待头显连接，首次使用请按头显系统提示授权";
-    case "not_negotiated": return "本次连接不支持面部追踪，请更新电脑和头显应用，再从头显连接页重新连接";
-    case "waiting": return "等待头显确认";
-    case "permission": return "请在头显允许面部追踪和录音权限，再重新连接";
-    case "unsupported": return "头显不支持面部追踪，或追踪器启动失败";
-    case "unfocused": return "头显应用已失焦，请返回串流画面";
-    case "lost": return "追踪已中断，等待头显恢复";
+    case "off": return msg("face_capture_and_output_off");
+    case "disconnected": return msg("connect_the_headset_and_grant_access_when");
+    case "not_negotiated": return msg("update_both_apps_and_reconnect_from_the");
+    case "waiting": return msg("waiting_for_headset_confirmation");
+    case "permission": return msg("allow_face_tracking_and_recording_then_reconnect");
+    case "unsupported": return msg("face_tracking_unsupported_or_failed_to_start");
+    case "unfocused": return msg("return_to_the_stream_to_restore_focus");
+    case "lost": return msg("tracking_interrupted_waiting_for_headset");
     case "tracking": break;
   }
-  if (face.settings.output === "paused") return "已暂停输出，仍在采集并可预览";
+  if (face.settings.output === "paused") return msg("output_paused_capture_and_preview_continue");
   switch (face.route) {
-    case "none": return "正在采集，尚未输出";
-    case "waiting": return "等待 VRChat，请开启 OSC 并加载 avatar";
-    case "native": return "正在向 VRChat 发送原生面捕";
-    case "parameters": return "正在向 VRChat 发送 avatar v2 参数";
-    case "eyes": return "avatar 未启用完整面捕，未发现兼容的 v2 参数，仅发送原生眼动";
-    case "external": return "正在转发至本机 VRCFT 端口";
-    case "error": return "发送失败，请检查本机输出程序";
+    case "none": return msg("capturing_without_output");
+    case "waiting": return msg("wait_osc");
+    case "native": return msg("sending_native_face_data_to_vrchat");
+    case "parameters": return msg("send_v2");
+    case "eyes": return msg("native_eyes");
+    case "external": return msg("forwarding_to_local_vrcft_port");
+    case "error": return msg("send_failed_check_the_local_receiver");
   }
 }
 
@@ -193,18 +194,18 @@ export function missingSession(setup?: HeadsetSetup) {
 }
 
 const armHints = {
-  adb: "请连接 ADB 同步手臂透视",
-  unmatched: "未匹配到头显，手臂透视未同步",
-  runtime: "当前无法使用手臂透视",
-  unsupported: "头显应用不支持手臂透视",
-  error: "手臂透视同步失败",
+  get adb() { return msg("connect_adb_to_sync_arm_passthrough"); },
+  get unmatched() { return msg("headset_mismatch_arms_not_synced"); },
+  get runtime() { return msg("arm_passthrough_unavailable"); },
+  get unsupported() { return msg("headset_app_lacks_arm_passthrough"); },
+  get error() { return msg("arm_passthrough_sync_failed"); },
 };
 
 const armWarnings = {
-  adb: "手臂透视配置与电脑设置不一致。未通过 ADB 连接这台头显，无法修改。连接后会自动同步。",
-  unmatched: "无法匹配头显，手臂透视配置未同步。请重新连接串流。",
-  runtime: "当前头显无法使用手臂透视，仍可使用全景透视。",
-  unsupported: "当前头显应用不支持手臂透视，请更新后重新连接。",
+  get adb() { return msg("settings_differ_connect_this_headset_via_adb"); },
+  get unmatched() { return msg("headset_mismatch_reconnect_the_stream_to_sync"); },
+  get runtime() { return msg("only_full_passthrough_is_available"); },
+  get unsupported() { return msg("update_the_headset_app_and_reconnect_for"); },
 } as const;
 
 export function headsetReport(snapshot: Snapshot) {
@@ -226,17 +227,17 @@ export function headsetReport(snapshot: Snapshot) {
   if (online && snapshot.passthrough?.enabled) {
     if (setup?.arm_sync_error) armIssue = "error";
     else if (extensionUnsupported) armIssue = wantArms ? "unsupported" : null;
-    else if (setup?.arm_sync_busy) armStatus = "正在通过 ADB 同步…";
-    else if (setup?.arm_sync_pending) armStatus = "等待头显确认…";
-    else if (!report) armStatus = wantArms ? "等待头显回报…" : "";
+    else if (setup?.arm_sync_busy) armStatus = msg("syncing_via_adb");
+    else if (setup?.arm_sync_pending) armStatus = msg("awaiting_confirmation");
+    else if (!report) armStatus = wantArms ? msg("awaiting_report") : "";
     else if (!flagsReady) {
       // Only the core knows whether the matching ADB transport was absent.
       // A null field alone cannot distinguish an unreadable key from an empty value.
       if (setup?.arm_sync_needs_adb) armIssue = "adb";
       else if (flags.some(f => report[f.field] != null && report[f.field] !== f.expected)) {
         if (missingSession(setup)) armIssue = "unmatched";
-        else armStatus = "正在同步…";
-      } else armStatus = "头显尚未确认";
+        else armStatus = msg("syncing");
+      } else armStatus = msg("unconfirmed_by_headset");
     } else if (wantArms && report.arm_unavailable) armIssue = "runtime";
   }
   // A failed restore can still be relevant after the master switch is off.
@@ -250,44 +251,44 @@ export function headsetReport(snapshot: Snapshot) {
 // Projection is selected on the PC and reported by the driver, even without headset input.
 export function projectionStatus(snapshot: Snapshot) {
   const mode = snapshot.stream?.projection_mode;
-  const selected = snapshot.passthrough?.projection_correction ? "透视投影" : "头显原始投影";
-  if (mode === "unavailable") return { warning: true, text: "透视投影不可用，驱动正在使用头显原始投影。" };
-  if (mode !== "native" && mode !== "calibrated") return { warning: false, text: `已选${selected}，等待驱动回报。` };
-  const active = mode === "calibrated" ? "透视投影" : "头显原始投影";
-  const prefix = active === selected ? "" : `已选${selected}，`;
-  return { warning: false, text: `${prefix}驱动正在使用${active}。` };
+  const selected = snapshot.passthrough?.projection_correction ? msg("pass_projection") : msg("native_projection");
+  if (mode === "unavailable") return { warning: true, text: msg("no_projection") };
+  if (mode !== "native" && mode !== "calibrated") return { warning: false, text: msg("selected_0_waiting_for_driver", selected) };
+  const active = mode === "calibrated" ? msg("pass_projection") : msg("native_projection");
+  const prefix = active === selected ? "" : msg("selected_0", selected);
+  return { warning: false, text: msg("0_driver_uses_1", prefix, active) };
 }
 
 // The PC owns saved preferences. Live subscriptions may lag after a reconnect or while paused.
 export const captureOptions = [
-  { bit: 16, name: "旋转控制" }, { bit: 1, name: "拦截 AI 键" },
-  { bit: 2, name: "拦截旋钮按下" }, { bit: 4, name: "拦截音量 +" }, { bit: 8, name: "拦截音量 −" },
+  { bit: 16, get name() { return msg("dial_rotation"); } }, { bit: 1, get name() { return msg("capture_ai_button"); } },
+  { bit: 2, get name() { return msg("capture_dial_press"); } }, { bit: 4, get name() { return msg("capture_volume"); } }, { bit: 8, get name() { return msg("capture_volume_alt"); } },
 ] as const;
 
 export function captureStatus(input: HeadsetInput | null | undefined, streaming: boolean) {
-  if (!streaming) return "等待头显连接";
-  if (!input) return "未连接头显输入";
-  if (!input.live) return "头显输入已中断";
-  if (input.paused) return "本次接管已暂停";
-  if (!input.authorized) return "等待无障碍授权";
-  if (!input.bound) return "等待输入服务";
-  if (!input.focused) return "等待串流回到前台";
-  if (!input.rotating && !input.intercept && !input.navigation) return input.settings || input.home ? "等待接管" : "由系统控制";
-  return input.navigation ? "已拦截系统菜单" : "系统菜单可用";
+  if (!streaming) return msg("waiting_for_headset");
+  if (!input) return msg("headset_input_offline");
+  if (!input.live) return msg("headset_input_interrupted");
+  if (input.paused) return msg("control_paused_for_session");
+  if (!input.authorized) return msg("awaiting_accessibility_permission");
+  if (!input.bound) return msg("awaiting_input_service");
+  if (!input.focused) return msg("return_to_the_stream");
+  if (!input.rotating && !input.intercept && !input.navigation) return input.settings || input.home ? msg("awaiting_control") : msg("system_controlled");
+  return input.navigation ? msg("system_menu_blocked") : msg("system_menu_available");
 }
 
 export const alignmentPhases = {
-  external: "外部校准生效", paused: "已暂停",
-  disabled: "已关闭", waiting: "等待就绪", ready: "已就绪",
-  creating: "正在创建锚点", applying: "正在应用变换",
-  conflict: "锚点冲突", deleting: "正在删除锚点", syncing: "正在同步锚点",
-  previewing: "正在请求预览",
-  active: "已对齐", blocked: "暂时不可用", error: "对齐失败", manual: "手动校准中",
+  get external() { return msg("external_calibration_active"); }, get paused() { return msg("paused"); },
+  get disabled() { return msg("off"); }, get waiting() { return msg("pending"); }, get ready() { return msg("ready"); },
+  get creating() { return msg("creating_anchor"); }, get applying() { return msg("applying_transform"); },
+  get conflict() { return msg("anchor_conflict"); }, get deleting() { return msg("deleting_anchor"); }, get syncing() { return msg("syncing_anchors"); },
+  get previewing() { return msg("requesting_preview"); },
+  get active() { return msg("aligned"); }, get blocked() { return msg("unavailable"); }, get error() { return msg("alignment_failed"); }, get manual() { return msg("calibrating_manually"); },
 } as const;
 
 export const transformSources = {
-  external: "外部校准",
-  identity: "单位变换", anchor: "空间锚点", manual: "手动校准",
+  get external() { return msg("external_calibration"); },
+  get identity() { return msg("identity"); }, get anchor() { return msg("spatial_anchors"); }, get manual() { return msg("manual_calibration"); },
 } as const;
 
 export type SpatialAnchor = {
@@ -386,7 +387,7 @@ export function stationSource(alignment: Pick<Alignment, "station_source" | "sta
     (alignment.stations.some(s => available(s.openhouse_uncertainty_mm)) ? "openhouse" : "database");
 }
 
-const millimetres = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
+const millimetres = () => new Intl.NumberFormat(locale(), { maximumFractionDigits: 3 });
 export function driverPose(station: StationStatus) {
   return station.connected === true && station.valid === true ? station.reported : null;
 }
@@ -395,11 +396,11 @@ export function stationUncertainty(station: StationStatus, source: StationSource
   if (!driverPose(station)) return { text: "—", title: undefined };
   const estimate = source === "database";
   const value = estimate ? station.database_variance : station.openhouse_uncertainty_mm;
-  if (!available(value)) return { text: "未提供", title: undefined };
+  if (!available(value)) return { text: msg("not_provided"), title: undefined };
   const mm = estimate ? Math.sqrt(value) * 1000 : value;
   return {
-    text: mm > 0 && mm < 0.001 ? "< 0.001 mm" : (estimate ? "约 " : "") + millimetres.format(mm) + " mm",
-    title: estimate ? `数据库历史方差原值（variance） ${value}，仅供参考` : `OpenHouse 原值 ${value} mm`,
+    text: mm > 0 && mm < 0.001 ? "< 0.001 mm" : (estimate ? msg("approx") : "") + millimetres().format(mm) + " mm",
+    title: estimate ? msg("historical_variance_0_reference_only", value) : msg("raw_openhouse_value_0_mm", value),
   };
 }
 
@@ -466,25 +467,25 @@ export function alignmentPhase(alignment: Alignment) {
 
 export function overviewAlignment(state?: Alignment, privateMode = false) {
   if (!state?.enabled) return null;
-  if (privateMode) return { label: "暂不可用", tone: "warning", detail: "私有 SteamVR 实例不支持空间对齐" };
+  if (privateMode) return { label: msg("temp_unavailable"), tone: "warning", detail: msg("private_steamvr_does_not_support_alignment") };
 
   const phase = alignmentPhase(state);
   const external = phase === "external" || state.external_active || state.current?.external;
   const issue = ["conflict", "blocked", "error"].includes(state.phase);
   const detail = [
-    external && "其他驱动的校准正在生效，PSVRP 已暂停自动对齐和手动校准。",
-    state.message,
-    issue && state.applied && "当前校准仍然生效。",
+    external && msg("external_pause"),
+    locale() === "zh" ? state.message : issue && msg("review_alignment"),
+    issue && state.applied && msg("still_calibrated"),
   ].filter(Boolean).join("\n");
-  if (issue && state.applied) return { label: "已校准", tone: "warning", detail };
+  if (issue && state.applied) return { label: msg("calibrated"), tone: "warning", detail };
   if (issue) return { label: alignmentPhases[state.phase], tone: "warning", detail };
   if (external) return { label: alignmentPhases.external, tone: "external", detail };
-  if (phase === "active") return { label: "已校准", tone: "online", detail };
+  if (phase === "active") return { label: msg("calibrated"), tone: "online", detail };
   if (phase === "ready" || phase === "waiting") {
-    const label = !state.devices ? "等待设备" : phase === "ready" ? "待校准" : "等待就绪";
+    const label = !state.devices ? msg("wait_device") : phase === "ready" ? msg("need_calibration") : msg("pending");
     return { label, tone: "pending", detail };
   }
-  return { label: alignmentPhases[phase] ?? "状态未知", tone: "pending", detail };
+  return { label: alignmentPhases[phase] ?? msg("status_unknown"), tone: "pending", detail };
 }
 
 export type AlignmentChange =
@@ -502,16 +503,16 @@ export const codecs = [
   { value: "av1", family: "av1", ten: false, planar: false, name: "AV1", detail: "NVENC" },
   { value: "hevc10", family: "hevc", ten: true, planar: false, name: "HEVC 10-bit", detail: "4:2:0" },
   { value: "av1_10", family: "av1", ten: true, planar: false, name: "AV1 10-bit", detail: "4:2:0" },
-  { value: "hevc444_8", family: "hevc", ten: false, planar: true, name: "HEVC 8-bit 全色度", detail: "分区打包" },
-  { value: "hevc444", family: "hevc", ten: true, planar: true, name: "HEVC 10-bit 全色度", detail: "分区打包" },
-  { value: "av1_444_8", family: "av1", ten: false, planar: true, name: "AV1 8-bit 全色度", detail: "分区打包" },
-  { value: "av1_444_10", family: "av1", ten: true, planar: true, name: "AV1 10-bit 全色度", detail: "分区打包" },
+  { value: "hevc444_8", family: "hevc", ten: false, planar: true, get name() { return msg("full_chroma", "HEVC 8-bit"); }, get detail() { return msg("packed_planes"); } },
+  { value: "hevc444", family: "hevc", ten: true, planar: true, get name() { return msg("full_chroma", "HEVC 10-bit"); }, get detail() { return msg("packed_planes"); } },
+  { value: "av1_444_8", family: "av1", ten: false, planar: true, get name() { return msg("full_chroma", "AV1 8-bit"); }, get detail() { return msg("packed_planes"); } },
+  { value: "av1_444_10", family: "av1", ten: true, planar: true, get name() { return msg("full_chroma", "AV1 10-bit"); }, get detail() { return msg("packed_planes"); } },
 ] as const;
 
 export const encoderPresets = [
-  { value: 1, name: "P1", detail: "速度优先" },
-  { value: 3, name: "P3", detail: "均衡" },
-  { value: 5, name: "P5", detail: "质量优先" },
+  { value: 1, name: "P1", get detail() { return msg("speed"); } },
+  { value: 3, name: "P3", get detail() { return msg("balanced"); } },
+  { value: 5, name: "P5", get detail() { return msg("quality_first"); } },
 ] as const;
 
 export type Video = {
@@ -530,19 +531,19 @@ export type Video = {
 };
 
 const fusionLabels = {
-  off: "未开启",
-  private: "私有实例不支持融合",
-  no_hands: "启动时手追不可用",
-  missing: "未找到可用的手柄配置",
-  ambiguous: "配置冲突，已跳过",
-  proxy_unavailable: "Lighthouse 代理缺失或与当前驱动设置冲突",
-  stock_profile: "已匹配，沿用手柄原版配置，未合并手势绑定",
-  matched: "已启用 Index 1.0 内置配置",
-  preset: "已启用手柄预设",
-  unavailable: "预设已不可用，保留普通输入",
-  learning: "正在学习手柄输入，保留普通输入",
-  learned: "已启用学习配置",
-  incompatible: "学习配置与本机资源不兼容，保留普通输入",
+  get off() { return msg("inactive"); },
+  get private() { return msg("private_mode_lacks_fusion"); },
+  get no_hands() { return msg("hand_tracking_unavailable_at_startup"); },
+  get missing() { return msg("no_controller_profile"); },
+  get ambiguous() { return msg("skipped_conflicting_profile"); },
+  get proxy_unavailable() { return msg("lighthouse_proxy_missing_or_conflicting"); },
+  get stock_profile() { return msg("original_controller_bindings_without_gestures"); },
+  get matched() { return msg("built_in_index_1_0_profile"); },
+  get preset() { return msg("controller_preset_active"); },
+  get unavailable() { return msg("preset_missing_standard_input"); },
+  get learning() { return msg("learning_with_standard_input"); },
+  get learned() { return msg("learned_profile_active"); },
+  get incompatible() { return msg("incompatible_profile_standard_input"); },
 };
 type FusionState = keyof typeof fusionLabels;
 
@@ -644,7 +645,7 @@ export type Snapshot = Audio & {
 
 export function steamVrExitReminder(snapshot: Snapshot | null) {
   return snapshot?.phase === "listening" && snapshot.stream?.steamvr_running === true
-    ? "请先退出 SteamVR" : "";
+    ? msg("exit_steamvr_first") : "";
 }
 
 export function steamVrMode(snapshot: Snapshot | null) {
@@ -657,39 +658,39 @@ export function steamVrMode(snapshot: Snapshot | null) {
 
 export function fusionOptions(snapshot: Snapshot) {
   // Only the core knows which controller profiles exist on this machine.
-  const names = new Map([["off", "关闭"], ["auto", "自动识别"]]);
+  const names = new Map([["off", msg("disable")], ["auto", msg("auto_detect")]]);
   for (const { id, name } of snapshot.fusion_presets ?? []) {
     if (id && name && !names.has(id)) names.set(id, name);
   }
   const saved = snapshot.fusion_preset;
   const unavailable = saved !== undefined && !names.has(saved);
-  if (unavailable) names.set(saved, `不可用（${saved}）`);
+  if (unavailable) names.set(saved, msg("unavailable_0", saved));
   return { names, unavailable };
 }
 
 export function fusionNote(snapshot: Snapshot) {
   const sides = snapshot.stream?.index_fusion;
-  const [left, right] = sides?.map(s => fusionLabels[s] ?? "请更新桌面程序") ?? [];
-  const result = left === right ? left : `左手${left}，右手${right}`;
+  const [left, right] = sides?.map(s => fusionLabels[s] ?? msg("update_desktop_app")) ?? [];
+  const result = left === right ? left : msg("left_0_right_1", left, right);
   const saved = snapshot.fusion_preset;
   if (saved !== undefined) {
     const active = snapshot.stream?.fusion_preset;
     if (active == null || (active === "off" && saved === "off")) return "";
     const { names, unavailable } = fusionOptions(snapshot);
     const current = names.get(active) ?? active;
-    const note = `本次启动 · ${current}${result && active !== "off" ? " · " + result : ""}。`;
+    const note = msg("current_0_1", current, result && active !== "off" ? " · " + result : "");
     if (active === saved || unavailable) return note;
-    return note + (saved === "off" ? "下次启动将关闭融合。" : `下次启动将使用「${names.get(saved)}」。`);
+    return note + (saved === "off" ? msg("fusion_off_next_launch") : msg("next_launch_0", names.get(saved)));
   }
   if (!sides || (!snapshot.index_fusion && sides.every(s => s === "off"))) return "";
   const pending = (sides[0] !== "off") !== snapshot.index_fusion;
-  return `本次启动 · ${result}。` + (pending ? `下次启动将${snapshot.index_fusion ? "开启" : "关闭"}融合。` : "");
+  return msg("current_0", result) + (pending ? msg("fusion_next_launch_0", snapshot.index_fusion ? msg("enable") : msg("disable")) : "");
 }
 
 // PVR1 fusion_sources is independent of the raw PICO hand tracking badges.
-const sourceLabels = [
-  "融合未激活", "PICO 手追", "实体手柄", "暂无有效追踪",
-  "实体手柄已接管输入，位姿无效", "注册失败，已回退普通手追",
+const sourceLabels = () => [
+  msg("fusion_inactive"), msg("pico_hands"), msg("controller"), msg("no_tracking"),
+  msg("controller_active_invalid_pose"), msg("registration_failed_using_hands"),
 ];
 
 export function currentFusionSources(snapshot: Snapshot) {
@@ -698,22 +699,22 @@ export function currentFusionSources(snapshot: Snapshot) {
   return stream.fusion_sources.flatMap((code, i) => {
     const state = stream.index_fusion?.[i];
     if (code === null || (state !== "matched" && state !== "preset" && state !== "learned" && state !== "stock_profile")) return [];
-    const source = sourceLabels[code] ?? "未知来源";
-    return [{ hand: i === 0 ? "左手" : "右手", source, tracked: code === 1 || code === 2 }];
+    const source = sourceLabels()[code] ?? msg("unknown_source");
+    return [{ hand: i === 0 ? msg("left") : msg("right"), source, tracked: code === 1 || code === 2 }];
   });
 }
 
 export const minMbps = 20;
 export const maxMbps = 1000;
 export const qualityLevels = [
-  { name: "流畅", size: 1728 },
-  { name: "标清", size: 1920 },
-  { name: "高清", size: 2208 },
-  { name: "超清", size: 2592 },
-  { name: "超高清", size: 3120 },
-  { name: "超高清+", size: 3480 },
-  { name: "传奇", size: 4320 },
-  { name: "传奇+", size: 5184 },
+  { get name() { return msg("smooth"); }, size: 1728 },
+  { get name() { return msg("standard"); }, size: 1920 },
+  { get name() { return msg("high"); }, size: 2208 },
+  { get name() { return msg("ultra"); }, size: 2592 },
+  { get name() { return msg("ultra_hd"); }, size: 3120 },
+  { get name() { return msg("ultra_hd_alt"); }, size: 3480 },
+  { get name() { return msg("legend"); }, size: 4320 },
+  { get name() { return msg("legend_alt"); }, size: 5184 },
 ].map(({ name, size }) => ({
   name, size,
   outer: size < 3000 ? 60 : 40,
@@ -775,8 +776,8 @@ export function applyingVideo(core: Snapshot): boolean {
 // excludes alpha and padding on the AVC canvas.
 export function picture({ size, color }: typeof qualityLevels[number], hfov?: number | null, lastHfov?: number | null) {
   const valid = (fov?: number | null): fov is number => typeof fov === "number" && fov > 0 && fov < 180;
-  const [degrees, source] = valid(hfov) ? [hfov, "水平视场"] as const
-    : valid(lastHfov) ? [lastHfov, "上次视场"] as const : [95, "参考视场"] as const;
+  const [degrees, source] = valid(hfov) ? [hfov, msg("horizontal_fov")] as const
+    : valid(lastHfov) ? [lastHfov, msg("last_fov")] as const : [95, msg("reference_fov")] as const;
   return {
     render: `${size} × ${size}`,
     color: `${color} × ${color}`,
@@ -786,16 +787,16 @@ export function picture({ size, color }: typeof qualityLevels[number], hfov?: nu
 }
 
 export function gazeIndicator(active: boolean, sampling?: boolean | null) {
-  if (sampling === false) return { label: "眼动已停止", color: "stopped" };
-  return active ? { label: "眼动正在捕获", color: "online" } : { label: "眼动无数据", color: "waiting" };
+  if (sampling === false) return { label: msg("gaze_off"), color: "stopped" };
+  return active ? { label: msg("gaze_on"), color: "online" } : { label: msg("gaze_empty"), color: "waiting" };
 }
 
 export function gazeStatus(stream: Snapshot["stream"]): string {
-  if (!stream?.active_video) return "未连接头显";
+  if (!stream?.active_video) return msg("no_headset");
   // The game's per-frame foveation request can differ from sensor availability.
   const gaze = gazeIndicator(stream.gaze_active, stream.headset_input?.gaze_sampling);
   if (stream.active_video.quad_views || gaze.color === "stopped") return gaze.label;
-  return stream.gaze_active ? "眼动跟随" : "暂无眼动数据 · 固定中心";
+  return stream.gaze_active ? msg("follow_gaze") : msg("no_gaze_fixed_center");
 }
 
 export function preferences(s: Snapshot): Audio {
@@ -833,14 +834,18 @@ export function pendingAudio(s: Snapshot, key: Direction): boolean {
     : active.device_id !== s.device_id || active.mic_source !== s.mic_source);
 }
 
+export function directionKey(s: Snapshot | null, key: Direction) {
+  if (!s) return "status_unknown";
+  if (key === "downlink" ? s.downlink_active : s.uplink_active) return "active";
+  if (!s[key]) return "off";
+  if (key === "uplink" && !hasDevice(s.devices, s.device_id)) return "device_unavailable";
+  if (key === "downlink" && s.output_id && !hasDevice(s.outputs, s.output_id)) return "device_unavailable";
+  if (pendingAudio(s, key)) return "on_reconnect";
+  return s.active_audio ? "not_transmitting" : "awaiting_connection";
+}
+
 export function direction(s: Snapshot | null, key: Direction): string {
-  if (!s) return "状态未知";
-  if (key === "downlink" ? s.downlink_active : s.uplink_active) return "传输中";
-  if (!s[key]) return "已关闭";
-  if (key === "uplink" && !hasDevice(s.devices, s.device_id)) return "设备不可用";
-  if (key === "downlink" && s.output_id && !hasDevice(s.outputs, s.output_id)) return "设备不可用";
-  if (pendingAudio(s, key)) return "下次连接生效";
-  return s.active_audio ? "未传输" : "等待连接";
+  return msg(directionKey(s, key));
 }
 
 // Each direction can start or stop independently. Until a new connection
@@ -850,21 +855,21 @@ export function audioSummary(s: Snapshot) {
   const input = s.uplink_active && s.active_audio ? s.active_audio : s;
   return {
     output: output.output_id
-      ? s.outputs.find(d => d.id === output.output_id)?.name ?? "设备不可用"
-      : "系统默认播放设备",
+      ? s.outputs.find(d => d.id === output.output_id)?.name ?? msg("device_unavailable")
+      : msg("system_default_output"),
     input: input.device_id
-      ? s.devices.find(d => d.id === input.device_id)?.name ?? "设备不可用"
-      : s.devices.length ? "未选择" : "未检测到虚拟麦克风",
+      ? s.devices.find(d => d.id === input.device_id)?.name ?? msg("device_unavailable")
+      : s.devices.length ? msg("none_selected") : msg("no_virtual_mic"),
     mode: micSources[input.mic_source],
   };
 }
 
 export const phases: Record<string, [string, string]> = {
-  idle: ["串流服务已关闭", "仅在可信局域网开启"],
-  listening: ["等待头显连接", "在头显上选择这台电脑"],
-  connected: ["头显已连接", "正在启动 SteamVR"],
-  streaming: ["正在串流", "头显已连接"],
-  reconnecting: ["头显待机", "等待头显重新连接"],
-  stopping: ["正在停止串流", "正在关闭 SteamVR"],
-  error: ["串流已结束", "请检查设备连接"],
+  get idle(): [string, string] { return [msg("service_off"), msg("use_only_on_a_trusted_lan")]; },
+  get listening(): [string, string] { return [msg("waiting_for_headset"), msg("select_this_pc_on_the_headset")]; },
+  get connected(): [string, string] { return [msg("headset_connected"), msg("starting_steamvr")]; },
+  get streaming(): [string, string] { return [msg("streaming"), msg("headset_connected")]; },
+  get reconnecting(): [string, string] { return [msg("headset_on_standby"), msg("waiting_for_headset_to_reconnect")]; },
+  get stopping(): [string, string] { return [msg("stopping_stream"), msg("closing_steamvr")]; },
+  get error(): [string, string] { return [msg("stream_ended"), msg("check_device_connection")]; },
 };

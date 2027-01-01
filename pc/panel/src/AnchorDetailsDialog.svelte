@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { showModal } from "./modal";
+  import Diagnostic from "./Diagnostic.svelte";
+  import { msg, locale } from "./i18n.ts";
   import { onMount } from "svelte";
   import { CircleAlert, LoaderCircle, MapPin, X } from "@lucide/svelte";
   import Help from "./Help.svelte";
@@ -13,12 +16,21 @@
     close: () => void;
   } = $props();
 
+  // Use the snapshot captured when the dialog opened, not the latest poll.
+  function comparison(check: NonNullable<AnchorDetails["station_check"]>) {
+    const measured = check.rows.filter(r => r.position_mm != null && r.angle_deg != null);
+    if (measured.length < 2) return msg("layout_requires_pair");
+    const position = Math.max(...measured.map(r => r.position_mm!)).toFixed(1);
+    const angle = Math.max(...measured.map(r => r.angle_deg!)).toFixed(2);
+    return msg("layout_max", measured.length, position, angle);
+  }
+
   let dialog: HTMLDialogElement;
 
   onMount(() => {
     const element = dialog;
-    element.showModal();
-    return () => element.close();
+    const dismiss = showModal(element);
+    return dismiss;
   });
 </script>
 
@@ -26,73 +38,78 @@
   <div class="heading">
     <div class="card-title">
       <span class="tile"><MapPin size={18}/></span>
-      <h2 id="details-title">锚点详细信息</h2>
+      <h2 id="details-title">{msg("anchor_details")}</h2>
     </div>
-    <button class="close" aria-label="关闭详细信息" onclick={close}><X size={19}/></button>
+    <button class="close" aria-label={msg("close_details")} onclick={close}><X size={19}/></button>
   </div>
   <div class="scroll">
     <div class="name">
-      <strong>{anchor.name || "锚点 " + anchor.anchor}</strong>
-      <span>{cached ? "上次同步 · 只读" : anchor.visible ? "已定位" : "未定位"} · {anchor.saved ? "已绑定" : "未绑定"}</span>
+      <strong>{anchor.name || msg("anchor") + anchor.anchor}</strong>
+      <span>{cached ? msg("last_sync_read_only") : anchor.visible ? msg("located_alt") : msg("not_located")} · {anchor.saved ? msg("linked") : msg("unlinked")}</span>
     </div>
     {#await request}
-      <div class="loading" role="status"><LoaderCircle class="spin" size={16}/>正在读取锚点…</div>
+      <div class="loading" role="status"><LoaderCircle class="spin" size={16}/>{msg("loading_anchor")}</div>
     {:then info}
       <dl>
-        <dt>锚点 UUID</dt><dd>{info.anchor}</dd>
-        <dt>格式版本</dt>
+        <dt>{msg("anchor_uuid")}</dt><dd>{info.anchor}</dd>
+        <dt>{msg("format_version")}</dt>
         <dd class="version">
-          <span>{info.format ?? (info.revision === 0 ? "未写入" : "无")}</span>
-          <span data-tooltip="每次写入锚点数据时加 1">修订号 {info.revision}</span>
+          <span>{info.format ?? (info.revision === 0 ? msg("not_written") : msg("none"))}</span>
+          <span data-tooltip={msg("increments_on_each_write")}>{msg("revision")} {info.revision}</span>
         </dd>
         {#if info.format === "calibration_v2"}
-          <dt>坐标系</dt><dd>锚点空间 · 位置单位为米</dd>
-          <dt>校准中心</dt>
-          <dd class="center" data-tooltip="优先使用保存时的头显位置，无法获取时用创建锚点时的头显位置估计。">
+          <dt>{msg("coordinates")}</dt><dd>{msg("anchor_space_meters")}</dd>
+          <dt>{msg("calibration_center")}</dt>
+          <dd class="center" data-tooltip={msg("uses_headset_position_at_save_otherwise_estimates")}>
             {#if info.center_m}
               {#each positionPreview(info.center_m) as value, i}
                 <span>{"XYZ"[i]} {value}</span>
               {/each}
             {:else}
-              未记录
+              {msg("not_recorded")}
             {/if}
           </dd>
         {:else}
-          <dt>房间编号</dt><dd>{info.universe ?? "未记录"}</dd>
-          <dt>原点基站</dt><dd>{info.origin ?? "未记录"}</dd>
+          <dt>{msg("room_id")}</dt><dd>{info.universe ?? msg("not_recorded")}</dd>
+          <dt>{msg("origin_station")}</dt><dd>{info.origin ?? msg("not_recorded")}</dd>
         {/if}
         {#if info.anchor_from_lighthouse || info.stations.length}
-          <dt>欧拉角</dt><dd data-tooltip="偏航绕 Y，俯仰绕 X，滚转绕 Z">Y-X-Z 内旋</dd>
+          <dt>{msg("euler_angles")}</dt><dd data-tooltip={msg("yaw_y_pitch_x_roll_z")}>{msg("intrinsic_y_x_z")}</dd>
         {/if}
       </dl>
       {#if info.anchor_from_lighthouse}
-        <h3>相对变换 <Help label="相对变换" text="Lighthouse 坐标系在锚点空间中的位置（米）和朝向。"/></h3>
+        <h3>{msg("relative_transform")} <Help label={msg("relative_transform")} text={msg("lighthouse_position_m_and_orientation_in_anchor")}/></h3>
         <div class="card">
-          <PoseRow source="Lighthouse → 锚点" matrix={info.anchor_from_lighthouse}/>
+          <PoseRow source={msg("lighthouse_anchor")} matrix={info.anchor_from_lighthouse}/>
         </div>
       {:else if !anchor.saved}
-        <p>尚未绑定对齐，暂无相对变换和基站记录。</p>
+        <p>{msg("link_alignment_to_record_transforms_and_stations")}</p>
       {/if}
       {#if compare && info.station_check}
         <section aria-labelledby="station-check-title">
-          <h3 id="station-check-title">基站比对 <span>查看时快照</span>
-            <Help label="基站比对" text="仅比对保存时和当前都有有效驱动位姿的基站。每台显示它相对其他共同基站的最大位置和角度偏差。"/>
+          <h3 id="station-check-title">{msg("compare_stations")} <span>{msg("snapshot_at_open")}</span>
+            <Help label={msg("compare_stations")} text={msg("maximum_relative_position_and_angle_differences_across")}/>
           </h3>
-          <p>{info.station_check.summary}</p>
+          <p><Diagnostic raw={info.station_check.summary} action={comparison(info.station_check)} status/></p>
+          {#if info.station_check.rows.some(row => row.exceeded)}
+            <p class="limit">{msg("layout_over")}</p>
+          {/if}
           {#if info.station_check.rows.length}
             <ul class="card checks">
               {#each info.station_check.rows as row (row.serial)}
                 <li class={{ exceeded: row.exceeded }}>
                   <div class="comparison">
                     <strong>{row.serial}</strong>
-                    {#if row.exceeded}<span class="limit"><CircleAlert size={14}/>超限</span>{/if}
+                    {#if row.exceeded}<span class="limit"><CircleAlert size={14}/>{msg("out_of_range")}</span>{/if}
                     <div class="offsets">
-                      {#if row.position_mm != null}<span>相对位置差 <b>{row.position_mm.toFixed(1)} mm</b></span>{/if}
-                      {#if row.angle_deg != null}<span>相对角度差 <b>{row.angle_deg.toFixed(2)}°</b></span>{/if}
-                      {#if row.position_mm == null && row.angle_deg == null}<span>未比对</span>{/if}
+                      {#if row.position_mm != null}<span>{msg("position_delta")} <b>{row.position_mm.toFixed(1)} mm</b></span>{/if}
+                      {#if row.angle_deg != null}<span>{msg("angle_delta")} <b>{row.angle_deg.toFixed(2)}°</b></span>{/if}
+                      {#if row.position_mm == null && row.angle_deg == null}<span>{msg("not_compared")}</span>{/if}
                     </div>
                   </div>
-                  {#if row.note}<p>{row.note}</p>{/if}
+                  {#if row.note && (locale() === "zh" || (row.position_mm == null && row.angle_deg == null))}
+                    <p><Diagnostic raw={row.note} action={msg("pose_missing")}/></p>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -100,34 +117,34 @@
         </section>
       {/if}
       {#if info.stations.length || anchor.saved}
-        <h3>基站位姿 <span>共 {info.stations.length} 台</span>
-          <Help label="基站位姿" text={info.format === "calibration_v2"
-            ? "各基站相对于此锚点的位置和朝向。恢复时按序列号匹配基站，多台匹配时联合计算对齐。"
-            : "保存时在 Lighthouse 空间中的位置（米）和朝向。历史数据库坐标不参与比对。"}/>
+        <h3>{msg("station_poses")} <span>{msg("total")} {info.stations.length} {msg("units")}</span>
+          <Help label={msg("station_poses")} text={info.format === "calibration_v2"
+            ? msg("station_poses_relative_to_anchor_restoration_combines")
+            : msg("saved_lighthouse_position_m_and_orientation_historical")}/>
         </h3>
-        {#if !info.stations.length}<p>保存时未获取到基站坐标。</p>{/if}
+        {#if !info.stations.length}<p>{msg("no_station_coordinates_at_save")}</p>{/if}
         {#each info.stations as station (station.serial)}
           <div class="card">
             <div class="serial">
               <strong>{station.serial}</strong>
-              {#if info.origin === station.serial}<span>原点基站</span>{/if}
+              {#if info.origin === station.serial}<span>{msg("origin_station")}</span>{/if}
             </div>
             {#if info.format === "calibration_v2"}
               {#if station.anchor_from_station}
-                <PoseRow source="基站 → 锚点" matrix={station.anchor_from_station}/>
+                <PoseRow source={msg("station_anchor")} matrix={station.anchor_from_station}/>
               {:else}
-                <p class="missing">未记录此基站相对于锚点的位姿。</p>
+                <p class="missing">{msg("relative_pose_missing")}</p>
               {/if}
             {:else}
-              {#if station.reported}<PoseRow source="保存时驱动" matrix={station.reported}/>{/if}
-              {#if station.database}<PoseRow source="历史数据库" matrix={station.database}/>{/if}
+              {#if station.reported}<PoseRow source={msg("driver_at_save")} matrix={station.reported}/>{/if}
+              {#if station.database}<PoseRow source={msg("historical_database")} matrix={station.database}/>{/if}
             {/if}
           </div>
         {/each}
       {/if}
     {:catch error}
       <div class="notice" role="alert">
-        <CircleAlert size={16}/>{typeof error === "string" ? error : "读取锚点详情失败，请稍后重试。"}
+        <CircleAlert size={16}/><Diagnostic raw={typeof error === "string" ? error : null} action={msg("cannot_load_anchor_retry_later")}/>
       </div>
     {/await}
   </div>

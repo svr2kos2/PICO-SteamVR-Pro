@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
+mod language;
 mod lifecycle;
+
+use language::{system_language, tray_labels};
 
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder,
@@ -34,7 +37,29 @@ fn reopen(app: &AppHandle) {
     });
 }
 
-struct DetachItem(MenuItem<tauri::Wry>);
+struct TrayItems {
+    detach: MenuItem<tauri::Wry>,
+    show: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+#[tauri::command]
+fn tray_language(app: AppHandle, language: String, automatic: bool) -> Result<(), String> {
+    let items = app.state::<TrayItems>();
+    let [show, detach, quit] = tray_labels(&language);
+    items.show.set_text(show).map_err(|e| e.to_string())?;
+    items.detach.set_text(detach).map_err(|e| e.to_string())?;
+    items.quit.set_text(quit).map_err(|e| e.to_string())?;
+    // A --tray launch has no WebView to read the saved panel preference.
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let file = dir.join("tray-language");
+    let value = if automatic { "" } else { &language };
+    if std::fs::read_to_string(&file).unwrap_or_default() != value {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::write(file, value).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
 #[tauri::command]
 fn core_independent(core: tauri::State<'_, lifecycle::Core>) -> Result<bool, String> {
@@ -45,7 +70,7 @@ fn core_independent(core: tauri::State<'_, lifecycle::Core>) -> Result<bool, Str
 async fn set_core_independent(app: AppHandle, enabled: bool) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let value = app.state::<lifecycle::Core>().change(enabled)?;
-        if let Err(e) = app.state::<DetachItem>().0.set_enabled(value) {
+        if let Err(e) = app.state::<TrayItems>().detach.set_enabled(value) {
             eprintln!("无法刷新托盘菜单。{e}");
         }
         Ok(value)
@@ -76,6 +101,7 @@ fn main() -> tauri::Result<()> {
             }
         }))
         .invoke_handler(tauri::generate_handler![
+            tray_language,
             core::feed::watch_stream,
             core::feed::unwatch_stream,
             core::feed::watch_inputs,
@@ -137,21 +163,35 @@ fn main() -> tauri::Result<()> {
                 return Ok(());
             }
             let core = lifecycle::Core::start()?;
+            let saved = std::fs::read_to_string(app.path().app_config_dir()?.join("tray-language"))
+                .unwrap_or_default();
+            let language = if saved.is_empty() {
+                system_language()
+            } else {
+                saved.as_str()
+            };
+            let [open, detach_label, exit] = tray_labels(language);
+            let show = MenuItem::with_id(app, "show", open, true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", exit, true, None::<&str>)?;
             let panel_only = MenuItem::with_id(
                 app,
                 "detach",
-                "仅退出控制面板",
+                detach_label,
                 core.independent().unwrap_or(false),
                 None::<&str>,
             )?;
             app.manage(core);
             let menu = MenuBuilder::new(app)
-                .text("show", "打开控制面板")
+                .item(&show)
                 .separator()
                 .item(&panel_only)
-                .text("quit", "退出 PSVRP")
+                .item(&quit)
                 .build()?;
-            app.manage(DetachItem(panel_only));
+            app.manage(TrayItems {
+                detach: panel_only,
+                show,
+                quit,
+            });
             let icon = app.default_window_icon().expect("panel icon").clone();
             TrayIconBuilder::new()
                 .icon(icon)

@@ -743,8 +743,8 @@ pub async fn restart_core(app: tauri::AppHandle) -> Result<Status, String> {
         let core = app.state::<crate::lifecycle::Core>();
         let pid = core.pid(true)?;
         let _ = app
-            .state::<crate::DetachItem>()
-            .0
+            .state::<crate::TrayItems>()
+            .detach
             .set_enabled(core.independent()?);
         Ok::<_, String>(pid)
     })

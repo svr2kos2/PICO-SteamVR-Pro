@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { msg, locale } from "./i18n.ts";
   import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
   import { ChevronRight, Eye, Hand, Monitor, Scan, Mic, Volume2, RectangleGoggles, ScanFace, CircleAlert } from "@lucide/svelte";
   import {
-    overviewAlignment, audioSummary, codecs, direction, encoderPresets, faceStatus, gazeIndicator,
+    overviewAlignment, audioSummary, codecs, directionKey, encoderPresets, faceStatus, gazeIndicator,
     picture, qualityLevels, type headsetReport, type Snapshot,
   } from "./model";
 
@@ -27,12 +28,12 @@
   const codec = $derived(codecs.find(c => c.value === video.codec));
   const preset = $derived(encoderPresets.find(p => p.value === video.preset));
   const audio = $derived(audioSummary(core));
-  const outputState = $derived(direction(core, "downlink"));
+  const outputState = $derived(directionKey(core, "downlink"));
 
   const live = $derived(core.phase === "streaming" ? core.stream : null);
   const modules = $derived(core.gestures?.modules);
   const alignment = $derived(overviewAlignment(core.alignment, live?.private_steamvr ?? core.private_steamvr));
-  const micState = $derived(direction(core, "uplink"));
+  const micState = $derived(directionKey(core, "uplink"));
   const resolution = $derived(quality ? picture(quality).render : "—");
 
   let input = $state.raw<InputUpdate | null>(null);
@@ -41,11 +42,12 @@
   const gaze = $derived(gazeIndicator(input?.gaze_active ?? live?.gaze_active ?? false,
     input ? input.gaze_sampling : headset?.report?.gaze_sampling));
   const gestures = $derived(gestureStatus(live?.hands_enabled ? core.gestures : undefined, input));
-  const headsetKeys = $derived(keys(input ? input.headset_buttons :
-    live?.headset_input?.live && live.headset_input.intercept ? live.headset_input.held : null, true));
-  const dialPressed = $derived(headsetKeys?.includes("旋钮") ?? false);
+  const headsetMask = $derived(input ? input.headset_buttons :
+    live?.headset_input?.live && live.headset_input.intercept ? live.headset_input.held : null);
+  const headsetKeys = $derived(keys(headsetMask == null ? null : headsetMask & ~2, true));
+  const dialPressed = $derived(!!((headsetMask ?? 0) & 2));
   const turn = $derived(input?.dial_turn ?? 0);
-  const dialLabel = $derived(turn > 0 ? "旋钮顺时针" : turn < 0 ? "旋钮逆时针" : "旋钮");
+  const dialLabel = $derived(turn > 0 ? msg("dial_cw") : turn < 0 ? msg("dial_ccw") : msg("dial_key"));
   const opacity = $derived(input?.passthrough_pct ?? (headset?.active === false ? 0 : null));
   const arms = $derived(input ? input.arm_active : headset?.report?.arm_active);
   const shown = $derived(input ? input.passthrough_shown : headset?.active);
@@ -54,12 +56,12 @@
   const inactive = $derived(armStage ? !arms && armFailed : opacity && shown === false);
   const stage = $derived.by(() => {
     if (armStage) {
-      if (arms) return "手臂透视";
-      return armFailed ? "手臂透视未生效" : "手臂透视待确认";
+      if (arms) return msg("arm_passthrough");
+      return armFailed ? msg("arms_failed") : msg("arms_pending");
     }
-    if (opacity) return shown === false ? "全景未生效" : "全景透视";
-    if (shown) return "透视已开启";
-    return opacity === 0 ? "透视关闭" : "透视度未知";
+    if (opacity) return shown === false ? msg("full_failed") : msg("full_passthrough");
+    if (shown) return msg("pass_enabled");
+    return opacity === 0 ? msg("pass_disabled") : msg("pass_unknown");
   });
   const gestureError = $derived(core.gestures?.error || modules?.find(m => m.error)?.error);
 
@@ -103,12 +105,12 @@
   </span>
 {/snippet}
 
-{#snippet sound(label: string, name: string, state: string, mode = "")}
-  <span class={["sound", { online: state === "传输中", warning: state === "设备不可用" || state === "未传输" }]}
-    data-tooltip={[label, name, mode, state].filter(Boolean).join(" · ")} aria-label={label + " · " + state} role="img">
+{#snippet sound(label: string, name: string, state: ReturnType<typeof directionKey>, mode = "")}
+  <span class={["sound", { online: state === "active", warning: state === "device_unavailable" || state === "not_transmitting" }]}
+    data-tooltip={[label, name, mode, msg(state)].filter(Boolean).join(" · ")} aria-label={label + " · " + msg(state)} role="img">
     {#if mode}<Mic size={17}/>{:else}<Volume2 size={17}/>{/if}
     <i class="dot"></i>
-    {#if state === "设备不可用" || state === "未传输"}{state}{/if}
+    {#if state === "device_unavailable" || state === "not_transmitting"}{msg(state)}{/if}
   </span>
 {/snippet}
 
@@ -116,9 +118,9 @@
   <div class="overview">
     <div class="performance"><Performance stream={live} {history} /></div>
     <div class="devices">
-      <button id="overview-input" aria-label="输入设置" onclick={() => navigate("input")}>
+      <button id="overview-input" aria-label={msg("input_settings")} onclick={() => navigate("input")}>
         <span class="hands">
-          {#each ["左手", "右手"] as hand, side}
+          {#each [msg("left"), msg("right")] as hand, side}
             {const info = $derived(handStatus(live, input, side))}
             {const description = $derived(hand + " · " + info.label)}
             <span class="hand">
@@ -138,10 +140,10 @@
             </span>
           {/each}
           <span class="headset">
-            <span data-tooltip={headsetKeys == null ? "头显按键 · 无回报" : "头显按键"}><RectangleGoggles size={24}/></span>
+            <span data-tooltip={headsetKeys == null ? msg("no_button_data") : msg("headset_buttons")}><RectangleGoggles size={24}/></span>
             {#if dialPressed || turn}
               <span class={["dial", { turning: turn, reverse: turn < 0, pressed: dialPressed }]}
-                role="img" aria-label={dialPressed ? dialLabel + "，已按下" : dialLabel} data-tooltip={dialLabel} out:fade={{ duration: 350 }}>
+                role="img" aria-label={dialPressed ? dialLabel + msg("pressed_suffix") : dialLabel} data-tooltip={dialLabel} out:fade={{ duration: 350 }}>
                 <svg width="26" height="26" viewBox="0 0 28 28" fill="none" stroke="currentColor"
                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="14" cy="15" r="8"/>
@@ -151,16 +153,16 @@
                 </svg>
               </span>
             {/if}
-            {@render feedback(headsetKeys?.filter(key => key !== "旋钮") ?? null, null)}
+            {@render feedback(headsetKeys, null)}
           </span>
         </span>
-        {#if gestureError}<span class="warning">{gestureError}</span>{/if}
+        {#if gestureError}<span class="warning">{locale() === "zh" ? gestureError : msg("retry_gestures")}</span>{/if}
       </button>
-      <button id="overview-environment" aria-label="环境设置" onclick={() => navigate("environment")}>
+      <button id="overview-environment" aria-label={msg("environment_settings")} onclick={() => navigate("environment")}>
         <span class={["meter", { warning: inactive }]}
-          data-tooltip={opacity ? "PC 下发的全景透视度" + (arms ? " · 手臂透视已生效" : armFailed ? " · 手臂透视未生效" : "") : stage}>
+          data-tooltip={opacity ? msg("pc_opacity") + (arms ? msg("arms_active_suffix") : armFailed ? msg("arms_failed_suffix") : "") : stage}>
           {#if arms}
-            <span data-tooltip="手臂透视" role="img" aria-label="手臂透视">
+            <span data-tooltip={msg("arm_passthrough")} role="img" aria-label={msg("arm_passthrough")}>
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                 stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path transform="rotate(32 12 12)" d="M9 23v-4c0-2-2-2-3-4l-2-4c-.7-1.6 1.1-2.6 2.2-1.3L8 12V5a1.4 1.4 0 0 1 2.8 0v4-6.4a1.4 1.4 0 0 1 2.8 0V9 4a1.4 1.4 0 0 1 2.8 0v6-3a1.4 1.4 0 0 1 2.8 0v5c0 4-3.2 4.7-3.2 7v4"/>
@@ -169,7 +171,7 @@
           {/if}
           <span>{stage}</span>
           {#if opacity}
-            <span class="ring" role="progressbar" aria-label="全景透视度" aria-valuenow={opacity}>
+            <span class="ring" role="progressbar" aria-label={msg("full_opacity")} aria-valuenow={opacity}>
               <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke-width="3" aria-hidden="true">
                 <circle cx="10" cy="10" r="8.5" stroke="#e6ecf6"/>
                 <circle cx="10" cy="10" r="8.5" stroke="var(--blue)" pathLength="100"
@@ -181,33 +183,33 @@
         </span>
         {#if alignment}
           <span class={["aligned", alignment.tone]} role="status"
-            data-tooltip={["空间对齐 · " + alignment.label, alignment.detail].filter(Boolean).join("\n")}>
+            data-tooltip={[msg("spatial_alignment") + " · " + alignment.label, alignment.detail].filter(Boolean).join("\n")}>
             {#if alignment.tone === "warning"}<CircleAlert size={17}/>{:else}<Scan size={17}/>{/if}
             {alignment.label}
           </span>
         {/if}
       </button>
-      <button class="sensors" aria-label="眼动与面部追踪设置" onclick={() => navigate("input")}>
+      <button class="sensors" aria-label={msg("eye_face_settings")} onclick={() => navigate("input")}>
         <span class={["sensor", gaze.color]} role="img" aria-label={gaze.label}
           data-tooltip={gaze.label}><Eye size={20}/><i class="dot"></i></span>
         <span class={["sensor", { warning: face?.route === "error" || face?.state === "permission" }]}
-          data-tooltip={face ? faceStatus(face) : "面部追踪"}>
+          data-tooltip={face ? faceStatus(face) : msg("face_tracking")}>
           <ScanFace size={19}/>{faceSummary(face)}
         </span>
       </button>
     </div>
     <div class="summary">
-      <button id="overview-video" aria-label="画面设置" onclick={() => navigate("video")}>
+      <button id="overview-video" aria-label={msg("video_settings")} onclick={() => navigate("video")}>
         <Monitor size={17}/>
-        <span data-tooltip={"单眼分辨率 · " + (quality?.name ?? "")}>{resolution}</span>
+        <span data-tooltip={msg("per_eye") + " · " + (quality?.name ?? "")}>{resolution}</span>
         <span>{codec?.name} · {preset?.name}</span>
         <ChevronRight size={16}/>
       </button>
-      <button id="overview-audio" aria-label="音频设置" onclick={() => navigate("audio")}>
-        {@render sound("扬声器", audio.output, outputState)}
-        {@render sound("麦克风", audio.input, micState, audio.mode)}
+      <button id="overview-audio" aria-label={msg("audio_settings")} onclick={() => navigate("audio")}>
+        {@render sound(msg("speakers"), audio.output, outputState)}
+        {@render sound(msg("microphone"), audio.input, micState, audio.mode)}
         <ChevronRight size={16}/>
-        {#if core.audio_error}<span class="warning issue">{core.audio_error}</span>{/if}
+        {#if core.audio_error}<span class="warning issue">{locale() === "zh" ? core.audio_error : msg("audio_issue")}</span>{/if}
       </button>
     </div>
   </div>

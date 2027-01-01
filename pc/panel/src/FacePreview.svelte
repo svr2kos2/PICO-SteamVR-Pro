@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { msg } from "./i18n.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
   import type { FaceReport, FaceSample } from "./model";
@@ -68,8 +69,8 @@
   const shift = $derived((weight(66) - weight(67)) * 10);
 </script>
 
-<figure bind:this={container} aria-label="面部追踪实时预览">
-  <svg viewBox="0 0 210 202" role="img" aria-label="本机镜像预览" class={{ inactive: !sample }}>
+<figure bind:this={container} aria-label={msg("live_face_preview")}>
+  <svg viewBox="0 0 210 202" role="img" aria-label={msg("local_mirror")} class={{ inactive: !sample }}>
     <ellipse cx="105" cy="102" rx="94" ry="94" fill="#e2f5f4"/>
     <path d="M33 90 Q34 23 105 23 Q176 23 177 90 Q181 160 125 178 Q105 184 85 178 Q29 160 33 90Z"
       fill="white" stroke="#4b8491" stroke-width="3"/>
@@ -105,14 +106,14 @@
     </g>
   </svg>
   <figcaption>
-    <strong>本机镜像预览</strong>
+    <strong>{msg("local_mirror")}</strong>
     {#if failed}
-      <span>无法读取预览，正在重试</span>
+      <span>{msg("preview_failed_retrying")}</span>
     {:else if !sample}
-      <span>{report.settings.enabled ? "等待有效追踪数据" : "开启面部追踪后可预览"}</span>
+      <span>{report.settings.enabled ? msg("waiting_for_tracking") : msg("enable_face_tracking_to_preview")}</span>
     {:else}
-      <span>{report.gaze ? "水平 " + sample.yaw.toFixed(1) + "° · 垂直 " + sample.pitch.toFixed(1) + "°" : "暂无视线数据"}</span>
-      <span>{report.lower ? "张嘴 " + Math.round(weight(36) * 100) + "% · 微笑 " + Math.round((weight(70) + weight(71)) * 50) + "%" : "暂无下半脸数据"}</span>
+      <span>{report.gaze ? msg("horizontal") + sample.yaw.toFixed(1) + msg("vertical") + sample.pitch.toFixed(1) + "°" : msg("no_eye_data")}</span>
+      <span>{report.lower ? msg("mouth") + Math.round(weight(36) * 100) + msg("smile") + Math.round((weight(70) + weight(71)) * 50) + "%" : msg("no_lower_face_data")}</span>
     {/if}
   </figcaption>
 </figure>
