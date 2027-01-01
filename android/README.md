@@ -6,7 +6,7 @@
 
 ## 连接与退出
 
-1. 在电脑端设置画面、音频输出设备、音频输入设备和麦克风处理模式，保存后启用串流。
+1. 打开电脑端 PSVRP，确认「概览」显示「等待头显连接」。画面和音频可按需调整，音频设置请在连接前保存。
 2. 打开头显应用，核对自动发现的电脑地址后点选连接。列表为空时会自动重试，也可以点右上角的刷新图标。未发现电脑时，点「手动连接」，用面板内的数字键盘输入局域网 IPv4 与端口（默认 `9944`），点「连接」。共享空间连接页默认横向打开。底部可进入「空间锚点」和「工具与权限」，点按权限条目可展开说明，左上角箭头或系统返回键返回上一级。请只连接可信电脑。头显自动协商[面部追踪](#面部追踪)，按电脑端开关和系统权限启停采集。电脑上的音频输入与空间对齐开关决定是否请求相应权限。
 3. 首次连接时，头显会请求眼动权限。已授权时，应用沿用系统授权，在 OpenXR 会话获得焦点且有有效眼动时向电脑发送注视方向。拒绝、取消或 45 秒内未作决定均可继续串流。未授权时，下次连接可能再次提示。设备不支持眼动、应用失焦或样本无效时，视线也会标为无效。此时若使用注视点编码，高清区固定在中心。
 4. 连接支持手追的电脑时，头显独立请求手部追踪权限。允许后可在 SteamVR 中使用手部骨骼和 Dashboard 手势。拒绝或设备不支持时，眼动和视频仍可工作。
@@ -147,14 +147,20 @@ CMake 使用以下两个固定版本的官方归档。文件按下表文件名�
 | [openxr_loader_for_android-1.1.53.aar](https://repo.maven.apache.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.53/openxr_loader_for_android-1.1.53.aar) | 只提取 Khronos OpenXR C 头文件 |
 | [pico-3.0.0.zip](https://sdk.picovr.com/developer-platform/sdk/PICO%20OpenXR%20SDK%203.0.0-20250422.zip) | 从 PICO OpenXR SDK 3.0.0 提取 arm64 的 `libopenxr_loader.so` |
 
-调试构建使用本机 Android 调试签名。先更新 PC，再将两个 APK 安装到同一台头显。请把 `<序列号>` 替换为 `adb devices` 列出的设备序列号。
+### 安装到头显
+
+调试构建使用本机 Android 调试签名。先更新 PC，再安装头显主 APK。仅在需要[接管旋钮和按键](#头显配置与按键)时安装独立输入组件。请在仓库根目录执行，把 `<序列号>` 替换为 `adb devices` 列出的设备序列号。
 
 ```powershell
-adb -s <序列号> install -r .\android\input\build\outputs\apk\debug\input-debug.apk
 adb -s <序列号> install -r .\android\build\outputs\apk\debug\psvrp-headset-debug.apk
+
+# 可选，在同一台头显上安装输入组件
+adb -s <序列号> install -r .\android\input\build\outputs\apk\debug\input-debug.apk
 ```
 
 从旧包名迁移时，Android 会将两个 APK 作为新应用安装。旧版应用和数据会保留，新版需要重新连接电脑并按需授权。使用头显按键时，在新版串流中点「通过 ADB 开启」为新输入组件授权。后续仅更新主程序时，输入组件版本兼容即可保留。
+
+### 发布构建与 Gradle 测试
 
 发布构建分别生成 `android/build/outputs/apk/release/psvrp-headset-release-unsigned.apk` 和 `android/input/build/outputs/apk/release/input-release-unsigned.apk`，须用同一证书签名。只有主 APK 包含 PICO 加载器、当前项目编译的 `libpsvrp_headset.so` 和四份[合成样本](../protocol/fixtures/)。公开分发前需核对 PICO 加载器的再分发条款和声明。
 
