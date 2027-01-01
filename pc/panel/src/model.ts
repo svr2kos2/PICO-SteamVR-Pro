@@ -612,6 +612,7 @@ export type Snapshot = Audio & {
     active_video: Video | null;
     quad_mode: "stereo" | "fixed" | "gaze";
     hfov_deg: number | null;
+    last_hfov_deg?: number | null;
     gaze_active: boolean;
     hands_enabled: boolean;
     hands_active: [boolean, boolean];
@@ -770,14 +771,15 @@ export function applyingVideo(core: Snapshot): boolean {
 
 // PPD describes SteamVR's recommended render target. The AADT colour area
 // excludes alpha and padding on the AVC canvas.
-export function picture({ size, color }: typeof qualityLevels[number], hfov?: number | null) {
-  const measured = !!hfov && Number.isFinite(hfov) && hfov > 0 && hfov < 180;
-  const degrees = measured ? hfov : 105;
+export function picture({ size, color }: typeof qualityLevels[number], hfov?: number | null, lastHfov?: number | null) {
+  const valid = (fov?: number | null): fov is number => typeof fov === "number" && fov > 0 && fov < 180;
+  const [degrees, source] = valid(hfov) ? [hfov, "水平视场"] as const
+    : valid(lastHfov) ? [lastHfov, "上次视场"] as const : [95, "参考视场"] as const;
   return {
     render: `${size} × ${size}`,
     color: `${color} × ${color}`,
     ppd: (size / degrees).toFixed(1),
-    measured, degrees,
+    source, degrees,
   };
 }
 

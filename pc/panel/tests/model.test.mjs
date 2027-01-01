@@ -455,12 +455,19 @@ const video = {
 test("AADT reports reference and visible dimensions per eye", () => {
   const legendPlus = qualityLevels.at(-1);
   assert.deepEqual(picture(legendPlus, null), {
-    render: "5184 × 5184", color: "2160 × 2160", ppd: "49.4", measured: false, degrees: 105,
+    render: "5184 × 5184", color: "2160 × 2160", ppd: "54.6", source: "参考视场", degrees: 95,
   });
   assert.deepEqual(picture(legendPlus, 100), {
-    render: "5184 × 5184", color: "2160 × 2160", ppd: "51.8", measured: true, degrees: 100,
+    render: "5184 × 5184", color: "2160 × 2160", ppd: "51.8", source: "水平视场", degrees: 100,
   });
-  for (const fov of [NaN, 0, -1, 180]) assert(!picture(legendPlus, fov).measured);
+  assert.equal(picture(legendPlus, 100, 94).degrees, 100);
+  for (const fov of [null, NaN, 0, -1, 180, Infinity]) {
+    assert.equal(picture(legendPlus, fov, fov).degrees, 95);
+    const cached = picture(legendPlus, fov, 97.25);
+    assert.equal(cached.source, "上次视场");
+    assert.equal(cached.degrees, 97.25);
+    assert.equal(cached.ppd, (5184 / 97.25).toFixed(1));
+  }
 });
 
 test("quality steps pair each render target with its AADT colour area and outer density", () => {

@@ -590,7 +590,7 @@ try {
   await text("画面").click();
   await text("5184 × 5184").waitFor();
   await text("2160 × 2160").waitFor();
-  await text("参考视场 105°").waitFor();
+  await text("参考视场 95°").waitFor();
   assert.equal(await page.getByText(/注视点编码|授权后高清区|双眼投影|AADT/).count(), 0);
   await text("自动保存，下次串流生效").waitFor();
   const labDefaults = {flags: 27, gaze_steps: 1};
@@ -727,7 +727,7 @@ try {
   await page.mouse.move(track.x + track.width * 3 / 7, y, { steps: 6 });
   await text("2592 × 2592").waitFor();
   await text("1296 × 1296").waitFor();
-  await text("24.7").waitFor();
+  await text("27.3").waitFor();
   await page.waitForTimeout(230);
   assert.equal(await videoWrites(), beforeDrag);
   await page.mouse.up();
@@ -765,6 +765,22 @@ try {
   await pollStatus(page);
   await text("眼动跟随").waitFor();
   await text("51.8").waitFor();
+  await text("水平视场 100°").waitFor();
+  await page.evaluate(() => {
+    window.testState.phase = "listening";
+    window.testState.peer = null;
+    Object.assign(window.testState.stream, { active_video: null, hfov_deg: null, last_hfov_deg: 100 });
+  });
+  await pollStatus(page);
+  await text("上次视场 100°").waitFor();
+  await text("51.8").waitFor();
+  await page.evaluate(() => {
+    window.testState.phase = "streaming";
+    window.testState.peer = "192.168.1.3";
+    Object.assign(window.testState.stream, { active_video: structuredClone(window.testState.video), hfov_deg: 100 });
+  });
+  await pollStatus(page);
+  await text("水平视场 100°").waitFor();
   await text("当前会话 · 传奇+ · 550 Mbps · AVC P1").waitFor();
   const backend = page.getByRole("combobox", { name: "硬件编码器" });
   await backend.selectOption("amf");

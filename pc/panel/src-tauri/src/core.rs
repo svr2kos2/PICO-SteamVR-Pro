@@ -343,6 +343,7 @@ struct Stream {
     encoder_active: Option<Encoder>,
     active_video: Option<Video>,
     hfov_deg: Option<f32>,
+    last_hfov_deg: Option<f32>,
     gaze_active: bool,
     #[serde(default)]
     quad_mode: QuadMode,
@@ -1663,7 +1664,7 @@ mod tests {
             status["phase"] = "streaming".into();
             status["stream"] = serde_json::json!({
                 "frames":17,"dropped":1,"fps":90.0,"encode_us":1300,
-                "active_video":status["video"],"hfov_deg":99.5,"gaze_active":true,
+                "active_video":status["video"],"hfov_deg":99.5,"last_hfov_deg":99.5,"gaze_active":true,
                 "hands_enabled":true,"hands_active":[true,false],
                 "vrs_supported":true,"dynamic_supported":true,"hevc_supported":false
             });
@@ -1677,6 +1678,7 @@ mod tests {
             let stream = saved.stream.unwrap();
             assert_eq!(stream.quad_mode, QuadMode::Stereo);
             assert_eq!(stream.hfov_deg, Some(99.5));
+            assert_eq!(stream.last_hfov_deg, Some(99.5));
             assert!(stream.gaze_active);
             assert!(stream.hands_enabled);
             assert_eq!(stream.hands_active, [true, false]);

@@ -23,8 +23,8 @@
   const level = $derived(qualityLevels.findIndex(q => q.size === video.render_size));
   const quality = $derived(qualityLevels[level]);
   const current = $derived(qualityLevels.find(q => q.size === active?.render_size));
-  const preview = $derived(picture(quality, stream?.hfov_deg));
-  const live = $derived(current ? picture(current, stream?.hfov_deg) : preview);
+  const preview = $derived(picture(quality, stream?.hfov_deg, stream?.last_hfov_deg));
+  const live = $derived(current ? picture(current, stream?.hfov_deg, stream?.last_hfov_deg) : preview);
   const error = $derived(videoError || stream?.video_error);
   const applying = $derived(applyingVideo(core));
   const quadPending = $derived(active && active.quad_views !== video.quad_views);
@@ -60,7 +60,7 @@
       {:else}
         <span>参数预览</span>
       {/if}
-      <Help label="画面指标" text="连接前显示所选参数，连接后显示当前会话的实际参数。单眼分辨率是 SteamVR 推荐值，游戏可自行调整。PPD 按推荐宽度和水平视场估算。四视图游戏单独渲染底图和高清区，尺寸与此处的参考值不同。"/>
+      <Help label="画面指标" text="连接前显示所选参数，连接后显示当前会话的实际参数。单眼分辨率是 SteamVR 推荐值，游戏可自行调整。PPD 按推荐宽度和单眼水平视场估算。断开后沿用上次视场，首次连接前参考值为 95°。四视图游戏单独渲染底图和高清区，尺寸与此处的参考值不同。"/>
     </div>
     {#if active && core.phase === "streaming"}
       <span class="gaze"><Eye size={16}/>{gazeStatus(stream)}</span>
@@ -78,7 +78,7 @@
     <div>
       <span>估算 PPD</span>
       <strong>{live.ppd}</strong>
-      <small>{live.measured ? "水平视场" : "参考视场"} {Number(live.degrees.toFixed(1))}°</small>
+      <small>{live.source} {Number(live.degrees.toFixed(1))}°</small>
     </div>
   </div>
 </section>

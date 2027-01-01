@@ -91,6 +91,7 @@ pub struct Status {
     expanded_planar_supported: bool,
     video_error: Option<String>,
     hfov_deg: Option<f32>,
+    last_hfov_deg: Option<f32>,
     projection_mode: Option<&'static str>,
     encoder_active: Option<settings::Encoder>,
     gaze_active: bool,
@@ -199,8 +200,44 @@ impl Default for StreamUpdate {
     }
 }
 
+// Keep the last headset measurement independent of the user's video settings.
+// Only the connection worker writes it, including when the panel is closed.
+#[derive(Default)]
+struct LastFov {
+    path: Option<PathBuf>,
+    degrees: Mutex<Option<f32>>,
+}
+
+impl LastFov {
+    fn load(path: PathBuf) -> Self {
+        let degrees = std::fs::read(&path)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<f32>(&data).ok())
+            .filter(|&f| f > 0. && f < 180.);
+        Self {
+            path: Some(path),
+            degrees: Mutex::new(degrees),
+        }
+    }
+
+    fn remember(&self, degrees: f32) {
+        if !(degrees > 0. && degrees < 180.) {
+            return;
+        }
+        if self.degrees.lock().unwrap().replace(degrees) == Some(degrees) {
+            return;
+        }
+        if let Some(path) = &self.path
+            && let Err(err) = settings::persist(&degrees, path)
+        {
+            eprintln!("Cannot save last horizontal field of view: {err}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
+    last_fov: Arc<LastFov>,
     alignment: Arc<alignment::Control>,
     pipeline: Arc<Mutex<Pipeline>>,
     stop: AtomicBool,
@@ -378,6 +415,8 @@ impl Shared {
         caps: Capabilities,
         retained_mode: Option<bool>,
     ) -> Preferences {
+        let hfov = horizontal_fov(optics);
+        self.last_fov.remember(hfov);
         // Keep the SteamVR profile that determined the anchor offer, even
         // when the user edits next launch's preference during XR startup.
         let mut prefs = self.preferences().clone();
@@ -402,7 +441,7 @@ impl Shared {
                 av1_supported: caps.av1,
                 ten_bit_supported: caps.ten_bit,
                 expanded_planar_supported: caps.expanded_planar,
-                hfov_deg: Some(horizontal_fov(optics)),
+                hfov_deg: Some(hfov),
                 private_steamvr: Some(prefs.private_steamvr),
                 index_fusion: retained_mode.and(s.index_fusion),
                 fusion_preset: Some(prefs.fusion_preset().to_owned()),
@@ -467,6 +506,7 @@ impl Controller {
                 .collect(),
             worker: None,
             shared: Arc::new(Shared {
+                last_fov: Arc::new(LastFov::load(path.with_file_name("last-hfov-v1.json"))),
                 face: Arc::new(face::Control::load(&path.with_file_name("face-v1.json"))),
                 setup: Arc::new(setup::Control::default()),
                 alignment: Arc::new(alignment::Control::new(
@@ -822,7 +862,9 @@ impl Controller {
             current.rotation_supported = false;
             current.vrs_supported = false;
         }
+        current.last_hfov_deg = *self.shared.last_fov.degrees.lock().unwrap();
         if !matches!(current.phase, "connected" | "streaming") {
+            current.hfov_deg = None;
             current.passthrough_supported = false;
             current.projection_mode = None;
             current.hands_enabled = false;
@@ -855,6 +897,7 @@ impl Controller {
             .ok()
             .filter(|s| s.set_nonblocking(true).is_ok());
         let shared = Arc::new(Shared {
+            last_fov: Arc::clone(&self.shared.last_fov),
             updates: self.shared.updates.clone(),
             setup: Arc::clone(&self.shared.setup),
             alignment: Arc::clone(&self.shared.alignment),
@@ -2654,6 +2697,41 @@ mod tests {
         core.save_fusion_preset("off".into()).unwrap();
         assert!(!core.index_fusion());
         assert!(core.private_steamvr());
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn last_fov_survives_disconnect_and_restart_and_rejects_bad_values() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("psvrp-fov-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("last-hfov-v1.json");
+        fs::write(&path, "180")?;
+        let shared = Shared {
+            last_fov: Arc::new(LastFov::load(path.clone())),
+            ..Shared::default()
+        };
+        assert_eq!(*shared.last_fov.degrees.lock().unwrap(), None);
+        for degrees in [99.75_f32, 95.23] {
+            let t = (degrees.to_radians() / 2.).tan();
+            shared.connected(
+                Ipv4Addr::LOCALHOST.into(),
+                Video::default(),
+                Optics([-0.032, 0.032].map(|x| [-t, t, 1., -1., x, 0., 0., 0., 0., 0., 1.])),
+                Capabilities::default(),
+                None,
+            );
+            shared.listening(None);
+            for bad in [0., -1., 180., f32::NAN, f32::INFINITY] {
+                shared.last_fov.remember(bad);
+            }
+            let cached = shared.last_fov.degrees.lock().unwrap().unwrap();
+            assert!((cached - degrees).abs() < 0.0001);
+            assert_eq!(
+                *LastFov::load(path.clone()).degrees.lock().unwrap(),
+                Some(cached)
+            );
+        }
         fs::remove_file(path)?;
         fs::remove_dir(dir)
     }
