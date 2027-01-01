@@ -13,7 +13,7 @@ PICO SteamVR Pro 是为 **Windows 和 PICO Space Pro** 开发的 SteamVR 串流�
 ## 适用范围
 
 - **电脑端**需要 Windows x64、WebView2 和已完成首次设置的 SteamVR。
-- **显卡**需支持 NVIDIA NVENC API 13 或 AMD AMF（实验），并能同时运行两个硬件编码会话，左右眼各一个。**无需双 NVENC**，单个 NVENC 编码单元性能足够即可。
+- **显卡**需支持 NVIDIA NVENC API 13 或 AMD AMF（实验）。
 - **目标头显**仅限 PICO Space Pro，支持 PICO OS 6.4.0。
 - **仅在可信局域网使用。** 服务不验证设备身份，同网设备可启动 SteamVR 并接收画面。视频、追踪和音频数据均明文传输，请勿将端口开放到公网。启用空间对齐并授权后，所连接的电脑可读取本应用在所有房间保存的锚点档案，并能修改或删除锚点。
 
