@@ -147,6 +147,13 @@ try {
     for (const [i,key] of pages.entries()) {
       assert.equal((await nav.nth(i).textContent()).trim(), translate(language, key));
     }
+    await open("video");
+    const tiers = ["smooth", "standard", "high", "ultra", "ultra_hd", "ultra_hd_alt", "legend", "legend_alt"]
+      .map(key => translate(language, key));
+    assert.deepEqual(await page.locator("#levels option").allTextContents(), tiers);
+    assert.equal(await page.locator("#quality").getAttribute("aria-valuetext"),
+      translate(language, "0_1_per_eye", tiers[4], "3120 × 3120"));
+    assert(await page.locator("#levels").evaluate(el => el.scrollWidth <= el.clientWidth), language);
     await open("audio");
     assert.equal(await page.locator("#output").inputValue(), "speaker-1");
     assert.equal(await page.locator("#mic-source option:checked").innerText(), translate(language, "raw"));
@@ -209,6 +216,10 @@ try {
   await vr.waitForFunction(() => window.watching);
   assert.equal(await vr.locator("#theme").inputValue(), "dark");
   await vr.locator("nav button").nth(1).click();
+  await select.selectOption("zh");
+  await vr.waitForFunction(() => document.querySelector("#levels option.current")?.textContent === "超高清");
+  await select.selectOption("en");
+  await vr.waitForFunction(() => document.querySelector("#levels option.current")?.textContent === "Ultra HD");
   const selected = await vr.locator(".choices input:checked + span").first().evaluate(el => {
     const style = getComputedStyle(el);
     return [style.backgroundColor, style.borderTopColor];

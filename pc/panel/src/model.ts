@@ -713,17 +713,18 @@ export function currentFusionSources(snapshot: Snapshot) {
 
 export const minMbps = 20;
 export const maxMbps = 1000;
-export const qualityLevels = [
-  { get name() { return msg("smooth"); }, size: 1728 },
-  { get name() { return msg("standard"); }, size: 1920 },
-  { get name() { return msg("high"); }, size: 2208 },
-  { get name() { return msg("ultra"); }, size: 2592 },
-  { get name() { return msg("ultra_hd"); }, size: 3120 },
-  { get name() { return msg("ultra_hd_alt"); }, size: 3480 },
-  { get name() { return msg("legend"); }, size: 4320 },
-  { get name() { return msg("legend_alt"); }, size: 5184 },
-].map(({ name, size }) => ({
-  name, size,
+export const qualityLevels = ([
+  { key: "smooth", size: 1728 },
+  { key: "standard", size: 1920 },
+  { key: "high", size: 2208 },
+  { key: "ultra", size: 2592 },
+  { key: "ultra_hd", size: 3120 },
+  { key: "ultra_hd_alt", size: 3480 },
+  { key: "legend", size: 4320 },
+  { key: "legend_alt", size: 5184 },
+] as const).map(({ key, size }) => ({
+  get name() { return msg(key); },
+  size,
   outer: size < 3000 ? 60 : 40,
   color: size < 3000 ? size / 2 : 5 * size / 12,
 }));

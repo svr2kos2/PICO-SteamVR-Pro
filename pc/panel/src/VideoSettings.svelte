@@ -345,8 +345,13 @@
     font: inherit; font-size: 13px; color: inherit; background: var(--surface);
     border: 1px solid var(--control-border); border-radius: 8px; padding: 5px 7px; cursor: pointer;
   }
-  datalist option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary) }
+  datalist option { padding: 0; text-align: center; font-size: 12px; color: var(--secondary); white-space: normal; word-break: keep-all }
   datalist option.current { font-weight: 600; color: var(--blue) }
+  @container (max-width: 464px) {
+    .levels:not(:lang(zh)) input { width: 100% }
+    datalist:not(:lang(zh)) { display: flex; justify-content: space-between }
+    datalist:not(:lang(zh)) option:not(:first-child,:last-child) { display: none }
+  }
   @container (max-width: 364px) {
     .levels input { width: 100% }
     datalist { display: flex; justify-content: space-between }
