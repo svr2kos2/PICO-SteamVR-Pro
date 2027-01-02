@@ -97,10 +97,16 @@ sdk::export!(
    "name": "启用小指",
    "type": "bool",
    "default": true
-  }
+  },
+  {"id":"index_close_mm","name":"食指触发距离（毫米）","type":"int","min":12,"max":30,"default":22},
+  {"id":"middle_close_mm","name":"中指触发距离（毫米）","type":"int","min":12,"max":30,"default":20},
+  {"id":"ring_close_mm","name":"无名指触发距离（毫米）","type":"int","min":12,"max":30,"default":20},
+  {"id":"little_close_mm","name":"小指触发距离（毫米）","type":"int","min":12,"max":30,"default":20},
+  {"id":"release_gap_mm","name":"松开距离（+ 毫米）","type":"int","min":1,"max":15,"default":5},
+  {"id":"rearm_gap_mm","name":"捏合重置距离（+ 毫米）","type":"int","min":1,"max":33,"default":3}
  ],
  "ui": {
-  "hint": "左右手分别选择模式。摇杆和扳机都能绑定按键，切换模式后需重启串流。",
+  "hint": "左右手共用距离。松开和重置的数值分别加到各指的触发距离上。切换模式需重启串流。",
   "grid": {
    "columns": ["左手", "右手"],
    "labels": ["摇杆", "扳机"],
@@ -240,6 +246,14 @@ impl State {
             return;
         }
         let now = f.sample_ns;
+        // The SDK's f32 length approximation can put an exact 25 mm
+        // separation just above the threshold. Allow 0.1 µm at boundaries.
+        const EPS_M: f32 = 1e-7;
+        let s = &f.settings;
+        let close_mm = |i: usize| s[14 + i];
+        let release = |i| (close_mm(i) + s[18]) / 1000. + EPS_M;
+        let rearm = |i| (close_mm(i) + s[19]) / 1000. - EPS_M;
+        let index_pinched = h.index_pinched_at(close_mm(0) / 1000. + EPS_M);
         let mut distances = [1.; 4];
         for (i, d) in distances.iter_mut().enumerate() {
             let tip = 10 + 5 * i;
@@ -249,7 +263,7 @@ impl State {
                 continue;
             }
             *d = distance;
-            if distance >= 0.027 && self.opened[i] == 0 {
+            if distance >= rearm(i) && self.opened[i] == 0 {
                 self.opened[i] = now;
             }
         }
@@ -262,15 +276,16 @@ impl State {
         // second finger cannot steal it or generate an extra click.
         if let Some(i) = self.held {
             let d = distances[i];
-            if d > if i == 0 { 0.032 } else { 0.030 }
-                || (i == 0 && h.strength < 0.45 && d > 0.023)
-                || (i != 0 && h.index_pinched())
+            let early = i == 0 && h.strength < 0.45 && d > 23_f32.max(close_mm(0)) / 1000. + EPS_M;
+            if d > release(i)
+                || early
+                || (i != 0 && index_pinched)
                 || !h.has(1)
                 || (palm - self.last).length() > 0.25
             {
                 self.held = None;
-                self.until[i] = now + 60_000_000;
-                self.opened[i] = if d >= 0.027 && d < 1. { now } else { 0 };
+                self.until[i] = now.saturating_add(60_000_000);
+                self.opened[i] = if d >= rearm(i) && d < 1. { now } else { 0 };
             }
         }
         let mut nearest = 0;
@@ -289,9 +304,9 @@ impl State {
             .enumerate()
             .all(|(j, v)| j == i || *v > d + 0.004);
         let closed = if i == 0 {
-            h.index_pinched()
+            index_pinched
         } else {
-            d <= 0.020 && !h.index_pinched()
+            d <= close_mm(i) / 1000. + EPS_M && !index_pinched
         };
         if self.held.is_none()
             && closed
@@ -311,7 +326,7 @@ impl State {
         // finger take over when the held finger releases.
         if self.held.is_some() || !h.has(1) {
             for (j, dist) in distances.iter().enumerate() {
-                if *dist < 0.023 {
+                if *dist < rearm(j) {
                     self.opened[j] = 0;
                 }
             }
@@ -363,6 +378,7 @@ mod tests {
     fn frame(ns: u64) -> Frame {
         let mut f = Frame::default();
         f.settings[8..14].copy_from_slice(&[6., 8., 1., 1., 1., 1.]);
+        f.settings[14..20].copy_from_slice(&[22., 20., 20., 20., 5., 3.]);
         f.sample_ns = ns;
         f.pose[6] = 1.;
         for h in &mut f.hands {
@@ -373,6 +389,86 @@ mod tests {
         }
         f
     }
+    #[test]
+    fn every_finger_releases_only_beyond_the_default_five_mm_gap() {
+        for side in 0..2 {
+            for i in 0..4 {
+                let mut p = Pinches::INITIAL;
+                p.process(&frame(1));
+                let mut f = frame(33_000_000);
+                let close = if i == 0 { 22. } else { 20. };
+                f.hands[side].strength = 0.9;
+                for (mm, expected) in [
+                    (close + 0.1, 0.),
+                    (close, 1.),
+                    (close + 5., 1.),
+                    (close + 5.1, 0.),
+                ] {
+                    f.hands[side].joints[10 + 5 * i][0] = mm / 1000.;
+                    assert_eq!(
+                        p.process(&f)[4 * side + i].values[0],
+                        expected,
+                        "side {side} finger {i} at {mm}"
+                    );
+                    f.sample_ns += 10_000_000;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn early_release_requires_both_low_strength_and_distance() {
+        let mut p = Pinches::INITIAL;
+        p.process(&frame(1));
+        let mut f = frame(33_000_000);
+        for (mm, strength, held) in [
+            (22., 0.9, 1.),
+            (23., 0.1, 1.),
+            (24., 0.45, 1.),
+            (24., 0.44, 0.),
+        ] {
+            f.hands[0].joints[10][0] = mm / 1000.;
+            f.hands[0].strength = strength;
+            assert_eq!(p.process(&f)[0].values[0], held);
+            f.sample_ns += 10_000_000;
+        }
+    }
+
+    #[test]
+    fn each_finger_uses_its_own_trigger_and_both_offsets() {
+        let triggers = [18., 20., 22., 24.];
+        for (finger, close) in triggers.into_iter().enumerate() {
+            let mut p = Pinches::INITIAL;
+            let mut f = frame(1);
+            f.settings[14..18].copy_from_slice(&triggers);
+            f.settings[18..20].copy_from_slice(&[4., 6.]);
+            f.hands[0].strength = 0.9;
+            // Release at +4, then stay disarmed until the finger reaches +6.
+            for (ms, offset, held) in [
+                (0, 10., 0.),
+                (24, 0., 0.),
+                (25, 0.1, 0.),
+                (30, 0., 1.),
+                (40, 4., 1.),
+                (50, 5., 0.),
+                (120, 0., 0.),
+                (130, 6., 0.),
+                (155, 0., 1.),
+                (165, 6., 0.),
+                (224, 0., 0.),
+                (225, 0., 1.),
+            ] {
+                f.sample_ns = 1 + ms * 1_000_000u64;
+                f.hands[0].joints[10 + 5 * finger][0] = (close + offset) / 1000.;
+                assert_eq!(
+                    p.process(&f)[finger].values[0],
+                    held,
+                    "finger {finger} at {ms} ms"
+                );
+            }
+        }
+    }
+
     #[test]
     fn approaching_through_22mm_does_not_disarm_any_finger() {
         for finger in 0..4 {

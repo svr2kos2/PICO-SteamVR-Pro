@@ -677,8 +677,26 @@ fn module_settings_validate_persist_and_change_profile_only_for_modes() {
     let configure = |lib: &mut Library, values: Value| {
         lib.configure("psvrp.pinch", serde_json::from_value(values).unwrap())
     };
-    configure(&mut lib, json!({"dead_mm":20,"travel_cm":6.5})).unwrap();
+    configure(
+        &mut lib,
+        json!({"dead_mm":20,"travel_cm":6.5,"release_gap_mm":3,"rearm_gap_mm":2}),
+    )
+    .unwrap();
     assert_eq!(lib.status()["restart_required"], false);
+    {
+        let mut p = lib.pipeline.lock().unwrap();
+        let mid = slot(&p, "psvrp_middle_pinch");
+        for (ms, gap, pressed) in [
+            (0, 0.05, 0.),
+            (33, 0.018, 1.),
+            (44, 0.024, 0.),
+            (70, 0.018, 0.),
+            (104, 0.018, 1.),
+        ] {
+            let state = p.recognize(&both(ms, 0.05, gap), &pose());
+            assert_eq!(state.signals[mid].values[0], pressed);
+        }
+    }
     let data = fs::read(&path).unwrap();
     for invalid in [
         json!({"bad":1}),
@@ -686,6 +704,9 @@ fn module_settings_validate_persist_and_change_profile_only_for_modes() {
         json!({"dead_mm":26}),
         json!({"right_ring_trigger":1}),
         json!({"travel_cm":2.9}),
+        json!({"release_gap_mm":0}),
+        json!({"rearm_gap_mm":0}),
+        json!({"middle_close_mm":31}),
     ] {
         assert!(configure(&mut lib, invalid).is_err());
         assert_eq!(fs::read(&path).unwrap(), data);
@@ -764,6 +785,27 @@ fn shared_pinch_modes_migrate_to_both_sides() {
     assert!(!saved[1].settings.contains_key("legacy_stick"));
     assert_eq!(saved[1].settings["left_index_trigger"], true);
     assert_eq!(saved[1].settings["right_index_trigger"], true);
+    Pipeline::compile(&saved).unwrap();
+}
+
+#[test]
+fn split_old_pinch_distances_without_losing_routes() {
+    let mut entries = defaults();
+    entries[1].settings = serde_json::from_value(json!({
+        "index_close_mm":18,"other_close_mm":22,"release_gap_mm":4,"rearm_mm":20,
+        "arm_ms":40,"cooldown_ms":30,"index_release_pct":40,"index_early_mm":20,
+        "right_index_trigger":true,"travel_cm":10
+    }))
+    .unwrap();
+    let saved = decode(json!({"version":6,"modules":entries})).unwrap();
+    assert_eq!(saved[1].bindings, entries[1].bindings);
+    assert_eq!(
+        json!(saved[1].settings),
+        json!({
+            "index_close_mm":18,"middle_close_mm":22,"ring_close_mm":22,"little_close_mm":22,
+            "release_gap_mm":4,"rearm_gap_mm":2,"right_index_trigger":true,"travel_cm":10
+        })
+    );
     Pipeline::compile(&saved).unwrap();
 }
 

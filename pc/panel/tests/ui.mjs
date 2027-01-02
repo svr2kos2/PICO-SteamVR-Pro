@@ -3455,7 +3455,18 @@ async function checkGestures(page, text) {
   await route("四指捏合 · 右手掌摇杆").waitFor();
   await text("兼容输出").click();
   await page.getByRole("region", { name: "四指捏合" }).getByRole("button", { name: "设置" }).click();
-  assert.equal(await dialog.getByRole("slider").count(), 2);
+  assert.equal(await dialog.getByRole("slider").count(), 8);
+  for (const [finger, mm] of [["食指",22],["中指",20],["无名指",20],["小指",20]]) {
+    const control = dialog.getByRole("slider", { name: finger + "触发距离（毫米）" });
+    assert.equal(await control.inputValue(), String(mm));
+  }
+  const reset = dialog.getByRole("slider", {name:"捏合重置距离（+ 毫米）"});
+  assert.equal(await reset.inputValue(), "3");
+  await reset.press("ArrowLeft");
+  const gap = dialog.getByRole("slider", {name:"松开距离（+ 毫米）"});
+  assert.equal(await gap.inputValue(), "5");
+  await gap.press("ArrowRight");
+  assert.equal(await gap.inputValue(), "6");
   const fingerMode = (name) => dialog.getByRole("switch", { name, exact: true });
   await fingerMode("右手 食指作为扳机").click();
   assert.equal(await fingerMode("左手 食指作为扳机").innerText(), "摇杆");
@@ -3466,7 +3477,7 @@ async function checkGestures(page, text) {
   assert(await apply.evaluate(e => e.getBoundingClientRect().bottom <= innerHeight));
   await apply.click();
   assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)),
-    { command: "configure_gesture", args: { id: "psvrp.pinch", values: { left_middle_trigger: true, right_index_trigger: true } } });
+    { command: "configure_gesture", args: { id: "psvrp.pinch", values: { left_middle_trigger: true, right_index_trigger: true, release_gap_mm: 6, rearm_gap_mm: 2 } } });
   await page.evaluate(() => { window.testState.gestures.modules = structuredClone(window.defaults); });
   await down.waitFor();
 

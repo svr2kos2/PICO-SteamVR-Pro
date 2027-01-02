@@ -114,7 +114,7 @@ pub(super) fn resolve(
     schema: &[Setting],
     values: &BTreeMap<String, Value>,
 ) -> Result<Vec<f32>, String> {
-    if schema.len() > 16 || values.keys().any(|k| !schema.iter().any(|s| &s.id == k)) {
+    if schema.len() > 32 || values.keys().any(|k| !schema.iter().any(|s| &s.id == k)) {
         return Err("模块设置过多或包含未声明的设置。".into());
     }
     schema

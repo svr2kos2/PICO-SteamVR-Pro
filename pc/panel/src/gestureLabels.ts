@@ -45,7 +45,8 @@ function labels() {
     destinations.set("psvrp." + id + "_down", "PSVRP · " + label + " −10%");
   }
   const settings = new Map<string, string>();
-  for (const key of ["dead_mm", "travel_cm", "index_enabled", "middle_enabled", "ring_enabled", "little_enabled"] as const)
+  for (const key of ["dead_mm", "travel_cm", "index_enabled", "middle_enabled", "ring_enabled", "little_enabled",
+    "index_close_mm", "middle_close_mm", "ring_close_mm", "little_close_mm", "release_gap_mm", "rearm_gap_mm"] as const)
     settings.set(key, msg(key));
   const layout = new Map<string, string>([
     ["左手", msg("left")], ["右手", msg("right")], ["摇杆", msg("stick")], ["扳机", msg("trigger")],

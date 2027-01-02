@@ -26,7 +26,7 @@ pub struct Frame {
     pub hands: [Hand; 2],
     pub inputs: [Output; 12],
     /// Optional manifest settings in declaration order. Switches are 0/1.
-    pub settings: [f32; 16],
+    pub settings: [f32; 32],
 }
 
 #[repr(C)]
@@ -41,7 +41,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Frame, hands) == 56);
     assert!(core::mem::offset_of!(Frame, inputs) == 1528);
     assert!(core::mem::offset_of!(Frame, settings) == 1912);
-    assert!(core::mem::size_of::<Frame>() == 1976);
+    assert!(core::mem::size_of::<Frame>() == 2040);
     assert!(core::mem::size_of::<Output>() == 32);
 };
 
@@ -194,13 +194,16 @@ impl Hand {
     pub fn distance(&self, a: usize, b: usize) -> f32 {
         (self.point(a) - self.point(b)).length()
     }
-    /// Used only to reject conflicting gestures. The index module owns index clicks.
+    /// Default pinch check for modules that reject conflicting gestures.
     pub fn index_pinched(&self) -> bool {
+        self.index_pinched_at(0.022)
+    }
+    pub fn index_pinched_at(&self, limit: f32) -> bool {
         if !self.has((1 << 5) | (1 << 10)) {
             return false;
         }
         let d = self.distance(5, 10);
-        (0.001..=0.022).contains(&d) && (self.strength >= 0.8 || d <= 0.015)
+        (0.001..=limit).contains(&d) && (self.strength >= 0.8 || d <= 0.015)
     }
 }
 

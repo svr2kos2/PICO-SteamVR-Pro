@@ -218,7 +218,39 @@ fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
     // Migrate saved bindings only. New edits still go through strict graph validation.
     for entry in &mut entries {
         if entry.id == "psvrp.pinch" {
-            entry.settings.remove("legacy_stick");
+            let settings = &mut entry.settings;
+            for key in [
+                "legacy_stick",
+                "arm_ms",
+                "cooldown_ms",
+                "index_release_pct",
+                "index_early_mm",
+            ] {
+                settings.remove(key);
+            }
+            // Keep the old absolute reset point for the shortest pinch.
+            // The other fingers now use that same offset from their own trigger.
+            if let Some(mm) = settings.remove("rearm_mm").and_then(|v| v.as_f64()) {
+                let index = settings
+                    .get("index_close_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(22.);
+                let other = settings
+                    .get("other_close_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(20.);
+                let delta = (mm - index.min(other)).clamp(1., 33.) as u32;
+                settings
+                    .entry("rearm_gap_mm".to_string())
+                    .or_insert(json!(delta));
+            }
+            if let Some(mm) = settings.remove("other_close_mm") {
+                for finger in ["middle", "ring", "little"] {
+                    settings
+                        .entry(format!("{finger}_close_mm"))
+                        .or_insert_with(|| mm.clone());
+                }
+            }
         }
         for targets in entry.bindings.values_mut() {
             targets.retain(|id| {
