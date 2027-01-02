@@ -64,7 +64,8 @@ inline HmdMatrix34_t componentOffset(const float* target,const psvrp::hands::Joi
 class DeviceRoutes {
     struct Binding {
         uint32_t slot{};
-        InputComponent first,second,touch;
+        InputComponent first,second,touch,click,force;
+        bool blocked=false;
 
         bool pose(const float* target,const psvrp::hands::Joint* device) {
             const auto m=componentOffset(target,device);
@@ -85,6 +86,17 @@ class DeviceRoutes {
                 return first.axis(props,component("x"),VRScalarUnits_NormalizedTwoSided) &&
                        second.axis(props,component("y"),VRScalarUnits_NormalizedTwoSided) &&
                        (source.kind==r::Joystick || touch.button(props,component("touch")));
+            case r::PinchStick:
+            case r::PinchTrigger:
+                // App owns the two original raw click handles.
+                if (strcmp(source.path,"psvrp_index_pinch") && strcmp(source.path,"psvrp_middle_pinch") &&
+                    !click.button(props,component("click"))) return false;
+                if (!touch.button(props,component("touch")) ||
+                    !force.axis(props,component("force"),VRScalarUnits_NormalizedOneSided)) return false;
+                if (source.kind==r::PinchTrigger)
+                    return first.axis(props,component("value"),VRScalarUnits_NormalizedOneSided);
+                return first.axis(props,component("x"),VRScalarUnits_NormalizedTwoSided) &&
+                       second.axis(props,component("y"),VRScalarUnits_NormalizedTwoSided);
             case r::Pose:
                 sprintf_s(path,"/pose/%s",source.path);
                 return !VRDriverInput()->CreatePoseComponent(props,path,&first.handle) && first.handle && pose(nullptr,nullptr);
@@ -109,12 +121,27 @@ class DeviceRoutes {
                 first.set(values ? values[0] : 0.f);
                 second.set(values ? values[1] : 0.f);
                 break;
+            case r::PinchStick:
+            case r::PinchTrigger:
+                if (values && !(values[2]>=0 && values[2]<=1 &&
+                    std::abs(values[3])<=1 && std::abs(values[4])<=1)) values=nullptr;
+                click.set(values && values[0]==1);
+                touch.set(values && values[1]==1);
+                force.set(values ? values[2] : 0.f);
+                if (source.kind==r::PinchTrigger) first.set(values ? values[2] : 0.f);
+                else {
+                    first.set(!blocked && values ? values[3] : 0.f);
+                    second.set(!blocked && values ? values[4] : 0.f);
+                }
+                break;
             case r::Pose: pose(values,device); break;
             }
         }
     };
     const psvrp::routes::Snapshot* layout=nullptr;
-    Binding bindings[psvrp::routes::capacity]{};
+    // Each hand has at most four unique pinch slots. Also publish a
+    // hand-specific alias so a paired profile can give them different types.
+    Binding bindings[psvrp::routes::capacity+4]{};
     uint32_t count=0;
     int stickSlot=-1;
     bool requireOpen=false;
@@ -134,6 +161,14 @@ public:
                 ((device==psvrp::routes::Left && !strcmp(source.path,"psvrp_left_move")) ||
                  (device==psvrp::routes::Right && !strcmp(source.path,"psvrp_move"))))
                 stickSlot=int(i);
+            if (source.kind==psvrp::routes::PinchStick || source.kind==psvrp::routes::PinchTrigger) {
+                auto alias=source;
+                sprintf_s(alias.path,"psvrp_%s_%s",device==psvrp::routes::Left?"left":"right",source.path+6);
+                Binding separate{};
+                separate.slot=i;
+                if (separate.create(props,alias)) bindings[count++]=separate;
+                else VRDriverLog()->Log("psvrp_pro: failed to register hand-specific pinch");
+            }
             Binding binding{};
             binding.slot=i;
             if (binding.create(props,source)) bindings[count++]=binding;
@@ -182,6 +217,10 @@ public:
                 binding.first.set(stick.x);
                 binding.second.set(stick.y);
                 continue;
+            }
+            if (layout->slots[index].kind==psvrp::routes::PinchStick && sample) {
+                if (!device || menu) binding.blocked=true;
+                else if (!values || values[0]!=1) binding.blocked=false;
             }
             binding.publish(layout->slots[index],values,device,input);
         }

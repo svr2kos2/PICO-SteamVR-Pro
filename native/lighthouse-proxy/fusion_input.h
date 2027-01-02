@@ -60,7 +60,7 @@ struct LaserTrigger {
 struct Hand {
     Props props{};
     uint32_t id=k_unTrackedDeviceIndexInvalid;
-    Handle haptic{},skeleton{},stickX{},stickY{};
+    Handle haptic{},skeleton{};
     InputLayout layout{}; // The selected profile owns its component span and paths.
     std::vector<Control> controls;
     std::optional<Bones> physicalBones[2];
@@ -83,8 +83,6 @@ struct Hand {
             const auto error=c.kind==Kind::Button?api->CreateBooleanComponent(props,c.path,&h):
                 api->CreateScalarComponent(props,c.path,&h,VRScalarType_Absolute,units);
             if (error || !h) return false;
-            if (c.role==Role::StickX) stickX=h;
-            if (c.role==Role::StickY) stickY=h;
         }
         if (layout.haptic && (api->CreateHapticComponent(props,layout.haptic,&haptic) || !haptic)) return false;
         return !api->CreateSkeletonComponent(props,skeletons[side],side?"/skeleton/hand/right":"/skeleton/hand/left",
@@ -155,15 +153,6 @@ class Channels {
             }
         }
     }
-    // Write only the emitted vector. controls[] remains the physical
-    // driver's cache for pickup, replay and the next real axis update.
-    // VRChat binds position to move/rotate and touch to a separate gesture.
-    void stick(const Hand& hand,float x,float y) {
-        if (!hand.props || hand.physical || !hand.stickX || !hand.stickY) return;
-        if (!(std::abs(x)<=1.f && std::abs(y)<=1.f)) x=y=0.f;
-        pending.emplace_back(Kind::Axis,hand.stickX,x);
-        pending.emplace_back(Kind::Axis,hand.stickY,y);
-    }
 public:
     void configure(IVRDriverInput* api,ControllerObservation* learner) { real=api; observation=learner; }
     void onPress(void* ctx,void (*fn)(void*,int)) {
@@ -188,10 +177,7 @@ public:
     void reset(int side,bool deactivate) {
         std::unique_lock guard(lock);
         auto& hand=hands[side];
-        // Repeated disconnected physical poses must not cancel a live optical
-        // stick. Deactivation, in contrast, releases either source.
-        if (hand.physical) switchTo(hand,false);
-        else if (deactivate) stick(hand,0,0);
+        switchTo(hand,false);
         if (deactivate) hand={};
         else {
             hand.trigger={};
@@ -203,11 +189,6 @@ public:
     void select(int side,bool physical) {
         std::unique_lock guard(lock);
         switchTo(hands[side],physical);
-        flush(guard);
-    }
-    void joystick(int side,float x,float y) {
-        std::unique_lock guard(lock);
-        stick(hands[side],x,y);
         flush(guard);
     }
     bool pressed(int side) const {
@@ -404,7 +385,6 @@ public:
     void deactivate(int side) { state.reset(side,true); }
     void disconnect(int side) { state.reset(side,false); }
     void select(int side,bool physical) { state.select(side,physical); }
-    void joystick(int side,float x,float y) { state.joystick(side,x,y); }
     bool pressed(int side) const { return state.pressed(side); }
     unsigned buttonState() const { return state.buttonState(); }
     struct Trigger { bool down{}; uint64_t sequence{}; };

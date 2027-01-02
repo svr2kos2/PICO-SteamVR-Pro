@@ -363,14 +363,20 @@ public:
         // returning from occlusion must never become a synthetic pinch.
         const bool valid=custom && hand && sample && palm.poseIsValid;
         const auto request=valid ? sample->capture(side?routes::Right:routes::Left) : 0u;
+        bool fingerDown=false;
+        if (valid) for (uint32_t i=0;i<sample->count;++i) {
+            const auto& s=sample->slots[i];
+            if (s.device==(side?routes::Right:routes::Left) &&
+                (s.kind==routes::PinchStick || s.kind==routes::PinchTrigger) && s.pressed()) fingerDown=true;
+        }
         const bool pinchEdge=openAt && now>=openAt && now-openAt<=95 &&
-                             (request==routes::Index || request==routes::Lock);
+                             (fingerDown || request==routes::Index || request==routes::Lock);
         refresh(lock,now,false,false,fresh,pinchEdge);
         if (!usingPhysical && pinchEdge) {
             routesOut.blockStickUntilOpen(false);
             source.handoff=openWithGaze;
         }
-        if (usingPhysical && selection.separating() && valid && !request) {
+        if (usingPhysical && selection.separating() && valid && !request && !fingerDown) {
             openAt=now;
             openWithGaze=Dashboard::usable(*frame,side);
         } else openAt=0;
@@ -407,10 +413,8 @@ public:
         const auto pointer=laser.update(optical,sample,now,control);
         const auto stick=routesOut.update(matched?sample:nullptr,matched?&frame->hands[side].joints[0]:nullptr,
                                           pointer,control.managed,control.menu);
-        // SteamVR already binds the physical thumbstick to Dashboard scroll.
-        // Never feed both that binding and our scroll actions at once.
+        // Game actions use only the gesture sources bound by SteamVR.
         scroll.update(control.menu ? stick : pvr::DeviceRoutes::Stick{});
-        input->joystick(side,control.menu?0.f:stick.x,control.menu?0.f:stick.y);
         if (!releasing) laser.releaseIfIdle(pointer.valid);
         return laser.pinching() || pointer.locked;
     }

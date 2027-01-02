@@ -292,11 +292,15 @@ impl Launch {
             lighthouse::Setup::default()
         };
         fusion.require_proxy(proxy_enabled);
+        let pair = (hands && driver.join("resources/input/left_profile.json").is_file())
+            .then(|| paired::prepare(driver, &config))
+            .transpose()?;
         let routes = fusion.profile.is_some_and(|profile| {
             fusion_profile::stage(
                 runtime,
                 driver,
                 profile,
+                pair.as_ref().map(|_| config.as_path()),
                 fusion.states.map(|s| {
                     matches!(
                         s,
@@ -323,9 +327,10 @@ impl Launch {
             && fusion
                 .profile
                 .is_some_and(|p| p.controller_type == "knuckles");
-        let editor = hands
-            && driver.join("resources/input/left_profile.json").is_file()
-            && paired::stage(driver, &config, runtime, &mut paths, index_routes)?;
+        let editor = match pair {
+            Some(pair) => paired::register(driver, &pair, runtime, &mut paths, index_routes)?,
+            None => false,
+        };
         if index_routes && !editor {
             eprintln!("Offline gesture editor unavailable: Windows Mixed Reality driver present");
         }

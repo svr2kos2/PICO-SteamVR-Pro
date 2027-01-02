@@ -44,16 +44,6 @@ export function mergeGestures(profile, base, actions, edits) {
           assert(name.startsWith(set.toLowerCase() + "/in/") && outputs.has(name), name);
         }
         const sources = ((result.bindings[set] ??= {}).sources ??= []);
-        // The fused driver already feeds palm movement to the Index stick.
-        // Never double-bind that axis or silently change its physical mapping.
-        if (key === `/input/${prefix}move`) {
-          const equivalent = sources.some(s => s.path === root + "/input/thumbstick" &&
-            s.mode === source.mode && isDeepStrictEqual(s.inputs?.position, source.inputs.position) &&
-            Object.keys(source.inputs).length === 1 && source.inputs.position &&
-            !Object.keys(source.parameters ?? {}).length);
-          assert(equivalent, "Custom palm movement needs separate stick routing");
-          continue;
-        }
         const translated = { ...source, path: root + target };
         if (sources.some(s => isDeepStrictEqual(s, translated))) continue;
         assert(!sources.some(s => s.path === translated.path && s.mode === translated.mode),

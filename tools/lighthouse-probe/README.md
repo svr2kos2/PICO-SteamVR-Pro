@@ -12,7 +12,7 @@ PSVRP 启动个人 SteamVR 环境时自动加载 Lighthouse 代理（私有实�
 node .\tools\lighthouse-probe\fusion-bindings.mjs .\target\binding-preview .\fusion_profile.json .\index.json .\actions.json .\left.json .\right.json
 ```
 
-工具生成一份 `fusion_profile.json` 和它引用的 `fusion_game.json`，不会选择、上传或覆盖游戏绑定。每次都用原始 Index 文件作底稿。测试只合并手势输入，保留原有位姿、骨骼、摇杆和按键。游戏捏合使用独立于仪表盘的原始输入。组合键和自定义掌心摇杆映射暂不支持。游戏自带绑定和个人绑定可能优先于驱动默认绑定，生成文件不能证明游戏已经采用它。
+工具生成一份 `fusion_profile.json` 和它引用的 `fusion_game.json`，不会选择、上传或覆盖游戏绑定。每次都用原始 Index 文件作底稿。测试只合并手势输入，保留原有位姿、骨骼、摇杆和按键。游戏捏合使用独立于仪表盘的原始输入。手掌摇杆保留自己的输入路径，组合键暂不支持。游戏自带绑定和个人绑定可能优先于驱动默认绑定，生成文件不能证明游戏已经采用它。
 
 ## 加载诊断代理
 

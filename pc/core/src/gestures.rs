@@ -1,5 +1,6 @@
 //! Gesture declarations, input graph and SteamVR routing.
 //! Only the hand worker executes recognition. Video and audio never wait on it.
+mod options;
 mod passthrough;
 mod routing;
 #[cfg(test)]
@@ -29,11 +30,9 @@ use wasm::Processor;
 
 const MAX_MODULES: usize = 8;
 const MAX_OUTPUTS: usize = 12;
-const CONFIG_VERSION: u64 = 4;
+const CONFIG_VERSION: u64 = 6;
 const SWIPES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/swipes.wasm"));
-const MIDDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/middle.wasm"));
-
-const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.wasm"));
+const PINCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pinch.wasm"));
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +43,7 @@ enum Kind {
     Joystick = 3,
     Trackpad = 4,
     Pose = 5,
+    Pinch = 6,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +61,10 @@ struct Manifest {
     name: String,
     #[serde(default)]
     inputs: Vec<Output>,
+    #[serde(default)]
+    settings: Vec<options::Setting>,
+    #[serde(default)]
+    ui: Option<options::Layout>,
     outputs: Vec<Output>,
 }
 
@@ -83,6 +87,15 @@ impl Manifest {
         {
             return Err("手势模块需要 v2 声明、有效的标识和名称以及 1 至 12 个输出。".into());
         }
+        options::resolve(&self.settings, &BTreeMap::new())?;
+        if let Some(ui) = &self.ui {
+            ui.validate(&self.settings)?;
+        }
+        if self.inputs.iter().any(|o| o.kind == Kind::Pinch)
+            || (self.id != "psvrp.pinch" && self.outputs.iter().any(|o| o.kind == Kind::Pinch))
+        {
+            return Err("复合捏合端口仅供内置模块使用。".into());
+        }
         for ports in [&self.inputs, &self.outputs] {
             for (i, o) in ports.iter().enumerate() {
                 if !valid_id(&o.id)
@@ -104,54 +117,109 @@ impl Manifest {
 struct Entry {
     id: String,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    settings: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wasm: Option<String>,
 }
 fn defaults() -> Vec<Entry> {
-    vec![
-        Entry {
-            id: "psvrp.swipes".into(),
-            enabled: true,
-            wasm: None,
-            bindings: BTreeMap::from([
-                ("down".into(), vec!["steamvr.left".into()]),
-                ("up".into(), vec!["steamvr.left".into()]),
-            ]),
-        },
-        Entry {
-            id: "psvrp.middle".into(),
-            enabled: true,
-            wasm: None,
-            bindings: BTreeMap::from([
-                ("pinch".into(), vec!["steamvr.right".into()]),
-                ("movement".into(), vec!["steamvr.right".into()]),
-                ("left_pinch".into(), vec!["steamvr.left".into()]),
-                ("left_movement".into(), vec!["steamvr.left".into()]),
-            ]),
-        },
-        Entry {
-            id: "psvrp.index".into(),
-            enabled: true,
-            wasm: None,
-            bindings: BTreeMap::from([
-                ("pinch".into(), vec!["steamvr.right".into()]),
-                ("strength".into(), vec!["steamvr.right".into()]),
-                ("left_pinch".into(), vec!["steamvr.left".into()]),
-                ("left_strength".into(), vec!["steamvr.left".into()]),
-            ]),
-        },
-    ]
+    let mut swipes = Entry {
+        id: "psvrp.swipes".into(),
+        enabled: true,
+        settings: BTreeMap::new(),
+        wasm: None,
+        bindings: BTreeMap::new(),
+    };
+    let mut pinch = Entry {
+        id: "psvrp.pinch".into(),
+        ..swipes.clone()
+    };
+    for (prefix, swipe, hand) in [
+        ("left_", "", "steamvr.left"),
+        ("", "right_", "steamvr.right"),
+    ] {
+        for key in ["up", "down"] {
+            swipes
+                .bindings
+                .insert(format!("{swipe}{key}"), vec![hand.into()]);
+        }
+        for key in ["index", "middle", "ring", "little", "movement", "strength"] {
+            pinch
+                .bindings
+                .insert(format!("{prefix}{key}"), vec![hand.into()]);
+        }
+    }
+    vec![swipes, pinch]
+}
+
+fn migrate(entries: &mut Vec<Entry>) -> Result<(), String> {
+    if entries.len() < 3
+        || entries[0].id != "psvrp.swipes"
+        || entries[1].id != "psvrp.middle"
+        || entries[2].id != "psvrp.index"
+        || entries[..3].iter().any(|e| e.wasm.is_some())
+    {
+        return Err("旧版手势配置无效。".into());
+    }
+    let mut bundled = defaults();
+    let mut combined = bundled.pop().unwrap();
+    for (key, to) in bundled.remove(0).bindings {
+        if key.starts_with("right_") {
+            entries[0].bindings.entry(key).or_insert(to);
+        }
+    }
+    combined.enabled = entries[1].enabled || entries[2].enabled;
+    for (old, finger, axis) in [
+        (&entries[1], "middle", "movement"),
+        (&entries[2], "index", "strength"),
+    ] {
+        combined
+            .settings
+            .insert(format!("{finger}_enabled"), json!(old.enabled));
+        for side in ["left_", ""] {
+            for (before, after) in [("pinch", finger), (axis, axis)] {
+                let targets = old
+                    .bindings
+                    .get(&format!("{side}{before}"))
+                    .cloned()
+                    .unwrap_or_default();
+                combined.bindings.insert(format!("{side}{after}"), targets);
+            }
+        }
+    }
+    entries.splice(1..3, [combined]);
+    Ok(())
 }
 
 fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
-    if json.get("version").and_then(Value::as_u64) != Some(CONFIG_VERSION) {
+    let version = json["version"].as_u64();
+    if !matches!(version, Some(4 | 5 | CONFIG_VERSION)) {
         return Err("手势配置版本无效。".into());
     }
     let mut entries: Vec<Entry> =
         serde_json::from_value(json["modules"].take()).map_err(|_| "手势配置无效。".to_string())?;
+    if version == Some(4) {
+        migrate(&mut entries)?;
+    }
+    if version == Some(5) {
+        for entry in entries.iter_mut().filter(|e| e.id == "psvrp.pinch") {
+            for finger in ["index", "middle", "ring", "little"] {
+                if let Some(value) = entry.settings.remove(&format!("{finger}_trigger")) {
+                    for side in ["left", "right"] {
+                        entry
+                            .settings
+                            .insert(format!("{side}_{finger}_trigger"), value.clone());
+                    }
+                }
+            }
+        }
+    }
     // Migrate saved bindings only. New edits still go through strict graph validation.
     for entry in &mut entries {
+        if entry.id == "psvrp.pinch" {
+            entry.settings.remove("legacy_stick");
+        }
         for targets in entry.bindings.values_mut() {
             targets.retain(|id| {
                 !matches!(
@@ -187,7 +255,7 @@ pub struct Pipeline {
 
 impl Pipeline {
     fn compile(entries: &[Entry]) -> Result<Self, String> {
-        if !(3..=MAX_MODULES).contains(&entries.len()) {
+        if !(2..=MAX_MODULES).contains(&entries.len()) {
             return Err("总共可启用或保留 8 个手势模块，请先移除不需要的模块。".into());
         }
         let mut loaded = Vec::new();
@@ -195,15 +263,15 @@ impl Pipeline {
             let bytes;
             let code = match (i, e.id.as_str(), &e.wasm) {
                 (0, "psvrp.swipes", None) => SWIPES,
-                (1, "psvrp.middle", None) => MIDDLE,
-                (2, "psvrp.index", None) => INDEX,
-                (3.., id, Some(source)) if !id.starts_with("psvrp.") => {
+                (1, "psvrp.pinch", None) => PINCH,
+                (2.., id, Some(source)) if !id.starts_with("psvrp.") => {
                     bytes = STANDARD.decode(source).map_err(|_| "模块数据已损坏。")?;
                     &bytes
                 }
                 _ => return Err("模块来源无效或使用了保留标识。".into()),
             };
-            let (manifest, processor) = Processor::load(code)?;
+            let (manifest, mut processor) = Processor::load(code)?;
+            processor.configure(&options::resolve(&manifest.settings, &e.settings)?)?;
             if manifest.id != e.id || entries[..i].iter().any(|a| a.id == e.id) {
                 return Err("模块标识重复或与声明不符。".into());
             }
@@ -256,7 +324,7 @@ impl Pipeline {
                     outputs[index] = signals;
                     self.graph.relay(index, &signals, &mut inputs);
                     for (i, o) in m.manifest.outputs.iter().enumerate() {
-                        let signal = signals[i];
+                        let signal = routing::button(signals[i], o.kind);
                         m.indicators[i].active = signal.active;
                         if signal.active {
                             // Linger only on the panel so short pulses are visible between polls.
@@ -352,12 +420,13 @@ impl Library {
                     .last
                     .is_some_and(|t| t.elapsed() <= Duration::from_millis(420));
                 outputs.push(json!({
-                    "id": o.id, "name": o.name, "kind": o.kind, "targets": e.bindings.get(&o.id).map(Vec::as_slice).unwrap_or_default(),
+                    "id": o.id, "name": o.name, "kind": if o.kind==Kind::Pinch {Kind::Button} else {o.kind}, "targets": e.bindings.get(&o.id).map(Vec::as_slice).unwrap_or_default(),
                     "active": active, "value": if active { s.value } else { 0.0 }
                 }));
             }
             modules.push(json!({
                 "id": e.id, "name": m.manifest.name, "builtin": e.wasm.is_none(),
+                "settings":m.manifest.settings,"ui":m.manifest.ui,"values": e.settings,
                 "enabled": e.enabled, "error": m.error, "outputs": outputs,"inputs":m.manifest.inputs
             }));
         }
@@ -400,6 +469,7 @@ impl Library {
         let mut entries = self.entries.clone();
         entries.push(Entry {
             id: manifest.id,
+            settings: BTreeMap::new(),
             wasm: Some(STANDARD.encode(bytes)),
             enabled: false,
             bindings: BTreeMap::new(),
@@ -440,12 +510,22 @@ impl Library {
             .insert(output, targets);
         self.commit(entries)
     }
+    pub fn configure(&mut self, id: &str, values: BTreeMap<String, Value>) -> Result<(), String> {
+        let mut entries = self.entries.clone();
+        entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or("找不到手势模块。")?
+            .settings = values;
+        self.commit(entries)
+    }
     pub fn reset(&mut self) -> Result<(), String> {
         let mut entries = defaults();
         for entry in self.entries.iter().filter(|e| e.wasm.is_some()) {
             entries.push(Entry {
                 enabled: false,
                 bindings: BTreeMap::new(),
+                settings: BTreeMap::new(),
                 ..entry.clone()
             });
         }

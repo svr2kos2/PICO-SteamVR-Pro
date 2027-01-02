@@ -143,11 +143,7 @@ void controllerLayouts() {
     check(input.CreateBooleanComponent(left,"/input/lever/value",&unused)==VRInputError_WrongType &&
           input.CreateBooleanComponent(left,nullptr,&unused)==VRInputError_InvalidParam,
           "malformed backend registrations");
-    input.joystick(0,.6f,.9f);
-    check(host.values.empty(),"no substitute stick on a controller with no axes");
-    input.joystick(1,-.2f,.7f);
-    check(host.values.size()==2 && host.values.at(host.paths.at({right,"/input/pad/x"}))==-.2f &&
-          host.values.at(host.paths.at({right,"/input/pad/y"}))==.7f,"stick roles independent of path and order");
+    check(host.values.empty(),"no synthetic stick reports");
 
     VRBoneTransform_t bones[31]{};
     bones[30].position.v[0]=.5f;
@@ -307,84 +303,23 @@ void laserTrigger() {
     expect(0,true,6);
 }
 
-void opticalSticks() {
+void physicalSticks() {
     Fake host,old;
     FusionInput input;
     input.configure(&host);
-    input.joystick(0,1,-1);
-    check(host.values.empty(),"no stick before activation");
     check(input.activate(0,left,3,indexInputs) && input.activate(1,right,8,indexInputs),"stick activation");
-    auto* legacy=input.legacy(&old);
     const auto lx=host.paths.at({left,"/input/thumbstick/x"});
-    const auto ly=host.paths.at({left,"/input/thumbstick/y"});
     const auto rx=host.paths.at({right,"/input/thumbstick/x"});
-    const auto ry=host.paths.at({right,"/input/thumbstick/y"});
-    const auto touch=host.paths.at({left,"/input/thumbstick/touch"});
-    const auto click=host.paths.at({left,"/input/thumbstick/click"});
-    auto expect=[&](float x,float y,float u,float v) {
-        check(host.values.at(lx)==x && host.values.at(ly)==y &&
-              host.values.at(rx)==u && host.values.at(ry)==v,"independent thumbstick vectors");
-    };
-    input.onPress(&input,[](void* ctx,int side) {
-        auto& source=*static_cast<FusionInput*>(ctx);
-        check(source.pressed(side),"only physical axes trigger pickup");
-        source.select(side,true);
-    });
-    legacy->UpdateScalarComponent(lx,.1f,0);
-    input.UpdateScalarComponent(ly,-.08f,0);
-    input.UpdateBooleanComponent(touch,true,0);
-    input.joystick(0,-1,.5f);
-    input.joystick(1,.75f,-1);
-    expect(-1,.5f,.75f,-1);
-    check(host.values.size()==4 && host.history.empty() && old.values.empty() &&
-          !input.pressed(0) && !input.pressed(1),"optical sticks emit only position");
-
+    input.legacy(&old)->UpdateScalarComponent(lx,.1f,0);
+    input.UpdateScalarComponent(rx,-.1f,0);
+    check(host.values.empty() && old.values.empty(),"optical hands suppress physical stick updates");
     input.select(0,true);
-    input.joystick(0,1,1);
-    expect(.1f,-.08f,.75f,-1);
-    check(host.values.at(touch) && !host.values.at(click),"real touch restored without click");
+    check(host.values.at(lx)==.1f && !host.values.contains(rx),"replay only the selected controller");
+    input.select(1,true);
     input.select(0,false);
-    expect(0,0,.75f,-1);
-    check(!host.values.at(touch),"real touch cleared on handoff");
-    input.joystick(0,.3f,.9f);
-    legacy->UpdateScalarComponent(lx,-.85f,0);
-    expect(-.85f,-.08f,.75f,-1);
-    check(input.pressed(0),"real stick can still take over");
-    input.disconnect(0);
-    expect(0,0,.75f,-1);
-    input.joystick(0,1,1);
-    input.disconnect(0);
-    expect(1,1,.75f,-1);
-    input.select(0,true);
-    expect(0,0,.75f,-1);
-    check(!input.pressed(0) && !host.values.at(touch),"disconnected physical cache cleared");
-    input.select(0,false);
-
-    input.joystick(1,0,0);
-    expect(0,0,0,0);
-    input.joystick(1,1,-1);
-    input.joystick(1,std::numeric_limits<float>::quiet_NaN(),1);
-    expect(0,0,0,0);
-    input.joystick(1,1,-1);
-    input.joystick(1,-1,1.1f);
-    expect(0,0,0,0);
-
-    // The physical stick takes over while the first optical axis is being
-    // delivered. The remaining optical axis cannot overwrite the handoff.
-    host.reenter=[&] { legacy->UpdateScalarComponent(ly,-.9f,0); };
-    input.joystick(0,.3f,.8f);
-    expect(0,-.9f,0,0);
-    input.disconnect(0);
-    std::thread optical([&] {
-        for (int i=0;i<200;++i) input.joystick(0,-1,1);
-    });
-    for (int i=0;i<200;++i) input.select(0,(i&1)!=0);
-    optical.join();
-    expect(0,0,0,0);
-    input.joystick(1,.2f,-.3f);
-    input.deactivate(1);
-    input.joystick(1,1,-1);
-    expect(0,0,0,0);
+    check(!host.values.at(lx) && host.values.at(rx)==-.1f,"neutralize on handoff");
+    input.disconnect(1);
+    check(!host.values.at(rx),"release physical stick on disconnect");
 }
 
 void run() {
@@ -500,7 +435,7 @@ int main() try {
     controllerLayouts();
     estimatedSkeleton();
     laserTrigger();
-    opticalSticks();
+    physicalSticks();
     run();
     std::puts("Controller fusion input tests passed");
     return 0;

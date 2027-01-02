@@ -228,8 +228,13 @@ mod tests {
             } else {
                 "expired"
             };
-            let body=json!({"controller_type":TYPE,"save_type":mode,"app_key":"steam.app.123",
-                "binding":{"app_key":"steam.app.123","controller_type":kind,"category":"steamvr_input","bindings":{},"revision":seq}}).to_string();
+            let app = match seq {
+                4 => super::super::DASH,
+                5 => "openvr.component.other",
+                _ => "steam.app.123",
+            };
+            let body=json!({"controller_type":TYPE,"save_type":mode,"app_key":app,
+                "binding":{"app_key":app,"controller_type":kind,"category":"steamvr_input","bindings":{},"revision":seq}}).to_string();
             use tungstenite::client::IntoClientRequest;
             let mut req = format!("ws://localhost/{path}?{seq}")
                 .into_client_request()
@@ -252,10 +257,13 @@ mod tests {
         assert!(!send(local, true, 2, "autosave", "knuckles")?);
         assert!(send(local, true, 2, "autosave", TYPE)?);
         assert!(send(local, true, 4, "autosave", TYPE)?);
+        assert!(!send(local, true, 5, "autosave", TYPE)?);
         assert!(!send(local, true, 3, "autosave", TYPE)?);
         assert!(inbox.take().is_none());
         inbox.pending.as_mut().unwrap().0 -= Duration::from_millis(130);
-        assert_eq!(inbox.take().unwrap()["revision"], 4);
+        let draft = inbox.take().unwrap();
+        assert_eq!(draft["revision"], 4);
+        assert_eq!(draft["app_key"], super::super::DASH);
         assert!(inbox.take().is_none());
         Ok(())
     }

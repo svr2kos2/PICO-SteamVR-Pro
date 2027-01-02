@@ -74,19 +74,31 @@ pub(super) fn destinations(loaded: &[Loaded]) -> Vec<Destination> {
     list
 }
 
+// A composite pinch acts as an ordinary edge for module/control routes.
+// Only the native SteamVR hand receives all five components.
+pub(super) fn button(mut signal: Signal, kind: Kind) -> Signal {
+    if kind == Kind::Pinch {
+        signal.active &= signal.values[0] == 1.;
+        signal.values[1..].fill(0.);
+    }
+    signal
+}
+
 fn component(id: &str, key: &str, kind: Kind, device: u32) -> Component {
     // Built-ins retain recognisable paths. Imported names never become JSON
     // paths directly, and remain stable across reordering and reinstallation.
     let (name, flag) = match (id, key) {
-        ("psvrp.index", "pinch") => ("psvrp_pinch".into(), 1),
-        ("psvrp.index", "strength") => ("psvrp_strength".into(), 0),
-        ("psvrp.index", "left_pinch") => ("psvrp_left_pinch".into(), 1),
-        ("psvrp.index", "left_strength") => ("psvrp_left_strength".into(), 0),
-        ("psvrp.middle", "pinch") => ("psvrp_scroll_lock".into(), 2),
-        ("psvrp.middle", "movement") => ("psvrp_move".into(), 0),
-        ("psvrp.middle", "left_pinch") => ("psvrp_left_scroll_lock".into(), 2),
-        ("psvrp.middle", "left_movement") => ("psvrp_left_move".into(), 0),
+        ("psvrp.pinch", "index") => ("psvrp_pinch".into(), 1),
+        ("psvrp.pinch", "strength") => ("psvrp_strength".into(), 0),
+        ("psvrp.pinch", "left_index") => ("psvrp_left_pinch".into(), 1),
+        ("psvrp.pinch", "left_strength") => ("psvrp_left_strength".into(), 0),
+        ("psvrp.pinch", "middle") => ("psvrp_scroll_lock".into(), 2),
+        ("psvrp.pinch", "movement") => ("psvrp_move".into(), 0),
+        ("psvrp.pinch", "left_middle") => ("psvrp_left_scroll_lock".into(), 2),
+        ("psvrp.pinch", "left_movement") => ("psvrp_left_move".into(), 0),
         ("psvrp.swipes", "down") => ("psvrp_swipe_down".into(), 0),
+        ("psvrp.swipes", "right_down") => ("psvrp_right_swipe_down".into(), 0),
+        ("psvrp.swipes", "right_up") => ("psvrp_right_swipe_up".into(), 0),
         ("psvrp.swipes", "up") => ("psvrp_swipe_up".into(), 0),
         _ => {
             let hash = digest(&SHA256, format!("{id}:{key}:{}", kind as u32).as_bytes());
@@ -113,6 +125,7 @@ pub(super) struct Graph {
     ports: Vec<Vec<(usize, usize, usize)>>,
     controls: Vec<(usize, usize, usize)>,
     origins: Vec<(usize, usize)>,
+    clicks: Vec<(usize, usize)>,
     // Per-hand application buttons remain available when Dashboard routes change.
     pinches: Vec<(usize, usize, usize, u8)>,
     slots: Vec<Option<usize>>,
@@ -128,13 +141,42 @@ impl Graph {
         let mut taken = BTreeSet::new();
         for (i, (e, m)) in entries.iter().zip(loaded).enumerate() {
             for (j, output) in m.manifest.outputs.iter().enumerate() {
-                let bit = match (e.id.as_str(), output.id.as_str()) {
-                    ("psvrp.index", "pinch" | "left_pinch") => 1,
-                    ("psvrp.middle", "pinch" | "left_pinch") => 2,
-                    _ => continue,
+                if output.kind != Kind::Pinch {
+                    continue;
+                }
+                g.clicks.push((i, j));
+                let finger = output.id.trim_start_matches("left_");
+                let side = usize::from(!output.id.starts_with("left_"));
+                if matches!(finger, "index" | "middle") {
+                    g.pinches
+                        .push((i, j, side, if finger == "index" { 1 } else { 2 }));
+                }
+                let target = if side == 0 {
+                    "steamvr.left"
+                } else {
+                    "steamvr.right"
                 };
-                g.pinches
-                    .push((i, j, usize::from(output.id == "pinch"), bit));
+                if matches!(finger, "index" | "middle")
+                    || e.bindings
+                        .get(&output.id)
+                        .is_some_and(|dest| dest.iter().any(|d| d == target))
+                {
+                    let hand = if side == 0 { "left" } else { "right" };
+                    let trigger = e
+                        .settings
+                        .get(&format!("{hand}_{finger}_trigger"))
+                        .is_some_and(|v| v == true);
+                    g.sources.push(Source {
+                        component: Component {
+                            name: format!("psvrp_{finger}_pinch"),
+                            device: side as u32 + 1,
+                            kind: if trigger { 7 } else { 6 },
+                            flags: 0,
+                        },
+                        label: output.name.clone(),
+                    });
+                    g.origins.push((i, j));
+                }
             }
             for (key, targets) in &e.bindings {
                 let (j, o) = m
@@ -144,6 +186,11 @@ impl Graph {
                     .enumerate()
                     .find(|(_, o)| o.id == *key)
                     .ok_or("找不到指定的模块输出。")?;
+                let kind = if o.kind == Kind::Pinch {
+                    Kind::Button
+                } else {
+                    o.kind
+                };
                 if targets.len() > 12 {
                     return Err("每个输出最多连接 12 个目标。".into());
                 }
@@ -154,15 +201,21 @@ impl Graph {
                     let d = g
                         .destinations
                         .iter()
-                        .find(|d| d.id == *id && d.kinds.contains(&o.kind))
+                        .find(|d| d.id == *id && d.kinds.contains(&kind))
                         .ok_or("目标不可用或输入类型不匹配。")?;
                     match d.target {
                         Target::Device(device) => {
+                            if o.kind == Kind::Pinch
+                                && (key.ends_with("ring") || key.ends_with("little"))
+                                && device == if key.starts_with("left_") { 1 } else { 2 }
+                            {
+                                continue;
+                            }
                             if g.sources.len() >= MAX_ROUTES {
                                 return Err("SteamVR 最多支持 96 个输入源。".into());
                             }
                             g.sources.push(Source {
-                                component: component(&e.id, key, o.kind, device),
+                                component: component(&e.id, key, kind, device),
                                 label: format!("{} · {}", m.manifest.name, o.name),
                             });
                             g.origins.push((i, j));
@@ -179,6 +232,9 @@ impl Graph {
                 }
             }
         }
+        if g.sources.len() > MAX_ROUTES {
+            return Err("SteamVR 最多支持 96 个输入源。".into());
+        }
         while g.order.len() < deps.len() {
             let Some(i) = (0..deps.len()).find(|i| deps[*i].is_empty() && !g.order.contains(i))
             else {
@@ -194,9 +250,19 @@ impl Graph {
     }
     pub fn attach(&mut self, session: Option<Vec<Source>>) {
         let active = session.as_ref().unwrap_or(&self.sources);
+        // Both modes use the same signal. Continue feeding the registered
+        // handles until SteamVR picks up the new component type.
         self.slots = active
             .iter()
-            .map(|s| self.sources.iter().position(|x| x.component == s.component))
+            .map(|s| {
+                self.sources.iter().position(|x| {
+                    x.component == s.component
+                        || (matches!(s.component.kind, 6 | 7)
+                            && matches!(x.component.kind, 6 | 7)
+                            && x.component.device == s.component.device
+                            && x.component.name == s.component.name)
+                })
+            })
             .collect();
         self.session = session;
     }
@@ -212,7 +278,14 @@ impl Graph {
         ports: &mut [[Signal; MAX_OUTPUTS]],
     ) {
         for &(j, dst, k) in &self.ports[i] {
-            ports[dst][k] = signals[j];
+            ports[dst][k] = self.digital(i, j, signals[j]);
+        }
+    }
+    fn digital(&self, i: usize, j: usize, s: Signal) -> Signal {
+        if self.clicks.contains(&(i, j)) {
+            button(s, Kind::Pinch)
+        } else {
+            s
         }
     }
     pub fn route(&self, values: &[[Signal; MAX_OUTPUTS]]) -> Frame {
@@ -226,11 +299,15 @@ impl Graph {
         for (s, slot) in self.slots.iter().enumerate() {
             if let Some(j) = *slot {
                 let (m, o) = self.origins[j];
-                f.signals[s] = values[m][o];
+                f.signals[s] = if self.sources[j].component.kind == Kind::Button as u32 {
+                    self.digital(m, o, values[m][o])
+                } else {
+                    values[m][o]
+                };
             }
         }
         for &(m, o, c) in &self.controls {
-            let s = values[m][o];
+            let s = self.digital(m, o, values[m][o]);
             if s.active {
                 if c >= f.controls.len() {
                     f.steps[c - f.controls.len()] = true;

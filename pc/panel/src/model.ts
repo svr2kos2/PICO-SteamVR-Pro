@@ -38,7 +38,23 @@ export type Destination = {
   name: string;
   kinds: GesturePort["kind"][];
 };
+export type GestureSetting = { id: string; name: string } & (
+  { type: "bool"; default: boolean } |
+  { type: "int" | "float"; default: number; min: number; max: number }
+);
+export type GestureValues = Record<string, boolean | number>;
+export type GestureLayout = {
+  hint?: string;
+  grid?: {
+    columns: string[];
+    labels: [string, string];
+    rows: { name: string; ids: string[] }[];
+  };
+};
 export type GestureModule = {
+  ui?: GestureLayout;
+  settings?: GestureSetting[];
+  values?: GestureValues;
   id: string;
   name: string;
   builtin: boolean;
@@ -54,6 +70,7 @@ export type Gestures = {
   error: string | null;
 };
 export type GestureChange =
+  | { command: "configure_gesture"; args: { id: string; values: GestureValues } }
   | { command: "import_gesture" | "reset_gestures"; args?: never }
   | { command: "enable_gesture"; args: { id: string; enabled: boolean } }
   | { command: "remove_gesture"; args: { id: string } }

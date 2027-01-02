@@ -643,7 +643,13 @@ mod tests {
                 assert!(c.components.iter().all(|s| !s.role.starts_with("stick_")));
                 assert!(layout(c).unwrap().contains("\tvr_controller_vive_1_5\t"));
             }
-            super::super::fusion_profile::stage(&runtime, &driver, &plan.profile(), [true, true])?;
+            super::super::fusion_profile::stage(
+                &runtime,
+                &driver,
+                &plan.profile(),
+                None,
+                [true, true],
+            )?;
             Ok(())
         })
     }

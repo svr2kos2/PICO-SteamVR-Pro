@@ -528,6 +528,10 @@ enum Request {
         id: String,
         enabled: bool,
     },
+    ConfigureGesture {
+        id: String,
+        values: std::collections::BTreeMap<String, serde_json::Value>,
+    },
     BindGesture {
         id: String,
         output: String,

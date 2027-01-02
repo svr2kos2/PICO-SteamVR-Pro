@@ -3,6 +3,20 @@
   "alias_info": {},
   "app_key": "openvr.component.vrcompositor",
   "bindings": {
+    "/actions/system": {
+      "sources": [
+        {
+          "mode": "button",
+          "path": "/user/hand/right/input/psvrp_right_swipe_down",
+          "inputs": { "click": { "output": "/actions/system/in/opendashboard" } }
+        },
+        {
+          "mode": "button",
+          "path": "/user/hand/right/input/psvrp_right_swipe_up",
+          "inputs": { "click": { "output": "/actions/system/in/closedashboard" } }
+        }
+      ]
+    },
     "/actions/lasermouse": {
       "poses": [
         {

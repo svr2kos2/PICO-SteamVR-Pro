@@ -5,7 +5,7 @@ pub(super) mod bridge;
 use super::{
     FusionState,
     fusion_profile::binding_uri,
-    paired::{OLD as HANDS, TYPE},
+    paired::{DASH, OLD as HANDS, TYPE},
 };
 use crate::settings::persist;
 use activity::Saves;
@@ -28,18 +28,19 @@ fn invalid() -> io::Error {
     io::Error::other("incompatible SteamVR gesture binding")
 }
 
-pub(super) fn game(app: &str) -> bool {
-    !app.is_empty()
-        && !app.starts_with("openvr.")
-        && !app.starts_with("steam.overlay.")
-        && app != "steam.client"
-        && app
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+pub(super) fn supported(app: &str) -> bool {
+    app == DASH
+        || !app.is_empty()
+            && !app.starts_with("openvr.")
+            && !app.starts_with("steam.overlay.")
+            && app != "steam.client"
+            && app
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 fn checked(binding: &Value, app: &str, controller: &str) -> io::Result<()> {
-    if !game(app)
+    if !supported(app)
         || binding["app_key"] != app
         || binding["controller_type"] != controller
         || !binding["bindings"].is_object()
@@ -64,24 +65,52 @@ fn raw_pinch(side: usize, key: &str) -> Option<&'static str> {
 }
 
 fn merge(profile: &Value, actions: &Value, base: &Value, edits: &[Value; 2]) -> io::Result<Value> {
+    if actions["category"] != "steamvr_input" {
+        return Err(invalid());
+    }
+    compose(profile, Some(actions), base, edits)
+}
+
+// Before vrserver starts there is no action manifest available. The staged
+// Dashboard and live drafts still use the same path translation and filtering.
+fn compose(
+    profile: &Value,
+    actions: Option<&Value>,
+    base: &Value,
+    edits: &[Value; 2],
+) -> io::Result<Value> {
     let app = base["app_key"].as_str().ok_or_else(invalid)?;
-    checked(base, app, INDEX)?;
-    if profile["controller_type"] != INDEX || actions["category"] != "steamvr_input" {
+    let kind = profile["controller_type"].as_str().ok_or_else(invalid)?;
+    checked(base, app, kind)?;
+    if (actions.is_some() && kind != INDEX) || (actions.is_none() && app != DASH) {
         return Err(invalid());
     }
     let mut result = base.clone();
-    for (i, edit) in edits.iter().enumerate() {
+    if app == DASH {
+        // A personal Index copy can have been saved from a previous preview.
+        // Keep physical trigger routing, but take gestures only from the pair.
+        for group in result["bindings"]
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .values_mut()
+        {
+            if let Some(sources) = group.get_mut("sources").and_then(Value::as_array_mut) {
+                sources.retain(|source| {
+                    !source["path"].as_str().is_some_and(|path| {
+                        path.contains("/input/psvrp_") && !path.ends_with("/input/psvrp_primary")
+                    })
+                });
+            }
+        }
+    }
+    for i in if app == DASH { [1, 0] } else { [0, 1] } {
+        let edit = &edits[i];
         if edit.is_null() {
             continue;
         }
         checked(edit, app, HANDS[i])?;
         let side = SIDES[i];
         let root = format!("/user/hand/{side}");
-        let prefix = if i == 0 {
-            "/input/psvrp_left_"
-        } else {
-            "/input/psvrp_"
-        };
         for (set, group) in edit["bindings"].as_object().ok_or_else(invalid)? {
             if !group.is_object() || group["chords"].as_array().is_some_and(|v| !v.is_empty()) {
                 return Err(invalid());
@@ -102,44 +131,69 @@ fn merge(profile: &Value, actions: &Value, base: &Value, edits: &[Value; 2]) -> 
                     .and_then(|s| s.strip_prefix(&root))
                     .filter(|p| p.starts_with("/input/psvrp_"))
                     .ok_or_else(invalid)?;
-                // The fused controller already drives the physical stick.
-                if key.strip_prefix(prefix) == Some("move") {
+                // Dashboard pinches are gated by laser ownership. Game
+                // bindings use the raw edges independently of that arbitration.
+                let target = if app == DASH {
+                    key
+                } else {
+                    raw_pinch(i, key).unwrap_or(key)
+                };
+                if app == DASH && profile["input_source"][key].is_null() {
+                    // A saved binding can reference a disabled module.
                     continue;
                 }
-                let target = raw_pinch(i, key).unwrap_or(key);
                 for path in [key, target] {
                     let input = &profile["input_source"][path];
                     if !input.is_object() || input.get("side").is_some_and(|v| v != side) {
                         return Err(invalid());
                     }
                 }
-                let action_set = actions["action_sets"]
-                    .as_array()
-                    .ok_or_else(invalid)?
-                    .iter()
-                    .find(|v| {
-                        v["name"]
-                            .as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(set))
-                    })
-                    .ok_or_else(invalid)?;
-                let allowed = action_set["actions"].as_array().ok_or_else(invalid)?;
-                for input in inputs.values() {
-                    let out = input["output"].as_str().ok_or_else(invalid)?;
-                    if !out
-                        .to_ascii_lowercase()
-                        .starts_with(&format!("{set}/in/").to_ascii_lowercase())
-                        || !allowed.iter().any(|a| {
-                            a["name"]
+                if let Some(actions) = actions {
+                    let action_set = actions["action_sets"]
+                        .as_array()
+                        .ok_or_else(invalid)?
+                        .iter()
+                        .find(|v| {
+                            v["name"]
                                 .as_str()
-                                .is_some_and(|s| s.eq_ignore_ascii_case(out))
+                                .is_some_and(|name| name.eq_ignore_ascii_case(set))
                         })
-                    {
-                        return Err(invalid());
+                        .ok_or_else(invalid)?;
+                    let allowed = action_set["actions"].as_array().ok_or_else(invalid)?;
+                    for input in inputs.values() {
+                        let out = input["output"].as_str().ok_or_else(invalid)?;
+                        if !out
+                            .to_ascii_lowercase()
+                            .starts_with(&format!("{set}/in/").to_ascii_lowercase())
+                            || !allowed.iter().any(|a| {
+                                a["name"]
+                                    .as_str()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(out))
+                            })
+                        {
+                            return Err(invalid());
+                        }
                     }
                 }
                 let mut translated = source.clone();
                 translated["path"] = json!(format!("{root}{target}"));
+                if app == DASH
+                    && source["mode"] == "scroll"
+                    && key == ["/input/psvrp_left_move", "/input/psvrp_move"][i]
+                {
+                    // The fusion driver supplies already processed scroll axes.
+                    let axis = match set.as_str() {
+                        "/actions/scroll_smooth" => Some("smooth"),
+                        "/actions/scroll_discrete" => Some("steps"),
+                        _ => None,
+                    };
+                    if let (Some(axis), Some(output)) =
+                        (axis, source["inputs"]["scroll"]["output"].as_str())
+                    {
+                        translated = json!({"path":format!("{root}/input/psvrp_{axis}"),
+                            "mode":"joystick","inputs":{"position":{"output":output}}});
+                    }
+                }
                 let list = result["bindings"]
                     .as_object_mut()
                     .ok_or_else(invalid)?
@@ -262,7 +316,7 @@ type Choices = BTreeMap<String, Selection>;
 fn choices(settings: &Value, imports: &Value) -> Choices {
     let mut result = Choices::new();
     for (app, section) in settings.as_object().into_iter().flatten() {
-        if !game(app) {
+        if !supported(app) {
             continue;
         }
         if imports[app].is_string() {
@@ -331,6 +385,69 @@ fn split_edit(app: &str, binding: &Value, fused: [bool; 2]) -> io::Result<[Value
         }
     }
     Ok(edits)
+}
+
+fn dashboard_file(input: &Path) -> io::Result<PathBuf> {
+    let profile = read(&input.join("gestures_profile.json"))?;
+    let file = profile["default_bindings"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .find(|v| v["app_key"] == DASH)
+        .and_then(|v| v["binding_url"].as_str())
+        .filter(|s| s.starts_with("gestures_") && !s.contains(['/', '\\', ':']))
+        .ok_or_else(invalid)?;
+    Ok(input.join(file))
+}
+
+fn dashboard_default(input: &Path) -> io::Result<Value> {
+    read(&dashboard_file(input)?)
+}
+
+pub(super) fn stage_dashboard(
+    input: &Path,
+    config: Option<&Path>,
+    profile: &Value,
+    base: &Value,
+    fused: [bool; 2],
+) -> io::Result<Value> {
+    if let Some(config) = config.filter(|_| profile["controller_type"] == INDEX) {
+        let settings = match read(&config.join("steamvr.vrsettings")) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(_) => return Ok(base.clone()),
+        };
+        let selected = choices(&settings, &Value::Null).remove(DASH);
+        let pair = match selected {
+            Some(Selection::Saved(ref uri, _))
+                if uri.starts_with("file:")
+                    && uri.rsplit('/').next()
+                        == dashboard_file(input)?.file_name().and_then(|n| n.to_str()) =>
+            {
+                Some(dashboard_default(input)?)
+            }
+            Some(Selection::Saved(uri, _) | Selection::Draft(uri, _)) => {
+                // Never fill holes in a personal binding with template actions.
+                // An uncached selection can be resolved after SteamVR starts.
+                super::paired::cached(config, DASH, TYPE, &uri)
+            }
+            _ => Some(dashboard_default(input)?),
+        };
+        let Some(pair) = pair else {
+            return Ok(base.clone());
+        };
+        // A stale personal item must not disable the entire fused controller.
+        return Ok(split_edit(DASH, &pair, fused)
+            .and_then(|edits| compose(profile, None, base, &edits))
+            .unwrap_or_else(|_| base.clone()));
+    }
+    let mut edits = [Value::Null, Value::Null];
+    for (i, file) in ["menu.json", "laser.json"].into_iter().enumerate() {
+        if fused[i] {
+            edits[i] = read(&input.join(file))?;
+        }
+    }
+    compose(profile, None, base, &edits)
 }
 
 // Saved Workshop items can be updated under an unchanged URL. Observe the
@@ -499,9 +616,10 @@ impl Mirror {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(invalid)?;
-        if !game(app) || actions["category"] != "steamvr_input" {
+        if !supported(app) || actions["category"] != "steamvr_input" {
             return Err(invalid());
         }
+        let dashboard = app == DASH;
         let live = matches!(selection, Selection::Live(_));
         let edits = match selection {
             Selection::Live(draft) => split_edit(app, draft, self.fused)?,
@@ -521,13 +639,23 @@ impl Mirror {
                 }
                 split_edit(app, &draft, self.fused)?
             }
+            Selection::Default if dashboard => {
+                split_edit(app, &dashboard_default(&self.input)?, self.fused)?
+            }
             Selection::Default => [Value::Null, Value::Null],
             Selection::Saved(uri, _) => {
                 if current[TYPE] != *uri {
                     return Err(invalid());
                 }
                 ensure_stable()?;
-                split_edit(app, &self.steam.load(app, TYPE, uri)?, self.fused)?
+                let local = dashboard
+                    .then(|| super::paired::cached(&self.config, app, TYPE, uri))
+                    .flatten();
+                let binding = match local {
+                    Some(value) => value,
+                    None => self.steam.load(app, TYPE, uri)?,
+                };
+                split_edit(app, &binding, self.fused)?
             }
             Selection::Imported => {
                 let imports = read(&self.input.join("gestures_imports.json"))?;
@@ -547,7 +675,9 @@ impl Mirror {
         ensure_stable()?;
         let ours = previous["uri"] == selected;
         let unchanged = previous["edits"].as_array().is_some_and(|v| *v == edits);
-        if unchanged {
+        // Old merged files omitted explicit palm axes. Refresh our own
+        // cached selection once, leaving manual Index selections alone.
+        if !dashboard && unchanged && (!ours || previous["gesture_axes"] == true) {
             // Respect an explicit switch back to a stock or personal Index
             // binding. Do not continuously force our selection on the user.
             self.profile(
@@ -560,7 +690,7 @@ impl Mirror {
             )?;
             return Ok(None);
         }
-        if !ours && edits.iter().all(Value::is_null) {
+        if !dashboard && !ours && edits.iter().all(Value::is_null) {
             self.profile(app, None)?;
             return Ok(Some(Value::Null));
         }
@@ -571,11 +701,23 @@ impl Mirror {
         };
         // Avoid requesting a Workshop reload on every edit when the local
         // file still matches the last verified Index base.
-        let cached = (ours || live)
+        let staged =
+            dashboard && base_uri == binding_uri(&self.input.join("fusion_dashboard.json"))?;
+        if dashboard
+            && base_uri
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("fusion_game_"))
+        {
+            // A lost cache must never turn a generated preview into the physical base.
+            return Err(invalid());
+        }
+        let cached = (ours || live || dashboard)
             .then(|| super::paired::cached(&self.config, app, INDEX, base_uri))
             .flatten()
-            .filter(|b| !ours || *b == previous["base"]);
-        let base = match cached {
+            .filter(|b| dashboard || !ours || *b == previous["base"]);
+        let mut base = match cached {
+            _ if staged => read(&self.input.join("fusion_dashboard_base.json"))?,
             Some(base) => base,
             // Never start a Workshop load while the editor is saving.
             None if live && ours && !base_uri.starts_with("vr-input-workshop://") => {
@@ -588,8 +730,28 @@ impl Mirror {
             }
         };
         let profile = read(&self.input.join("fusion_profile.json"))?;
+        if dashboard && !staged {
+            super::fusion_profile::adapt_pointer(
+                &mut base,
+                &super::controllers::INDEX,
+                self.fused,
+                false,
+            )?;
+        }
         let mut merged = merge(&profile, &actions, &base, &edits)?;
-        let (uri, file) = if merged == base {
+        // Reuse the boot file only when it exactly matches this selection.
+        // An empty Dashboard gesture map still needs the physical pointer.
+        let (uri, file) = if staged
+            && read(&self.input.join("fusion_dashboard.json"))?["bindings"] == merged["bindings"]
+        {
+            if selected == base_uri {
+                return Ok(None);
+            }
+            (
+                base_uri.to_owned(),
+                Some("fusion_dashboard.json".to_owned()),
+            )
+        } else if !dashboard && merged == base {
             if live && base_uri.starts_with("vr-input-workshop://") {
                 return Err(io::Error::other("defer Workshop restore until saved"));
             }
@@ -600,7 +762,7 @@ impl Mirror {
                 base["name"].as_str().unwrap_or("Index")
             ));
             ensure_stable()?;
-            let (uri, file) = self.preview(app, &merged, live)?;
+            let (uri, file) = self.preview(app, &merged, live || dashboard)?;
             (uri, Some(file))
         };
         if uri != selected {
@@ -653,7 +815,7 @@ impl Mirror {
             }
         }
         Ok(Some(if file.is_some() {
-            json!({"base_uri":base_uri,"base":base,"uri":uri,"file":file,"edits":edits})
+            json!({"base_uri":base_uri,"base":base,"uri":uri,"file":file,"edits":edits,"gesture_axes":true})
         } else {
             Value::Null
         }))
@@ -706,11 +868,17 @@ impl Worker {
                 let mut pending = Pending::default();
                 // Also reconcile a binding cleared while PSVRP was stopped.
                 let imports = read(&mirror.input.join("gestures_imports.json")).unwrap_or_default();
-                for app in saved.as_object().unwrap().keys().filter(|app| game(app)) {
+                for app in saved
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .filter(|app| supported(app))
+                {
                     pending.applied.insert(app.clone(), Selection::Reconcile);
                 }
                 let mut last = None;
                 let mut current = Choices::new();
+                let mut dashboard_index = Value::Null;
                 // The managed core has no stderr. Keep timing and outcomes
                 // in the private session directory, never the body or URL.
                 let trace = logs.join("psvrp_gesture_preview.txt");
@@ -764,6 +932,14 @@ impl Worker {
                             continue;
                         }
                         current = choices(&data, &imports);
+                        let index =
+                            &data[DASH][super::controllers::INDEX.dashboard.current_binding];
+                        if *index != dashboard_index {
+                            dashboard_index = index.clone();
+                            if *index != saved[DASH]["uri"] {
+                                pending.applied.insert(DASH.into(), Selection::Reconcile);
+                            }
+                        }
                         last = Some(stamp);
                     }
                     for hands in current.values_mut() {
@@ -844,7 +1020,7 @@ impl Worker {
                             report(&format!("deferred {app}: {e}"));
                             continue;
                         }
-                        Err(e) => eprintln!("PSVRP gesture binding for {app}: {e}"),
+                        Err(e) => report(&format!("failed {app}: {e}")),
                     }
                     if live {
                         // A preview never counts as a confirmed save. Reconcile
@@ -898,17 +1074,50 @@ mod tests {
     }
 
     #[test]
+    fn explicit_gesture_axes_do_not_modify_physical_stick_bindings() {
+        let axis = |name: &str| {
+            json!({"path":format!("/user/hand/left/input/{name}"),"mode":"joystick",
+            "inputs":{"position":{"output":"/actions/main/in/move"}}})
+        };
+        let base = binding(INDEX, json!([axis("thumbstick")]));
+        let mut actions = actions();
+        actions["action_sets"][0]["actions"] = json!([{"name":"/actions/main/in/move"}]);
+        let mut profile = profile();
+        for name in [
+            "psvrp_left_move",
+            "psvrp_left_middle_pinch",
+            "psvrp_left_index_pinch",
+        ] {
+            profile["input_source"][format!("/input/{name}")] =
+                json!({"side":"left","type":"joystick"});
+            let edits = [binding(HANDS[0], json!([axis(name)])), Value::Null];
+            let merged = merge(&profile, &actions, &base, &edits).unwrap();
+            assert_eq!(
+                merged["bindings"]["/actions/main"]["sources"],
+                json!([axis("thumbstick"), axis(name)])
+            );
+        }
+        assert_eq!(
+            merge(&profile, &actions, &base, &[Value::Null, Value::Null]).unwrap(),
+            base
+        );
+    }
+    #[test]
     fn selection_filters_and_gesture_validation() {
         let settings = json!({
             APP:{"psvrp_gestures_250820_CurrentURL_steamvrinput":"saved",
                  "psvrp_pro_right_250820_CurrentURL_steamvrinput":"right"},
             "steam.app.2":{"psvrp_gestures_250820_AutosaveURL_steamvrinput":"draft"},
-            "openvr.component.vrcompositor":{"psvrp_gestures_250820_CurrentURL_steamvrinput":"menu"},
+            DASH:{"psvrp_gestures_250820_CurrentURL_steamvrinput":"menu"},
+            "openvr.component.other":{"psvrp_gestures_250820_CurrentURL_steamvrinput":"ignored"},
             "steam.app.3":{"psvrp_gestures_250820_CurrentURL_legacy":"legacy"}
         });
         assert_eq!(
             choices(&settings, &Value::Null),
-            BTreeMap::from([(APP.into(), Selection::Saved("saved".into(), None))])
+            BTreeMap::from([
+                (APP.into(), Selection::Saved("saved".into(), None)),
+                (DASH.into(), Selection::Saved("menu".into(), None))
+            ])
         );
         let base = binding(INDEX, json!([source("a")]));
         let mut edits = [
@@ -953,6 +1162,130 @@ mod tests {
         assert!(one[0].is_null());
         assert_eq!(one[1], edits[1]);
         assert!(split_edit(APP, &base, [true, true]).is_err());
+    }
+
+    #[test]
+    fn dashboard_uses_the_selected_pair_even_when_all_swipes_are_removed() -> io::Result<()> {
+        use super::super::{controllers, fusion_profile, paired};
+        let root = std::env::temp_dir().join(format!("psvrp-dash-{}", std::process::id()));
+        let config = root.join("config");
+        let driver = root.join("driver");
+        let input = driver.join("resources/input");
+        let runtime = root.join("runtime");
+        let workshop = root.join("steamapps/workshop/content/250820/42");
+        fs::create_dir_all(&config)?;
+        fs::create_dir_all(&workshop)?;
+        fusion_profile::fixture(&runtime, &driver)?;
+        paired::prepare(&driver, &config)?;
+        let default = dashboard_default(&input)?;
+        let mut personal = default.clone();
+        let system = "/actions/system";
+        let list = personal["bindings"][system]["sources"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(list.len(), 4);
+        list.retain(|s| s["path"].as_str().unwrap().starts_with("/user/hand/left/"));
+        let item = workshop.join("binding.bin");
+        persist(&personal, &item)?;
+        persist(
+            &json!({DASH:{"psvrp_gestures_250820_CurrentURL_steamvrinput":"vr-input-workshop://42"}}),
+            &config.join("steamvr.vrsettings"),
+        )?;
+        let stage = || {
+            fusion_profile::stage(
+                &runtime,
+                &driver,
+                &controllers::INDEX,
+                Some(&config),
+                [true; 2],
+            )?;
+            read(&input.join("fusion_dashboard.json"))
+        };
+        let boot = stage()?;
+        assert_eq!(
+            boot["bindings"][system]["sources"],
+            personal["bindings"][system]["sources"]
+        );
+        assert_eq!(
+            boot["bindings"][system]["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let base = read(&input.join("fusion_dashboard_base.json"))?;
+        let profile = read(&input.join("fusion_profile.json"))?;
+        assert!(
+            base["bindings"][system]["sources"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(boot.to_string().contains("/input/psvrp_left_pinch"));
+        assert!(!boot.to_string().contains("/input/psvrp_index_pinch"));
+        assert!(boot.to_string().contains("/input/psvrp_smooth"));
+        let mut changed = personal.clone();
+        changed["bindings"][system]["sources"] = json!([]);
+        persist(&changed, &item)?;
+        let cleared = stage()?;
+        assert_eq!(cleared["bindings"][system], base["bindings"][system]);
+        assert_eq!(
+            cleared["bindings"]["/actions/lasermouse"],
+            boot["bindings"]["/actions/lasermouse"]
+        );
+        changed["bindings"] = json!({});
+        persist(&changed, &item)?;
+        assert_eq!(stage()?, base);
+        assert_eq!(
+            compose(&profile, None, &boot, &[Value::Null, Value::Null])?,
+            base
+        );
+        let right_only = split_edit(DASH, &default, [false, true])?;
+        let right = compose(&profile, None, &base, &right_only)?;
+        assert_eq!(
+            right["bindings"][system]["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(right.to_string().contains("psvrp_right_swipe_down"));
+        assert!(!right.to_string().contains("/input/psvrp_swipe_down"));
+        assert_eq!(dashboard_default(&input)?, default);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    #[ignore = "replay local paired Dashboard selection and getactions snapshot in an isolated driver"]
+    fn offline_dashboard() -> io::Result<()> {
+        let lab = PathBuf::from(std::env::var_os("PSVRP_DASHBOARD_FIXTURES").unwrap());
+        let driver = lab.join("driver");
+        let input = driver.join("resources/input");
+        let runtime = PathBuf::from(std::env::var_os("PSVRP_DASHBOARD_RUNTIME").unwrap());
+        super::super::paired::prepare(&driver, &lab.join("config"))?;
+        super::super::fusion_profile::stage(
+            &runtime,
+            &driver,
+            &super::super::controllers::INDEX,
+            Some(&lab.join("config")),
+            [true; 2],
+        )?;
+        let base = read(&input.join("fusion_dashboard_base.json"))?;
+        let profile = read(&input.join("fusion_profile.json"))?;
+        let actions = read(&lab.join("actions.json"))?;
+        let draft = read(&lab.join("personal.json"))?;
+        let apply = |v: &Value| merge(&profile, &actions, &base, &split_edit(DASH, v, [true; 2])?);
+        let result = apply(&draft)?;
+        assert_eq!(result, read(&input.join("fusion_dashboard.json"))?);
+        assert_ne!(result, base);
+        let mut cleared = draft.clone();
+        cleared["bindings"] = json!({});
+        assert_eq!(apply(&cleared)?, base);
+        persist(
+            &apply(&dashboard_default(&input)?)?,
+            &lab.join("reset.json"),
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -1101,7 +1434,7 @@ mod tests {
                 } else {
                     assert!(line.starts_with("POST /input/selectconfig.action"));
                     let request:Value=serde_json::from_slice(&body).unwrap();
-                    assert_eq!(request["app_key"],APP);
+                    assert_eq!(request["app_key"],if data.3=="dashboard"{DASH}else{APP});
                     assert_eq!(request["controller_type"],INDEX);
                     data.0=request["url"].clone();
                     json!({})
@@ -1183,6 +1516,34 @@ mod tests {
         );
         assert_eq!(state.lock().unwrap().0, "original");
         assert_eq!(read(&path)?, profile());
+        // A Dashboard draft must be applicable without any binding loads,
+        // even when the selected URL already contains the removed gesture.
+        let mut physical = binding(INDEX, json!([source("a")]));
+        physical["app_key"] = json!(DASH);
+        let mut draft = binding(TYPE, json!([source("psvrp_left_pinch")]));
+        draft["app_key"] = json!(DASH);
+        let selected = mirror.input.join("fusion_dashboard.json");
+        persist(&physical, &mirror.input.join("fusion_dashboard_base.json"))?;
+        let initial = merge(
+            &profile(),
+            &actions(),
+            &physical,
+            &split_edit(DASH, &draft, mirror.fused)?,
+        )?;
+        persist(&initial, &selected)?;
+        let uri = binding_uri(&selected)?;
+        *state.lock().unwrap() = (json!(uri), Value::Null, true, "dashboard");
+        let mut empty = draft.clone();
+        empty["bindings"] = json!({});
+        let cleared = mirror
+            .sync(DASH, &Selection::Live(empty), &Value::Null, &|| true)?
+            .unwrap();
+        let output = read(&mirror.input.join(cleared["file"].as_str().unwrap()))?;
+        assert_eq!(output["bindings"], physical["bindings"]);
+        assert_ne!(state.lock().unwrap().0, uri);
+        mirror.sync(DASH, &Selection::Live(draft), &cleared, &|| true)?;
+        assert_eq!(state.lock().unwrap().0, uri);
+        assert_eq!(read(&selected)?, initial);
         drop(std::net::TcpStream::connect(address)?);
         server.join().unwrap();
         fs::remove_dir_all(&mirror.input)?;

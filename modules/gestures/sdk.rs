@@ -25,6 +25,8 @@ pub struct Frame {
     pub reserved: u32,
     pub hands: [Hand; 2],
     pub inputs: [Output; 12],
+    /// Optional manifest settings in declaration order. Switches are 0/1.
+    pub settings: [f32; 16],
 }
 
 #[repr(C)]
@@ -38,7 +40,8 @@ const _: () = {
     assert!(core::mem::size_of::<Hand>() == 736);
     assert!(core::mem::offset_of!(Frame, hands) == 56);
     assert!(core::mem::offset_of!(Frame, inputs) == 1528);
-    assert!(core::mem::size_of::<Frame>() == 1912);
+    assert!(core::mem::offset_of!(Frame, settings) == 1912);
+    assert!(core::mem::size_of::<Frame>() == 1976);
     assert!(core::mem::size_of::<Output>() == 32);
 };
 
@@ -112,6 +115,11 @@ macro_rules! export {
             #[unsafe(no_mangle)]
             pub extern "C" fn psvrp_frame() -> u32 {
                 (&raw mut FRAME) as u32
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn psvrp_settings() -> u32 {
+                psvrp_frame() + core::mem::offset_of!(Frame, settings) as u32
             }
 
             #[unsafe(no_mangle)]

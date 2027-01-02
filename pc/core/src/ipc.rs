@@ -181,6 +181,10 @@ enum Request {
         id: String,
         enabled: bool,
     },
+    ConfigureGesture {
+        id: String,
+        values: std::collections::BTreeMap<String, serde_json::Value>,
+    },
     BindGesture {
         id: String,
         output: String,
@@ -270,6 +274,7 @@ fn dispatch(
         Request::ImportGesture { path } => stream.gestures.import(&path),
         Request::RemoveGesture { id } => stream.gestures.remove(&id),
         Request::EnableGesture { id, enabled } => stream.gestures.enable(&id, enabled),
+        Request::ConfigureGesture { id, values } => stream.gestures.configure(&id, values),
         Request::BindGesture {
             id,
             output,

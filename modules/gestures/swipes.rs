@@ -1,13 +1,13 @@
-//! Left-hand two-finger strokes. Outputs are button pulses with no target binding.
+//! Independent left and right two-finger strokes. Outputs are button pulses with no target binding.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 mod sdk;
-use sdk::{Frame, Gesture, Hand, LEFT, Output, Vec3, sqrt};
+use sdk::{Frame, Gesture, Hand, LEFT, Output, RIGHT, Vec3, sqrt};
 
 sdk::export!(
     Swipes,
-    2,
-    r#"{"api":2,"id":"psvrp.swipes","name":"双指滑动","outputs":[{"id":"down","name":"左手双指下滑","kind":"button"},{"id":"up","name":"左手双指上滑","kind":"button"}]}"#
+    4,
+    r#"{"api":2,"id":"psvrp.swipes","name":"双指滑动","outputs":[{"id":"down","name":"左手双指下滑","kind":"button"},{"id":"up","name":"左手双指上滑","kind":"button"},{"id":"right_down","name":"右手双指下滑","kind":"button"},{"id":"right_up","name":"右手双指上滑","kind":"button"}]}"#
 );
 
 const N: usize = 64;
@@ -22,7 +22,16 @@ struct Stroke {
     up: bool,
 }
 
-struct Swipes {
+struct Swipes([Motion; 2]);
+impl Gesture<4> for Swipes {
+    const INITIAL: Self = Self([Motion::INITIAL; 2]);
+    fn recognize(&mut self, frame: &Frame) -> [Output; 4] {
+        let [down, up] = self.0[LEFT].step(frame, LEFT);
+        let [right_down, right_up] = self.0[RIGHT].step(frame, RIGHT);
+        [down, up, right_down, right_up]
+    }
+}
+struct Motion {
     history: [Stroke; N],
     cursor: usize,
     count: usize,
@@ -33,7 +42,7 @@ struct Swipes {
     until: [u64; 2],
 }
 
-impl Gesture<2> for Swipes {
+impl Motion {
     const INITIAL: Self = Self {
         history: [Stroke {
             ns: 0,
@@ -50,15 +59,15 @@ impl Gesture<2> for Swipes {
         until: [0; 2],
     };
 
-    fn recognize(&mut self, frame: &Frame) -> [Output; 2] {
+    fn step(&mut self, frame: &Frame, side: usize) -> [Output; 2] {
         let ns = frame.sample_ns;
-        let hand = &frame.hands[LEFT];
+        let hand = &frame.hands[side];
         if ns < self.last_ns || ns - self.last_ns > 95 * MS || !hand.has(REQUIRED) {
             self.reset_stroke();
             self.until = [0; 2];
         }
         if ns != self.last_ns && hand.has(REQUIRED) {
-            self.sample(frame, hand, ns);
+            self.sample(frame, hand, ns, side);
         }
         self.last_ns = ns;
         self.until.map(|until| Output::button(ns < until))
@@ -78,21 +87,22 @@ fn heading(frame: &Frame) -> Vec3 {
     }
 }
 
-impl Swipes {
+impl Motion {
     fn reset_stroke(&mut self) {
         self.count = 0;
         self.two_frames = 0;
         self.confirmed = 0;
     }
 
-    fn sample(&mut self, frame: &Frame, h: &Hand, ns: u64) {
+    fn sample(&mut self, frame: &Frame, h: &Hand, ns: u64, side: usize) {
         if ns < self.cooldown || h.index_pinched() {
             self.reset_stroke();
             return;
         }
         let palm = h.point(0);
         let wrist = h.point(1);
-        let normal = (h.point(22) - wrist).cross(h.point(7) - wrist);
+        let (a, b) = if side == LEFT { (22, 7) } else { (7, 22) };
+        let normal = (h.point(a) - wrist).cross(h.point(b) - wrist);
         let length = normal.length();
         if length < 0.0005 {
             self.reset_stroke();
@@ -221,6 +231,22 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_right_strokes_are_independent() {
+        for up in [false, true] {
+            let mut state = Swipes::INITIAL;
+            for i in 0..=10 {
+                let mut f = sample(i, up);
+                f.hands.swap(LEFT, RIGHT);
+                for j in &mut f.hands[RIGHT].joints {
+                    j[0] = -j[0];
+                }
+                let out = state.process(&f);
+                assert_eq!(out[..2], [Output::OFF; 2]);
+                assert_eq!(out[2 + usize::from(up)], Output::button(i == 10));
+            }
+        }
+    }
+    #[test]
     fn one_pulse_per_stroke() {
         for up in [false, true] {
             let mut state = Swipes::INITIAL;
@@ -254,7 +280,7 @@ mod tests {
                 }
                 f.pose[4] = core::f32::consts::FRAC_1_SQRT_2;
                 f.pose[6] = core::f32::consts::FRAC_1_SQRT_2;
-                assert_eq!(turned.process(&f), [Output::OFF; 2]);
+                assert_eq!(turned.process(&f), [Output::OFF; 4]);
             }
         }
     }
@@ -296,7 +322,7 @@ mod tests {
                         h.joints[5][0] += 0.01;
                     }
                 }
-                assert_eq!(state.process(&f), [Output::OFF; 2]);
+                assert_eq!(state.process(&f), [Output::OFF; 4]);
             }
         }
     }
@@ -309,6 +335,6 @@ mod tests {
         }
         let mut f = sample(11, true);
         f.flags = sdk::RESET;
-        assert_eq!(state.process(&f), [Output::OFF; 2]);
+        assert_eq!(state.process(&f), [Output::OFF; 4]);
     }
 }

@@ -48,6 +48,7 @@ pub struct Processor {
     memory: Memory,
     input: usize,
     process: TypedFunc<(), u32>,
+    settings: Option<usize>,
 }
 
 impl Processor {
@@ -117,6 +118,19 @@ impl Processor {
         if input + FRAME_SIZE + manifest.inputs.len() * 32 > memory.data_size(&store) {
             return Err("手势模块的输入缓冲区越界。".into());
         }
+        let settings = if manifest.settings.is_empty() {
+            None
+        } else {
+            let offset = instance
+                .get_typed_func::<(), u32>(&store, "psvrp_settings")
+                .map_err(|_| "声明设置的模块须导出 psvrp_settings。")?
+                .call(&mut store, ())
+                .map_err(|_| "无法读取设置地址。")? as usize;
+            if offset + manifest.settings.len() * 4 > memory.data_size(&store) {
+                return Err("手势设置越界。".into());
+            }
+            Some(offset)
+        };
         Ok((
             manifest,
             Self {
@@ -124,10 +138,21 @@ impl Processor {
                 memory,
                 input,
                 process,
+                settings,
             },
         ))
     }
 
+    pub fn configure(&mut self, values: &[f32]) -> Result<(), String> {
+        if let Some(start) = self.settings {
+            for (i, v) in values.iter().enumerate() {
+                self.memory
+                    .write(&mut self.store, start + 4 * i, &v.to_le_bytes())
+                    .map_err(|_| "无法写入模块设置。")?;
+            }
+        }
+        Ok(())
+    }
     pub fn run(
         &mut self,
         data: &[u8; FRAME_SIZE],
@@ -192,6 +217,14 @@ fn check(kind: Kind, active: u32, v: [f32; 7]) -> Result<Signal, &'static str> {
                 && v[3..] == [0.; 4]
                 && (v[2] == 0. || (kind == Kind::Trackpad && v[2] == 1.))
         }
+        Kind::Pinch => {
+            matches!(v[0], 0. | 1.)
+                && matches!(v[1], 0. | 1.)
+                && (0.0..=1.).contains(&v[2])
+                && v[3].abs() <= 1.
+                && v[4].abs() <= 1.
+                && v[5..] == [0.; 2]
+        }
         Kind::Pose => {
             v[..3].iter().all(|x| x.abs() <= 1000.)
                 && (0.98..=1.02).contains(&v[3..].iter().map(|x| x * x).sum::<f32>())
@@ -216,6 +249,7 @@ fn reject_nonfinite_and_malformed_signals() {
         Kind::Joystick,
         Kind::Trackpad,
         Kind::Pose,
+        Kind::Pinch,
     ] {
         for i in 0..7 {
             let mut v = [0.; 7];

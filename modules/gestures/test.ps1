@@ -5,7 +5,7 @@ param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../../target/gestures
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
-foreach ($name in 'swipes','middle','index','example','relay') {
+foreach ($name in 'swipes','pinch','example','relay') {
     $source = Join-Path $PSScriptRoot "$name.rs"
     $test = Join-Path $OutputDirectory "test-$name.exe"
     $module = Join-Path $OutputDirectory "$name.wasm"

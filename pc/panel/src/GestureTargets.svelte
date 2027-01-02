@@ -30,10 +30,10 @@
     targets.some(t => !output.targets.includes(t)));
   const isSteam = (id: string) => id.startsWith("steamvr.");
   const scrollHint = $derived.by(() => {
-    if (module.id !== "psvrp.middle") return null;
-    if (output.id === "left_pinch" || output.id === "left_movement")
+    if (module.id !== "psvrp.middle" && module.id !== "psvrp.pinch") return null;
+    if (output.id === "left_middle" || output.id === "left_pinch" || output.id === "left_movement")
       return { hand: msg("left"), action: msg("move") };
-    if (output.id === "pinch" || output.id === "movement")
+    if (output.id === "middle" || output.id === "pinch" || output.id === "movement")
       return { hand: msg("right"), action: msg("turn_rotate") };
     return null;
   });

@@ -102,8 +102,23 @@ fn profiles(from: &Path, resources: &Path, sources: &[Source], standalone: bool)
                 3 => json!({"type":"joystick"}),
                 4 => json!({"type":"trackpad","touch":true}),
                 5 => json!({"type":"pose"}),
+                6 => json!({"type":"joystick","click":true,"touch":true,"force":true}),
+                7 => json!({"type":"trigger","click":true,"touch":true,"force":true,"value":true}),
                 _ => return Err(io::Error::other("unknown SteamVR input kind")),
             };
+            if matches!(
+                c.name.as_str(),
+                "psvrp_left_pinch"
+                    | "psvrp_pinch"
+                    | "psvrp_left_scroll_lock"
+                    | "psvrp_scroll_lock"
+                    | "psvrp_left_strength"
+                    | "psvrp_strength"
+                    | "psvrp_left_move"
+                    | "psvrp_move"
+            ) {
+                info["visibility"] = json!("InputValueVisibility_AvailableButHidden");
+            }
             info["order"] = json!(n + 1);
             // The SteamVR handtracking illustrations use a 64 × 64 viewBox.
             info["binding_image_point"] = if device == 0 {
@@ -111,6 +126,29 @@ fn profiles(from: &Path, resources: &Path, sources: &[Source], standalone: bool)
             } else {
                 json!([18 + 24 * (n % 2), 10 + 4 * ((n / 2) % 12)])
             };
+            if matches!(c.kind, 6 | 7) {
+                // The paired editor has one schema per path, even when it
+                // shows two columns. Give each hand a stable, typed source.
+                let finger = c
+                    .name
+                    .strip_prefix("psvrp_")
+                    .ok_or_else(|| io::Error::other("invalid pinch path"))?;
+                map.insert(format!("/input/psvrp_{side}_{finger}"), info.clone());
+                // Keep original application handles for old bindings. When
+                // types differ, only the click is common to both schemas.
+                if sources.iter().any(|s| {
+                    s.component.device != device as u32
+                        && s.component.name == c.name
+                        && s.component.kind != c.kind
+                }) || (matches!(finger, "index_pinch" | "middle_pinch")
+                    && !sources.iter().any(|s| {
+                        s.component.device == 3 - device as u32 && s.component.name == c.name
+                    }))
+                {
+                    info = json!({"type":"button","click":true,"binding_image_point":info["binding_image_point"]});
+                }
+                info["visibility"] = json!("InputValueVisibility_AvailableButHidden");
+            }
             map.insert(path.clone(), info);
             labels[path] = json!(source.label);
         }
@@ -135,6 +173,7 @@ fn profiles(from: &Path, resources: &Path, sources: &[Source], standalone: bool)
             }
             apps.push((app, game));
         }
+        let middle = format!("/input/psvrp_{side}_middle_pinch");
         for (file, mut app) in apps {
             for group in app["bindings"]
                 .as_object_mut()
@@ -142,6 +181,23 @@ fn profiles(from: &Path, resources: &Path, sources: &[Source], standalone: bool)
                 .values_mut()
             {
                 if let Some(list) = group.get_mut("sources").and_then(Value::as_array_mut) {
+                    if file.ends_with("_vrchat.json")
+                        && map.contains_key(&middle)
+                        && matches!(map[&middle]["type"].as_str(), Some("joystick" | "trigger"))
+                    {
+                        // Only update our shipped defaults. Personal files keep their old paths.
+                        for source in list.iter_mut() {
+                            if source["path"].as_str().is_some_and(|p| {
+                                p.ends_with("/psvrp_left_move") || p.ends_with("/psvrp_move")
+                            }) {
+                                source["path"] = if map[&middle]["type"] == "joystick" {
+                                    json!(format!("/user/hand/{side}{middle}"))
+                                } else {
+                                    Value::Null
+                                };
+                            }
+                        }
+                    }
                     list.retain(|s| {
                         s["path"]
                             .as_str()
@@ -161,10 +217,24 @@ fn profiles(from: &Path, resources: &Path, sources: &[Source], standalone: bool)
         .map(|lang| {
             let mut d = labels.clone();
             d["language_tag"] = json!(lang);
+            for (finger, en, zh) in [
+                ("index", "Index", "食指"),
+                ("middle", "Middle", "中指"),
+                ("ring", "Ring", "无名指"),
+                ("little", "Little", "小指"),
+            ] {
+                d[format!("/input/psvrp_{finger}_pinch")] = if lang == "zh_CN" {
+                    json!(format!("{zh}捏合"))
+                } else {
+                    json!(format!("{en} pinch"))
+                };
+                for side in ["left", "right"] {
+                    d[format!("/input/psvrp_{side}_{finger}_pinch")] =
+                        d[format!("/input/psvrp_{finger}_pinch")].clone();
+                }
+            }
             if lang == "zh_CN" {
                 d["psvrp_gestures"] = json!("PSVRP 双手手势");
-                d["/input/psvrp_index_pinch"] = json!("食指捏合");
-                d["/input/psvrp_middle_pinch"] = json!("中指捏合");
             }
             d
         })
@@ -224,6 +294,10 @@ mod tests {
         ));
         let sources = [
             (2, 3, "psvrp_move"),
+            (2, 6, "psvrp_index_pinch"),
+            (2, 7, "psvrp_ring_pinch"),
+            (2, 6, "psvrp_middle_pinch"),
+            (1, 7, "psvrp_middle_pinch"),
             (2, 4, "psvrp_pad"),
             (1, 1, "psvrp_swipe_up"),
             (2, 5, "psvrp_example"),
@@ -244,6 +318,18 @@ mod tests {
         });
         profiles(&source, &out, &sources, true)?;
         let dir = out.join("input");
+        let pair = super::super::paired::profile(&dir)?;
+        let map = &pair["input_source"];
+        for (side, kind) in [("left", "trigger"), ("right", "joystick")] {
+            let src = &map[format!("/input/psvrp_{side}_middle_pinch")];
+            assert_eq!(src["side"], side);
+            assert_eq!(src["type"], kind);
+            assert!(src.get("visibility").is_none());
+        }
+        assert_eq!(
+            map["/input/psvrp_middle_pinch"]["visibility"],
+            "InputValueVisibility_AvailableButHidden"
+        );
         let hmd = load(&dir, "hmd_profile.json")?;
         assert!(hmd["input_bindingui_right"]["image"].is_string());
         assert_eq!(hmd["input_source"]["/pose/raw"]["type"], "pose");
@@ -309,6 +395,17 @@ mod tests {
         assert_eq!(right["input_source"]["/input/psvrp_pad"]["touch"], true);
         let stick = &right["input_source"]["/input/psvrp_move"];
         assert_eq!(stick["type"], "joystick");
+        assert_eq!(
+            stick["visibility"],
+            "InputValueVisibility_AvailableButHidden"
+        );
+        for (key, kind) in [("index", "joystick"), ("ring", "trigger")] {
+            let finger = &right["input_source"][format!("/input/psvrp_right_{key}_pinch")];
+            assert_eq!(finger["type"], kind);
+            for k in ["touch", "click", "force"] {
+                assert_eq!(finger[k], true);
+            }
+        }
         assert!(stick.get("touch").is_none());
         assert_eq!(right["input_source"]["/pose/psvrp_gaze"]["type"], "pose");
         let laser = load(&dir, "laser.json")?;
@@ -328,7 +425,10 @@ mod tests {
         let game = load(&dir, "right_vrchat.json")?;
         assert_eq!(game["options"]["simulated_controller_type"], "knuckles");
         let movement = &game["bindings"]["/actions/global"]["sources"][0];
-        assert_eq!(movement["path"], "/user/hand/right/input/psvrp_move");
+        assert_eq!(
+            movement["path"],
+            "/user/hand/right/input/psvrp_right_middle_pinch"
+        );
         assert_eq!(movement["mode"], "joystick");
         assert_eq!(
             movement["inputs"]["position"]["output"],
@@ -337,13 +437,7 @@ mod tests {
         let game = load(&dir, "left_vrchat.json")?;
         assert_eq!(game["options"]["simulated_controller_type"], "knuckles");
         assert!(laser["options"].get("simulated_controller_type").is_none());
-        let movement = &game["bindings"]["/actions/global"]["sources"][0];
-        assert_eq!(movement["path"], "/user/hand/left/input/psvrp_left_move");
-        assert_eq!(movement["mode"], "joystick");
-        assert_eq!(
-            movement["inputs"]["position"]["output"],
-            "/actions/global/in/move"
-        );
+        assert_eq!(game["bindings"]["/actions/global"]["sources"], json!([]));
         assert!(!laser.to_string().contains("/user/head/"));
         let labels = load(&out, "localization/localization.json")?;
         assert_eq!(labels[1]["/pose/psvrp_example"], "示例 psvrp_example");

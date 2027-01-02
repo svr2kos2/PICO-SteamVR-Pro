@@ -4,27 +4,23 @@ PC 核心把头姿、双手关节和模块输入交给无导入的 Wasm 模块�
 
 ## 预装模块
 
-三个预装模块默认启用，食指与中指模块同时独立处理左右手。停用模块会同时停用左右两手；只想关一侧时，清空该侧输出目标即可。
+两个预装模块都独立处理左右手。
 
-| 模块 / 类型 | 右手输出 | 左手输出 | 默认效果 |
+| 模块 | 右手输出 | 左手输出 | 默认效果 |
 | --- | --- | --- | --- |
-| [食指捏合](index.rs) · `button` | `pinch` | `left_pinch` | 视线瞄准，捏合点击，捏住拖动 |
-| 食指力度 · `trigger` | `strength` | `left_strength` | 连续捏合力度（默认未绑定） |
-| [中指捏合](middle.rs) · `button` | `pinch` | `left_pinch` | 捏住期间锁定 Dashboard 光标 |
-| 手掌摇杆 · `joystick` | `movement` | `left_movement` | Dashboard 连续滚动 / 游戏同侧摇杆 |
-| [双指滑动](swipes.rs) · `button` | 无 | `down`、`up` | 左手双指掌心朝下下滑开菜单，朝上上滑关菜单（约 100 ms 脉冲） |
+| [四指捏合](pinch.rs) | `index`、`middle`、`ring`、`little` | 同名加 `left_` 前缀 | Dashboard 用食指点击拖动、中指锁定并滚动。无名指和小指由用户绑定 |
+| 兼容输出 | `strength`、`movement` | `left_strength`、`left_movement` | 原食指力度和中指手掌摇杆，保留旧路由与 Dashboard 功能 |
+| [双指滑动](swipes.rs) | `right_down`、`right_up` | `down`、`up` | 双指掌心朝下下滑打开菜单，朝上上滑关闭（约 100 ms 脉冲） |
 
-### 手掌摇杆规则
+### 四指捏合设置
 
-以中指捏合瞬间的掌心位置为中心、该刻头部水平朝向为前方：
+在「输入 → 四指捏合 → 设置」选择每根手指的模式。左、右手两列独立设置，点击「摇杆」或「扳机」可切换。修改模式需要重启串流，现有个人绑定仍由 SteamVR 保存。旧模式绑定的轴需要按新模式重新指定。两种模式均提供按键、触摸和力度。食指力度取自头显，其他手指按指尖距离估算。
 
-- 向前/向下推 = `+Y`，向后/向上拉 = `−Y`，向右 = `+X`（径向死区 6 mm，8 cm 满量程，限制在单位圆内）。
-- **虚拟手柄**默认将[左手摇杆](../../native/driver/resources/input/left_vrchat.json) `/input/psvrp_left_move` 绑到 VRChat `Move`，[右手摇杆](../../native/driver/resources/input/right_vrchat.json) `/input/psvrp_move` 绑到 `Rotate`。
-- **融合手柄**在手追接管时驱动同侧 `/input/thumbstick`，实体接管时交还实体摇杆。
-
-### 升级手势配置
-
-手势配置使用 v4。所有 SteamVR 手势输出经私有 `PRT1` 传递，公开 `PHN1` 不受影响。
+- 先张开再捏合。每只手同时只认一指，取捏合时的掌心位置为中心，头部水平朝向为前方。
+- 向前或向下推为 `+Y`，向后或向上拉为 `−Y`，向右为 `+X`。径向死区默认 6 mm，8 cm 满量程，限制在单位圆内。
+- 虚拟手柄的 VRChat 默认绑定用中指摇杆控制左手移动和右手转向。融合时请在 SteamVR 手势绑定页给摇杆的「位置」指定游戏动作。中指滚动只用于 Dashboard，手势不会写入 Index 实体摇杆。
+- PSVRP 和模块之间用每根手指的点击信号。SteamVR 同侧手柄用复合输入源。食指和中指的原始应用点击独立于 Dashboard 目标。
+- 手势配置 v6 加载 v4 时会合并原食指与中指的启用状态和输出目标。加载 v5 时会把原来的共用模式分别复制给左手和右手。旧绑定路径继续提供，编辑器默认隐藏兼容项。公开 `PHN1` 不变。
 
 ## 导入与绑定
 
@@ -34,7 +30,7 @@ PC 核心把头姿、双手关节和模块输入交给无导入的 Wasm 模块�
 
 限制与规则：
 
-- 最多保留 **8 个模块**（含 3 个预装），每个输出最多 **12 个目标**，SteamVR 设备输入源合计最多 **96 个**。
+- 最多保留 **8 个模块**（含 2 个预装），每个输出最多 **12 个目标**，SteamVR 设备输入源合计最多 **96 个**。
 - 可选目标类型：
   - **SteamVR 设备**：`steamvr.hmd`、`steamvr.left`、`steamvr.right`（支持全部 5 种类型，具体游戏动作在 SteamVR Input 中绑）。
   - **PSVRP 功能**：`button` 可切换透视/麦克风静音或按次增减 10% 的透视不透明度或串流音量。`trigger` 可连续调节这两项。多按钮按 OR 触发，多力度取最大值。
@@ -48,10 +44,10 @@ rustup target add wasm32-unknown-unknown
 .\modules\gestures\test.ps1
 ```
 
-脚本运行单元测试并把 5 个模块编译到 `target/gestures/`：
+脚本运行单元测试并把 4 个模块编译到 `target/gestures/`：
 
 - **手腕倾斜示例**（`example.wasm` / [example.rs](example.rs)）：把「右手垂直倾斜」绑到 `SteamVR · 右手` 并启用；右手拇指捏无名指，上下抬压指根输出 `joystick` Y 轴。
-- **手掌位姿示例**（`relay.wasm` / [relay.rs](relay.rs)）：在「食指捏合 → 右手食指捏合」里额外勾选 `手掌位姿示例 · 按住跟踪` 并启用；捏住右手食指时会同时输出「跟踪中」与「右手掌」`pose`。
+- **手掌位姿示例**（`relay.wasm` / [relay.rs](relay.rs)）：在「四指捏合 → 右手食指捏合」里额外勾选 `手掌位姿示例 · 按住跟踪` 并启用；捏住右手食指时会同时输出「跟踪中」与「右手掌」`pose`。
 
 ## 编写自定义模块
 
@@ -65,13 +61,52 @@ rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib -C pani
 
 [宿主](../../pc/core/src/gestures/wasm.rs)加载无导入项、无 WASI 的 wasm32 二进制。上限：文件 **512 KiB**、线性内存 **4 MiB**、表 **1024 项**、初始化与每帧各 **100,000 fuel**。异常、超限或非法输出会暂停模块并释放输出。
 
-导出 `memory` 和三个无参函数（返回线性内存偏移 `u32`，全部小端）：
+导出 `memory` 和以下无参函数（返回线性内存偏移 `u32`，全部小端）：
 
 | 导出函数 | 返回内容 |
 | --- | --- |
 | `psvrp_metadata()` | NUL 结尾的 UTF-8 JSON（含 `\0` ≤ 8192 字节） |
 | `psvrp_frame()` | 固定输入区地址（每帧写入 `1528 + 32 × 输入端口数` 字节） |
 | `psvrp_process()` | 处理当前帧并返回输出数组地址（`32 × 输出端口数` 字节） |
+| `psvrp_settings()` | 声明了设置时必需，返回独立的设置区地址。新版 SDK 自动导出 |
+
+### 声明设置
+
+在模块 JSON 添加可选的 `settings` 数组（最多 16 项），面板就会显示「设置」按钮。例如
+
+```json
+"settings": [
+  {"id":"reverse","name":"反向","type":"bool","default":false},
+  {"id":"steps","name":"步数","type":"int","min":1,"max":10,"default":3},
+  {"id":"gain","name":"增益","type":"float","min":0.1,"max":2,"default":1.0}
+]
+```
+
+按声明顺序读取 `frame.settings[0]` 等 `f32` 值。布尔值用 0 和 1，滑条包含两端，整数范围限定在 ±16777216 内。设置用唯一的 `id` 保存，修改名称不影响已存值。应用后重新初始化模块。旧版无设置模块仍兼容。
+
+### 可选的设置页布局
+
+只声明 `settings` 就能生成开关和滑条。需要并排显示多个开关时，给模块增加 `ui` 字段。下面把两个开关放在左右两列，滑条仍按原顺序自动显示。
+
+```json
+{
+  "settings": [
+    {"id":"left_reverse","name":"左手反向","type":"bool","default":false},
+    {"id":"right_reverse","name":"右手反向","type":"bool","default":false},
+    {"id":"gain","name":"增益","type":"float","min":0.1,"max":2,"default":1.0}
+  ],
+  "ui": {
+    "hint":"分别设置左右手方向。",
+    "grid":{
+      "columns":["左手","右手"],
+      "labels":["正向","反向"],
+      "rows":[{"name":"方向","ids":["left_reverse","right_reverse"]}]
+    }
+  }
+}
+```
+
+`hint` 和 `grid` 都可以省略。表格支持 1 至 3 列，每行按列顺序引用已声明的布尔设置，同一 ID 只能出现一次。`labels` 分别代表关和开。未放进表格的设置按声明顺序排在下面。布局不改变 Wasm 的设置序号。面板只渲染文本和内置控件，不加载模块提供的 HTML、脚本或外部页面。
 
 ### JSON 声明
 
@@ -101,7 +136,8 @@ rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib -C pani
 | 48 | `u32` | `flags`（位 `0` 为 1 时先重置状态再处理） |
 | 52 | `u32` | 保留（`0`） |
 | 56 / 792 | 各 736 字节 | 左手 / 右手 `Hand`（`valid: u32`、`strength: f32`、`joints: [[f32; 7]; 26]`） |
-| 1528 | `32 × N` | `inputs` 端口值（SDK 预留 12 槽，完整 `Frame` 为 1912 字节） |
+| 1528 | `32 × N` | `inputs` 端口值（SDK 预留 12 槽，完整 `Frame` 为 1976 字节） |
+| 1912 | `[f32; 16]` | 新版 SDK 的设置区 |
 
 首帧、时间戳不递增或间隔 > 95 ms 时置重置位；双手均无效时直接释放全部输出并准备重置。
 

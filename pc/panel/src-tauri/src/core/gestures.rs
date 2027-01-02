@@ -26,6 +26,12 @@ struct Module {
     builtin: bool,
     enabled: bool,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settings: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    values: std::collections::BTreeMap<String, serde_json::Value>,
     inputs: Vec<Port>,
     outputs: Vec<Output>,
 }
@@ -198,6 +204,22 @@ pub async fn enable_gesture(
         Request::EnableGesture {
             id: checked_id(id)?,
             enabled,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn configure_gesture(
+    core: tauri::State<'_, Core>,
+    id: String,
+    values: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Status, String> {
+    send(
+        core.pid(false)?,
+        Request::ConfigureGesture {
+            id: checked_id(id)?,
+            values,
         },
     )
     .await

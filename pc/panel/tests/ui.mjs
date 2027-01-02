@@ -1,6 +1,7 @@
 // Isolated frontend smoke test. Edge is started headless with a disposable
 // context. No commands are sent to the real core and no audio is recorded.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { preview } from "vite";
 
@@ -193,6 +194,14 @@ try {
             ];
             modules.push({
               id: "example.scroll", name: "手掌滚动", builtin: false, enabled: false, error: null,
+              settings: [
+                { id: "reverse", type: "bool", name: "反向", default: false },
+                { id: "vertical", type: "bool", name: "上下翻转", default: false },
+                { id: "steps", type: "int", name: "步数", min: 1, max: 10, default: 1 },
+                { id: "gain", type: "float", name: "增益", min: 0, max: 1.5, default: 1 },
+              ],
+              ui: { hint: "自定义滚动方向", grid: { columns: ["横向","纵向"], labels: ["正向","反向"],
+                rows: [{name: "方向", ids: ["reverse","vertical"]}] } },
               inputs,
               outputs: [
                 { id: "rate", name: "滚动速度", kind: "joystick" },
@@ -204,6 +213,8 @@ try {
             for (const input of inputs) gestures.destinations.push({
               id: "module:example.scroll:" + input.id, name: "手掌滚动 · " + input.name, kinds: [input.kind],
             });
+          } else if (command === "configure_gesture") {
+            selected.values = args.values;
           } else if (command === "enable_gesture") {
             selected.enabled = args.enabled;
           } else if (command === "bind_gesture") {
@@ -3300,6 +3311,27 @@ async function checkGestures(page, text) {
   assert(!(await toggle("手掌滚动").isChecked()));
   assert.equal(await rate.innerText(), "未绑定");
 
+  const configure = page.getByRole("region", { name: "手掌滚动" }).getByRole("button", { name: "设置" });
+  await configure.click();
+  await dialog.getByText("自定义滚动方向").waitFor();
+  const reverse = dialog.getByRole("switch", { name: "反向", exact: true });
+  assert.equal(await reverse.innerText(), "正向");
+  await reverse.click();
+  assert.equal(await reverse.innerText(), "反向");
+  await dialog.getByRole("slider", { name: "步数" }).press("ArrowRight");
+  await dialog.getByRole("slider", { name: "增益" }).press("End");
+  await apply.click();
+  assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)),
+    { command: "configure_gesture", args: { id: "example.scroll", values: { reverse: true, steps: 2, gain: 1.5 } } });
+  await configure.click();
+  assert(await reverse.isChecked());
+  await dialog.getByText("恢复默认").click();
+  assert(!(await reverse.isChecked()));
+  await page.keyboard.press("Escape");
+  await configure.click();
+  assert(await reverse.isChecked());
+  await page.keyboard.press("Escape");
+
   // All selected destinations must survive polling and be saved in one request.
   await down.click();
   await target("SteamVR · 左手").check();
@@ -3409,6 +3441,34 @@ async function checkGestures(page, text) {
   await text("确认移除").click();
   assert.equal(await rate.count(), 0);
   assert.deepEqual(await page.evaluate(() => window.testState.gestures.modules), await page.evaluate(() => window.defaults));
+
+  // The real bundled schema must remain usable in the minimum-size window.
+  const manifest = JSON.parse(readFileSync(new URL("../../../modules/gestures/pinch.rs", import.meta.url),
+    "utf8").split('r#"')[1].split('"#')[0]);
+  await page.evaluate(m => {
+    window.testState.gestures.modules = [{ ...m, builtin: true, enabled: true, inputs: [], error: null,
+      outputs: m.outputs.map(o => ({ ...o, kind: o.kind === "pinch" ? "button" : o.kind,
+        active: false, value: 0, targets: [o.id.startsWith("left_") ? "steamvr.left" : "steamvr.right"] })) }];
+  }, manifest);
+  await text("四指捏合").waitFor();
+  await text("兼容输出").click();
+  await route("四指捏合 · 右手掌摇杆").waitFor();
+  await text("兼容输出").click();
+  await page.getByRole("region", { name: "四指捏合" }).getByRole("button", { name: "设置" }).click();
+  assert.equal(await dialog.getByRole("slider").count(), 2);
+  const fingerMode = (name) => dialog.getByRole("switch", { name, exact: true });
+  await fingerMode("右手 食指作为扳机").click();
+  assert.equal(await fingerMode("左手 食指作为扳机").innerText(), "摇杆");
+  assert.equal(await fingerMode("右手 食指作为扳机").innerText(), "扳机");
+  await fingerMode("左手 中指作为扳机").click();
+  assert.equal(await dialog.getByRole("switch").count(), 12);
+  assert.equal(await fingerMode("右手 中指作为扳机").innerText(), "摇杆");
+  assert(await apply.evaluate(e => e.getBoundingClientRect().bottom <= innerHeight));
+  await apply.click();
+  assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)),
+    { command: "configure_gesture", args: { id: "psvrp.pinch", values: { left_middle_trigger: true, right_index_trigger: true } } });
+  await page.evaluate(() => { window.testState.gestures.modules = structuredClone(window.defaults); });
+  await down.waitFor();
 
   // At both limits, existing routes remain editable. Switching to a different
   // device in a single operation must not require two SteamVR restarts.

@@ -320,7 +320,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     Server host;
     Backend backend;
     lighthouse::Bridge proxy;
-    route={0,routes::magic,1,sizeof(route),8};
+    route={0,routes::magic,1,sizeof(route),10};
     route.slots[0]={"psvrp_pinch",routes::Right,routes::Button,routes::Index,1,{}};
     route.slots[1]={"psvrp_scroll_lock",routes::Right,routes::Button,routes::Lock,1,{}};
     route.slots[2]={"psvrp_move",routes::Right,routes::Joystick,0,0,{}};
@@ -329,6 +329,9 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     route.slots[5]={"psvrp_left_move",routes::Left,routes::Joystick,0,0,{}};
     route.slots[6]={"psvrp_left_strength",routes::Left,routes::Trigger,0,1,{}};
     route.slots[7]={"psvrp_strength",routes::Right,routes::Trigger,0,1,{}};
+    route.slots[8]={"psvrp_ring_pinch",routes::Right,routes::PinchTrigger,0,0,{}};
+    route.slots[9]={"psvrp_index_pinch",routes::Left,routes::PinchStick,0,0,{}};
+    require(route.validLayout(),"composite pinch routes");
     require(!proxy.init(&host,&backend,name),"dual laser init");
     auto& left=backend.left;
     auto& right=backend.right;
@@ -431,7 +434,7 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     require(host.values[stepL]==-1.f,"missing scroll step");
     require(!host.values[moveX] && !host.values[moveY],"Dashboard scroll reached the game");
     tick(20,0);
-    require(!host.values[moveY],"Dashboard close leaked held scroll into movement");
+    require(!host.values[host.components.at({21,"/input/psvrp_left_move/y"})],"Dashboard close leaked held scroll into movement");
     require(host.values[middleL] && !host.values[rawL],"independent middle pinch after Dashboard close");
     route.slots[4].values[0]=0;
     move.active=0;
@@ -451,22 +454,49 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     tick();
     require(!host.values[rawL] && !host.values[rawR] && !host.values[middleR] &&
             !host.values[strengthL] && !host.values[strengthR],"game pinch release");
+    auto& ring=route.slots[8];
+    auto& index=route.slots[9];
+    ring.active=index.active=1;
+    ring.values[0]=ring.values[1]=index.values[0]=index.values[1]=1;
+    ring.values[2]=index.values[2]=.8f;
+    index.values[3]=.6f;
+    index.values[4]=-.2f;
+    tick();
+    const auto value=[&](int hand,const char* path){return host.values[host.components.at({hand,path})];};
+    require(value(22,"/input/psvrp_right_ring_pinch/click") &&
+            value(22,"/input/psvrp_right_ring_pinch/value")==.8f &&
+            value(21,"/input/psvrp_left_index_pinch/click") &&
+            value(21,"/input/psvrp_left_index_pinch/x")==.6f,"hand specific pinch handles");
+    require(value(22,"/input/psvrp_ring_pinch/click") && value(22,"/input/psvrp_ring_pinch/touch") &&
+            value(22,"/input/psvrp_ring_pinch/value")==.8f &&
+            value(21,"/input/psvrp_index_pinch/force")==.8f &&
+            value(21,"/input/psvrp_index_pinch/x")==.6f &&
+            value(21,"/input/psvrp_index_pinch/y")==-.2f,"composite pinch values");
+    ring.active=index.active=0;
+    tick();
+    require(!value(22,"/input/psvrp_ring_pinch/click") && !value(22,"/input/psvrp_ring_pinch/value") &&
+            !value(21,"/input/psvrp_index_pinch/x"),"composite release");
     move.active=turn.active=1;
     turn.values[0]=-.8f;
     turn.values[1]=.1f;
     tick();
-    require(host.values[moveX]==.25f && host.values[moveY]==-.5f &&
-            host.values[turnX]==-.8f && host.values[turnY]==.1f,"independent sticks without gaze");
+    const auto handX=host.components.at({21,"/input/psvrp_left_move/x"});
+    const auto handY=host.components.at({21,"/input/psvrp_left_move/y"});
+    const auto handTurn=host.components.at({22,"/input/psvrp_move/x"});
+    require(host.values[handX]==.25f && host.values[handY]==-.5f &&
+            host.values[handTurn]==-.8f,"independent gesture axes without gaze");
+    require(!host.values[moveX] && !host.values[moveY] && !host.values[turnX] && !host.values[turnY],
+            "hand movement must never drive the physical thumbsticks");
     frame.hands[0].valid=0;
     tick();
-    require(!host.values[moveX] && !host.values[moveY] && host.values[turnX]==-.8f,"lost left suppressed right");
+    require(!host.values[handX] && !host.values[handY] && host.values[handTurn]==-.8f,"lost left suppressed right");
     frame.hands[0].valid=0x03ffffff;
     tick();
-    require(!host.values[moveY],"tracking recovery restarted movement");
+    require(!host.values[handY],"tracking recovery restarted movement");
     frame.flags|=hands::gaze_valid;
     move.active=turn.active=0;
     tick(20,1);
-    require(!host.values[turnX] && !host.values[turnY],"turn remained active");
+    require(!host.values[handTurn] && !host.values[turnX] && !host.values[turnY],"turn remained active");
     for (int i=0;i<5;++i) tick();
     const auto presses=host.presses[clickR];
     pinchR=1;

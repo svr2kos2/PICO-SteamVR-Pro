@@ -7,7 +7,7 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let modules = "../../modules/gestures";
     println!("cargo:rerun-if-changed={modules}/sdk.rs");
-    for name in ["swipes", "middle", "index", "example", "relay"] {
+    for name in ["swipes", "pinch", "example", "relay"] {
         println!("cargo:rerun-if-changed={modules}/{name}.rs");
         let result = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
             .args([

@@ -107,7 +107,7 @@
 | --- | --- | --- |
 | 左/右手 | `psvrp_optical` | 当前为有效光学手追 |
 | 左/右手 | `psvrp_held` | 当前为已握持且位姿有效的实体手柄 |
-| 左/右手 | `psvrp_index_pinch`、`psvrp_middle_pinch` | 内置食/中指模块识别结果（停用模块时清零） |
+| 左/右手 | `psvrp_{left,right}_{index,middle,ring,little}_pinch`（兼容旧版无手别路径） | 四指捏合的 click、touch、force 和 x/y 或 value。PRT1 类型 6/7，数值顺序为点击、触摸、力度、X、Y |
 | 头显 | `psvrp_ai`、`psvrp_crown`、`psvrp_volume_up`、`psvrp_volume_down` | 已授权并接管的实体按键（短按至少保持 40 ms） |
 | 头显 | `psvrp_turn` | 旋钮旋转（`joystick.position.x = delta / 127` 限幅 `±1`，60 ms 回零） |
 

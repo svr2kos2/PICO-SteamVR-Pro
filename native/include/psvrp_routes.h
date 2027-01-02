@@ -19,7 +19,7 @@ inline constexpr wchar_t name[]=L"Local\\PSVRP_Pro_Routes_1";
 inline constexpr uint32_t magic=0x31545250; // PRT1
 inline constexpr uint32_t capacity=96;
 enum Device : uint32_t { Hmd, Left, Right };
-enum Kind : uint32_t { Button=1, Trigger, Joystick, Trackpad, Pose };
+enum Kind : uint32_t { Button=1, Trigger, Joystick, Trackpad, Pose, PinchStick, PinchTrigger };
 enum Capture : uint32_t { Index=1, Lock=2 };
 
 struct Slot {
@@ -30,11 +30,15 @@ struct Slot {
     bool valid() const {
         const auto n=strnlen_s(path,sizeof(path));
         const std::string_view key(path,n);
+        if (kind==PinchStick || kind==PinchTrigger)
+            return (device==Left || device==Right) && !flags &&
+                (key=="psvrp_index_pinch" || key=="psvrp_middle_pinch" ||
+                 key=="psvrp_ring_pinch" || key=="psvrp_little_pinch");
         if (n==sizeof(path) || n<=6 || !key.starts_with("psvrp_") ||
             key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=key.npos ||
             key=="psvrp_claim" || key=="psvrp_gaze" || key=="psvrp_optical" ||
             key=="psvrp_held" || key=="psvrp_index_pinch" || key=="psvrp_middle_pinch" ||
-            key=="psvrp_ai" || key=="psvrp_crown" || key=="psvrp_turn" ||
+            key=="psvrp_ring_pinch" || key=="psvrp_little_pinch" || key=="psvrp_ai" || key=="psvrp_crown" || key=="psvrp_turn" ||
             key=="psvrp_volume_up" || key=="psvrp_volume_down") return false;
         return device<=Right && kind>=Button && kind<=Pose &&
             (!flags || (kind==Button && device!=Hmd && (flags==Index || flags==Lock)));

@@ -141,6 +141,7 @@ fn main() -> tauri::Result<()> {
             core::alignment_action,
             core::gestures::import_gesture,
             core::gestures::enable_gesture,
+            core::gestures::configure_gesture,
             core::gestures::bind_gesture,
             core::gestures::remove_gesture,
             core::gestures::reset_gestures,

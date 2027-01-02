@@ -70,14 +70,19 @@ export function gestureStatus(gestures: Gestures | undefined, input: InputUpdate
     const masks = input?.gestures.find(([id]) => id === module.id);
     module.outputs.forEach((out, i) => {
       // The built-ins expose analog companions even when no pinch is held.
-      if ((module.id === "psvrp.index" || module.id === "psvrp.middle") && out.kind !== "button") return;
+      if (["psvrp.index", "psvrp.middle", "psvrp.pinch"].includes(module.id) && out.kind !== "button") return;
       const held = !!(masks && (masks[1] & (1 << i)));
       const recent = input ? masks && (masks[2] & (1 << i)) : out.active;
       if (!held && !recent) return;
-      const pinch = module.builtin && (module.id === "psvrp.index" || module.id === "psvrp.middle");
+      const pinch = module.builtin && ["psvrp.index", "psvrp.middle", "psvrp.pinch"].includes(module.id);
       const swipe = module.builtin && module.id === "psvrp.swipes";
-      const side = swipe || (pinch && out.id.startsWith("left_")) ? 0 : pinch ? 1 : null;
-      const label = pinch ? msg(module.id === "psvrp.index" ? "pinch_index" : "pinch_middle")
+      const side = swipe ? (out.id.startsWith("right_") ? 1 : 0)
+        : pinch ? (out.id.startsWith("left_") ? 0 : 1) : null;
+      const finger = out.id.replace(/^left_/, "");
+      const label = module.id === "psvrp.pinch" ? msg(finger === "index" ? "pinch_index"
+        : finger === "middle" ? "pinch_middle" : finger === "ring" ? "pinch_ring" : "pinch_little")
+        : pinch ? msg(module.id === "psvrp.index" ? "pinch_index" : "pinch_middle")
+        : swipe && side === 1 ? msg(out.id === "right_down" ? "right_down" : "right_up")
         : swipe ? msg(out.id === "down" ? "swipe_down" : "swipe_up") : out.name;
       items.push({ id: module.id + ":" + i, side, label, released: !held });
     });

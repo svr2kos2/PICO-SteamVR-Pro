@@ -4,10 +4,11 @@
   import { invoke } from "@tauri-apps/api/core";
   import { displayModule, targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
-  import { ChevronDown, CircleAlert, ExternalLink, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, CircleAlert, ExternalLink, FileUp, Gamepad2, Hand, RotateCcw, Settings2, Trash2 } from "@lucide/svelte";
   import {
     currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type FaceChange, type GestureChange, type Snapshot,
   } from "./model";
+  import GestureSettings from "./GestureSettings.svelte";
   import GestureTargets from "./GestureTargets.svelte";
   import Help from "./Help.svelte";
   import DialSettings from "./DialSettings.svelte";
@@ -35,6 +36,7 @@
     msg("pick_up_a_controller_for_dashboard_laser")
   );
   const gestureHints: Record<string, string> = $derived({
+    "psvrp.pinch": msg("pinch_info"),
     "psvrp.index": msg("look_and_pinch_thumb_and_index_to"),
     "psvrp.swipes": msg("extend_left_index_and_middle_fingers_only"),
     "psvrp.middle": msg("extend_index_and_pinch_middle_finger_with") +
@@ -66,6 +68,9 @@
       bindings = "failed";
     }
   }
+  let configuring = $state("");
+  let compatibility = $state(false);
+  const configured = $derived(modules.find(m => m.id === configuring));
   let editing = $state<{ id: string; output: string } | null>(null);
   const selected = $derived(modules.find(m => m.id === editing?.id));
   const output = $derived(selected?.outputs.find(o => o.id === editing?.output));
@@ -192,6 +197,12 @@
         <button class="remove" aria-label={msg("remove_gesture", gesture.name)} disabled={busy}
           onclick={() => confirming = { remove: gesture.id }}><Trash2 size={15}/>{msg("remove")}</button>
       {/if}
+      {#if gesture.settings?.length}
+        <button class="secondary configure" disabled={busy} aria-haspopup="dialog"
+          onclick={() => { confirming = null; configuring = gesture.id; }}>
+          <Settings2 size={15}/>{msg("settings")}
+        </button>
+      {/if}
       <button class="switch" role="switch" aria-label={msg("activate_gesture", gesture.name)}
         aria-checked={gesture.enabled} disabled={busy} onclick={() => {
           confirming = null;
@@ -218,7 +229,7 @@
         <span class="origin">{sources.get("module:" + gesture.id + ":" + input.id) ?? msg("disconnected")}</span>
       </div>
     {/each}
-    {#each gesture.outputs as output (output.id)}
+    {#each gesture.outputs.filter(o => gesture.id !== "psvrp.pinch" || compatibility || o.kind === "button") as output (output.id)}
       {const active = $derived(!!stream?.hands_enabled && gesture.enabled && !gesture.error && output.active)}
       <div class="output">
         <span class="kind">{msg("output_alt")} {gestureKinds[output.kind]}</span>
@@ -242,8 +253,17 @@
         </button>
       </div>
     {/each}
+    {#if gesture.id === "psvrp.pinch"}
+      <button class="link compat" aria-expanded={compatibility} onclick={() => compatibility = !compatibility}>
+        {msg("compat_ports")}<ChevronDown size={14}/>
+      </button>
+    {/if}
   </section>
 {/each}
+
+{#if configured}
+  <GestureSettings module={configured} {busy} {edit} {error} close={() => configuring = ""}/>
+{/if}
 
 {#if core.gestures && selected && output}
   <GestureTargets gestures={core.gestures} module={selected} {output} {sources} {error} {busy} {edit}
@@ -281,7 +301,11 @@
   .identifier { font-size: 12px; color: var(--secondary) }
   .remove { margin-left: auto; flex-shrink: 0; font-size: 13px; color: var(--secondary); gap: 5px }
   .remove:hover, .danger { color: var(--danger) }
-  .remove + .switch { margin-left: 8px }
+  .configure { margin-left: auto; font-size: 13px; padding: 5px 10px; gap: 5px }
+  .remove + .configure { margin-left: 4px }
+  .compat { margin-top: 5px; font-size: 13px; gap: 5px }
+  .compat[aria-expanded=true] :global(svg) { transform: rotate(180deg) }
+  .configure + .switch, .remove + .switch { margin-left: 8px }
   .module .notice { margin: 10px 0 0 }
   .confirm span { margin-right: auto }
   .confirm button { flex-shrink: 0 }
