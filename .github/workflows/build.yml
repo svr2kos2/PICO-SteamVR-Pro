@@ -33,7 +33,8 @@ jobs:
 
   windows:
     needs: checks
-    runs-on: windows-2025
+    # The native CMake builds use the Visual Studio 17 2022 generator.
+    runs-on: windows-2022
     timeout-minutes: 75
     env:
       CARGO_INCREMENTAL: '0'
