@@ -119,8 +119,6 @@
   <string name="access_mic_help">Used for microphone input and face tracking. Audio is sent only when you connect from the headset and enable input on the PC.</string>
   <string name="access_space">Spatial data</string>
   <string name="access_space_help">Used for anchor previews and floor detection. With alignment enabled, the PC can read and edit anchor records.</string>
-  <string name="access_display">Modify system settings</string>
-  <string name="access_display_help">Lets the PC adjust display brightness. The setting persists. This app only changes brightness with this broad permission. Some firmware still needs ADB.</string>
   <string name="access_input_help">Optional for dial and headset button control. Enable the accessibility service after installing. Basic streaming works without it.</string>
   <string name="access_service">Accessibility service</string>
   <string name="access_service_help">Choose PSVRP headset input and enable the service. It handles selected keys and dial input without reading the screen. If restricted, use ADB in the PC panel.</string>

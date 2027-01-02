@@ -116,8 +116,6 @@
   <string name="access_mic_help">マイクと表情の取得に使用します。ヘッドセットから接続し、PC で音声入力を有効にした場合のみ音声を送信します。</string>
   <string name="access_space">空間データ</string>
   <string name="access_space_help">アンカーのプレビューと床の検出に使用します。空間合わせを有効にすると、PC からアンカー情報を読み書きできます。</string>
-  <string name="access_display">システム設定の変更</string>
-  <string name="access_display_help">PC から画面の明るさを変更し、終了後も維持します。広い権限ですが、本アプリは明るさだけを変更します。機種によっては ADB が必要です。</string>
   <string name="access_input_help">ダイヤルと本体ボタンの操作に使います。インストール後にユーザー補助を有効にしてください。通常の配信には不要です。</string>
   <string name="access_service">ユーザー補助サービス</string>
   <string name="access_service_help">「PSVRP ヘッドセット入力」を選んで有効にします。選択したキーやダイヤルを扱い、画面は読み取りません。制限されている場合は PC から ADB で設定できます。</string>

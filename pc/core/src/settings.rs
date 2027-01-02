@@ -30,8 +30,6 @@ pub enum Rotation {
     #[default]
     Passthrough,
     Volume,
-    Brightness,
-    HeadsetBrightness,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,9 +107,20 @@ impl Preferences {
 
     pub fn load(path: &Path) -> Self {
         match fs::read(path).and_then(|bytes| {
-            let mut saved: Self = serde_json::from_slice(&bytes)?;
+            let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            // Retired mappings must not silently activate a different control.
+            let retired = matches!(
+                json.pointer("/dial/rotation").and_then(|v| v.as_str()),
+                Some("brightness" | "headset_brightness")
+            );
+            if retired {
+                json["dial"]["rotation"] = "passthrough".into();
+            }
+            let mut saved: Self = serde_json::from_value(json)?;
             if saved.capture.settings > 31 {
                 saved.capture = Capture::default();
+            } else if retired {
+                saved.capture.settings &= !16;
             }
             Ok(saved)
         }) {
@@ -239,6 +248,25 @@ impl Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_rotations_release_only_rotation_and_keep_other_preferences() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("psvrp-rotation-{}.json", std::process::id()));
+        for rotation in ["brightness", "headset_brightness"] {
+            let dial = serde_json::json!({"rotation":rotation, "press":"passthrough_toggle"});
+            assert!(serde_json::from_value::<Dial>(dial.clone()).is_err());
+            let settings = serde_json::json!({
+                "dial":dial, "capture":{"settings":31, "home":true}, "share_inputs":true
+            });
+            fs::write(&path, serde_json::to_vec(&settings)?)?;
+            let saved = Preferences::load(&path);
+            assert!(saved.share_inputs && saved.capture.home);
+            assert_eq!(saved.capture.settings, 15);
+            assert_eq!(saved.dial.rotation, Rotation::Passthrough);
+            assert_eq!(saved.dial.press, Press::PassthroughToggle);
+        }
+        fs::remove_file(path)
+    }
 
     #[test]
     fn aadt_is_the_default_and_roundtrips() -> io::Result<()> {

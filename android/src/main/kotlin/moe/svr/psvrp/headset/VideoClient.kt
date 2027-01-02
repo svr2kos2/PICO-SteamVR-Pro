@@ -479,7 +479,7 @@ internal class VideoClient(
             val controls: (Controls) -> Unit = { change ->
                 change.micMuted?.let { audio.setMuted(it) }
                 change.volume?.let { audio.volume = it }
-                change.display?.let(displayBrightness::offer)
+                if (change.subscribeBrightness) displayBrightness.subscribe()
                 mix.apply(change)
             }
             socket.soTimeout = 65_000 // First frame may require a SteamVR cold start.

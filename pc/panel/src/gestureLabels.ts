@@ -30,7 +30,7 @@ function labels() {
   ]);
 
   for (const [id, label] of [
-    ["opacity", msg("opacity")], ["volume", msg("stream_volume")], ["brightness", msg("stream_brightness")],
+    ["opacity", msg("opacity")], ["volume", msg("stream_volume")],
   ]) {
     destinations.set("psvrp." + (id === "opacity" ? "passthrough_opacity" : id), "PSVRP · " + label);
     destinations.set("psvrp." + id + "_up", "PSVRP · " + label + " +10%");

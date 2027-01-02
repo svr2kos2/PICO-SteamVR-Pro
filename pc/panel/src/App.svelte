@@ -291,11 +291,14 @@
     }
   }
 
-  async function editInput({ command, args }: GestureChange | DialChange | FaceChange) {
+  async function editInput({ command, args }: GestureChange | DialChange | FaceChange |
+    { command: "set_headset_brightness"; args: { percent: number } }) {
+    const brightness = command === "set_headset_brightness";
     const setup = command === "configure_headset" || command === "rebind_headset";
-    const dial = command === "set_headset_brightness" || command === "set_dial" || command === "headset_control" ||
+    const dial = command === "set_dial" || command === "headset_control" ||
       command === "set_home_capture" || setup;
-    const ready = setup ? core?.headset_setup
+    const ready = brightness ? headset?.report?.brightness?.adb_connected
+      : setup ? core?.headset_setup
       : command === "set_home_capture" ? core?.capture
       : command === "set_face" ? core?.face
       : dial ? core?.dial : core?.gestures;
@@ -305,7 +308,7 @@
     loading = false;
     if (command === "set_face") faceError = "";
     else if (dial) dialError = "";
-    else gestureError = "";
+    else if (!brightness) gestureError = "";
     try {
       // Cancelling the native file picker leaves the confirmed state intact.
       const updated = await invoke<Snapshot | null>(command, command === "import_gesture" ? { language: locale() } : args);
@@ -314,7 +317,7 @@
     } catch (error) {
       if (command === "set_face") faceError = typeof error === "string" ? error : msg("retry_face");
       else if (dial) dialError = typeof error === "string" ? error : msg("retry_buttons");
-      else gestureError = typeof error === "string" ? error : msg("retry_gestures");
+      else if (!brightness) gestureError = typeof error === "string" ? error : msg("retry_gestures");
       return false;
     } finally {
       switching = false;
@@ -532,6 +535,7 @@
   // Keep slow-changing settings and device inventories current. Use just one
   // timer, selecting the fastest cadence needed by the visible controls.
   const pollMs = $derived.by(() => {
+    if (page === "overview" && core?.phase === "streaming" && core.stream?.headset_input?.brightness) return 1000;
     if (page === "video" && core && applyingVideo(core)) return 250;
     if (page === "input" && (core?.phase === "streaming" || core?.headset_setup?.busy)) return 300;
     if (page === "settings" && wirelessAdb?.busy) return 300;
@@ -623,7 +627,8 @@
       </div>
     {/if}
     {#if core?.phase === "streaming"}
-      <Overview {core} {headset} {history} {visible} navigate={selectPage} />
+      <Overview {core} {headset} {history} {visible} navigate={selectPage} busy={saving || switching}
+        setBrightness={percent => editInput({ command: "set_headset_brightness", args: { percent } })} />
     {/if}
   {:else if page === "video"}
     <section class="settings picture" aria-label={msg("video_settings")}>

@@ -116,8 +116,6 @@
   <string name="access_mic_help">마이크와 얼굴 추적에 사용합니다. 헤드셋에서 직접 연결하고 PC에서 입력을 켠 경우에만 음성을 보냅니다.</string>
   <string name="access_space">공간 데이터</string>
   <string name="access_space_help">앵커 미리보기와 바닥 감지에 사용합니다. 공간 정렬을 켜면 PC에서 앵커 기록을 읽고 수정할 수 있습니다.</string>
-  <string name="access_display">시스템 설정 변경</string>
-  <string name="access_display_help">PC에서 화면 밝기를 조절하며 종료 후에도 유지됩니다. 이 앱은 넓은 권한 중 밝기만 변경합니다. 일부 펌웨어는 ADB가 필요합니다.</string>
   <string name="access_input_help">헤드셋 다이얼과 버튼을 제어합니다. 설치 후 접근성 서비스를 켜세요. 기본 스트리밍에는 필요하지 않습니다.</string>
   <string name="access_service">접근성 서비스</string>
   <string name="access_service_help">PSVRP 헤드셋 입력을 선택해 서비스를 켜세요. 화면을 읽지 않고 선택한 키와 다이얼만 처리합니다. 제한 시 PC 패널의 ADB를 이용하세요.</string>

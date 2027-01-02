@@ -661,10 +661,10 @@ mod tests {
         assert!(saved().share_inputs());
         let dial = exchange(
             &name,
-            b"{\"op\":\"set_dial\",\"rotation\":\"brightness\",\"press\":\"passthrough_toggle\"}\n",
+            b"{\"op\":\"set_dial\",\"rotation\":\"volume\",\"press\":\"passthrough_toggle\"}\n",
         )
         .await?;
-        let expected = json!({"rotation":"brightness","press":"passthrough_toggle"});
+        let expected = json!({"rotation":"volume","press":"passthrough_toggle"});
         assert_eq!(dial["status"]["dial"], expected);
         assert_eq!(json!(saved().dial()), expected);
         let press = exchange(&name, b"{\"op\":\"headset_control\",\"action\":18}\n").await?;

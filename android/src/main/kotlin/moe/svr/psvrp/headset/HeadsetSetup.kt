@@ -52,16 +52,17 @@ internal data class SetupSnapshot(
             (tri(powerAllowlisted) shl 15) or (tri(passthrough?.samplingEyes) shl 26)
 
     fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray,
-               presentation: XrPresentation? = null, brightness: Int = 0, rejected: Boolean = false): ByteArray {
+               presentation: XrPresentation? = null, brightness: Int = 0): ByteArray {
         require(nonce.size == 16)
         val bytes = ByteBuffer.allocate(72)
         state.writeReport(bytes, authorized, bound == true, navigation)
         // Older PCs reject extra status bits. Only report levels after a display command.
-        require(brightness in 0..200)
-        bytes.put(4, brightness.toByte())
+        require(brightness in 0..100)
+        // Keep the read-only encoding so older PCs never request an APK write.
+        if (brightness != 0) bytes.put(4, (100 + brightness).toByte())
         // The initial handshake precedes XR. Do not infer focus from input capture.
         val focus = tri(presentation?.let { it == XrPresentation.FOCUSED }) shl 28
-        val display = (1 shl 30) or (if (rejected) Int.MIN_VALUE else 0)
+        val display = 1 shl 30
         return bytes
             .putInt(flags(state.home, passthrough) or state.observation or focus or display).put(nonce).array()
     }
@@ -168,8 +169,8 @@ internal class CrownHandshake(
     }
 
     fun packet(setup: SetupSnapshot, navigation: Boolean, passthrough: PassthroughReport?, presentation: XrPresentation,
-               brightness: Int = 0, rejected: Boolean = false) =
-        setup.packet(state, navigation, passthrough?.forPresentation(presentation), marker.nonce, presentation, brightness, rejected)
+               brightness: Int = 0) =
+        setup.packet(state, navigation, passthrough?.forPresentation(presentation), marker.nonce, presentation, brightness)
 
     override fun close() = marker.close()
 }

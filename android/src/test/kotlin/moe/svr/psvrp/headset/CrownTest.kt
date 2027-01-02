@@ -249,9 +249,9 @@ class CrownTest {
         val visible = ByteBuffer.wrap(report.packet(checked, false, null, XrPresentation.VISIBLE))
         assertEquals(2, visible.getInt(8))
         assertEquals(0x50001155, visible.getInt(52))
-        val denied = ByteBuffer.wrap(report.packet(checked, false, null, XrPresentation.FOCUSED, 51, true))
-        assertEquals(51, denied.get(4).toInt())
-        assertEquals(0xe0001155.toInt(), denied.getInt(52))
+        val readOnly = ByteBuffer.wrap(report.packet(checked, false, null, XrPresentation.FOCUSED, 51))
+        assertEquals(151, readOnly.get(4).toInt() and 255)
+        assertEquals(0x60001155, readOnly.getInt(52))
         report.close()
     }
 

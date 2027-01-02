@@ -517,6 +517,25 @@ fn running_servers_route_by_nonce_even_when_another_device_appears_first() {
 }
 
 #[test]
+fn session_probe_matches_without_applying_settings() {
+    assert!(!session_connected([0; 16]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ports = [listener.local_addr().unwrap()].into_iter().collect();
+    let mock = thread::spawn(move || {
+        list(&listener, "HEADSET\tdevice model:B3110 transport_id:8\n");
+        let (mut stream, _) = listener.accept().unwrap();
+        assert_eq!(smart_request(&mut stream), "host:transport-id:8");
+        assert_eq!(
+            smart_request(&mut stream),
+            format!("shell:{}echo PSVRP_MATCH", target(0).guard())
+        );
+        stream.write_all(b"PSVRP_MATCH\n").unwrap();
+    });
+    server::configure(&target(0), &ports).unwrap();
+    mock.join().unwrap();
+}
+
+#[test]
 fn online_server_classifies_no_device_auth_and_offline_errors() {
     for (devices, expected_kind, hint) in [
         ("", "no_device", "USB 调试"),
@@ -573,6 +592,18 @@ fn local_server_inventory() {
     for addr in &servers {
         println!("local server port {}", addr.port());
     }
+}
+
+#[test]
+#[ignore = "requires PSVRP_TEST_SESSION from the connected headset, read only"]
+fn live_session_probe() {
+    let raw = std::env::var("PSVRP_TEST_SESSION").unwrap();
+    assert!(raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut nonce =
+        std::array::from_fn(|i| u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).unwrap());
+    assert!(session_connected(nonce));
+    nonce[0] ^= 1;
+    assert!(!session_connected(nonce));
 }
 
 #[test]

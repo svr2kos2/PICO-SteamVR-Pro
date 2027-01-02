@@ -1,7 +1,7 @@
 <script lang="ts">
   import { msg, locale } from "./i18n.ts";
   import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
-  import { ChevronRight, Eye, Hand, Monitor, Scan, Mic, Volume2, RectangleGoggles, ScanFace, CircleAlert } from "@lucide/svelte";
+  import { ChevronRight, Eye, Sun, Hand, Monitor, Scan, Mic, Volume2, RectangleGoggles, ScanFace, CircleAlert } from "@lucide/svelte";
   import {
     overviewAlignment, audioSummary, codecs, directionKey, encoderPresets, faceStatus, gazeIndicator,
     picture, qualityLevels, type headsetReport, type Snapshot,
@@ -14,7 +14,9 @@
   import { faceSummary, gestureStatus, handStatus, keys, type InputUpdate } from "./inputStatus";
 
   type Destination = "video" | "audio" | "input" | "environment";
-  let { core, headset, history, visible, navigate }: {
+  let { core, headset, history, visible, navigate, busy, setBrightness }: {
+    busy: boolean;
+    setBrightness: (percent: number) => Promise<boolean>;
     core: Snapshot;
     visible: boolean;
     history: Sample[];
@@ -31,6 +33,43 @@
   const outputState = $derived(directionKey(core, "downlink"));
 
   const live = $derived(core.phase === "streaming" ? core.stream : null);
+  const display = $derived(headset?.report?.brightness);
+  // A successful command only queues the ADB write. Keep the latest target
+  // across stale snapshots, independently of the thumb currently being dragged.
+  let preview = $state<number | null>(null);
+  let pending = $state.raw<{ percent: number; peer: Snapshot["peer"]; retry: boolean } | null>(null);
+  const level = $derived(preview ?? pending?.percent ?? display?.percent);
+  let brightnessFailed = $state(false);
+
+  $effect(() => {
+    if (!display?.adb_connected || (pending && pending.peer !== core.peer)) {
+      preview = null;
+      pending = null;
+      brightnessFailed = false;
+    } else if (pending && (display.percent === pending.percent || (display.failed && !pending.retry))) {
+      pending = null;
+    }
+  });
+
+  // Both the headset and panel sample once per second. Bound the wait even
+  // when the device never reports the requested level.
+  $effect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(() => { pending = null; }, 4000);
+    return () => window.clearTimeout(timer);
+  });
+
+  async function changeBrightness(percent: number) {
+    const request = { percent, peer: core.peer, retry: !!display?.failed };
+    pending = request;
+    preview = null;
+    brightnessFailed = false;
+    if (!(await setBrightness(percent)) && pending === request) {
+      pending = null;
+      brightnessFailed = true;
+    }
+  }
+
   const modules = $derived(core.gestures?.modules);
   const alignment = $derived(overviewAlignment(core.alignment, live?.private_steamvr ?? core.private_steamvr));
   const micState = $derived(directionKey(core, "uplink"));
@@ -158,6 +197,19 @@
         </span>
         {#if gestureError}<span class="warning">{locale() === "zh" ? gestureError : msg("retry_gestures")}</span>{/if}
       </button>
+      {#if display?.adb_connected}
+        <div class="brightness">
+          <label for="headset-level" data-tooltip={msg("brightness_help")}><Sun size={17}/>{msg("headset_brightness")}</label>
+          <input id="headset-level" type="range" min="4" max="100" step="1" disabled={busy}
+            value={level} oninput={e => preview = e.currentTarget.valueAsNumber}
+            onchange={e => void changeBrightness(e.currentTarget.valueAsNumber)}
+            onblur={() => preview = null} onpointercancel={() => preview = null}/>
+          <output for="headset-level">{level}%</output>
+          {#if !pending && (display.failed || brightnessFailed)}
+            <span class="warning" role="status">{msg("brightness_adb_failed")}</span>
+          {/if}
+        </div>
+      {/if}
       <button id="overview-environment" aria-label={msg("environment_settings")} onclick={() => navigate("environment")}>
         <span class={["meter", { warning: inactive }]}
           data-tooltip={opacity ? msg("pc_opacity") + (arms ? msg("arms_active_suffix") : armFailed ? msg("arms_failed_suffix") : "") : stage}>
@@ -232,6 +284,15 @@
   button:hover { background: var(--hover); color: var(--blue) }
   .devices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
   #overview-input { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0,1fr); gap: 0; border-radius: 16px 16px 0 0 }
+  .brightness {
+    grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px;
+    min-height: 40px; padding: 5px var(--inset); border-top: 1px solid var(--divider);
+    color: var(--detail); font-size: 13px;
+  }
+  .brightness label { display: flex; align-items: center; gap: 8px }
+  .brightness input { flex: 1; min-width: 80px; margin: 0; accent-color: var(--blue) }
+  .brightness output { min-width: 4ch; text-align: right; color: var(--strong) }
+  .brightness .warning { width: 100% }
   .hands { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)) minmax(0,1.1fr); padding-block: 7px; min-height: 44px }
   .hand, .sensor, .sound, .feedback, .meter, .aligned { display: flex; align-items: center; gap: 8px }
   .hand { gap: 10px; padding-right: 8px }

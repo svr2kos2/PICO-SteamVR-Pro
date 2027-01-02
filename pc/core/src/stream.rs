@@ -2050,7 +2050,7 @@ fn pump(
                             let now = Instant::now();
                             let (request, motion) = link.outbound(now);
                             let display = if caps.controls {
-                                link.display_command(now, motion)
+                                link.display_command(now)
                             } else {
                                 None
                             };

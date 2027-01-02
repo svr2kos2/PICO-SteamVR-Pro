@@ -164,7 +164,7 @@ internal class CrownController(
         val video = link ?: return
         val presentation = video.xrPresentation
         val packet = checkNotNull(video.handshake).packet(setup, navigation.active, video.passthroughShown,
-            presentation, brightnessReport, video.displayBrightness.rejected)
+            presentation, brightnessReport)
         video.reportCrown(packet, reset)
         reportedPresentation = presentation
         nextReport = SystemClock.elapsedRealtime() + if (state.active) 50 else 250

@@ -116,8 +116,6 @@
   <string name="access_mic_help">用于头显麦克风和面捕。只有从头显主动连接且电脑开启音频输入时才会回传声音。</string>
   <string name="access_space">空间数据</string>
   <string name="access_space_help">用于查看空间锚点和识别地面。开启空间对齐后，电脑可读取和编辑锚点档案。</string>
-  <string name="access_display">修改系统设置</string>
-  <string name="access_display_help">允许电脑调节头显屏幕亮度，退出后保留。系统授予的范围更广，本应用仅写入屏幕亮度。部分固件仍需 ADB。</string>
   <string name="access_input_help">用于接管头显旋钮和实体按键。安装后需开启无障碍服务，普通串流无需安装。</string>
   <string name="access_service">无障碍服务</string>
   <string name="access_service_help">在列表中选择「PSVRP 头显输入」，打开服务开关。它只接管已选择的按键和旋钮，不读取屏幕。若系统限制开启，可在电脑面板通过 ADB 配置。</string>

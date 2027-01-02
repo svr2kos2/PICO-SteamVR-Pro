@@ -73,6 +73,7 @@ try {
           error: phase === "error" ? sessionStorage.failure : null,
           passthrough_supported: true,
           headset_input: { live: true, passthrough: false, arm_active: false, arm_supported: true,
+            brightness: { percent: 51, adb_connected: true, failed: false },
             authorized: true, bound: true, focused: true, power_allowlisted: true, mask_enabled: false }, telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552, fresh_fps: 90, decode_p95_ms: 8, reuse_pct: 0 } : null, active_video: phase === "streaming" ? video : null,
           gaze_active: true, hands_enabled: true, hands_active: [true, false],
           fps: 90, encode_us: 1250, dynamic_supported: true, hevc_supported: true, av1_supported: true },

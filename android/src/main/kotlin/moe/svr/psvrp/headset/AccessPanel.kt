@@ -103,20 +103,12 @@ internal fun AccessPanel(window: MainActivity) {
     SectionTitle(R.string.access_device)
     val input = remember(revision) { window.inputState() }
     val trusted = input != InputState.MISSING && input != InputState.CONFLICT
-    val writable = remember(revision) { runCatching { Settings.System.canWrite(window) }.getOrNull() }
     val service = remember(revision) { if (trusted) HeadsetSetup.granted(window) else null }
     val battery = remember(revision) { if (trusted) HeadsetSetup.batteryExempt(window) else null }
     fun settingsLabel(value: Boolean?) = when (value) {
         true -> R.string.access_enabled
         false -> R.string.open_settings
         null -> R.string.access_check
-    }
-    AccessRow(R.string.access_display, R.string.access_display_help, settingsLabel(writable),
-        writable == true, window.active) {
-        window.openAccessSettings(
-            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, packageUri(window.packageName)),
-            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS),
-        )
     }
     InputInstaller(window, input)
     if (trusted) {

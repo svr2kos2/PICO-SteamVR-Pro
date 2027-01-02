@@ -241,6 +241,22 @@ pub(crate) fn configure(nonce: [u8; 16], missing: u8) -> Result<(), Failure> {
     })
 }
 
+/// Only inspect existing transports. Opening direct USB could request authorization.
+pub(crate) fn session_connected(nonce: [u8; 16]) -> bool {
+    if nonce == [0; 16] {
+        return false;
+    }
+    let Ok(Some(ports)) = server::endpoints() else {
+        return false;
+    };
+    let probe = Target {
+        nonce,
+        missing: 0,
+        brightness: None,
+    };
+    server::configure(&probe, &ports).is_ok()
+}
+
 pub(crate) fn set_brightness(nonce: [u8; 16], percent: u8) -> Result<(), Failure> {
     if nonce == [0; 16] || !(4..=100).contains(&percent) {
         return Err(Failure::Other(WRONG_DEVICE.into()));
@@ -264,6 +280,7 @@ fn run_target(target: Target) -> Result<(), Failure> {
     };
     match server::endpoints()? {
         Some(ports) => server::configure(&target, &ports),
+        None if target.brightness.is_some() => Err(Failure::NoDevice(NO_DEVICE.into())),
         None => usb::configure(target),
     }
 }

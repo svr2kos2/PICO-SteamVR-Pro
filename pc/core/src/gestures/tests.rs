@@ -220,7 +220,7 @@ fn wasm_middle_pinch_arms_releases_and_rebinds() {
             assert_eq!(frame.signals[stick].active, on);
             assert_eq!(frame.signals[stick].values, [0.; 7]);
             assert_eq!(
-                lock.map_or(frame.controls[4].is_some(), |i| frame.signals[i].active),
+                lock.map_or(frame.controls[3].is_some(), |i| frame.signals[i].active),
                 on
             );
         }
@@ -285,7 +285,7 @@ fn left_rebind_clears_live_slot_without_affecting_right_hand() {
     let f = p.recognize(&both(33, 0.012, 0.05), &pose());
     assert!(!f.signals[left].active && f.signals[right].active);
     assert_eq!(f.pinches, [1, 1]);
-    assert_eq!(f.controls[4], Some(1.));
+    assert_eq!(f.controls[3], Some(1.));
 }
 
 #[test]
@@ -398,12 +398,12 @@ fn typed_fanout_relay_cycle_and_hot_switch() {
     let f = run(&mut p);
     assert!(f.signals[lock].active && f.signals[palm].active);
     assert_eq!(f.signals[palm].values[6], 1.);
-    assert_eq!(f.controls, [Some(1.), None, None, None, Some(1.)]);
+    assert_eq!(f.controls, [Some(1.), None, None, Some(1.)]);
     p.graph.attach(before.graph.session.clone());
     assert!(p.graph.restart());
     let f = run(&mut p);
     assert!(f.signals[lock].active && !f.signals[palm].active);
-    assert_eq!(f.controls[4], Some(1.));
+    assert_eq!(f.controls[3], Some(1.));
     config[2].bindings.insert("pinch".into(), targets([relay]));
     assert!(Pipeline::compile(&config).is_err());
     config[1].bindings.clear();
@@ -430,18 +430,18 @@ fn passthrough_feature_gates_all_inputs_without_replaying_the_held_axis() {
         ..Default::default()
     };
     c.environment(Environment::new(Passthrough::default(), true, true));
-    c.update([None; 5], [false; 6]);
-    let held = [Some(1.), Some(0.75), None, Some(0.4), None];
-    c.update(held, [true; 6]);
+    c.update([None; 4], [false; 4]);
+    let held = [Some(1.), Some(0.75), Some(0.4), None];
+    c.update(held, [true; 4]);
     c.dial(mapping, -503, true);
-    assert_eq!(c.take().unwrap()[4], 8);
+    assert_eq!(c.take().unwrap()[4], 4);
     let enabled = Passthrough {
         enabled: true,
         arms: true,
         ..Default::default()
     };
     c.environment(Environment::new(enabled, true, true));
-    c.update(held, [true; 6]);
+    c.update(held, [true; 4]);
     assert!(c.take().is_none());
     c.dial(mapping, -503, false);
     let arm = c.take().unwrap();
@@ -539,20 +539,21 @@ fn arm_only_is_reversible_and_a_press_in_the_closed_detent_opens_the_view() {
 #[test]
 fn control_packets_are_opt_in_edge_triggered_and_coalesced() {
     let mut c = routing::Controls::default();
-    c.update([None; 5], [false; 6]);
+    c.update([None; 4], [false; 4]);
     assert!(c.take().is_none());
-    let a = [Some(1.), Some(0.5), Some(0.6), Some(0.75), Some(1.)];
-    c.update(a, [false; 6]);
-    c.update(a, [false; 6]);
+    let a = [Some(1.), Some(0.5), Some(0.6), Some(1.)];
+    c.update(a, [false; 4]);
+    c.update(a, [false; 4]);
     let packet = c.take().unwrap();
-    assert_eq!(&packet[..8], b"CTL1\x1f\0\0\0");
-    for (b, val) in packet[8..].as_chunks::<4>().0.iter().zip(a) {
-        assert_eq!(*b, val.unwrap().to_le_bytes())
+    assert_eq!(&packet[..8], b"CTL1\x17\0\0\0");
+    let expected = [1_f32, 0.5, 0.6, 1., 1.];
+    for (b, val) in packet[8..].as_chunks::<4>().0.iter().zip(expected) {
+        assert_eq!(*b, val.to_le_bytes())
     }
-    c.update(a, [false; 6]);
+    c.update(a, [false; 4]);
     assert!(c.take().is_none());
-    c.update([None; 5], [false; 6]);
-    c.update([Some(1.), None, None, None, Some(1.)], [false; 6]);
+    c.update([None; 4], [false; 4]);
+    c.update([Some(1.), None, None, Some(1.)], [false; 4]);
     let packet = c.take().unwrap();
     assert_eq!(packet[4], 17);
     assert_eq!(&packet[8..12], &[0; 4]);
@@ -563,14 +564,10 @@ fn control_packets_are_opt_in_edge_triggered_and_coalesced() {
 fn a_static_gesture_does_not_overwrite_a_dial_adjustment() {
     use crate::settings::{Dial, Rotation};
     let mut c = routing::Controls::default();
-    let mut inputs = [None, Some(0.5), Some(1.), Some(0.5), None];
-    c.update(inputs, [false; 6]);
-    assert_eq!(c.take().unwrap()[4], 14);
-    for rotation in [
-        Rotation::Passthrough,
-        Rotation::Volume,
-        Rotation::Brightness,
-    ] {
+    let mut inputs = [None, Some(0.5), Some(1.), None];
+    c.update(inputs, [false; 4]);
+    assert_eq!(c.take().unwrap()[4], 6);
+    for rotation in [Rotation::Passthrough, Rotation::Volume] {
         c.dial(
             Dial {
                 rotation,
@@ -580,30 +577,30 @@ fn a_static_gesture_does_not_overwrite_a_dial_adjustment() {
             false,
         );
     }
-    c.update(inputs, [false; 6]);
+    c.update(inputs, [false; 4]);
     let packet = c.take().unwrap();
-    assert_eq!(packet[4], 15);
-    for (i, value) in [1_f32, 0.75, 0.75, 0.25].into_iter().enumerate() {
+    assert_eq!(packet[4], 7);
+    for (i, value) in [1_f32, 0.75, 0.75, 1.].into_iter().enumerate() {
         assert_eq!(packet[8 + 4 * i..12 + 4 * i], value.to_le_bytes());
     }
-    c.update(inputs, [false; 6]);
+    c.update(inputs, [false; 4]);
     assert!(c.take().is_none());
     inputs[1] = Some(0.6);
-    c.update(inputs, [false; 6]);
+    c.update(inputs, [false; 4]);
     assert_eq!(c.take().unwrap()[4], 2);
 }
 
 #[test]
 fn wake_preserves_audio_choices_without_replaying_gestures() {
     let mut c = routing::Controls::default();
-    c.update([None; 5], [false; 6]);
-    c.update([Some(1.), None, Some(0.5), None, Some(1.)], [false; 6]);
+    c.update([None; 4], [false; 4]);
+    c.update([Some(1.), None, Some(0.5), Some(1.)], [false; 4]);
     c.suspend();
-    let toggle = [None, None, None, None, Some(1.)];
-    c.update(toggle, [false; 6]);
+    let toggle = [None, None, None, Some(1.)];
+    c.update(toggle, [false; 4]);
     assert!(c.take().is_none());
-    c.update([None; 5], [false; 6]);
-    c.update(toggle, [false, false, true, false, false, false]);
+    c.update([None; 4], [false; 4]);
+    c.update(toggle, [false, false, true, false]);
     let packet = c.take().unwrap();
     assert_eq!(packet[4], 0x14);
     assert_eq!(packet[16..20], 0.6_f32.to_le_bytes());
@@ -613,14 +610,46 @@ fn wake_preserves_audio_choices_without_replaying_gestures() {
 #[test]
 fn button_adjustments_require_release_and_cancel_opposites() {
     let mut c = routing::Controls::default();
-    c.update([None; 5], [false; 6]);
-    let step = [true, true, false, true, false, false];
-    c.update([None; 5], step);
+    c.update([None; 4], [false; 4]);
+    let step = [true, true, false, true];
+    c.update([None; 4], step);
     let b = c.take().unwrap();
     assert_eq!(b[4], 4);
     assert_eq!(b[16..20], 0.9_f32.to_le_bytes());
-    c.update([None; 5], step);
+    c.update([None; 4], step);
     assert!(c.take().is_none());
+}
+
+#[test]
+fn retired_gain_bindings_are_removed_only_on_load() {
+    let mut entries = defaults();
+    entries[0].enabled = false;
+    entries[0].bindings.insert(
+        "up".into(),
+        targets(["psvrp.brightness_up", "psvrp.volume_up"]),
+    );
+    entries[0]
+        .bindings
+        .insert("down".into(), targets(["psvrp.brightness_down"]));
+    entries[2].bindings.insert(
+        "strength".into(),
+        targets(["steamvr.right", "psvrp.brightness", "psvrp.volume"]),
+    );
+    assert!(Pipeline::compile(&entries).is_err());
+    let migrated = decode(json!({"version": CONFIG_VERSION, "modules": entries})).unwrap();
+    assert!(!migrated[0].enabled);
+    assert_eq!(migrated[0].bindings["up"], ["psvrp.volume_up"]);
+    assert!(migrated[0].bindings["down"].is_empty());
+    assert_eq!(
+        migrated[2].bindings["strength"],
+        ["steamvr.right", "psvrp.volume"]
+    );
+    let graph = Pipeline::compile(&migrated).unwrap().graph;
+    assert!(
+        !serde_json::to_string(&graph.destinations)
+            .unwrap()
+            .contains("psvrp.brightness")
+    );
 }
 
 #[test]

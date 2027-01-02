@@ -158,7 +158,10 @@ try {
           }
           // These are PC preferences. The APK reports the actual layer and key interception separately.
         } else if (command === "set_headset_brightness") {
-          window.testState.stream.headset_input.brightness = { percent: args.percent, writable: true };
+          // The command only queues an ADB write. Readback arrives in a later poll.
+          window.brightnessTarget = args.percent;
+          if (window.pauseBrightness) await new Promise(resolve => { window.releaseBrightness = resolve; });
+          if (window.rejectBrightness) throw "亮度调整失败";
         } else if (command === "headset_control") {
           const input = window.testState.stream?.headset_input;
           window.dialChanges.push(args.action);
@@ -2862,10 +2865,10 @@ async function checkDial(page, text) {
   await text("无法保存旋钮映射。").waitFor();
   assert.equal(await rotation.inputValue(), "passthrough");
   await page.evaluate(() => { window.rejectDial = false; });
-  await rotation.selectOption("brightness");
-  await checkHelp(page, "头显按键", /顺时针调高串流亮度/);
-  assert.equal(await next.count(), 0);
+  assert.deepEqual(await rotation.locator("option").evaluateAll(opts => opts.map(o => o.value)), ["passthrough", "volume"]);
   await rotation.selectOption("volume");
+  await checkHelp(page, "头显按键", /顺时针调高串流音量/);
+  assert.equal(await next.count(), 0);
   await tap.click();
   assert(await press.isEnabled());
   assert.equal(await press.inputValue(), "off");
@@ -2895,7 +2898,6 @@ async function checkDial(page, text) {
   assert.equal(await back.count(), 0);
   await text("输入").click();
   assert.deepEqual(await page.evaluate(() => window.dialChanges.filter(c => typeof c !== "number")), [
-    { rotation: "brightness", press: "off" },
     { rotation: "volume", press: "off" },
     { rotation: "volume", press: "passthrough_toggle" },
   ]);
@@ -2922,25 +2924,81 @@ async function checkDial(page, text) {
   });
   await refresh();
   await text("等待无障碍授权").waitFor();
-  const level = dial.getByRole("slider", { name: "头显亮度" });
+  const level = page.getByRole("slider", { name: "头显亮度" });
+  await update({ brightness: { percent: 51, adb_connected: true } });
+  await refresh();
   assert.equal(await level.count(), 0);
-  await update({ brightness: { percent: 51, writable: false } });
+  await text("概览").click();
+  await level.waitFor();
+  assert(await page.evaluate(fitsWindow));
+  await update({ brightness: { percent: 51, adb_connected: false } });
   await refresh();
+  await level.waitFor({ state: "detached" });
+  await update({ brightness: { percent: 51, adb_connected: true } });
+  await refresh();
+  await level.waitFor();
   assert.equal(await level.inputValue(), "51");
-  assert(await level.isDisabled());
-  await dial.getByText(/请在头显上允许 PSVRP 修改系统设置/).waitFor();
-  await update({ brightness: { percent: 51, writable: true } });
-  await refresh();
+  assert.equal(await page.getByText(/修改系统设置/).count(), 0);
   assert(await level.isEnabled());
+  const readout = page.locator("output[for=headset-level]");
+  const checkLevel = async value => {
+    assert.equal(await level.inputValue(), String(value));
+    assert.equal(await readout.textContent(), value + "%");
+  };
+  const commitLevel = value => level.evaluate((el, n) => {
+    el.valueAsNumber = n;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.blur();
+  }, value);
+  const reportLevel = async (percent, failed = false) => {
+    await update({ brightness: { percent, adb_connected: true, failed } });
+    await refresh();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  await page.evaluate(() => { window.pauseBrightness = true; });
+  await commitLevel(20);
+  await page.waitForFunction(() => window.brightnessTarget === 20 && !!window.releaseBrightness);
+  await checkLevel(20);
+  await page.evaluate(() => { window.pauseBrightness = false; window.releaseBrightness(); });
+  await page.waitForFunction(() => !document.querySelector("#headset-level").disabled);
+  await checkLevel(20);
+  await reportLevel(51);
+  await checkLevel(20);
   await level.press("ArrowRight");
-  await dial.getByText("52%").waitFor();
-  assert.equal(await level.inputValue(), "52");
-  await update({ brightness: { percent: 52, writable: true, adb: true, failed: true } });
+  await checkLevel(21);
+  await reportLevel(20); // The first write completes after the second request.
+  await checkLevel(21);
+  await reportLevel(21);
+  await reportLevel(52); // Follow external changes again after confirmation.
+  await checkLevel(52);
+  await commitLevel(30);
+  await reportLevel(52, true);
+  await page.getByText(/亮度调整失败/).waitFor();
+  await checkLevel(52);
+  await reportLevel(52);
+  await page.evaluate(() => { window.rejectBrightness = true; });
+  await commitLevel(40);
+  await page.getByText(/亮度调整失败/).waitFor();
+  await checkLevel(52);
+  await page.evaluate(() => { window.rejectBrightness = false; });
+  await commitLevel(44);
+  await checkLevel(44);
+  // Repeated unconfirmed reports must not keep the optimistic value forever.
+  await page.waitForFunction(() => document.querySelector("#headset-level").value === "52", undefined, { timeout: 6000 });
+  await checkLevel(52);
+  await commitLevel(37);
+  await checkLevel(37);
+  await update({ live: false });
   await refresh();
-  await dial.getByText(/亮度调整失败/).waitFor();
-  await update({ brightness: { percent: 52, writable: true, adb: true, failed: false } });
+  await level.waitFor({ state: "detached" });
+  await update({ live: true, brightness: { percent: 52, adb_connected: true, failed: false } });
   await refresh();
-  await dial.getByText(/需要通过 ADB 调节亮度/).waitFor();
+  await level.waitFor();
+  await checkLevel(52);
+  assert.equal(await page.getByText(/需要通过 ADB 调节亮度|亮度调整失败/).count(), 0);
+  await text("输入").click();
+  assert.equal(await level.count(), 0);
   assert(await rotate.isChecked()); // The APK hasn't applied the saved preferences yet.
   assert.equal(await dial.getByText(/允许电脑控制|打开无障碍设置|前三项/).count(), 0);
   await ai.click();
@@ -3064,7 +3122,6 @@ async function checkGestures(page, text) {
         { id: "psvrp.passthrough_toggle", name: "PSVRP · 切换全屏透视", kinds: ["button"] },
         { id: "psvrp.passthrough_opacity", name: "PSVRP · 透视不透明度", kinds: ["trigger"] },
         { id: "psvrp.volume", name: "PSVRP · 串流音量", kinds: ["trigger"] },
-        { id: "psvrp.brightness", name: "PSVRP · 串流亮度", kinds: ["trigger"] },
         { id: "psvrp.mic_mute", name: "PSVRP · 切换麦克风静音", kinds: ["button"] },
       ],
     };
@@ -3286,11 +3343,12 @@ async function checkGestures(page, text) {
   assert.equal(await route("中指捏合 · 右手掌摇杆").innerText(), "SteamVR · 头显");
   await route("食指捏合 · 左手食指力度").click();
   assert(!(await target("PSVRP · 串流音量").isChecked()));
-  await target("PSVRP · 串流亮度").check();
+  assert.equal(await dialog.getByText(/串流亮度/).count(), 0);
+  await target("PSVRP · 串流音量").check();
   await apply.click();
   assert.deepEqual(await page.evaluate(() => window.gestureChanges.at(-1)), {
     command: "bind_gesture", args: { id: "psvrp.index", output: "left_strength",
-      targets: ["steamvr.left", "psvrp.brightness"] },
+      targets: ["steamvr.left", "psvrp.volume"] },
   });
   assert.match(await route("食指捏合 · 右手食指力度").innerText(), /串流音量/);
   assert.equal(await scrollHint.count(), 0);

@@ -45,14 +45,11 @@ pub(super) fn destinations(loaded: &[Loaded]) -> Vec<Destination> {
         ("passthrough_toggle", "切换全屏透视", Button),
         ("passthrough_opacity", "透视不透明度", Trigger),
         ("volume", "串流音量", Trigger),
-        ("brightness", "串流亮度", Trigger),
         ("mic_mute", "切换麦克风静音", Button),
         ("opacity_up", "透视不透明度 +10%", Button),
         ("opacity_down", "透视不透明度 −10%", Button),
         ("volume_up", "串流音量 +10%", Button),
         ("volume_down", "串流音量 −10%", Button),
-        ("brightness_up", "串流亮度 +10%", Button),
-        ("brightness_down", "串流亮度 −10%", Button),
     ]
     .into_iter()
     .enumerate()
@@ -235,8 +232,8 @@ impl Graph {
         for &(m, o, c) in &self.controls {
             let s = values[m][o];
             if s.active {
-                if c >= 5 {
-                    f.steps[c - 5] = true;
+                if c >= f.controls.len() {
+                    f.steps[c - f.controls.len()] = true;
                     continue;
                 }
                 let v = &mut f.controls[c];
@@ -250,16 +247,16 @@ impl Graph {
 pub(super) struct Frame {
     pub pinches: [u8; 2],
     pub signals: [Signal; MAX_ROUTES],
-    pub controls: [Option<f32>; 5],
-    pub steps: [bool; 6],
+    pub controls: [Option<f32>; 4],
+    pub steps: [bool; 4],
 }
 impl Default for Frame {
     fn default() -> Self {
         Self {
             signals: [Signal::default(); MAX_ROUTES],
             pinches: [0; 2],
-            controls: [None; 5],
-            steps: [false; 6],
+            controls: [None; 4],
+            steps: [false; 4],
         }
     }
 }
@@ -275,10 +272,10 @@ pub struct Controls {
     room_visible: Option<bool>,
     room_opacity: Option<f32>,
     values: [f32; 5],
-    absolute: [f32; 3],
+    absolute: [f32; 2],
     held: [bool; 5],
     initialized: bool,
-    steps: [bool; 6],
+    steps: [bool; 4],
 }
 impl Default for Controls {
     fn default() -> Self {
@@ -296,10 +293,10 @@ impl Default for Controls {
             room_visible: None,
             room_opacity: None,
             values: [0., 1., 1., 1., 0.],
-            absolute: [0.; 3],
+            absolute: [0.; 2],
             held: [false; 5],
             initialized: false,
-            steps: [false; 6],
+            steps: [false; 4],
         }
     }
 }
@@ -388,15 +385,9 @@ impl Controls {
                         self.mask |= 3;
                     }
                 }
-                Rotation::HeadsetBrightness => (), // Handled per socket by dial::Link.
-                Rotation::Volume | Rotation::Brightness => {
-                    let i = if mapping.rotation == Rotation::Volume {
-                        2
-                    } else {
-                        3
-                    };
-                    self.values[i] = (self.values[i] + delta).clamp(0., 1.);
-                    self.mask |= 1 << i;
+                Rotation::Volume => {
+                    self.values[2] = (self.values[2] + delta).clamp(0., 1.);
+                    self.mask |= 1 << 2;
                 }
             }
         }
@@ -416,7 +407,7 @@ impl Controls {
         self.values[4] = mute;
     }
 
-    pub(super) fn update(&mut self, frame: [Option<f32>; 5], steps: [bool; 6]) {
+    pub(super) fn update(&mut self, frame: [Option<f32>; 4], steps: [bool; 4]) {
         // Discrete adjustments act on the leading edge only. Simultaneous
         // opposite steps cancel and an active absolute input takes priority.
         if self.initialized {
@@ -435,7 +426,8 @@ impl Controls {
             }
         }
         self.steps = steps;
-        for (i, s) in frame.into_iter().enumerate() {
+        // CTL1 slot 3 is reserved for video gain. Mute stays in slot 4.
+        for (i, s) in [0, 1, 2, 4].into_iter().zip(frame) {
             if !self.environment.enabled
                 && i == 1
                 && let Some(value) = s

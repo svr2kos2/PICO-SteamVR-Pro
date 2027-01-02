@@ -6,7 +6,6 @@ mod routing;
 mod tests;
 mod wasm;
 pub use passthrough::Environment;
-pub(crate) use passthrough::SPAN;
 use routing::Graph;
 pub use routing::{Controls, Source};
 mod worker;
@@ -149,7 +148,20 @@ fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
     if json.get("version").and_then(Value::as_u64) != Some(CONFIG_VERSION) {
         return Err("手势配置版本无效。".into());
     }
-    serde_json::from_value(json["modules"].take()).map_err(|_| "手势配置无效。".to_string())
+    let mut entries: Vec<Entry> =
+        serde_json::from_value(json["modules"].take()).map_err(|_| "手势配置无效。".to_string())?;
+    // Migrate saved bindings only. New edits still go through strict graph validation.
+    for entry in &mut entries {
+        for targets in entry.bindings.values_mut() {
+            targets.retain(|id| {
+                !matches!(
+                    id.as_str(),
+                    "psvrp.brightness" | "psvrp.brightness_up" | "psvrp.brightness_down"
+                )
+            });
+        }
+    }
+    Ok(entries)
 }
 
 #[derive(Clone, Copy, Default)]

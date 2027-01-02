@@ -244,8 +244,6 @@ pub struct Dial {
 enum Rotation {
     Passthrough,
     Volume,
-    Brightness,
-    HeadsetBrightness,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -293,8 +291,8 @@ struct HeadsetSetup {
 #[derive(Debug, Serialize, Deserialize)]
 struct Brightness {
     percent: u8,
-    writable: bool,
-    adb: bool,
+    #[serde(default)]
+    adb_connected: bool,
     failed: bool,
 }
 
@@ -1420,7 +1418,7 @@ mod tests {
                     "allow_input":true,"accessibility":true,"service_bound":false,
                     "can_open_by_app":false,"mask_enabled":true,"home":true,"passthrough":null,
                     "arm_supported":true,"arm_active":false,"arm_unavailable":false,"gaze_sampling":true,
-                    "xr_focused":false,"brightness":{"percent":51,"writable":true,"adb":false,"failed":false}
+                    "xr_focused":false,"brightness":{"percent":51,"adb_connected":true,"failed":false}
                 })
                 .as_object()
                 .unwrap()
@@ -1432,7 +1430,7 @@ mod tests {
             let input: HeadsetInput = serde_json::from_value(raw_input.clone()).unwrap();
             assert_eq!(input.power_allowlisted, allowlisted);
         }
-        for rotation in ["passthrough", "volume", "brightness", "headset_brightness"] {
+        for rotation in ["passthrough", "volume"] {
             for press in ["off", "passthrough_toggle"] {
                 status["dial"] = json!({"rotation":rotation, "press":press});
                 let parsed: Status = serde_json::from_value(status.clone()).unwrap();

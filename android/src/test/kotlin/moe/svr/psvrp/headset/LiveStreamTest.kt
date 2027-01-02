@@ -1002,47 +1002,26 @@ class LiveStreamTest {
         }
     }
 
-    @Test fun displayControlsRequireSetupAndDoNotChangeVideoGain() {
+    @Test fun brightnessIsReadOnlyAndOnlyPolledAfterSubscription() {
         val display = DisplayBrightness()
         val mix = VideoMix()
-        var saved = 130
-        var allowed = false
-        var writes = 0
-        fun refresh() = display.refresh(0, { saved }, { allowed }, { saved = it; writes++; true })
-        fun send(mask: Int, value: Float, setup: Boolean = true) {
-            val input = DataInputStream(ctl(mask, brightness = value).drop(4).toByteArray().inputStream())
+        fun send(mask: Int, setup: Boolean = true) {
+            val input = DataInputStream(ctl(mask, brightness = .5f).drop(4).toByteArray().inputStream())
             val change = moe.svr.psvrp.headset.protocol.Controls.read(input, setup)
             mix.apply(change)
-            display.offer(checkNotNull(change.display))
+            if (change.subscribeBrightness) display.subscribe()
         }
-        assertEquals(0, refresh())
-        assertThrows(IllegalArgumentException::class.java) { send(0x400, .5f, false) }
-        assertThrows(IllegalArgumentException::class.java) { send(0x400, Float.NaN) }
-        assertThrows(IllegalArgumentException::class.java) { send(0x200, -1.1f) }
-        send(0x100, 0f)
-        assertEquals(151, refresh())
-        send(0x400, .6f)
-        assertEquals(151, refresh())
-        assertEquals(0, writes)
-        allowed = true
-        send(0x200, -.1f)
-        send(0x200, -.1f)
-        assertEquals(31, refresh())
-        send(0x400, .75f)
-        assertEquals(75, refresh())
-        assertEquals(191, saved)
-        send(0x200, -1f)
-        assertEquals(4, refresh())
-        assertEquals(10, saved)
-        assertThrows(IllegalArgumentException::class.java) { send(0x400, 0f) }
-        saved = 153
-        send(0x200, .1f)
-        assertEquals(70, refresh())
-        send(0x400, .9f)
-        assertEquals(70, display.refresh(1, { saved }, { true }, { true }))
-        assertTrue(display.rejected)
-        assertEquals(170, display.refresh(2000, { saved }, { false }, { fail(); false }))
-        assertFalse(display.rejected)
+        assertThrows(IllegalArgumentException::class.java) { send(0x100, false) }
+        for (mask in listOf(0x200, 0x400, 0x101)) {
+            assertThrows(IllegalArgumentException::class.java) { send(mask) }
+        }
+        assertEquals(0, display.refresh(0) { error("Not subscribed") })
+        send(0x100)
+        assertEquals(51, display.refresh(0) { 130 })
+        assertEquals(51, display.refresh(999) { error("Too early") })
+        assertEquals(100, display.refresh(1000) { 255 })
+        assertEquals(0, display.refresh(2000) { null })
+        assertEquals(0, display.refresh(3000) { 256 })
         assertNull(mix.take())
     }
 
