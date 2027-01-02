@@ -57,6 +57,8 @@ def check_pair(paths, *, debug, version=None, fingerprint=None):
             if fingerprint and digest != fingerprint:
                 raise ValueError(f"Wrong signing certificate in {apk.name}")
             fingerprint = digest
+            if not debug:
+                subprocess.run([android_tool("zipalign.exe"), "-c", "-P", "16", "4", apk], check=True)
     if len(versions) != 1:
         raise ValueError("Headset and input versions differ")
     with zipfile.ZipFile(paths["headset"]) as archive:
@@ -66,7 +68,11 @@ def check_pair(paths, *, debug, version=None, fingerprint=None):
                 raise ValueError("Expected a byte-identical signed input APK in the headset APK")
         elif "assets/input.apk" in archive.namelist():
             raise ValueError("Unsigned release already contains a companion")
-    print(f"Verified {versions.pop()} ({'debug' if debug else 'release'})")
+    code, name = versions.pop()
+    print(f"Verified {name} ({code}, {'debug' if debug else 'release'})")
+    if fingerprint:
+        print(f"Both APKs signed by SHA-256 {fingerprint}")
+    return code, name
 
 
 def check_tag(tag):
@@ -91,32 +97,44 @@ def checksums(directory):
                 output.write(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
 
 
+def checked_build(variant, version=None, *, android_only=False):
+    paths = {}
+    for name in COMPONENTS:
+        module = ROOT / "android" / ("input" if name == "input" else "")
+        apk, = (module / "build/outputs/apk" / variant).glob("*.apk")
+        paths[name] = apk
+    cmd = ["pwsh", "-NoProfile", "-File", ROOT / "packaging/check.ps1",
+           "-Distribution", "-ApkPath", paths["headset"], "-InputApkPath", paths["input"]]
+    if android_only:
+        cmd.append("-AndroidOnly")
+    subprocess.run(cmd, check=True)
+    check_pair(paths, debug=variant == "debug", version=version)
+    return paths
+
+
+def stage_apks(paths):
+    dest = OUT / "unsigned"
+    dest.mkdir(parents=True, exist_ok=False)
+    for component, label in COMPONENTS.items():
+        shutil.copyfile(paths[component], dest / f"PSVRP-{label}-unsigned.apk")
+    return dest
+
+
 def prepare(tag):
     version = check_tag(tag) if tag else None
-    for variant in ("debug", "release"):
-        paths = {}
-        for name in COMPONENTS:
-            module = ROOT / "android" / ("input" if name == "input" else "")
-            apk, = (module / "build/outputs/apk" / variant).glob("*.apk")
-            paths[name] = apk
-        subprocess.run(["pwsh", "-NoProfile", "-File", ROOT / "packaging/check.ps1",
-                        "-Distribution", "-ApkPath", paths["headset"], "-InputApkPath", paths["input"]],
-                       check=True)
-        check_pair(paths, debug=variant == "debug", version=version if variant == "release" else None)
-        if (variant == "release") == bool(tag):
-            selected = paths
+    debug = checked_build("debug")
+    release = checked_build("release", version)
+    if tag:
+        dest = stage_apks(release)
+    else:
+        dest = OUT / "preview"
+        dest.mkdir(parents=True, exist_ok=False)
+        shutil.copyfile(debug["headset"], dest / "PSVRP-Headset.apk")
 
-    dest = OUT / ("unsigned" if tag else "preview")
-    dest.mkdir(parents=True, exist_ok=False)
     with zipfile.ZipFile(dest / "PSVRP-Windows-x64.zip", "x", zipfile.ZIP_DEFLATED) as archive:
         for file in sorted((ROOT / "dist").rglob("*")):
             if file.is_file():
                 archive.write(file, file.relative_to(ROOT / "dist"))
-    for component, label in COMPONENTS.items():
-        if not tag and component == "input":
-            continue
-        suffix = "-unsigned" if tag else ""
-        shutil.copyfile(selected[component], dest / f"PSVRP-{label}{suffix}.apk")
     if not tag:
         checksums(dest)
 
@@ -131,31 +149,45 @@ def embed(headset, companion, temp):
     return aligned
 
 
-def sign(tag):
-    version = check_tag(tag)
+def sign_apks(src, output, version=None):
     expected = os.environ["APK_CERT_SHA256"].replace(":", "").strip().lower()
     if not re.fullmatch("[a-f0-9]{64}", expected):
         raise ValueError("Set the release certificate SHA-256 fingerprint")
-    src, dest = OUT / "unsigned", OUT / "release"
     paths = {k: src / f"PSVRP-{v}-unsigned.apk" for k, v in COMPONENTS.items()}
-    check_pair(paths, debug=False, version=version)
-    dest.mkdir(parents=True, exist_ok=False)
+    code, name = check_pair(paths, debug=False, version=version)
+    if output.exists():
+        raise FileExistsError(output)
     signed = {}
     with tempfile.TemporaryDirectory() as temp:
-        key = Path(temp) / "release.jks"
+        key = Path(temp) / "release.p12"
         key.write_bytes(base64.b64decode(os.environ.pop("APK_KEYSTORE_BASE64"), validate=True))
         for component in ("input", "headset"):
             apk = paths[component]
-            output = dest / f"PSVRP-{version}-{COMPONENTS[component]}.apk"
-            if component == "input":
-                output = Path(temp) / "input.apk"
-            else:
+            if component == "headset":
                 apk = embed(apk, signed["input"], temp)
+            signed[component] = Path(temp) / f"{component}.apk"
             signer("sign", "--ks", key, "--ks-key-alias", os.environ["APK_KEY_ALIAS"],
                    "--ks-pass", "env:APK_STORE_PASSWORD", "--key-pass", "env:APK_KEY_PASSWORD",
-                   "--v4-signing-enabled", "false", "--out", output, apk)
-            signed[component] = output
-        check_pair(signed, debug=False, version=version, fingerprint=expected)
+                   "--v4-signing-enabled", "false", "--out", signed[component], apk)
+        if check_pair(signed, debug=False, version=name, fingerprint=expected) != (code, name):
+            raise ValueError("Version changed during signing")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with signed["headset"].open("rb") as source, output.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        print(f"Headset APK SHA-256 {hashlib.sha256(output.read_bytes()).hexdigest()}")
+
+
+def verify_signing(src):
+    # Exercise the exact release signer, including embedding. Keep no signed artifact.
+    with tempfile.TemporaryDirectory() as temp:
+        sign_apks(src, Path(temp) / "headset.apk")
+
+
+def sign(tag):
+    version = check_tag(tag)
+    src, dest = OUT / "unsigned", OUT / "release"
+    dest.mkdir(parents=True, exist_ok=False)
+    sign_apks(src, dest / f"PSVRP-{version}-Headset.apk", version)
     shutil.copyfile(src / "PSVRP-Windows-x64.zip", dest / f"PSVRP-{version}-Windows-x64.zip")
     checksums(dest)
 
@@ -165,5 +197,12 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare").add_argument("--tag")
     commands.add_parser("sign").add_argument("--tag", required=True)
+    commands.add_parser("stage-apks")
+    commands.add_parser("verify-signing")
     args = parser.parse_args()
-    (prepare if args.command == "prepare" else sign)(args.tag)
+    if args.command == "stage-apks":
+        stage_apks(checked_build("release", android_only=True))
+    elif args.command == "verify-signing":
+        verify_signing(OUT / "unsigned")
+    else:
+        (prepare if args.command == "prepare" else sign)(args.tag)

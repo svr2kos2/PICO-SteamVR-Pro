@@ -52,7 +52,11 @@ rustup target add wasm32-unknown-unknown
 - 推送 `vX.Y.Z` 标签前，统一 Rust 工作区、面板 Cargo、npm、Tauri 和两份 Android 版本，两个 Android 应用一起递增 `versionCode`。开发版后缀会阻止正式发布。
 - 标签任务先检查未签名产物。仅供签名任务使用的 `unsigned-staging` 保留 1 天，不可直接安装。正式任务使用同一把密钥先签输入组件，嵌入主包的 `assets/input.apk`，重新对齐并签主包。两个签名证书指纹和组件字节都通过校验后才创建 Release 草稿。Windows ZIP 暂无自研二进制的 Authenticode 签名。确认实机验收通过后手动发布。
 
-在仓库 Settings → Environments 配置 `release`，限制为受保护的版本标签并设置审核人。只在该环境提供以下值，切勿将密钥放入仓库、缓存或 Actions 产物。
+### APK 签名演练
+
+在 Actions → [Verify APK signing](../.github/workflows/verify-signing.yml) 选择 `main` 手动运行。构建任务只上传保留一天的未签名 APK。独立的签名任务经环境审核后使用正式密钥，在临时目录完成与正式发布相同的签名、证书指纹、版本、包名、对齐和内嵌组件校验。支持开发版版本名，不上传签名包，不创建标签、草稿或 Release。日常 CI 用一次性证书测试成功和证书不匹配两条路径。
+
+在仓库 Settings → Environments 配置 `release`，仅允许 `main` 分支及受保护的 `v*` 标签，并设置审核人。批准前核对提交及工作流代码。只在该环境提供以下值，切勿将密钥放入仓库、缓存或 Actions 产物。
 
 | 环境配置 | 内容 |
 |---|---|
@@ -60,6 +64,8 @@ rustup target add wasm32-unknown-unknown
 | Secret `APK_KEY_ALIAS` | 密钥别名 |
 | Secrets `APK_STORE_PASSWORD`、`APK_KEY_PASSWORD` | 签名库和密钥密码 |
 | Variable `APK_CERT_SHA256` | 正式签名证书的 SHA-256 指纹 |
+
+本地演练时，在干净工作区将 `STEAMVR_PATH` 设为空目录，运行 `.\android\build.ps1 -Release` 和 `python packaging/ci.py stage-apks`。在独立进程中提供以上环境变量并运行 `python packaging/ci.py verify-signing`。签名库和密码应分别安全备份，后续更新两份 APK 必须沿用相同证书。调试包无法直接覆盖正式签名版本。
 
 本地复查可在全新工作目录中将 `STEAMVR_PATH` 指向空目录，依次运行 `.\build.ps1 -Full`、`.\android\build.ps1 -Release`、`python -B packaging/test_ci.py` 和 `python packaging/ci.py prepare`。需要 Python 3.11+、`JAVA_HOME` 和 `ANDROID_HOME`。脚本拒绝覆盖已有的 `target/packages/preview`，也会拒绝包含本机 SteamVR 模型的分发包。四个协议样本供头显离线诊断使用。
 

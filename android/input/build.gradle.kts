@@ -11,7 +11,7 @@ android {
         applicationId = "moe.svr.psvrp.input"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
+        versionCode = 2
         versionName = "0.1.0-dev"
     }
     compileOptions {

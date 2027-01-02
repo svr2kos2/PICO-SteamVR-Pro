@@ -5,7 +5,8 @@ param(
     [string]$Directory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$ApkPath,
     [string]$InputApkPath,
-    [switch]$Distribution
+    [switch]$Distribution,
+    [switch]$AndroidOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -42,23 +43,25 @@ function Test-Win64Application([byte[]]$Bytes, [string]$Name) {
     }
 }
 
-. "$PSScriptRoot\layout.ps1"
-Test-PreviewTree $Directory
-$manifest = Get-Content -LiteralPath (Join-Path $Directory 'psvrp_pro\driver.vrdrivermanifest') -Raw | ConvertFrom-Json
-if ($manifest.name -cne 'psvrp_pro' -or !$manifest.redirectsDisplay) { throw 'Invalid HMD manifest.' }
-$layer = (Get-Content -LiteralPath (Join-Path $Directory 'psvrp_pro\openxr\psvrp_quad.json') -Raw | ConvertFrom-Json).api_layer
-if ($layer.name -cne 'XR_APILAYER_PSVRP_auto_quad_views' -or $layer.library_path -cne '.\psvrp_quad.dll' -or
-    $layer.disable_environment -cne 'PSVRP_DISABLE_QUAD_VIEWS') { throw 'Invalid OpenXR manifest.' }
-$entries = $previewFiles.Keys | Where-Object { $_ -match '\.(exe|dll)$' } | ForEach-Object { Get-Item -LiteralPath (Join-Path $Directory $_) }
-foreach ($entry in $entries) {
-    if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Expected a regular executable at $($entry.FullName)."
+function Test-Desktop {
+    . "$PSScriptRoot\layout.ps1"
+    Test-PreviewTree $Directory
+    $manifest = Get-Content -LiteralPath (Join-Path $Directory 'psvrp_pro\driver.vrdrivermanifest') -Raw | ConvertFrom-Json
+    if ($manifest.name -cne 'psvrp_pro' -or !$manifest.redirectsDisplay) { throw 'Invalid HMD manifest.' }
+    $layer = (Get-Content -LiteralPath (Join-Path $Directory 'psvrp_pro\openxr\psvrp_quad.json') -Raw | ConvertFrom-Json).api_layer
+    if ($layer.name -cne 'XR_APILAYER_PSVRP_auto_quad_views' -or $layer.library_path -cne '.\psvrp_quad.dll' -or
+        $layer.disable_environment -cne 'PSVRP_DISABLE_QUAD_VIEWS') { throw 'Invalid OpenXR manifest.' }
+    $entries = $previewFiles.Keys | Where-Object { $_ -match '\.(exe|dll)$' } | ForEach-Object { Get-Item -LiteralPath (Join-Path $Directory $_) }
+    foreach ($entry in $entries) {
+        if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular executable at $($entry.FullName)."
+        }
+        $bytes = [IO.File]::ReadAllBytes($entry.FullName)
+        Test-Win64Application $bytes $entry.Name
+        Test-NoBuildPath $bytes $entry.Name
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+        Write-Host "OK $($entry.Name)  SHA256 $hash"
     }
-    $bytes = [IO.File]::ReadAllBytes($entry.FullName)
-    Test-Win64Application $bytes $entry.Name
-    Test-NoBuildPath $bytes $entry.Name
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
-    Write-Host "OK $($entry.Name)  SHA256 $hash"
 }
 
 function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
@@ -108,7 +111,7 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
             if (Compare-Object $samples $assets -CaseSensitive) { throw 'Unexpected APK assets.' }
         }
         if (!$archive.GetEntry('AndroidManifest.xml').Length -or !$archive.GetEntry('classes.dex').Length) { throw 'Incomplete APK.' }
-        if ($items -match '\.(key|keystore|pfx|jks|py|pem|der)$') { throw 'Private or unrelated file in APK.' }
+        if ($items -match '\.(key|keystore|pfx|p12|dpapi|jks|py|pem|der)$') { throw 'Private or unrelated file in APK.' }
         foreach ($entry in $archive.Entries) {
             if ($entry.FullName -notlike '*.dex') { continue }
             $stream = $entry.Open()
@@ -122,6 +125,7 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
     } finally { $archive.Dispose() }
 }
 
-if ($Distribution -and (!$ApkPath -or !$InputApkPath)) { throw 'Check both APKs before distribution.' }
+if (($Distribution -or $AndroidOnly) -and (!$ApkPath -or !$InputApkPath)) { throw 'Supply both APKs for verification.' }
+if (!$AndroidOnly) { Test-Desktop }
 if ($ApkPath) { Test-AndroidApk $ApkPath }
 if ($InputApkPath) { Test-AndroidApk $InputApkPath -InputComponent }

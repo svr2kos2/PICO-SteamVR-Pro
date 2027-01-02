@@ -1,4 +1,9 @@
 """Exercise the packaging gates against the real Android builds, without release credentials."""
+import base64
+import hashlib
+import os
+from pathlib import Path
+import secrets
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +21,32 @@ def pair(variant):
 
 
 class DistributionTests(unittest.TestCase):
+    def test_signing_rehearsal(self):
+        # Exercise the real JDK and Android tools on branches without using release secrets.
+        with tempfile.TemporaryDirectory() as temp, patch.object(ci, "OUT", Path(temp)):
+            src = ci.stage_apks(pair("release"))
+            key = Path(temp) / "test.p12"
+            keytool = Path(os.environ["JAVA_HOME"]) / "bin/keytool.exe"
+            password = secrets.token_hex(24)
+            args = ["-keystore", key, "-alias", "test", "-storepass:env", "APK_STORE_PASSWORD"]
+            with patch.dict(os.environ, APK_STORE_PASSWORD=password, APK_KEY_PASSWORD=password,
+                            APK_KEY_ALIAS="test"):
+                subprocess.run([keytool, "-genkeypair", *args, "-storetype", "PKCS12", "-keyalg", "RSA",
+                                "-dname", "CN=Disposable packaging test", "-validity", "2"], check=True)
+                cert = subprocess.check_output([keytool, "-exportcert", *args])
+                data = base64.b64encode(key.read_bytes()).decode("ascii")
+                os.environ["APK_KEYSTORE_BASE64"] = data
+                os.environ["APK_CERT_SHA256"] = hashlib.sha256(cert).hexdigest()
+                ci.verify_signing(src)
+                self.assertFalse(list(Path(temp).rglob("headset.apk")))
+                self.assertFalse((ci.OUT / "release").exists())
+                os.environ["APK_KEYSTORE_BASE64"] = data
+                os.environ["APK_CERT_SHA256"] = "0" * 64
+                output = Path(temp) / "wrong.apk"
+                with self.assertRaisesRegex(ValueError, "Wrong signing certificate"):
+                    ci.sign_apks(src, output)
+                self.assertFalse(output.exists())
+
     def test_release_rejects_debug(self):
         debug = pair("debug")
         with self.assertRaisesRegex(ValueError, "debuggable"):
