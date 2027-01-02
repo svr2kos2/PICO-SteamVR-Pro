@@ -127,6 +127,7 @@ fn main() -> tauri::Result<()> {
             core::set_dial,
             core::face::set_face,
             core::face::face_preview,
+            core::set_headset_brightness,
             core::headset_control,
             core::configure_headset,
             core::rebind_headset,

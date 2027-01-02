@@ -135,6 +135,9 @@ enum Request {
         projection_correction: bool,
         vrchat_osc: bool,
     },
+    SetHeadsetBrightness {
+        percent: u8,
+    },
     HeadsetControl {
         action: u8,
     },
@@ -246,6 +249,7 @@ fn dispatch(
             projection_correction,
             vrchat_osc,
         }),
+        Request::SetHeadsetBrightness { percent } => stream.set_headset_brightness(percent),
         Request::HeadsetControl { action } => stream.headset_control(action),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
         Request::SetAutoWirelessAdb { enabled } => stream.set_auto_wireless_adb(enabled),

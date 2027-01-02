@@ -15,19 +15,19 @@ class CrownTest {
         fun report(presentation: XrPresentation?) =
             ByteBuffer.wrap(setup.packet(state, false, eyesOff, nonce, presentation))
         val initial = report(null)
-        assertEquals(0, initial.getInt(52) ushr 28)
+        assertEquals(0, initial.getInt(52) ushr 28 and 3)
         for ((xr, code) in listOf(XrPresentation.FOCUSED to 2, XrPresentation.VISIBLE to 1,
             XrPresentation.HIDDEN to 1, XrPresentation.FOCUSED to 2)) {
             val sample = report(xr)
             assertEquals(72, sample.capacity())
-            assertEquals(code, sample.getInt(52) ushr 28)
-            assertEquals(initial.getInt(52), sample.getInt(52) and 0x0fffffff)
+            assertEquals(code, sample.getInt(52) ushr 28 and 3)
+            assertEquals(initial.getInt(52), sample.getInt(52) and 0xcfffffff.toInt())
             assertEquals(initial.getInt(4), sample.getInt(4))
             assertEquals(initial.getInt(12), sample.getInt(12))
             assertArrayEquals(nonce, sample.array().copyOfRange(56, 72))
         }
         state.configure(false, false)
-        assertEquals(2, report(XrPresentation.FOCUSED).getInt(52) ushr 28)
+        assertEquals(2, report(XrPresentation.FOCUSED).getInt(52) ushr 28 and 3)
     }
 
     @Test fun gazeSamplingIsIndependentOfPassthroughAndKeyObservation() {
@@ -40,7 +40,7 @@ class CrownTest {
         state.configure(true, true, observe = true)
         state.key(114, true, false, 101)
         val flags = ByteBuffer.wrap(setup.packet(state, false, eyes, ByteArray(16))).getInt(52)
-        assertEquals(2, flags ushr 26)
+        assertEquals(2, flags ushr 26 and 3)
         assertEquals(8, flags ushr 22 and 15)
     }
 
@@ -62,12 +62,12 @@ class CrownTest {
         assertEquals(4, read().getInt(52) ushr 18 and 15)
         assertEquals(6, read().getInt(52) ushr 22 and 15)
         state.configure(false, true, observe = true)
-        assertEquals(0, read().getInt(52) ushr 17)
+        assertEquals(0, read().getInt(52) ushr 17 and 511)
         assertFalse(state.key(115, true, false, 4002))
         state.configure(true, true, observe = true)
-        assertEquals(1, read().getInt(52) ushr 17)
+        assertEquals(1, read().getInt(52) ushr 17 and 511)
         state.accept(command(1, CrownState.PAUSE))
-        assertEquals(0, read().getInt(52) ushr 17)
+        assertEquals(0, read().getInt(52) ushr 17 and 511)
     }
 
     private fun command(serial: Int, action: Int) = (serial shl 6) or action
@@ -244,11 +244,14 @@ class CrownTest {
         assertEquals(1, first.getInt(8))
         assertEquals(1, first.getInt(12))
         assertEquals(0x8003, first.getInt(48))
-        assertEquals(0x1155, first.getInt(52))
+        assertEquals(0x40001155, first.getInt(52))
         assertArrayEquals(ByteArray(16), report.initial.copyOfRange(56, 72))
         val visible = ByteBuffer.wrap(report.packet(checked, false, null, XrPresentation.VISIBLE))
         assertEquals(2, visible.getInt(8))
-        assertEquals(0x10001155, visible.getInt(52))
+        assertEquals(0x50001155, visible.getInt(52))
+        val denied = ByteBuffer.wrap(report.packet(checked, false, null, XrPresentation.FOCUSED, 51, true))
+        assertEquals(51, denied.get(4).toInt())
+        assertEquals(0xe0001155.toInt(), denied.getInt(52))
         report.close()
     }
 
@@ -260,7 +263,7 @@ class CrownTest {
             val snapshot = SetupSnapshot(true, false, 10, powerAllowlisted = allowed)
             val packet = snapshot.packet(state, false, PassthroughReport(true, false, true), nonce)
             assertEquals(72, packet.size)
-            assertEquals(0x554d or bits, ByteBuffer.wrap(packet).getInt(52))
+            assertEquals(0x4000554d or bits, ByteBuffer.wrap(packet).getInt(52))
             assertArrayEquals(nonce, packet.copyOfRange(56, 72))
             assertTrue(snapshot.authorized)
         }

@@ -19,9 +19,9 @@
 
 ## 快速开始
 
-1. 安装同版本的[桌面端与驱动](packaging/README.md#运行)和[头显主 APK](android/README.md#安装到头显)（不接管头显按键无需安装输入组件）。源码编译见[构建与开发](docs/build.md#常用构建命令)。
+1. 安装同版本的[桌面端与驱动](packaging/README.md#运行)和[头显 APK](android/README.md#安装到头显)。如需接管旋钮和按键，在头显首页打开「工具与权限」，点「输入组件」右侧的「安装」，无需额外下载。源码编译见[构建与开发](docs/build.md#常用构建命令)。
 2. 退出正在运行的 SteamVR，双击 `dist\PSVRP.exe`（无需卸载 PICO Connect）。
-3. 头显连入同一局域网，打开 PICO SteamVR Pro 点选电脑或手动输入 IPv4 + 端口（默认 `9944`），按提示授权。
+3. 头显连入同一局域网，打开 PICO SteamVR Pro 点选电脑或手动输入 IPv4 + 端口（默认 `9944`）。基础串流无需额外授权。要用眼动、手追、面捕、麦克风或空间锚点，可先在首页「工具与权限」按需开启。
 
 ![正在串流时的电脑端概览](docs/overview.png)
 

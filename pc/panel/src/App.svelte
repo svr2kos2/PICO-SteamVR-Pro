@@ -293,7 +293,7 @@
 
   async function editInput({ command, args }: GestureChange | DialChange | FaceChange) {
     const setup = command === "configure_headset" || command === "rebind_headset";
-    const dial = command === "set_dial" || command === "headset_control" ||
+    const dial = command === "set_headset_brightness" || command === "set_dial" || command === "headset_control" ||
       command === "set_home_capture" || setup;
     const ready = setup ? core?.headset_setup
       : command === "set_home_capture" ? core?.capture

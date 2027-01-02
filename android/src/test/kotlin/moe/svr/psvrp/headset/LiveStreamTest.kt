@@ -716,9 +716,7 @@ class LiveStreamTest {
         }
     }
 
-    @Test fun wakeAfterDesktopEnablesAlignmentRequestsPermissionOnceForTheSelectedPC() {
-        var prompts = 0
-        val permission = AnchorPermission { prompts++ }
+    @Test fun wakeWithoutSpatialGrantNeverOpensStorage() {
         fun connect(id: ByteArray?, policy: Int): ByteArray {
             val response = if (id == null) resume + sessionId else resumed
             val peer = Peer(response + vid4() + spatial(policy) + eyes)
@@ -731,7 +729,6 @@ class LiveStreamTest {
                     ui = { it.run() },
                     wanted = { stream.activeAnchorEpoch != 0 },
                     allowed = { false },
-                    permission = permission,
                     open = { error("No permission to open storage") },
                     attach = stream::sendCatalog,
                     failed = { fail() },
@@ -742,17 +739,12 @@ class LiveStreamTest {
             }
         }
         val id = connect(null, 2)
-        assertEquals(0, prompts)
         assertArrayEquals(id, connect(id, 1))
-        assertEquals(1, prompts)
-        permission.decision.complete(false)
         assertArrayEquals(id, connect(id, 1))
-        assertEquals(1, prompts)
     }
 
-    @Test fun queuedEnableAfterPermissionCompletesWhileOffIsNotLost() {
+    @Test fun enableAfterExternalGrantRechecksAccess() {
         val ui = ArrayDeque<Runnable>()
-        val permission = AnchorPermission {}
         var enabled = true
         var granted = false
         var reads = 0
@@ -761,7 +753,6 @@ class LiveStreamTest {
             ui = { ui.addLast(it) },
             wanted = { enabled },
             allowed = { granted },
-            permission = permission,
             open = { reads++; CompletableFuture.completedFuture(Unit) },
             attach = { published++ },
             failed = { fail() },
@@ -770,8 +761,7 @@ class LiveStreamTest {
         ui.removeFirst().run()
         enabled = false
         granted = true
-        permission.decision.complete(true)
-        // The switch task is already queued when the permission callback observes OFF.
+        access() // Still disabled, even though access is now granted.
         ui.addLast { enabled = true }
         access()
         ui.removeFirst().run()
@@ -795,16 +785,13 @@ class LiveStreamTest {
                 stream.sendPose(Probe.pose)
                 peer.sent.reset()
                 val disk = CompletableFuture<ByteArray>()
-                var requests = 0
-                val permission = AnchorPermission { requests++ }
                 var reads = 0
-                var allowed = false
+                var allowed = result != "denied"
                 var failures = 0
                 val access = LiveAnchorAccess(
                     ui = { it.run() },
                     wanted = { stream.activeAnchorEpoch != 0 && !stream.catalogSent },
                     allowed = { allowed },
-                    permission = permission,
                     open = { reads++; disk },
                     attach = stream::sendCatalog,
                     failed = { failures++ },
@@ -815,16 +802,16 @@ class LiveStreamTest {
                 frame(3)
                 val switches = confirmed(1) + confirmed(0) + confirmed(1)
                 assertArrayEquals(switches, peer.sent.toByteArray())
-                assertEquals(1, requests)
-                assertEquals(0, reads)
-                allowed = result != "denied" && result != "cancelled"
-                if (result == "cancelled") permission.decision.cancel(false) else permission.decision.complete(allowed)
                 assertEquals(if (allowed) 1 else 0, reads)
                 frame(4)
                 assertFalse(stream.catalogSent)
                 if (result == "disabled") frame(5)
                 if (result == "revoked") allowed = false
-                if (result == "disk failure") disk.completeExceptionally(IOException()) else disk.complete(catalog)
+                when (result) {
+                    "disk failure" -> disk.completeExceptionally(IOException())
+                    "cancelled" -> disk.cancel(false)
+                    else -> disk.complete(catalog)
+                }
                 assertEquals(if (result == "disk failure" || result == "cancelled") 1 else 0, failures)
                 val shared = result == "XR unavailable"
                 assertEquals(shared, stream.catalogSent)
@@ -1013,6 +1000,50 @@ class LiveStreamTest {
                 if (command.size == 24) assertTrue(error is IllegalArgumentException) else assertTrue(error is EOFException)
             }
         }
+    }
+
+    @Test fun displayControlsRequireSetupAndDoNotChangeVideoGain() {
+        val display = DisplayBrightness()
+        val mix = VideoMix()
+        var saved = 130
+        var allowed = false
+        var writes = 0
+        fun refresh() = display.refresh(0, { saved }, { allowed }, { saved = it; writes++; true })
+        fun send(mask: Int, value: Float, setup: Boolean = true) {
+            val input = DataInputStream(ctl(mask, brightness = value).drop(4).toByteArray().inputStream())
+            val change = moe.svr.psvrp.headset.protocol.Controls.read(input, setup)
+            mix.apply(change)
+            display.offer(checkNotNull(change.display))
+        }
+        assertEquals(0, refresh())
+        assertThrows(IllegalArgumentException::class.java) { send(0x400, .5f, false) }
+        assertThrows(IllegalArgumentException::class.java) { send(0x400, Float.NaN) }
+        assertThrows(IllegalArgumentException::class.java) { send(0x200, -1.1f) }
+        send(0x100, 0f)
+        assertEquals(151, refresh())
+        send(0x400, .6f)
+        assertEquals(151, refresh())
+        assertEquals(0, writes)
+        allowed = true
+        send(0x200, -.1f)
+        send(0x200, -.1f)
+        assertEquals(31, refresh())
+        send(0x400, .75f)
+        assertEquals(75, refresh())
+        assertEquals(191, saved)
+        send(0x200, -1f)
+        assertEquals(4, refresh())
+        assertEquals(10, saved)
+        assertThrows(IllegalArgumentException::class.java) { send(0x400, 0f) }
+        saved = 153
+        send(0x200, .1f)
+        assertEquals(70, refresh())
+        send(0x400, .9f)
+        assertEquals(70, display.refresh(1, { saved }, { true }, { true }))
+        assertTrue(display.rejected)
+        assertEquals(170, display.refresh(2000, { saved }, { false }, { fail(); false }))
+        assertFalse(display.rejected)
+        assertNull(mix.take())
     }
 
     @Test fun malformedControlsNeverReachTheirTargets() {

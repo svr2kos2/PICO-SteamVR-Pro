@@ -105,6 +105,7 @@ trait Shell {
 
 struct Target {
     nonce: [u8; 16],
+    brightness: Option<u8>,
     missing: u8,
 }
 
@@ -136,6 +137,18 @@ impl Target {
     }
 
     fn apply(&self, shell: &impl Shell) -> Result<(), String> {
+        if let Some(percent) = self.brightness {
+            // Only the display service accepts brightness on some PICO firmware.
+            // Re-check the session in the shell performing the write.
+            let raw = (f32::from(percent) * 2.55).round();
+            let value = (raw - 1.) / 254.;
+            let cmd =
+                self.guard() + &format!("cmd display set-brightness {value:.7} && echo PSVRP_SENT");
+            return match shell.run(&cmd)?.trim() {
+                "PSVRP_SENT" => Ok(()),
+                _ => Err("头显未接受亮度调整。".into()),
+            };
+        }
         if self.missing == REBIND {
             let cmd = self.input_command(REBIND_SERVICE);
             return match shell.run(&cmd)?.trim() {
@@ -221,8 +234,26 @@ pub(crate) fn configure(nonce: [u8; 16], missing: u8) -> Result<(), Failure> {
     {
         return Err(Failure::Other("请从头显连接页重新连接电脑。".into()));
     }
-    let target = Target { nonce, missing };
-    let _operation = if missing == REBIND {
+    run_target(Target {
+        nonce,
+        missing,
+        brightness: None,
+    })
+}
+
+pub(crate) fn set_brightness(nonce: [u8; 16], percent: u8) -> Result<(), Failure> {
+    if nonce == [0; 16] || !(4..=100).contains(&percent) {
+        return Err(Failure::Other(WRONG_DEVICE.into()));
+    }
+    run_target(Target {
+        nonce,
+        missing: 0,
+        brightness: Some(percent),
+    })
+}
+
+fn run_target(target: Target) -> Result<(), Failure> {
+    let _operation = if target.missing == REBIND || target.brightness.is_some() {
         // Rebinding requires a fresh heartbeat. Don't delay a previously
         // admitted request behind a USB authorization dialog.
         OPERATION

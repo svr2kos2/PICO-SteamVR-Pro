@@ -72,6 +72,7 @@ internal class VideoClient(
         private set
     val audio = HeadsetAudio(synthetic)
     val mix = VideoMix()
+    val displayBrightness = DisplayBrightness()
     private val startup = Startup(connection)
     // Advertise only a low-latency hardware decoder that can cover all live tiers.
     // Creating by MIME can silently select a software or normal-latency decoder.
@@ -172,7 +173,7 @@ internal class VideoClient(
     val resumeId: ByteArray? get() = startup.resumeId
     val preview = AtomicReference<UUID?>()
 
-    /** Called on the XR worker before creating an instance or requesting permissions. */
+    /** Called on the XR worker before creating an instance. */
     fun negotiate(anchors: Boolean, resumeId: ByteArray?, crown: Boolean,
                   face: Boolean): Stream.Offer {
         // Advertise dual HEVC only when a regular decoder exists. Actual instance
@@ -196,8 +197,6 @@ internal class VideoClient(
         Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " features=" + offer.features)
         return offer
     }
-
-    fun awaitPermission(decision: CompletableFuture<Boolean>) = startup.awaitPermission(decision)
 
     fun enableTiming(filesDir: File) {
         timingDirectory = filesDir
@@ -480,6 +479,7 @@ internal class VideoClient(
             val controls: (Controls) -> Unit = { change ->
                 change.micMuted?.let { audio.setMuted(it) }
                 change.volume?.let { audio.volume = it }
+                change.display?.let(displayBrightness::offer)
                 mix.apply(change)
             }
             socket.soTimeout = 65_000 // First frame may require a SteamVR cold start.

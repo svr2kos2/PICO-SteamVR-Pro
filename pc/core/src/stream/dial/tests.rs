@@ -1043,3 +1043,103 @@ fn controls_start_in_vr_and_reverse_immediately_at_full_passthrough() {
         assert_eq!(read_change(&mut c, 1 << channel)[channel], 0.75);
     }
 }
+
+#[test]
+fn display_brightness_is_socket_local_and_independent_of_video_and_capture() {
+    let now = Instant::now();
+    let mut link = Link::default();
+    let mut s = Sample {
+        flags: 4,
+        report: 0x8000,
+        ..packet(1)
+    };
+    let motion = Some((
+        Dial {
+            rotation: Rotation::HeadsetBrightness,
+            ..MAPPING
+        },
+        -1257,
+        false,
+    ));
+    link.receive(s, now).unwrap();
+    assert!(link.display_command(now, motion).is_none());
+    assert!(link.set_brightness(50, now).is_err());
+    s.seq += 1;
+    s.extra.bits |= DISPLAY;
+    link.receive(s, now).unwrap();
+    let decode = |b: [u8; 28]| {
+        assert_eq!(&b[..4], b"CTL1");
+        (
+            u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            f32::from_le_bytes(b[20..24].try_into().unwrap()),
+        )
+    };
+    assert_eq!(
+        decode(link.display_command(now, None).unwrap()),
+        (0x100, 0.)
+    );
+    assert!(link.display_command(now, None).is_none());
+    s.seq += 1;
+    s.brightness = 151;
+    link.receive(s, now).unwrap();
+    let report = link.status(now).brightness.unwrap();
+    assert!(!report.writable);
+    assert!(link.set_brightness(60, now).is_err());
+    assert!(link.display_command(now, motion).is_none());
+    s.seq += 1;
+    s.brightness = 51;
+    link.receive(s, now).unwrap();
+    assert!(link.status(now).brightness.unwrap().writable);
+    assert_eq!(report.percent, 51);
+    assert!(link.set_brightness(101, now).is_err());
+    link.set_brightness(60, now).unwrap();
+    assert_eq!(
+        decode(link.display_command(now, None).unwrap()),
+        (0x400, 0.6)
+    );
+    assert_eq!(
+        decode(link.display_command(now, motion).unwrap()),
+        (0x200, -0.25)
+    );
+    assert!(link.set_brightness(0, now).is_err());
+    assert!(link.set_brightness(10, now + IDLE).is_err());
+    let mut controls = Controls::default();
+    controls.dial(motion.unwrap().0, 1257, false);
+    assert!(controls.take().is_none());
+}
+
+#[test]
+fn brightness_feedback_keeps_xhi2_input_flags_intact() {
+    let mut wire = fixture(include_str!("../../../../../protocol/fixtures/xhi2.hex"));
+    wire[4] = 180;
+    assert!(HeadsetPacket::read(&mut wire.as_slice()).is_err());
+    wire[52] |= 0x40;
+    let HeadsetPacket::Dial(s) = HeadsetPacket::read(&mut wire.as_slice()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(s.brightness, 180);
+    wire[4] = 201;
+    assert!(HeadsetPacket::read(&mut wire.as_slice()).is_err());
+}
+
+#[test]
+fn firmware_fallback_needs_both_rejection_and_recent_local_motion() {
+    let mut state = Backlight::default();
+    let now = Instant::now();
+    let mut s = packet(1);
+    s.brightness = 51;
+    s.extra.bits |= DISPLAY;
+    state.adjust(now, 51, Some(55), 0.);
+    assert_eq!(state.take(now, s), None);
+    s.extra.bits |= 1 << 31;
+    assert_eq!(state.take(now, s), Some(55));
+    assert_eq!(state.take(now, s), None);
+    state.adjust(now, 51, None, 0.05);
+    state.adjust(now, 51, None, 0.02);
+    assert_eq!(state.take(now, s), Some(62));
+    state.adjust(now, 51, Some(53), 0.);
+    assert_eq!(state.take(now + Duration::from_secs(3), s), None);
+    state.adjust(now, 51, Some(53), 0.);
+    s.brightness = 151;
+    assert_eq!(state.take(now, s), None);
+}

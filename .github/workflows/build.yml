@@ -1,0 +1,147 @@
+name: Build and package
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: |
+          python3 tools/check_locales.py
+          cargo fmt --all --check
+          cargo fmt --manifest-path pc/panel/src-tauri/Cargo.toml --all --check
+          node --test tools/quad-views/texture_probe/analyze.test.mjs
+
+  windows:
+    needs: checks
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: '0'
+      STEAMVR_PATH: ${{ github.workspace }}\target\no-steamvr
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: pc/panel/package-lock.json
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: '8.13'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            android/.xr-sdk
+          key: deps-win-${{ hashFiles('**/Cargo.lock', 'android/CMakeLists.txt') }}
+      - name: Install build tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup target add wasm32-unknown-unknown
+          $gradle = Split-Path (Split-Path (Get-Command gradle.bat).Source)
+          "GRADLE_HOME=$gradle" >> $env:GITHUB_ENV
+          $ndk = '28.2.13676358'
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "platforms;android-35" "build-tools;35.0.0" "ndk;$ndk" "cmake;3.22.1"
+          # Only expose Vulkan headers to MSVC, never the Android C runtime headers.
+          $include = "$env:ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/include"
+          $sdk = "$env:RUNNER_TEMP/vulkan"
+          New-Item -ItemType Directory "$sdk/Include" -Force | Out-Null
+          Copy-Item "$include/vulkan","$include/vk_video" "$sdk/Include" -Recurse
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: Desktop, drivers, Android and protocol integration
+        run: |
+          .\build.ps1 -Full
+          .\android\build.ps1 -Release
+          .\android\src\test\cpp\test.ps1
+          .\android\src\test\cpp\opaque.ps1
+      - name: Panel smoke tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node tests/locales.mjs
+          node tests/ui.mjs
+        working-directory: pc/panel
+      - name: Verify packages
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B packaging/test_ci.py
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            python packaging/ci.py prepare --tag $env:GITHUB_REF_NAME
+          } else {
+            python packaging/ci.py prepare
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+        with:
+          name: PSVRP-Preview-${{ github.sha }}
+          path: target/packages/preview/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: unsigned-staging
+          path: target/packages/unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  draft:
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, windows]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-staging
+          path: target/packages/unsigned
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Sign and verify nested APKs
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
+          APK_STORE_PASSWORD: ${{ secrets.APK_STORE_PASSWORD }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+          APK_CERT_SHA256: ${{ vars.APK_CERT_SHA256 }}
+        run: python packaging/ci.py sign --tag $env:GITHUB_REF_NAME
+      - name: Create draft for manual publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem target/packages/release -File).FullName
+          gh release create $env:GITHUB_REF_NAME --verify-tag --draft --generate-notes --title "PSVRP $env:GITHUB_REF_NAME" @files

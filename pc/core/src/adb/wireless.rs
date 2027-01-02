@@ -60,7 +60,12 @@ impl Request {
 
     fn guard(&self) -> String {
         match self.nonce {
-            Some(nonce) => Target { nonce, missing: 0 }.guard(),
+            Some(nonce) => Target {
+                nonce,
+                missing: 0,
+                brightness: None,
+            }
+            .guard(),
             None => IDENTITY.into(),
         }
     }

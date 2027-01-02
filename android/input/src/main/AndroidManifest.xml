@@ -1,9 +1,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <permission android:name="moe.svr.psvrp.input.BIND" android:protectionLevel="signature" />
     <queries>
         <package android:name="moe.svr.psvrp.headset" />
     </queries>
     <application android:label="@string/crown_service" android:allowBackup="false">
+        <receiver android:name=".HeadsetRemoved" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
+                <data android:scheme="package" android:ssp="moe.svr.psvrp.headset" />
+            </intent-filter>
+        </receiver>
         <service android:name=".InputBridge" android:exported="true"
             android:permission="moe.svr.psvrp.input.BIND" />
         <service android:name=".CrownService" android:exported="true"

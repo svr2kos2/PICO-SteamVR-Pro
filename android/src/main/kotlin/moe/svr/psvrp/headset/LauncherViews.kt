@@ -20,9 +20,12 @@ internal fun Sample(window: MainActivity) {
     var texture by remember { mutableStateOf<SurfaceTexture?>(null) }
     var report by remember { mutableStateOf(window.getString(R.string.offline_active)) }
     var rendered by remember { mutableStateOf(false) }
-    LaunchedEffect(texture, window.active) {
-        val target = texture ?: return@LaunchedEffect
-        if (!window.active) return@LaunchedEffect
+    // TextureView may publish the surface before the first effect runs. Only use the
+    // snapshot that keyed this effect so the initial null key cannot start a decoder.
+    val target = texture
+    val active = window.active
+    LaunchedEffect(target, active) {
+        if (target == null || !active) return@LaunchedEffect
         rendered = false
         report = window.getString(R.string.offline_active)
         report = try {

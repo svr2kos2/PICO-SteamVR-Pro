@@ -25,6 +25,7 @@ impl Shell for Fake {
 fn target(missing: u8) -> Target {
     Target {
         nonce: [0xab; 16],
+        brightness: None,
         missing,
     }
 }
@@ -572,4 +573,19 @@ fn local_server_inventory() {
     for addr in &servers {
         println!("local server port {}", addr.port());
     }
+}
+
+#[test]
+fn display_service_requires_current_session_and_bounded_level() {
+    assert!(set_brightness([0; 16], 51).is_err());
+    for level in [0, 3, 101, 255] {
+        assert!(set_brightness([1; 16], level).is_err());
+    }
+    let shell = Fake(RefCell::new(Vec::new()));
+    let mut t = target(0);
+    t.brightness = Some(51);
+    t.apply(&shell).unwrap();
+    let cmds = shell.0.borrow();
+    assert!(cmds[0].starts_with(&t.guard()));
+    assert!(cmds[0].ends_with("cmd display set-brightness 0.5078740 && echo PSVRP_SENT"));
 }

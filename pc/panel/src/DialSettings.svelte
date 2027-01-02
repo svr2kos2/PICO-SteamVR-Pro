@@ -24,11 +24,20 @@
     !input.paused && (input.rotating || !!input.intercept || input.navigation));
   const rotationEnabled = $derived(!!(capture.settings & 16));
   const rotationHelp = $derived(dial.rotation === "passthrough" ? msg("turn_left_to_increase_passthrough") :
+    dial.rotation === "headset_brightness" ? msg("brightness_help") :
     dial.rotation === "volume" ? msg("turn_right_for_higher_volume") : msg("turn_right_for_higher_brightness"));
   const pressEnabled = $derived(!!(capture.settings & 2));
   const usesPassthrough = $derived((rotationEnabled && dial.rotation === "passthrough") ||
     (pressEnabled && dial.press === "passthrough_toggle"));
   const report = $derived(streaming && input?.live ? input : null);
+  const display = $derived(report?.brightness);
+  let preview = $state<number | null>(null);
+
+  function setBrightness(percent: number) {
+    preview = null;
+    void edit({ command: "set_headset_brightness", args: { percent } });
+  }
+
   const needsGrant = $derived(report && !(report.accessibility ?? report.authorized));
   const rebinding = $derived(setup?.rebind && setup.busy);
 
@@ -61,6 +70,7 @@
           {#if !rotationEnabled}<option value="">{msg("enable_dial_control_below")}</option>{/if}
           <option value="passthrough">{msg("passthrough_strength")}</option>
           <option value="volume">{msg("stream_volume")}</option>
+          <option value="headset_brightness" disabled={!!report && !display?.writable}>{msg("headset_brightness")}</option>
           <option value="brightness">{msg("stream_brightness")}</option>
         </select>
       </label>
@@ -74,6 +84,21 @@
         </select>
       </label>
     </div>
+    {#if display}
+      <div class="brightness">
+        <label for="headset-level">{msg("headset_brightness")}</label>
+        <Help label={msg("headset_brightness")} text={msg("brightness_help")}/>
+        <input id="headset-level" type="range" min="4" max="100" step="1" disabled={busy || !display.writable}
+          value={preview ?? display.percent} oninput={e => preview = e.currentTarget.valueAsNumber}
+          onchange={e => setBrightness(e.currentTarget.valueAsNumber)}
+          onblur={() => preview = null} onpointercancel={() => preview = null}/>
+        <output for="headset-level">{preview ?? display.percent}%</output>
+      </div>
+      {#if !display.writable}<p class="warning">{msg("brightness_permission")}</p>
+      {:else if display.adb}
+        <p class={{ warning: display.failed }} role="status">{msg(display.failed ? "brightness_adb_failed" : "brightness_adb")}</p>
+      {/if}
+    {/if}
     {#if usesPassthrough && passthrough && !passthrough.enabled}
       <p class="warning">{msg("passthrough_off")}
         <button id="dial-environment-link" class="link" onclick={() => showSection("passthrough")}>{msg("open_environment_passthrough")}</button>
@@ -185,6 +210,9 @@
   .mapping { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr)); gap: 10px 20px; margin-top: 12px }
   label { display: flex; align-items: center; gap: 12px }
   select { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid var(--control-border); border-radius: 9px; background: var(--surface) }
+  .brightness { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px }
+  .brightness input { flex: 1; min-width: 90px; accent-color: var(--blue) }
+  .brightness output { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums }
   .capture { margin-top: 13px; padding-top: 12px; border-top: 1px solid var(--border) }
   .row { flex-wrap: wrap; row-gap: 6px }
   .link { margin-left: auto; padding: 2px 0; font-size: 13px }

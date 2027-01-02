@@ -1,13 +1,11 @@
 package moe.svr.psvrp.headset
 
 import android.app.Activity
-import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
@@ -28,19 +26,8 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.UUID
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
-
-private const val EYE_PERMISSION = "com.picovr.permission.EYE_TRACKING"
-private const val HAND_PERMISSION = "com.picovr.permission.HAND_TRACKING"
-private const val FACE_PERMISSION = "com.picovr.permission.FACE_TRACKING"
-private const val SPATIAL_PERMISSION = "com.picovr.permission.SPATIAL_DATA"
-private const val REQUEST_EYE = 1
-private const val REQUEST_MIC = 2
-private const val REQUEST_HAND = 3
-private const val REQUEST_SPATIAL = 4
-private const val REQUEST_FACE = 5
 
 private class SessionProblem(val reason: Int) : IllegalStateException("Headset error $reason")
 
@@ -55,13 +42,8 @@ class StreamActivity : Activity() {
     @Volatile private var previewSession: PreviewSessions.Session? = null
     @Volatile private var previewHud: PreviewHud? = null
     @Volatile private var hidden = false
-    private val eyeDecision = CompletableFuture<Boolean>()
-    private val handDecision = CompletableFuture<Boolean>()
-    private val spatial = AnchorPermission { requestPermissions(arrayOf(SPATIAL_PERMISSION), REQUEST_SPATIAL) }
     private var anchorMode = 0
     private var lastAnchorStatus: String? = null
-    private val micDecision = CompletableFuture<Boolean>()
-    private val faceDecision = CompletableFuture<Boolean>()
     private lateinit var connection: Connection
     @Volatile private var client: VideoClient? = null
     private var crown: CrownController? = null
@@ -170,29 +152,25 @@ class StreamActivity : Activity() {
                         progress.setText(R.string.reconnecting)
                         requireViewById<View>(R.id.progress_bar).visibility = View.VISIBLE
                     }
-                    val offer = video.negotiate(anchors, resumeId, allowCrown, allowFace)
+                    val offer = video.negotiate(anchors && anchorAllowed(), resumeId, allowCrown, allowFace)
                     runOnUiThread { progress.setText(R.string.starting_video) }
                     val layout = requireNotNull(offer.layout)
-                    val gaze = !forceCenter &&
-                        allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
-                    val hands = offer.features?.hands == true && !skipHands &&
-                        allow(video, HAND_PERMISSION, REQUEST_HAND, handDecision)
+                    val gaze = !forceCenter && eyePermission()
+                    val hands = offer.features?.hands == true && !skipHands && handPermission()
                     if (anchors && offer.switchableAnchors) {
                         // Instance extensions must be selected before the first frame.
-                        // Permission, storage and the XR provider can wait until requested.
+                        // Defer disk access until the host activates alignment.
                         anchorMode = 1
                         video.onAnchorsNeeded = LiveAnchorAccess(
                             ui = mainExecutor,
                             wanted = { !closed && !isFinishing && client === video && video.wantsAnchors &&
                                 video.anchorStore == null },
                             allowed = ::anchorAllowed,
-                            permission = spatial,
                             open = { openAnchors(video) },
                             attach = { video.anchorStore = it },
                             failed = { Log.w(TAG, "Anchor catalog unavailable; continuing without spatial data") },
                         )
-                    } else if (anchors && offer.anchors &&
-                        allow(video, SPATIAL_PERMISSION, REQUEST_SPATIAL, spatial.decision)) {
+                    } else if (anchors && offer.anchors && anchorAllowed()) {
                         try {
                             video.anchorStore = openAnchors(video).get(5, TimeUnit.SECONDS)
                             anchorMode = 1
@@ -202,15 +180,12 @@ class StreamActivity : Activity() {
                     }
                     val audio = requireNotNull(offer.audio)
                     if (audio.microphone && allowMic && (!resuming || audio.source == micSource) &&
-                        allow(video, Manifest.permission.RECORD_AUDIO, REQUEST_MIC, micDecision)) {
+                        Access.MIC.granted(this)) {
                         micSource = audio.source
                         video.audio.permittedSource = audio.source
                     }
-                    // BD requires the OS recording permission even in DEFAULT mode.
-                    // No microphone source is authorized by this branch.
+                    // Keep face negotiation so the PC receives DENIED when either grant is missing.
                     val face = allowFace && offer.features?.face == true
-                    if (face && allow(video, FACE_PERMISSION, REQUEST_FACE, faceDecision))
-                        allow(video, Manifest.permission.RECORD_AUDIO, REQUEST_MIC, micDecision)
                     if (closed || isFinishing || (resuming && generation != wake.generation)) return@attempt
                     if (probe && forceCenter) sweep = createFocusSweep()
                     Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
@@ -239,11 +214,6 @@ class StreamActivity : Activity() {
             } catch (error: Exception) {
                 problem = error
             } finally {
-                eyeDecision.complete(false)
-                handDecision.complete(false)
-                spatial.decision.complete(false)
-                micDecision.complete(false)
-                faceDecision.complete(false)
                 if (problem != null) Log.e(TAG, "XR session failed", problem)
                 runOnUiThread {
                     if (!isDestroyed) {
@@ -429,14 +399,13 @@ class StreamActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun eyePermission() = checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
-    private fun handPermission() = checkSelfPermission(HAND_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    private fun eyePermission() = Access.EYES.granted(this)
+    private fun handPermission() = Access.HANDS.granted(this)
     private fun faceEpoch() = client?.faceEpoch ?: 0
     private fun faceStatus() = try {
         when {
             !wake.active() || wake.generation != generation || closed -> Face.PAUSED
-            checkSelfPermission(FACE_PERMISSION) != PackageManager.PERMISSION_GRANTED ||
-                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> Face.DENIED
+            !Access.FACE.granted(this) || !Access.MIC.granted(this) -> Face.DENIED
             else -> 0
         }
     } catch (_: SecurityException) {
@@ -444,11 +413,7 @@ class StreamActivity : Activity() {
     }
     private fun anchorMode() = anchorMode
     private fun floorPlanesAllowed() = client?.canCheckFloor == true && anchorAllowed()
-    private fun anchorAllowed() = try {
-        checkSelfPermission(SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
-    } catch (_: SecurityException) {
-        false
-    }
+    private fun anchorAllowed() = Access.SPACE.granted(this)
     private fun anchorEpoch() = client?.anchorEpoch ?: 0
     private fun openAnchors(video: VideoClient) =
         AnchorStore.openAsync(this) { !closed && client === video && anchorAllowed() }
@@ -475,43 +440,6 @@ class StreamActivity : Activity() {
             lastAnchorStatus = status
         }
         video.onAnchor(epoch, report)
-    }
-
-    private fun allow(video: VideoClient, permission: String, code: Int, decision: CompletableFuture<Boolean>): Boolean {
-        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return true
-        if (resuming) return false
-        runOnUiThread {
-            if (closed || isFinishing || decision.isDone) {
-                decision.complete(false)
-            } else {
-                try {
-                    requestPermissions(arrayOf(permission), code)
-                } catch (_: RuntimeException) {
-                    decision.complete(false)
-                }
-            }
-        }
-        return video.awaitPermission(decision) && checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == REQUEST_EYE) {
-            eyeDecision.complete(!closed && permissions.firstOrNull() == EYE_PERMISSION &&
-                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-        } else if (requestCode == REQUEST_HAND) {
-            handDecision.complete(!closed && permissions.firstOrNull() == HAND_PERMISSION &&
-                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-        } else if (requestCode == REQUEST_FACE) {
-            faceDecision.complete(!closed && permissions.firstOrNull() == FACE_PERMISSION &&
-                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-        } else if (requestCode == REQUEST_SPATIAL) {
-            spatial.decision.complete(!closed && permissions.firstOrNull() == SPATIAL_PERMISSION &&
-                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-        } else if (requestCode == REQUEST_MIC) {
-            micDecision.complete(!closed && permissions.firstOrNull() == Manifest.permission.RECORD_AUDIO &&
-                results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-        }
     }
 
     override fun onResume() {
@@ -654,11 +582,6 @@ class StreamActivity : Activity() {
         crown?.stop()
         wake.close()
         if (screenRegistered) unregisterReceiver(screen)
-        eyeDecision.complete(false)
-        handDecision.complete(false)
-        spatial.decision.complete(false)
-        micDecision.complete(false)
-        faceDecision.complete(false)
         client?.stop()
         super.onDestroy()
     }

@@ -157,6 +157,8 @@ try {
             window.testState.passthrough = args;
           }
           // These are PC preferences. The APK reports the actual layer and key interception separately.
+        } else if (command === "set_headset_brightness") {
+          window.testState.stream.headset_input.brightness = { percent: args.percent, writable: true };
         } else if (command === "headset_control") {
           const input = window.testState.stream?.headset_input;
           window.dialChanges.push(args.action);
@@ -2920,6 +2922,25 @@ async function checkDial(page, text) {
   });
   await refresh();
   await text("等待无障碍授权").waitFor();
+  const level = dial.getByRole("slider", { name: "头显亮度" });
+  assert.equal(await level.count(), 0);
+  await update({ brightness: { percent: 51, writable: false } });
+  await refresh();
+  assert.equal(await level.inputValue(), "51");
+  assert(await level.isDisabled());
+  await dial.getByText(/请在头显上允许 PSVRP 修改系统设置/).waitFor();
+  await update({ brightness: { percent: 51, writable: true } });
+  await refresh();
+  assert(await level.isEnabled());
+  await level.press("ArrowRight");
+  await dial.getByText("52%").waitFor();
+  assert.equal(await level.inputValue(), "52");
+  await update({ brightness: { percent: 52, writable: true, adb: true, failed: true } });
+  await refresh();
+  await dial.getByText(/亮度调整失败/).waitFor();
+  await update({ brightness: { percent: 52, writable: true, adb: true, failed: false } });
+  await refresh();
+  await dial.getByText(/需要通过 ADB 调节亮度/).waitFor();
   assert(await rotate.isChecked()); // The APK hasn't applied the saved preferences yet.
   assert.equal(await dial.getByText(/允许电脑控制|打开无障碍设置|前三项/).count(), 0);
   await ai.click();

@@ -68,7 +68,14 @@ fn on_device_rollback_with_file_backed_properties() {
     let suffix = dir.strip_prefix("/data/local/tmp/psvrp-test.").unwrap();
     assert!(suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
     let s = Sandbox { bridge, dir };
-    let apply = |nonce, missing| Target { nonce, missing }.apply(&s);
+    let apply = |nonce, missing| {
+        Target {
+            nonce,
+            missing,
+            brightness: None,
+        }
+        .apply(&s)
+    };
     let a = [0x12; 16];
     let b = [0x34; 16];
     s.command("echo 1 >can; echo 0 >mask");

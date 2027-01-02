@@ -60,11 +60,12 @@ export type GestureChange =
   | { command: "bind_gesture"; args: { id: string; output: string; targets: string[] } };
 
 export type Dial = {
-  rotation: "passthrough" | "volume" | "brightness";
+  rotation: "passthrough" | "volume" | "brightness" | "headset_brightness";
   press: "off" | "passthrough_toggle";
 };
 export type DialChange =
   | { command: "set_dial"; args: { settings: Dial } }
+  | { command: "set_headset_brightness"; args: { percent: number } }
   | { command: "headset_control"; args: { action: number } }
   | { command: "set_home_capture"; args: { enabled: boolean } }
   | { command: "configure_headset" | "rebind_headset"; args?: never };
@@ -149,6 +150,7 @@ export type HeadsetSetup = {
 export type HeadsetChange = { command: "set_passthrough"; args: Passthrough };
 
 export type HeadsetInput = {
+  brightness?: { percent: number; writable: boolean; adb: boolean; failed: boolean } | null;
   live: boolean;
   settings: number;
   paused: boolean;

@@ -6,6 +6,7 @@ mod routing;
 mod tests;
 mod wasm;
 pub use passthrough::Environment;
+pub(crate) use passthrough::SPAN;
 use routing::Graph;
 pub use routing::{Controls, Source};
 mod worker;

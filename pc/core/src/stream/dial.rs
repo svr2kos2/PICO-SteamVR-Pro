@@ -19,9 +19,19 @@ const HOME_OFF: u8 = 34;
 const HOME_ON: u8 = 35;
 const ROTATION: u8 = 16;
 const CROWN: u8 = 2;
+const DISPLAY: u32 = 1 << 30;
+
+#[derive(Clone, Copy, Serialize)]
+struct Brightness {
+    percent: u8,
+    writable: bool,
+    adb: bool,
+    failed: bool,
+}
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub(super) struct Status {
+    brightness: Option<Brightness>,
     allow_input: bool,
     accessibility: Option<bool>,
     service_bound: Option<bool>,
@@ -88,6 +98,7 @@ impl Extra {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sample {
+    brightness: u8,
     flags: u32,
     seq: u32,
     epoch: u32,
@@ -104,7 +115,8 @@ impl Sample {
         input.read_exact(&mut raw)?;
         let word = |i: usize| u32::from_be_bytes(raw[i..i + 4].try_into().unwrap());
         let sample = Self {
-            flags: word(0),
+            brightness: raw[0],
+            flags: word(0) & 0x00ff_ffff,
             seq: word(4),
             epoch: word(8),
             total: i64::from_be_bytes(raw[12..20].try_into().unwrap()),
@@ -126,6 +138,8 @@ impl Sample {
         if sample.seq == 0
             || sample.epoch == 0
             || sample.report & 0x80fc != 0x8000
+            || sample.brightness > 200
+            || sample.brightness != 0 && sample.extra.bits & DISPLAY == 0
             || flags & !0xff7 != 0
             || !matches!(flags & 7, 0 | 4..=7)
             || flags & 1 == 0 && sample.events != 0
@@ -252,8 +266,65 @@ fn command(serial: u16, action: u8) -> [u8; 8] {
     bytes
 }
 
+// The APK normally controls the setting itself. Some B3110 builds reject
+// screen_brightness even with WRITE_SETTINGS granted. Only retry a local
+// adjustment, never a level supplied unsolicited by the network peer.
+#[derive(Default)]
+struct Backlight {
+    position: Option<(Instant, f32)>,
+    pending: Option<(Instant, u8)>,
+    worker: Option<std::thread::JoinHandle<bool>>,
+    failed: bool,
+}
+
+impl Backlight {
+    fn adjust(&mut self, now: Instant, current: u8, absolute: Option<u8>, delta: f32) {
+        let start = self
+            .position
+            .filter(|(at, _)| now.duration_since(*at) < Duration::from_secs(2))
+            .map_or(f32::from(current), |(_, p)| p);
+        let next = absolute
+            .map_or(start + delta * 100., f32::from)
+            .clamp(4., 100.);
+        self.position = Some((now, next));
+        self.pending = Some((now, next.round() as u8));
+    }
+
+    fn take(&mut self, now: Instant, sample: Sample) -> Option<u8> {
+        let (at, target) = self.pending?;
+        if now.duration_since(at) > Duration::from_secs(2)
+            || !(1..=100).contains(&sample.brightness)
+        {
+            self.pending = None;
+            return None;
+        }
+        if sample.extra.bits & (1 << 31) == 0 || self.worker.is_some() {
+            return None;
+        }
+        self.pending = None;
+        (target != sample.brightness).then_some(target)
+    }
+
+    fn pump(&mut self, now: Instant, sample: Sample) {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.failed = !self.worker.take().unwrap().join().unwrap_or(false);
+        }
+        if let Some(level) = self.take(now, sample) {
+            let nonce = sample.extra.nonce;
+            self.worker = std::thread::Builder::new()
+                .name("display-brightness".into())
+                .spawn(move || crate::adb::set_brightness(nonce, level).is_ok())
+                .ok();
+            self.failed = self.worker.is_none();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Link {
+    backlight: Backlight,
+    display_subscribed: bool,
+    display_pending: Option<u8>,
     mapping: Dial,
     desired: Option<Capture>,
     last: Option<(Instant, Sample)>,
@@ -502,6 +573,12 @@ impl Link {
         let s = current.unwrap_or_default();
         let x = s.extra;
         Status {
+            brightness: (s.brightness != 0).then(|| Brightness {
+                percent: (s.brightness - 1) % 100 + 1,
+                writable: s.brightness <= 100,
+                adb: x.bits & (1 << 31) != 0,
+                failed: self.backlight.failed,
+            }),
             allow_input: x.bits & 1 != 0,
             accessibility: x.check(1),
             service_bound: x.check(3),
@@ -591,6 +668,63 @@ impl Link {
         });
         self.failure = None;
         Ok(())
+    }
+
+    pub(super) fn set_brightness(&mut self, percent: u8, now: Instant) -> Result<(), String> {
+        if !(4..=100).contains(&percent)
+            || !self
+                .live(now)
+                .is_some_and(|s| (1..=100).contains(&s.brightness))
+        {
+            return Err("无法调整亮度，请检查头显连接和客户端版本。".into());
+        }
+        self.display_pending = Some(percent);
+        Ok(())
+    }
+
+    pub(super) fn display_command(
+        &mut self,
+        now: Instant,
+        motion: Option<Adjustment>,
+    ) -> Option<[u8; 28]> {
+        let pending = self.display_pending.take();
+        let sample = self.live(now)?;
+        if sample.extra.bits & DISPLAY == 0 {
+            return None;
+        }
+        // Only opt into the XHI2 high byte when both sides support it.
+        let turns = motion
+            .filter(|(mapping, _, _)| {
+                mapping.rotation == crate::settings::Rotation::HeadsetBrightness
+            })
+            .map_or(0, |(_, turns, _)| turns);
+        let delta = (turns as f32 / crate::gestures::SPAN as f32).clamp(-1., 1.);
+        if self.display_subscribed
+            && (1..=100).contains(&sample.brightness)
+            && (pending.is_some() || turns != 0)
+        {
+            self.backlight
+                .adjust(now, sample.brightness, pending, delta);
+        }
+        self.backlight.pump(now, sample);
+        let (mask, level) = if !self.display_subscribed {
+            self.display_subscribed = true;
+            (0x100u32, 0.)
+        } else if sample.extra.bits & (1 << 31) != 0 {
+            return None;
+        } else if let Some(percent) = pending {
+            (0x400, f32::from(percent) / 100.)
+        } else {
+            if !(1..=100).contains(&sample.brightness) || turns == 0 {
+                return None;
+            }
+            (0x200, delta)
+        };
+        let mut packet = [0; 28];
+        packet[..4].copy_from_slice(b"CTL1");
+        packet[4..8].copy_from_slice(&mask.to_le_bytes());
+        packet[20..24].copy_from_slice(&level.to_le_bytes());
+        Some(packet)
     }
 
     pub(super) fn outbound(&mut self, now: Instant) -> (Option<[u8; 8]>, Option<Adjustment>) {

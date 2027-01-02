@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -61,61 +60,57 @@ internal fun AddressPad(
         }
     }
 
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (isPort in listOf(false, true)) {
-                val label = stringResource(if (isPort) R.string.port else R.string.pc_address)
-                Note(label)
-                BasicTextField(
-                    value = if (isPort) port else host, onValueChange = { update(it, isPort) },
-                    singleLine = true, textStyle = TextStyle(color = Ink, fontSize = 21.sp),
-                    cursorBrush = SolidColor(Accent),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = if (isPort) KeyboardType.Number else KeyboardType.Uri,
-                        imeAction = if (isPort) ImeAction.Done else ImeAction.Next,
-                        showKeyboardOnFocus = false,
-                    ),
-                    keyboardActions = KeyboardActions(onNext = { portFocus.requestFocus() }, onDone = { connect() }),
-                    modifier = Modifier.fillMaxWidth().height(56.dp).spatialTarget()
-                        .background(Color(0xFF182131))
-                        .border(2.dp, if (editingPort == isPort) Accent else Color(0xFF394D6A), Corners)
-                        .semantics { contentDescription = label }
-                        .focusRequester(if (isPort) portFocus else addressFocus)
-                        .onFocusChanged {
-                            if (it.isFocused) {
-                                if (isPort && !editingPort) setPort(port.copy(selection = TextRange(0, port.text.length)))
-                                editingPort = isPort
-                            }
-                        },
-                ) { edit ->
-                    Box(Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
-                        if (!isPort && host.text.isEmpty()) Label(stringResource(R.string.address_hint), Muted, size = 20)
-                        edit()
-                    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (isPort in listOf(false, true)) {
+            val label = stringResource(if (isPort) R.string.port else R.string.pc_address)
+            Note(label)
+            BasicTextField(
+                value = if (isPort) port else host, onValueChange = { update(it, isPort) },
+                singleLine = true, textStyle = TextStyle(color = Ink, fontSize = 21.sp),
+                cursorBrush = SolidColor(Accent),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (isPort) KeyboardType.Number else KeyboardType.Uri,
+                    imeAction = if (isPort) ImeAction.Done else ImeAction.Next,
+                    showKeyboardOnFocus = false,
+                ),
+                keyboardActions = KeyboardActions(onNext = { portFocus.requestFocus() }, onDone = { connect() }),
+                modifier = Modifier.fillMaxWidth().height(56.dp).spatialTarget()
+                    .background(Surface)
+                    .border(2.dp, if (editingPort == isPort) Accent else Outline, Corners)
+                    .semantics { contentDescription = label }
+                    .focusRequester(if (isPort) portFocus else addressFocus)
+                    .onFocusChanged {
+                        if (it.isFocused) {
+                            if (isPort && !editingPort) setPort(port.copy(selection = TextRange(0, port.text.length)))
+                            editingPort = isPort
+                        }
+                    },
+            ) { edit ->
+                Box(Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
+                    if (!isPort && host.text.isEmpty()) Label(stringResource(R.string.address_hint), Muted, size = 20)
+                    edit()
                 }
             }
-            Spacer(Modifier.height(4.dp))
-            Action(Modifier.fillMaxWidth(), primary = true, onClick = ::connect) { Label(stringResource(R.string.connect), it) }
         }
-        Column(Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (keys in listOf("123", "456", "789", ".0<")) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (key in keys) {
-                        Action(Modifier.weight(1f), enabled = key != '.' || !editingPort,
-                            description = when (key) {
-                                '<' -> stringResource(R.string.erase)
-                                '.' -> stringResource(R.string.dot)
-                                else -> null
-                            }, onClick = {
-                                update(editAddress(if (editingPort) port else host, key), editingPort)
-                            }) {
-                            if (key == '<') Glyph(R.drawable.ic_erase) else Label(key.toString(), size = 22)
-                        }
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (keys in listOf("123", "456", "789", ".0<")) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (key in keys) {
+                    Action(Modifier.weight(1f), enabled = key != '.' || !editingPort,
+                        description = when (key) {
+                            '<' -> stringResource(R.string.erase)
+                            '.' -> stringResource(R.string.dot)
+                            else -> null
+                        }, onClick = {
+                            update(editAddress(if (editingPort) port else host, key), editingPort)
+                        }) {
+                        if (key == '<') Glyph(R.drawable.ic_erase) else Label(key.toString(), size = 22)
                     }
                 }
             }
         }
     }
+    Action(Modifier.fillMaxWidth(), primary = true, onClick = ::connect) { Label(stringResource(R.string.connect), it) }
     Note(stringResource(R.string.explain))
 }

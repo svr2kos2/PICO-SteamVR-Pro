@@ -4,7 +4,8 @@
 param(
     [string]$Directory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$ApkPath,
-    [string]$InputApkPath
+    [string]$InputApkPath,
+    [switch]$Distribution
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -75,15 +76,36 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
             if ($xml.Count -ne 1 -or !$archive.GetEntry('resources.arsc').Length) { throw 'Incomplete input APK resources.' }
         } else {
             $assets = @($items | Where-Object { $_ -like 'assets/*' })
+            # The launcher's offline decoder diagnostic reads all four fixtures.
             $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
+            if ($items -ccontains 'assets/input.apk') {
+                $embedded = $archive.GetEntry('assets/input.apk')
+                if (!$embedded.Length) { throw 'Empty input component.' }
+                if ($InputApkPath) {
+                    $stream = $embedded.Open()
+                    try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+                    finally { $stream.Dispose() }
+                    if ($hash -ne (Get-FileHash -LiteralPath $InputApkPath).Hash) {
+                        throw 'Embedded input APK differs from the checked component.'
+                    }
+                }
+                $samples += 'assets/input.apk'
+            }
+            if ($assets -like 'assets/dexopt/*') {
+                foreach ($file in 'assets/dexopt/baseline.prof','assets/dexopt/baseline.profm') {
+                    if (!$archive.GetEntry($file).Length) { throw "Missing or empty $file" }
+                    $samples += $file
+                }
+            }
             if ($assets -like 'assets/preview/*') {
+                if ($Distribution) { throw 'Distribution APK contains a local SteamVR render model.' }
                 $samples += 'assets/preview/station.mesh','assets/preview/station.png'
                 $mesh = $archive.GetEntry('assets/preview/station.mesh')
                 if (!$mesh.Length -or $mesh.Length % (3*8*4) -or !$archive.GetEntry('assets/preview/station.png').Length) {
                     throw 'Incomplete SteamVR station render model.'
                 }
             }
-            if (Compare-Object $samples $assets) { throw 'Unexpected APK assets.' }
+            if (Compare-Object $samples $assets -CaseSensitive) { throw 'Unexpected APK assets.' }
         }
         if (!$archive.GetEntry('AndroidManifest.xml').Length -or !$archive.GetEntry('classes.dex').Length) { throw 'Incomplete APK.' }
         if ($items -match '\.(key|keystore|pfx|jks|py|pem|der)$') { throw 'Private or unrelated file in APK.' }
@@ -100,5 +122,6 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
     } finally { $archive.Dispose() }
 }
 
+if ($Distribution -and (!$ApkPath -or !$InputApkPath)) { throw 'Check both APKs before distribution.' }
 if ($ApkPath) { Test-AndroidApk $ApkPath }
 if ($InputApkPath) { Test-AndroidApk $InputApkPath -InputComponent }

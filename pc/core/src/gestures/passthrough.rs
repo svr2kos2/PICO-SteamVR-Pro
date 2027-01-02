@@ -34,7 +34,7 @@ pub(super) enum Stage {
     Room,
 }
 
-pub(super) const SPAN: i32 = 5028;
+pub(crate) const SPAN: i32 = 5028;
 
 impl Stage {
     // Rebase a continuous control when changing profiles mid-turn. Turning

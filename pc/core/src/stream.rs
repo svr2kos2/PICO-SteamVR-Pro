@@ -575,6 +575,13 @@ impl Controller {
         }
         Ok(())
     }
+    pub fn set_headset_brightness(&self, percent: u8) -> Result<(), String> {
+        self.shared
+            .headset()
+            .as_mut()
+            .ok_or("请先连接头显。")?
+            .set_brightness(percent, Instant::now())
+    }
     pub fn headset_control(&mut self, action: u8) -> Result<(), String> {
         if action < 32 {
             return self.edit_capture(|c| c.settings = action);
@@ -2043,15 +2050,29 @@ fn pump(
                     eprintln!("Anchor request failed: {e}");
                     return;
                 }
-                let (request, motion) = if caps.dial {
+                let (request, motion, display) = if caps.dial {
                     shared
                         .headset()
                         .as_mut()
-                        .map(|link| link.outbound(Instant::now()))
+                        .map(|link| {
+                            let now = Instant::now();
+                            let (request, motion) = link.outbound(now);
+                            let display = if caps.controls {
+                                link.display_command(now, motion)
+                            } else {
+                                None
+                            };
+                            (request, motion, display)
+                        })
                         .unwrap_or_default()
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
+                if let Some(display) = display
+                    && writer.write_all(&display).is_err()
+                {
+                    return;
+                }
                 if let Some(request) = request
                     && let Err(e) = writer.write_all(&request)
                 {

@@ -1,24 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#101621</item>
-        <item name="android:colorAccent">#96BCFF</item>
-        <item name="android:textColorPrimary">#F4F7FF</item>
-        <item name="android:textColorSecondary">#B1C0D8</item>
-        <item name="android:navigationBarColor">#101621</item>
+        <item name="android:windowBackground">#181818</item>
+        <item name="android:colorAccent">#90B8FF</item>
+        <item name="android:textColorPrimary">#E8EEF9</item>
+        <item name="android:textColorSecondary">#ABB9D0</item>
+        <item name="android:navigationBarColor">#181818</item>
     </style>
     <style name="Copy">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:textSize">16sp</item>
         <item name="android:lineSpacingExtra">4dp</item>
-        <item name="android:textColor">#B7C6DD</item>
+        <item name="android:textColor">#ABB9D0</item>
     </style>
     <style name="Copy.Title">
         <item name="android:accessibilityHeading">true</item>
         <item name="android:textStyle">bold</item>
         <item name="android:textSize">21sp</item>
-        <item name="android:textColor">#F4F7FF</item>
+        <item name="android:textColor">#E8EEF9</item>
         <item name="android:layout_marginBottom">6dp</item>
     </style>
 </resources>

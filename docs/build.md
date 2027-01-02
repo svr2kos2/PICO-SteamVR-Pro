@@ -41,8 +41,27 @@ rustup target add wasm32-unknown-unknown
 
 调试 APK 输出位置（[安装步骤](../android/README.md#安装到头显)）：
 
-- 主程序：`android\build\outputs\apk\debug\psvrp-headset-debug.apk`
-- 可选输入组件：`android\input\build\outputs\apk\debug\input-debug.apk`
+- 主程序（内置已签名输入组件）：`android\build\outputs\apk\debug\psvrp-headset-debug.apk`
+- 独立调试用输入组件：`android\input\build\outputs\apk\debug\input-debug.apk`
+
+## GitHub Actions
+
+[构建工作流](../.github/workflows/build.yml)在分支推送、PR 和手动触发时执行。Ubuntu 检查格式、资源和纹理诊断工具。Windows 运行完整构建、两种 Android 构建变体、协议联调、着色器测试、Edge 无头界面测试和分发校验。GPU 编码、SteamVR 和头显交互仍需实机验收。
+
+- 推送到 `main` 或手动运行分支时生成保留 3 天的预览包，内含 Windows ZIP、一个头显 APK 和 SHA-256 清单。预览包使用构建机的调试签名，不同构建机生成的 APK 可能无法互相覆盖。不要用它覆盖已有个人数据的设备。
+- 推送 `vX.Y.Z` 标签前，统一 Rust 工作区、面板 Cargo、npm、Tauri 和两份 Android 版本，两个 Android 应用一起递增 `versionCode`。开发版后缀会阻止正式发布。
+- 标签任务先检查未签名产物。仅供签名任务使用的 `unsigned-staging` 保留 1 天，不可直接安装。正式任务使用同一把密钥先签输入组件，嵌入主包的 `assets/input.apk`，重新对齐并签主包。两个签名证书指纹和组件字节都通过校验后才创建 Release 草稿。Windows ZIP 暂无自研二进制的 Authenticode 签名。确认实机验收通过后手动发布。
+
+在仓库 Settings → Environments 配置 `release`，限制为受保护的版本标签并设置审核人。只在该环境提供以下值，切勿将密钥放入仓库、缓存或 Actions 产物。
+
+| 环境配置 | 内容 |
+|---|---|
+| Secret `APK_KEYSTORE_BASE64` | 正式签名库的单行 Base64 |
+| Secret `APK_KEY_ALIAS` | 密钥别名 |
+| Secrets `APK_STORE_PASSWORD`、`APK_KEY_PASSWORD` | 签名库和密钥密码 |
+| Variable `APK_CERT_SHA256` | 正式签名证书的 SHA-256 指纹 |
+
+本地复查可在全新工作目录中将 `STEAMVR_PATH` 指向空目录，依次运行 `.\build.ps1 -Full`、`.\android\build.ps1 -Release`、`python -B packaging/test_ci.py` 和 `python packaging/ci.py prepare`。需要 Python 3.11+、`JAVA_HOME` 和 `ANDROID_HOME`。脚本拒绝覆盖已有的 `target/packages/preview`，也会拒绝包含本机 SteamVR 模型的分发包。四个协议样本供头显离线诊断使用。
 
 ## 多语言与界面检查
 

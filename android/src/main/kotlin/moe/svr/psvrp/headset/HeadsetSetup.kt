@@ -52,21 +52,25 @@ internal data class SetupSnapshot(
             (tri(powerAllowlisted) shl 15) or (tri(passthrough?.samplingEyes) shl 26)
 
     fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray,
-               presentation: XrPresentation? = null): ByteArray {
+               presentation: XrPresentation? = null, brightness: Int = 0, rejected: Boolean = false): ByteArray {
         require(nonce.size == 16)
         val bytes = ByteBuffer.allocate(72)
         state.writeReport(bytes, authorized, bound == true, navigation)
+        // Older PCs reject extra status bits. Only report levels after a display command.
+        require(brightness in 0..200)
+        bytes.put(4, brightness.toByte())
         // The initial handshake precedes XR. Do not infer focus from input capture.
         val focus = tri(presentation?.let { it == XrPresentation.FOCUSED }) shl 28
+        val display = (1 shl 30) or (if (rejected) Int.MIN_VALUE else 0)
         return bytes
-            .putInt(flags(state.home, passthrough) or state.observation or focus).put(nonce).array()
+            .putInt(flags(state.home, passthrough) or state.observation or focus or display).put(nonce).array()
     }
 }
 
 internal object HeadsetSetup {
     private external fun maskStatus(): Int
 
-    private fun granted(context: Context): Boolean? {
+    fun granted(context: Context): Boolean? {
         val component = ComponentName(InputProtocol.PACKAGE, InputProtocol.SERVICE)
         // On wake, a granted service can be temporarily missing from the bound list.
         // This is only the grant. Capturing events still requires an actual binding.
@@ -95,14 +99,16 @@ internal object HeadsetSetup {
             PackageManager.SIGNATURE_MATCH
     } catch (_: RuntimeException) { false }
 
+    fun batteryExempt(context: Context): Boolean? = try {
+        context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(InputProtocol.PACKAGE)
+    } catch (_: RuntimeException) { null }
+
     fun read(context: Context, trusted: Boolean = trustedInput(context)): SetupSnapshot {
         val grant = if (trusted) granted(context) else false
         val mask = try {
             maskStatus()
         } catch (_: LinkageError) { 0 }
-        val powerAllowlisted = if (trusted) try {
-            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(InputProtocol.PACKAGE)
-        } catch (_: RuntimeException) { null } else null
+        val powerAllowlisted = if (trusted) batteryExempt(context) else null
         return SetupSnapshot(grant, false, mask, powerAllowlisted)
     }
 }
@@ -161,8 +167,9 @@ internal class CrownHandshake(
         initial = setup.packet(state, false, null, marker.nonce)
     }
 
-    fun packet(setup: SetupSnapshot, navigation: Boolean, passthrough: PassthroughReport?, presentation: XrPresentation) =
-        setup.packet(state, navigation, passthrough?.forPresentation(presentation), marker.nonce, presentation)
+    fun packet(setup: SetupSnapshot, navigation: Boolean, passthrough: PassthroughReport?, presentation: XrPresentation,
+               brightness: Int = 0, rejected: Boolean = false) =
+        setup.packet(state, navigation, passthrough?.forPresentation(presentation), marker.nonce, presentation, brightness, rejected)
 
     override fun close() = marker.close()
 }

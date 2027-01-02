@@ -11,7 +11,7 @@ plugins {
 val probeFiles = listOf("pvs9.hex", "pos1.hex", "xrf2.hex", "frm9.hex")
 val samples = files(probeFiles.map { rootDir.resolve("../protocol/fixtures/$it") })
 
-abstract class StageProbeSamples : DefaultTask() {
+abstract class StageHeadsetAssets : DefaultTask() {
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.NAME_ONLY)
     abstract val fixtures: ConfigurableFileCollection
@@ -21,7 +21,10 @@ abstract class StageProbeSamples : DefaultTask() {
 
     @TaskAction fun stage() {
         val target = output.get().asFile
-        fixtures.forEach { it.copyTo(target.resolve(it.name), overwrite = true) }
+        fixtures.forEach {
+            val name = if (it.extension == "apk") "input.apk" else it.name
+            it.copyTo(target.resolve(name), overwrite = true)
+        }
     }
 }
 
@@ -90,10 +93,14 @@ abstract class StageStation : DefaultTask() {
 }
 
 androidComponents.onVariants { variant ->
-    val stage = tasks.register<StageProbeSamples>("stage" + variant.name.replaceFirstChar { it.uppercase() } + "Samples") {
+    val stage = tasks.register<StageHeadsetAssets>("stage" + variant.name.replaceFirstChar { it.uppercase() } + "Assets") {
         fixtures.from(samples)
+        // Debug is signed by Gradle. Release embeds its signed companion in the signing job.
+        if (variant.name == "debug") {
+            fixtures.from(files("input/build/outputs/apk/debug/input-debug.apk").builtBy(":input:assembleDebug"))
+        }
     }
-    variant.sources.assets!!.addGeneratedSourceDirectory(stage, StageProbeSamples::output)
+    variant.sources.assets!!.addGeneratedSourceDirectory(stage, StageHeadsetAssets::output)
     val model = tasks.register<StageStation>("stage" + variant.name.replaceFirstChar { it.uppercase() } + "Station") {
         sources.from(stationFiles)
     }

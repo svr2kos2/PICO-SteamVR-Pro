@@ -18,7 +18,7 @@ class InputBridge : Service() {
         true
     })
     private val headsetUid by lazy {
-        runCatching { packageManager.getPackageUid("moe.svr.psvrp.headset", 0) }.getOrNull()
+        runCatching { packageManager.getPackageUid(Wire.HEADSET, 0) }.getOrNull()
     }
 
     private var peer: Messenger? = null

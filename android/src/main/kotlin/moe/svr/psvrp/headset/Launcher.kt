@@ -36,12 +36,16 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.net.DatagramSocket
 
-internal val Ink = Color(0xFFF4F7FF)
-internal val Muted = Color(0xFFB7C6DD)
-internal val Accent = Color(0xFFA4C9FF)
-private val OnAccent = Color(0xFF0B2450)
-private val Tile = Color(0xFF1E2A3C)
-internal val Corners = RoundedCornerShape(14.dp)
+// Dark palette shared with the desktop panel (pc/panel/src/style.css).
+internal val Ink = Color(0xFFE8EEF9)
+internal val Muted = Color(0xFFABB9D0)
+internal val Accent = Color(0xFF90B8FF)
+internal val Surface = Color(0xFF1D1D1D)
+internal val Outline = Color(0xFF414141)
+private val Canvas = Color(0xFF181818)
+private val Subtle = Color(0xFF292929)
+private val Primary = Color(0xFF3267D7)
+internal val Corners = RoundedCornerShape(10.dp)
 
 // Gaze feedback is composited by PICO OS. Register the entire hit target, not its icon/text.
 internal fun Modifier.spatialTarget(enabled: Boolean = true): Modifier =
@@ -54,6 +58,7 @@ internal fun Glyph(icon: Int) = Image(painterResource(icon), contentDescription 
 internal fun Action(
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    highlighted: Boolean = false,
     enabled: Boolean = true,
     description: String? = null,
     onClick: () -> Unit,
@@ -62,19 +67,32 @@ internal fun Action(
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val focused by source.collectIsFocusedAsState()
-    val fill = if (primary) Accent else Tile
+    val fill = when {
+        primary -> if (pressed) Color(0xFF2555BC) else Primary
+        pressed || highlighted -> Subtle
+        else -> Surface
+    }
+    val contentColor = when {
+        primary -> Color.White
+        highlighted -> Accent
+        else -> Ink
+    }
     Row(
         modifier.defaultMinSize(56.dp, 56.dp)
             .alpha(if (enabled) 1f else .45f)
             .spatialTarget(enabled)
-            .background(if (!pressed) fill else if (primary) Color(0xFF8CB5F4) else Color(0xFF37557A))
-            .then(if (focused || pressed) Modifier.border(2.dp, Ink, Corners) else Modifier)
+            .background(fill)
+            .then(when {
+                focused || pressed -> Modifier.border(2.dp, Accent, Corners)
+                primary -> Modifier
+                else -> Modifier.border(1.dp, Outline, Corners)
+            })
             .clickable(source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { if (description != null) contentDescription = description }
             .padding(horizontal = 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
-    ) { content(if (primary) OnAccent else Ink) }
+    ) { content(contentColor) }
 }
 
 @Composable
@@ -100,7 +118,7 @@ internal fun Launcher(window: MainActivity) {
     var searching by remember { mutableStateOf(false) }
     val scroll = key(page, pending) { rememberScrollState() }
     LaunchedEffect(window.failure) { if (window.failure != null) scroll.scrollTo(0) }
-    Box(Modifier.fillMaxSize().background(Color(0xFF101621)), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(Canvas), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 668.dp).fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp)) {
             Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -111,25 +129,20 @@ internal fun Launcher(window: MainActivity) {
                 Label(stringResource(if (pending == null) page.title else R.string.app_name),
                     modifier = Modifier.weight(1f).semantics { heading() }, size = 22)
                 if (home) {
-                    Action(onClick = { window.navigate(Page.LANGUAGE) }) {
-                        Label(stringResource(R.string.language))
+                    Action(description = stringResource(R.string.language), onClick = { window.navigate(Page.LANGUAGE) }) {
+                        Glyph(R.drawable.ic_language)
                     }
                     Action(description = stringResource(R.string.discover), enabled = !searching, onClick = {
                         window.failure = null
                         refresh++
                     }) { Glyph(R.drawable.ic_refresh) }
-                } else if (page == Page.PRIVACY && pending == null) {
-                    Action(onClick = { window.navigate(Page.OFFLINE) }) {
-                        Glyph(R.drawable.ic_preview)
-                        Label(stringResource(R.string.offline))
-                    }
                 }
             }
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp,
-                    if (page == Page.PRIVACY || page == Page.ANCHORS) Alignment.Top else Alignment.CenterVertically)) {
-                window.failure?.let { Note(it, Modifier.semantics { liveRegion = LiveRegionMode.Assertive }, Color(0xFFFFCA91)) }
+                    if (page == Page.ANCHORS || page == Page.ACCESS) Alignment.Top else Alignment.CenterVertically)) {
+                window.failure?.let { Note(it, Modifier.semantics { liveRegion = LiveRegionMode.Assertive }, Color(0xFFFFC37A)) }
                 if (pending != null) Label(pending, size = 21)
                 else when (page) {
                     Page.HOME -> key(refresh) {
@@ -139,9 +152,8 @@ internal fun Launcher(window: MainActivity) {
                     }
                     Page.LANGUAGE -> LanguageOptions(window)
                     Page.MANUAL -> AddressPad(window, host, port, { host = it }, { port = it })
-                    Page.PRIVACY -> Permissions()
+                    Page.ACCESS -> AccessPanel(window)
                     Page.ANCHORS -> Anchors(window)
-                    Page.OFFLINE -> Sample(window)
                 }
             }
             if (home) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -149,7 +161,7 @@ internal fun Launcher(window: MainActivity) {
                     Glyph(R.drawable.ic_spatial)
                     Label(stringResource(R.string.spatial_anchors))
                 }
-                Action(Modifier.weight(1f), onClick = { window.navigate(Page.PRIVACY) }) {
+                Action(Modifier.weight(1f), onClick = { window.navigate(Page.ACCESS) }) {
                     Glyph(R.drawable.ic_shield)
                     Label(stringResource(R.string.privacy))
                 }
@@ -168,7 +180,7 @@ private fun LanguageOptions(window: MainActivity) {
     )
     for ((tag, label) in options) {
         val current = currentTag.orEmpty() == tag.substringBefore('-')
-        Action(Modifier.fillMaxWidth().semantics { selected = current }, primary = current, onClick = {
+        Action(Modifier.fillMaxWidth().semantics { selected = current }, highlighted = current, onClick = {
             if (!current) manager.applicationLocales = LocaleList.forLanguageTags(tag)
         }) { Label(label, it) }
     }
@@ -208,11 +220,11 @@ private fun Discovery(window: MainActivity, port: Int, onSearching: (Boolean) ->
         Label(stringResource(R.string.found, peers.size), modifier = Modifier.fillMaxWidth(), size = 20)
         peers.forEach { ip ->
             val address = if (port == STREAM_PORT) ip else "$ip:$port"
-            Action(Modifier.fillMaxWidth().heightIn(min = 80.dp), primary = true,
+            Action(Modifier.fillMaxWidth().heightIn(min = 80.dp),
                 description = stringResource(R.string.connect_to, address), onClick = { window.launchStream(ip, port) }) {
                 Glyph(R.drawable.ic_monitor)
                 Label(address, it, Modifier.weight(1f), 24)
-                Label(stringResource(R.string.connect), it)
+                Label(stringResource(R.string.connect), Accent)
                 Glyph(R.drawable.ic_arrow)
             }
         }
@@ -228,7 +240,9 @@ private fun Discovery(window: MainActivity, port: Int, onSearching: (Boolean) ->
 private fun Anchors(window: MainActivity) {
     if (!window.spatialAllowed) {
         Note(stringResource(R.string.anchors_permission))
-        Action(primary = true, onClick = window::requestSpatial) { Label(stringResource(R.string.allow_spatial), it) }
+        Action(primary = true, enabled = window.canRequest, onClick = { window.manage(Access.SPACE) }) {
+            Label(stringResource(if (window.needsSettings(Access.SPACE)) R.string.open_settings else R.string.allow_spatial), it)
+        }
         return
     }
     var rows by remember { mutableStateOf<List<Pair<java.util.UUID, PreviewAnchor?>>>(emptyList()) }
@@ -253,7 +267,7 @@ private fun Anchors(window: MainActivity) {
     rows.forEach { (id, anchor) ->
         val key = id.toString().let { it.take(8) + "…" + it.takeLast(4) }
         val title = anchor?.name?.ifBlank { stringResource(R.string.anchor_no_name) } ?: stringResource(R.string.anchor_invalid)
-        Row(Modifier.fillMaxWidth().background(Tile, Corners).padding(12.dp),
+        Row(Modifier.fillMaxWidth().background(Surface, Corners).padding(12.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f)) {
                 Label(title)
@@ -275,7 +289,7 @@ private fun Anchors(window: MainActivity) {
 }
 
 @Composable
-private fun Permissions() {
+internal fun PrivacyNotice() {
     Note(stringResource(R.string.data_notice), Modifier.fillMaxWidth())
     for ((title, summary, detail) in listOf(
         Triple(R.string.data_session, R.string.session_summary, R.string.data_stream),

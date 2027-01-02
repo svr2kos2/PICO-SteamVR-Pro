@@ -1,9 +1,12 @@
 package moe.svr.psvrp.headset
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.IntentFilter
 import android.os.Bundle
+import android.os.PatternMatcher
 import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
@@ -11,9 +14,8 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.foundation.dsl.DefaultWindowContainer
 import com.pico.spatial.ui.foundation.dsl.launch
 import com.pico.spatial.ui.platform.stub.SpatialLaunchActivity
+import moe.svr.psvrp.input.InputProtocol
 import java.util.UUID
-
-private const val LOCAL_SPATIAL_PERMISSION = "com.picovr.permission.SPATIAL_DATA"
 
 class HeadsetApplication : Application() {
     override fun onCreate() {
@@ -29,7 +31,7 @@ class HeadsetApplication : Application() {
 
 internal enum class Page(val title: Int) {
     HOME(R.string.app_name), LANGUAGE(R.string.language), MANUAL(R.string.manual), ANCHORS(R.string.spatial_anchors),
-    OFFLINE(R.string.offline), PRIVACY(R.string.privacy),
+    ACCESS(R.string.privacy),
 }
 
 class MainActivity : SpatialLaunchActivity() {
@@ -37,6 +39,14 @@ class MainActivity : SpatialLaunchActivity() {
         private set
     internal var active by mutableStateOf(false)
         private set
+    internal var accessRevision by mutableIntStateOf(0)
+        private set
+    private val inputChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_PACKAGE_REMOVED && intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            refreshAccess()
+        }
+    }
     internal var destination by mutableStateOf<String?>(null)
         private set
     internal var failure by mutableStateOf<String?>(null)
@@ -46,8 +56,15 @@ class MainActivity : SpatialLaunchActivity() {
         private set
     internal var exiting by mutableStateOf(false)
         private set
-    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        spatialAllowed = hasSpatialPermission()
+    private var requesting by mutableStateOf<Access?>(null)
+    internal val canRequest get() = active && requesting == null
+    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val item = requesting
+        requesting = null
+        if (item != null && !granted && !shouldShowRequestPermissionRationale(item.permission)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean(item.permission, true).apply()
+        }
+        refreshAccess()
     }
     private val previewChanged: () -> Unit = {
         runOnUiThread {
@@ -72,7 +89,7 @@ class MainActivity : SpatialLaunchActivity() {
             anchorPreviews.exit(it)
             return
         }
-        navigate(if (page == Page.OFFLINE) Page.PRIVACY else Page.HOME)
+        navigate(Page.HOME)
     }
 
     internal fun navigate(next: Page) {
@@ -83,6 +100,15 @@ class MainActivity : SpatialLaunchActivity() {
 
     override fun onStart() {
         super.onStart()
+        // PICO can leave the launcher resumed while the installer finishes in a separate window.
+        registerReceiver(inputChanges, IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+            addDataSchemeSpecificPart(InputProtocol.PACKAGE, PatternMatcher.PATTERN_LITERAL)
+        }, RECEIVER_NOT_EXPORTED)
         anchorPreviews.changed = previewChanged
         previewChanged()
     }
@@ -90,8 +116,15 @@ class MainActivity : SpatialLaunchActivity() {
     override fun onResume() {
         super.onResume()
         active = true
-        spatialAllowed = hasSpatialPermission()
+        refreshAccess()
         resumeLauncher()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && active && (page == Page.ACCESS || page == Page.ANCHORS)) {
+            refreshAccess()
+        }
     }
 
     // On PICO the launcher can stay resumed behind an immersive activity.
@@ -107,17 +140,39 @@ class MainActivity : SpatialLaunchActivity() {
     }
 
     override fun onStop() {
+        unregisterReceiver(inputChanges)
         if (anchorPreviews.changed === previewChanged) anchorPreviews.changed = null
         super.onStop()
     }
 
-    internal fun requestSpatial() = permission.launch(LOCAL_SPATIAL_PERMISSION)
-    private fun hasSpatialPermission() =
-        checkSelfPermission(LOCAL_SPATIAL_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    private fun refreshAccess() {
+        accessRevision++
+        spatialAllowed = Access.SPACE.granted(this)
+    }
+
+    internal fun manage(item: Access) {
+        if (!canRequest) return
+        failure = null
+        if (item.granted(this) || needsSettings(item)) {
+            openAccessSettings()
+            return
+        }
+        requesting = item
+        try {
+            permission.launch(item.permission)
+        } catch (_: RuntimeException) {
+            requesting = null
+            openAccessSettings()
+        }
+    }
+
+    internal fun needsSettings(item: Access) =
+        getPreferences(MODE_PRIVATE).getBoolean(item.permission, false) &&
+            !shouldShowRequestPermissionRationale(item.permission)
 
     internal fun openAnchor(id: UUID) {
         if (!active || page != Page.ANCHORS) return
-        spatialAllowed = hasSpatialPermission()
+        spatialAllowed = Access.SPACE.granted(this)
         if (!spatialAllowed) return
         val session = anchorPreviews.reserve(id) ?: return
         try {

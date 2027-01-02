@@ -10,9 +10,6 @@ import java.io.OutputStream
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
 /** The initial projection exchange can retry before the first POS1. */
@@ -23,7 +20,6 @@ internal class Startup(
     private val active = AtomicReference<Socket?>(newSocket())
     private lateinit var input: DataInputStream
     private lateinit var original: Stream.Offer
-    private var interrupted: IOException? = null
     private var attempted = false
     private var requestedId: ByteArray? = null
     @Volatile private var acceptedId: ByteArray? = null
@@ -78,29 +74,6 @@ internal class Startup(
         }
     }
 
-    fun awaitPermission(decision: CompletableFuture<Boolean>): Boolean {
-        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
-        socket.soTimeout = 200
-        while (!decision.isDone && active.get() != null && System.nanoTime() < until) {
-            try {
-                checkStop()
-            } catch (_: SocketTimeoutException) {
-                // Silence is expected while waiting for the user's decision.
-            } catch (error: IOException) {
-                if (!recoverable(error)) throw error
-                // Wait for this same dialog. Reconnect only once the real VIEW sample is ready.
-                interrupted = error
-                try {
-                    decision.get((until - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
-                } catch (_: TimeoutException) {
-                    decision.complete(false)
-                }
-            }
-        }
-        decision.complete(false)
-        return decision.getNow(false)
-    }
-
     fun accept(optics: Optics, peripheralVrs: Boolean = false,
                handsReady: Boolean = false,
                onRetry: (IOException) -> Unit = {}): Stream {
@@ -119,10 +92,7 @@ internal class Startup(
             if (input.available() > 0) checkStop()
             return next
         }
-        // A disconnection during a permission prompt says nothing about the
-        // host's capabilities. Send the original request on its replacement.
         val initial = try {
-            interrupted?.let { throw it }
             socket.soTimeout = 15_000
             if (input.available() > 0) checkStop()
             original

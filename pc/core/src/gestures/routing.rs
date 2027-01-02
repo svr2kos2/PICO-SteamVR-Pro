@@ -388,6 +388,7 @@ impl Controls {
                         self.mask |= 3;
                     }
                 }
+                Rotation::HeadsetBrightness => (), // Handled per socket by dial::Link.
                 Rotation::Volume | Rotation::Brightness => {
                     let i = if mapping.rotation == Rotation::Volume {
                         2

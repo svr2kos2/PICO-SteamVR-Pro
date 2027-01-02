@@ -185,7 +185,7 @@ fn run<T: Send + 'static>(
 fn apply(target: &Target, shell: &impl Shell, begin: Begin<'_>) -> Result<(), Failure> {
     match target.identify(shell) {
         Ok(true) => {
-            if target.missing != 0 {
+            if target.missing != 0 || target.brightness.is_some() {
                 begin()?;
             }
             target.apply(shell).map_err(Failure::Other)

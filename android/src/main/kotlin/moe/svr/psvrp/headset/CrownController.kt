@@ -42,7 +42,10 @@ internal class CrownController(
 
     fun updateForeground() = heartbeat.update(foreground())
 
+    private var brightnessReport = 0
+
     private fun release(report: Boolean = false) {
+        brightnessReport = 0
         input.close()
         navigation.update(false)
         lease = 0
@@ -124,6 +127,11 @@ internal class CrownController(
             nextReport = 0
         }
         val now = SystemClock.elapsedRealtime()
+        val brightness = video.displayBrightness.poll(activity, now)
+        if (brightnessReport != brightness) {
+            brightnessReport = brightness
+            nextReport = 0
+        }
         if (now >= nextCheck) {
             val latest = HeadsetSetup.read(activity).copy(bound = setup.bound)
             if (setup != latest) nextReport = 0
@@ -155,7 +163,8 @@ internal class CrownController(
     private fun publish(reset: Boolean = false) {
         val video = link ?: return
         val presentation = video.xrPresentation
-        val packet = checkNotNull(video.handshake).packet(setup, navigation.active, video.passthroughShown, presentation)
+        val packet = checkNotNull(video.handshake).packet(setup, navigation.active, video.passthroughShown,
+            presentation, brightnessReport, video.displayBrightness.rejected)
         video.reportCrown(packet, reset)
         reportedPresentation = presentation
         nextReport = SystemClock.elapsedRealtime() + if (state.active) 50 else 250

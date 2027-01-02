@@ -1,12 +1,17 @@
 package moe.svr.psvrp.input
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
 
 /** Local, signature-only Binder contract. Delayed messages must never extend a capture lease. */
 internal object InputProtocol {
+    const val HEADSET = "moe.svr.psvrp.headset"
     const val PACKAGE = "moe.svr.psvrp.input"
+    fun uninstallIntent() = Intent(Intent.ACTION_DELETE, Uri.fromParts("package", PACKAGE, null))
+
     const val BRIDGE = "$PACKAGE.InputBridge"
     const val SERVICE = "$PACKAGE.CrownService"
     const val LEASE = 1
