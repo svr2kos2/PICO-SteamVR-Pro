@@ -11,7 +11,7 @@ $api = "$sdk\platforms\android-35\android.jar"
 $ndk = "$sdk\ndk\28.2.13676358"
 $cc = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin\clang++.exe"
 $glslc = "$ndk\shader-tools\windows-x86_64\glslc.exe"
-$loader = 'OpenXR_Native_SDK/OpenXR/pico/loader/lib/arm64-v8a/libopenxr_loader.so'
+$loader = 'jni/arm64-v8a/libopenxr_loader.so'
 $out = New-Item -ItemType Directory -Force -Path "$src\..\..\target\layer-probe"
 $oldJava = $env:JAVA_HOME
 Push-Location $out.FullName
@@ -19,7 +19,7 @@ try {
     $env:JAVA_HOME = $jdk
     New-Item -ItemType Directory -Force -Path 'classes','stage/lib/arm64-v8a' | Out-Null
     tar.exe -xf "$android\.xr-sdk\openxr_loader_for_android-1.1.53.aar" 'prefab/modules/headers/include'
-    tar.exe -xf "$android\.xr-sdk\pico-3.0.0.zip" $loader
+    tar.exe -xf "$android\.xr-sdk\openxr_loader_for_android-1.1.53.aar" $loader
     Copy-Item -LiteralPath $loader -Destination 'stage/lib/arm64-v8a' -Force
     foreach ($shader in 'stream.vert','stream.frag','chart.vert','chart.frag') {
         $dir = if ($shader.StartsWith('chart')) { $src } else { "$android\shaders" }

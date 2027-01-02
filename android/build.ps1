@@ -60,8 +60,8 @@ try {
         } finally { $archive.Dispose() }
         $archive = [IO.Compression.ZipFile]::OpenRead($inputApk)
         try {
-            if (!$archive.GetEntry('classes.dex').Length -or $archive.Entries.FullName -match '^(lib|assets)/') {
-                throw 'Expected an input APK with classes.dex and no native libraries or assets.'
+            if (!$archive.GetEntry('classes.dex').Length -or $archive.Entries.FullName -match '^(lib/|assets/(?!NOTICE\.txt$))') {
+                throw 'Expected an input APK with classes.dex and no native libraries or unrelated assets.'
             }
         } finally { $archive.Dispose() }
         Get-FileHash -LiteralPath $apk,$inputApk -Algorithm SHA256

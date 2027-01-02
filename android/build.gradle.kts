@@ -111,6 +111,7 @@ android {
     namespace = "moe.svr.psvrp.headset"
     sourceSets["main"].java.srcDir("shared/src/main/kotlin")
     compileSdk = 35
+    sourceSets["main"].assets.srcDir(rootDir.resolve("notices"))
     buildFeatures.compose = true
     ndkVersion = "28.2.13676358"
 
@@ -118,8 +119,8 @@ android {
         applicationId = "moe.svr.psvrp.headset"
         minSdk = 35
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.0-dev"
+        versionCode = 3
+        versionName = "0.1.0"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild.cmake.arguments += listOf(
             "-DANDROID_STL=c++_static", "-DPSVRP_OFFLINE=${gradle.startParameter.isOffline}",

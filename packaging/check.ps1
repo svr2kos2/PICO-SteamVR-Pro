@@ -68,11 +68,12 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
     $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
     try {
         $items = @($archive.Entries.FullName)
+        if (!$archive.GetEntry('assets/NOTICE.txt').Length) { throw 'Missing Android notices.' }
         if ($InputComponent) {
             # Just the accessibility XML and compiled resources. Release builds shorten XML paths.
             $xml = @($items -match '^res/(xml/crown_service|[^/]+)\.xml$')
             $extra = $items | Where-Object {
-                $_ -notin $xml -and $_ -notin 'AndroidManifest.xml','resources.arsc','kotlin-tooling-metadata.json' -and
+                $_ -notin $xml -and $_ -notin 'assets/NOTICE.txt','AndroidManifest.xml','resources.arsc','kotlin-tooling-metadata.json' -and
                 $_ -notmatch '^classes\d*\.dex$|^kotlin/.+\.kotlin_builtins$|^META-INF/.+\.(properties|textproto|MF|SF|RSA|DSA|EC)$'
             }
             if ($extra) { throw "Unexpected input APK contents: $extra" }
@@ -80,7 +81,7 @@ function Test-AndroidApk([string]$Path, [switch]$InputComponent) {
         } else {
             $assets = @($items | Where-Object { $_ -like 'assets/*' })
             # The launcher's offline decoder diagnostic reads all four fixtures.
-            $samples = @('assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
+            $samples = @('assets/NOTICE.txt','assets/pvs9.hex','assets/xrf2.hex','assets/pos1.hex','assets/frm9.hex')
             if ($items -ccontains 'assets/input.apk') {
                 $embedded = $archive.GetEntry('assets/input.apk')
                 if (!$embedded.Length) { throw 'Empty input component.' }

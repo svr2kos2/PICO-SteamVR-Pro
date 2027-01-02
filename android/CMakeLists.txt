@@ -6,7 +6,7 @@ project(psvrp_headset LANGUAGES CXX)
 set(cache "${CMAKE_CURRENT_SOURCE_DIR}/.xr-sdk")
 set(sdk "${CMAKE_CURRENT_BINARY_DIR}/sdk")
 file(MAKE_DIRECTORY "${cache}")
-function(import_sdk archive digest url entry)
+function(import_sdk archive digest url entry loader)
     set(path "${cache}/${archive}")
     if(PSVRP_OFFLINE AND NOT EXISTS "${path}")
         message(FATAL_ERROR "Missing ${path}. Build once without -Offline to download the OpenXR SDKs.")
@@ -20,18 +20,14 @@ function(import_sdk archive digest url entry)
     if(NOT actual STREQUAL digest)
         message(FATAL_ERROR "OpenXR archive checksum mismatch: ${archive}")
     endif()
-    file(ARCHIVE_EXTRACT INPUT "${path}" DESTINATION "${sdk}" PATTERNS "${entry}")
+    file(ARCHIVE_EXTRACT INPUT "${path}" DESTINATION "${sdk}" PATTERNS "${entry}" "${loader}")
 endfunction()
 
+set(loader "jni/${ANDROID_ABI}/libopenxr_loader.so")
 import_sdk(openxr_loader_for_android-1.1.53.aar
     8495a9cb5f792d53effbee25825557227dee2192f15455fbd2214037d0d3b97c
     "https://repo.maven.apache.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.53/openxr_loader_for_android-1.1.53.aar"
-    "prefab/modules/headers/include/openxr/*.h")
-set(loader "OpenXR_Native_SDK/OpenXR/pico/loader/lib/${ANDROID_ABI}/libopenxr_loader.so")
-import_sdk(pico-3.0.0.zip
-    544126e1cac5cdbb877a37c6f319799ed4ef61dfc424b825e5af9e9626e5b1f0
-    "https://sdk.picovr.com/developer-platform/sdk/PICO%20OpenXR%20SDK%203.0.0-20250422.zip"
-    "${loader}")
+    "prefab/modules/headers/include/openxr/*.h" "${loader}")
 add_library(openxr_loader SHARED IMPORTED)
 set_target_properties(openxr_loader PROPERTIES IMPORTED_LOCATION "${sdk}/${loader}")
 

@@ -86,12 +86,11 @@ Wasm 手势模块可绑定到以下头显端动作（仅当前连接有效）：
 .\android\build.ps1 -Offline -Release
 ```
 
-离线构建需提前把两个归档放进 `android/.xr-sdk/`（按 [CMakeLists.txt](CMakeLists.txt) 校验 SHA-256）：
+离线构建需提前把以下归档放进 `android/.xr-sdk/`（按 [CMakeLists.txt](CMakeLists.txt) 校验 SHA-256）：
 
 | 文件 | 用途 |
 | --- | --- |
-| [openxr_loader_for_android-1.1.53.aar](https://repo.maven.apache.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.53/openxr_loader_for_android-1.1.53.aar) | Khronos OpenXR C 头文件 |
-| [pico-3.0.0.zip](https://sdk.picovr.com/developer-platform/sdk/PICO%20OpenXR%20SDK%203.0.0-20250422.zip) | arm64 `libopenxr_loader.so` |
+| [openxr_loader_for_android-1.1.53.aar](https://repo.maven.apache.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.53/openxr_loader_for_android-1.1.53.aar) | Khronos OpenXR C 头文件与 arm64 加载器 |
 
 直接运行 Gradle：
 
