@@ -2,6 +2,9 @@
 #include "direct_pose.h"
 #include "lab.h"
 #include "direct_composite.h"
+#ifdef PSVRP_ALPHA_PROBE
+#include "alpha_probe.h"
+#endif
 #include <d3d10.h>
 #include <dxgi1_2.h>
 #include "nvenc.h"
@@ -82,6 +85,9 @@ class DirectVideo {
     };
     using Slots=std::array<Slot,2>;
     Slots slots;
+#ifdef PSVRP_ALPHA_PROBE
+    AlphaProbe alphaProbe;
+#endif
     std::mutex device;
     std::condition_variable ready;
     std::thread worker;
@@ -408,6 +414,9 @@ public:
         }
         encoder.reset();
         for (auto &s:slots) s={};
+#ifdef PSVRP_ALPHA_PROBE
+        alphaProbe={};
+#endif
         sharedRenderSide=nullptr;
         renderSide.store(0);
         active=pending=-1;
@@ -452,6 +461,11 @@ public:
         auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get(),band);
         if (FAILED(hr)) return hr;
         slot.hasCoverage=band==DirectComposite::Band::Coverage;
+#ifdef PSVRP_ALPHA_PROBE
+        alphaProbe.tick(context.Get(),slot.target[0].Get(),slot.target[1].Get(),config.tier().color,
+                        slot.timing.systemOnly && slot.hasCoverage,GetTickCount64(),
+                        [](const char* line){ vr::VRDriverLog()->Log(line); });
+#endif
         context->Flush();
         pending=index;
         ready.notify_one();

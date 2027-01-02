@@ -280,6 +280,34 @@ public:
             float2 texcoord(Map m,float2 q) {
                 return clamp(m.bounds.xy+q*m.bounds.zw,m.limit.xy,m.limit.zw);
             }
+            #if defined(COVERAGE) && LAYERS==1
+            // Must match tools/steamvr-passthrough/{marker,grid-mask}.hlsl.
+            // Before filtering, the tagged cubemap carries one parity bit per
+            // sRGB channel. Later overlays replace those bits. Require the
+            // full 3x3 pattern so flat colours and single hits stay protected.
+            // The decorative floor leaves one tagged pixel in each 2x2 block.
+            uint2 skySample(uint2 block) {
+                return 2*block+(block.yx&1);
+            }
+            bool markedPixel(uint2 p) {
+                float4 s=image[0].Load(int3(p,0));
+                float3 c=saturate(s.rgb);
+                float3 rgb=c<=.0031308 ? 12.92*c : 1.055*pow(c,1./2.4)-.055;
+                uint3 tag=uint3(p.x,p.y,1^(p.x>>1)^(p.y>>1)^p.x^p.y)&1;
+                return s.a>=.999 && all((uint3(round(rgb*255))&1)==tag);
+            }
+            bool markedSky(float2 q) {
+                uint w,h;
+                image[0].GetDimensions(w,h);
+                int2 p=int2(q*float2(w,h))/2;
+                if(any(p<1) || any(p+1>=int2(w,h)/2)) return false;
+                [branch] if (!markedPixel(skySample(p))) return false;
+                [unroll] for(int y=-1;y<=1;++y)
+                    [unroll] for(int x=-1;x<=1;++x)
+                        if ((x!=0 || y!=0) && !markedPixel(skySample(p+int2(x,y)))) return false;
+                return true;
+            }
+            #endif
             float4 pixel(Vertex p):SV_Target {
                 float2 uv=p.uv;
                 #ifdef COVERAGE
@@ -287,8 +315,11 @@ public:
                 // layer supplies its own alpha without darkening its RGB.
                 float4 color=0;
                 #if LAYERS==1
-                [branch] if (systemOnly!=0)
-                    color.a=saturate(image[0].SampleLevel(linearClamp,texcoord(map[0],uv),0).a);
+                [branch] if (systemOnly!=0) {
+                    float2 q=texcoord(map[0],uv);
+                    color.a=saturate(image[0].SampleLevel(linearClamp,q,0).a);
+                    [branch] if (color.a>=.999 && markedSky(q)) color.a=0;
+                }
                 #endif
                 #else
                 float4 color;

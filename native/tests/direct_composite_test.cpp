@@ -3,6 +3,8 @@
 #endif
 // Standalone D3D11 WARP test. No SteamVR, shared memory, or video encoder.
 #include "direct_composite.h"
+#include "alpha_probe.h"
+#include <string>
 #include <cassert>
 #include <cstdio>
 
@@ -126,8 +128,60 @@ int main() {
             menu.systemOnly=true;
             assert(DirectComposite::selectBand({menu},true,false)==Band::Coverage);
             check(composite.draw(ctx.Get(),{menu},left.Get(),focus,right.Get(),Band::Coverage));
+            AlphaProbe probe;
+            std::vector<std::string> samples;
+            auto record=[&](const char* line){ samples.emplace_back(line); };
+            probe.tick(ctx.Get(),left.Get(),right.Get(),tier.color,true,1000,record);
+            assert(samples.empty());
             bandSample(0,191,true);
             bandSample(1,63,true);
+            // The blocking test copies above retire the diagnostic readback.
+            probe.tick(ctx.Get(),left.Get(),right.Get(),tier.color,false,1010,record);
+            assert(samples.size()==2);
+            assert(samples[0].find("eye=L")!=std::string::npos && samples[0].find("gridPct=025,025")!=std::string::npos);
+            assert(samples[1].find("eye=R")!=std::string::npos && samples[1].find("gridPct=075,075")!=std::string::npos);
+            constexpr auto ten=DXGI_FORMAT_R10G10B10A2_UNORM;
+            std::vector<uint32_t> pixels(144*192,0);
+            std::fill(pixels.begin()+144*144,pixels.end(),0xffffffffu);
+            auto clear=texture(144,192,ten,draw,pixels.data());
+            std::fill(pixels.begin(),pixels.end(),0xc0000000u);
+            auto opaque=texture(144,192,ten,draw,pixels.data());
+            probe.tick(ctx.Get(),clear.Get(),opaque.Get(),144,true,2000,record);
+            bandSample(0,191);
+            probe.tick(ctx.Get(),clear.Get(),opaque.Get(),144,false,2010,record);
+            assert(samples.size()==4);
+            assert(samples[2].find("clear=1152 opaque=0 min=0 max=0 peak=1023")!=std::string::npos);
+            assert(samples[3].find("clear=0 opaque=1152 min=1023 max=1023 peak=1023")!=std::string::npos);
+            puts("AlphaProbe stereo 8/10-bit PASS");
+            {
+                // Opaque cubemap with a later opaque overlay on the right.
+                std::vector<uint32_t> sky(128*128);
+                for (unsigned y=0;y<128;y++) for (unsigned x=0;x<128;x++) {
+                    const auto seed=(x+128*y)*2654435761u;
+                    sky[y*128+x]=0xff000000u | (seed&0xfefefeu) | (x&1) |
+                        ((y&1)<<8) | (((1^(x>>1)^(y>>1)^x^y)&1)<<16);
+                }
+                auto tagged=layer();
+                tagged.systemOnly=true;
+                auto checkSkyAndPanel=[&] {
+                    tagged.color[0]=texture(128,128,srgb,read,sky.data());
+                    auto panel=sky;
+                    for (unsigned y=32;y<96;y++) for(unsigned x=32;x<96;x++)
+                        panel[y*128+x]=0xff332255u;
+                    tagged.color[1]=texture(128,128,srgb,read,panel.data());
+                    check(composite.draw(ctx.Get(),{tagged},left.Get(),focus,right.Get(),Band::Coverage));
+                    bandSample(0,255);
+                    bandSample(1,0);
+                };
+                checkSkyAndPanel();
+                // Even a dense floor leaves one sample per block. A later
+                // solid panel must still overwrite the marker.
+                for (unsigned y=0;y<128;y++) for(unsigned x=0;x<128;x++)
+                    if ((x&1)!=((y>>1)&1) || (y&1)!=((x>>1)&1))
+                        sky[y*128+x]=0xff123456u;
+                checkSkyAndPanel();
+                puts("Cubemap sky, grid and overlay PASS");
+            }
             assert(DirectComposite::selectBand({menu},false,true)==Band::White);
             check(composite.draw(ctx.Get(),{menu},left.Get(),focus,right.Get(),Band::White));
             bandSample(0,255,true);
