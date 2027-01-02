@@ -45,6 +45,13 @@ try {
       unregisterCallback(id) { callbacks.delete(id); },
       invoke: async (command, args) => {
         if (command === "tray_language") { window.tray = args; return; }
+        if (command === "open_steamvr_bindings") {
+          if (!window.bindingsRequested) {
+            window.bindingsRequested = true;
+            throw Error("SteamVR offline");
+          }
+          return;
+        }
         if (command === "watch_inputs") {
           const callback = callbacks.get(args.channel.id);
           let index = 0;
@@ -384,6 +391,7 @@ try {
   await text("输入").click();
   assert(await failure.isVisible());
   assert.equal(await text("导入模块").count(), 0);
+  assert.equal(await text("SteamVR 绑定").count(), 0);
   await text("音频").click();
   assert(await playback.isDisabled());
   assert(await failure.isVisible());
@@ -3127,6 +3135,12 @@ async function checkGestures(page, text) {
     };
   });
   await text("导入模块").waitFor({ timeout: 1500 });
+  const bindingsButton = page.getByRole("button", { name: "SteamVR 绑定", exact: true });
+  const bindingsError = text("无法打开绑定编辑器，请确认 SteamVR 已启动后重试。");
+  await bindingsButton.click();
+  await bindingsError.waitFor();
+  await bindingsButton.click();
+  await bindingsError.waitFor({ state: "hidden" });
   assert.equal(await text("手部与眼动").count(), 0);
   assert.equal(await text("左手已追踪").count(), 0);
   await page.evaluate(() => {

@@ -3,12 +3,14 @@
 
 mod controllers;
 mod fusion;
+mod fusion_bindings;
 mod fusion_profile;
 mod inputs;
 mod laser;
 mod learn_assets;
 mod learning;
 mod lighthouse;
+mod paired;
 mod process;
 mod quad;
 pub(crate) mod shaders;
@@ -178,6 +180,7 @@ struct Launch {
     environment: Vec<u16>,
     alignment: Option<(PathBuf, PathBuf)>,
     index_fusion: [FusionState; 2],
+    binding_config: Option<PathBuf>,
     learning: Option<(PathBuf, PathBuf, String)>,
 }
 
@@ -315,6 +318,17 @@ impl Launch {
                 }
             }
         }
+        let index_routes = active
+            && routes
+            && fusion
+                .profile
+                .is_some_and(|p| p.controller_type == "knuckles");
+        let editor = hands
+            && driver.join("resources/input/left_profile.json").is_file()
+            && paired::stage(driver, &config, runtime, &mut paths, index_routes)?;
+        if index_routes && !editor {
+            eprintln!("Offline gesture editor unavailable: Windows Mixed Reality driver present");
+        }
         fs::write(&registry, serde_json::to_vec_pretty(&paths)?)?;
         // Shared configuration does not imply shared physical coordinates.
         // Keep existing rooms intact and let the HMD describe its own space.
@@ -393,6 +407,7 @@ impl Launch {
             environment,
             alignment,
             index_fusion: fusion.states,
+            binding_config: (index_routes && editor).then(|| config.clone()),
             learning: learning
                 .filter(|_| proxy_enabled)
                 .map(|dir| (dir, config, requested.to_owned())),
@@ -505,11 +520,13 @@ fn require_stopped() -> io::Result<()> {
 }
 
 pub struct Runtime {
+    bindings: Option<fusion_bindings::Worker>,
     layer: Option<quad::Registration>,
     driver: PathBuf,
     job: Job,
     // Job closes before the settings fallback waits for our exact process.
     server: laser::Server,
+    _editor: Option<fusion_bindings::bridge::Session>,
     // Restore only after the job has closed and the server has exited.
     _shaders: Option<shaders::Session>,
     launch: Launch,
@@ -550,7 +567,7 @@ impl Runtime {
             proxy.diagnostic = diagnostic.as_deref();
         }
         let prepared = if let Some(layout) = sources {
-            inputs::stage(&root, &driver, layout)?
+            inputs::stage(&root, &driver, layout, !index_fusion)?
         } else {
             driver.clone()
         };
@@ -567,6 +584,15 @@ impl Runtime {
         require_stopped()?;
         let shaders = shaders::Session::start(&root, &runtime)?;
         require_stopped()?;
+        fusion_bindings::bridge::recover(&runtime);
+        let (editor, inbox) = if launch.binding_config.is_some() {
+            fusion_bindings::bridge::start(&runtime)
+                .inspect_err(|e| eprintln!("PSVRP gesture preview unavailable: {e}"))
+                .ok()
+                .unzip()
+        } else {
+            (None, None)
+        };
         // Own vrserver itself, not a guessed PID discovered by image name.
         let server = job.spawn(
             &launch.bin.join("vrserver.exe"),
@@ -579,10 +605,20 @@ impl Runtime {
             launch.directory.display()
         );
         Ok(Self {
+            bindings: launch.binding_config.as_ref().and_then(|config| {
+                fusion_bindings::Worker::start(
+                    config,
+                    &prepared,
+                    launch.index_fusion,
+                    launch.directory.join("logs"),
+                    inbox,
+                )
+            }),
             layer: None,
             driver,
             job,
             server: laser::Server(server, launch.beam.take()),
+            _editor: editor,
             _shaders: shaders,
             launch,
             started: Instant::now(),
@@ -692,6 +728,7 @@ impl Runtime {
     }
 
     pub fn shutdown(&mut self, host: &psvrp_channel::Host) {
+        self.bindings.take();
         self.layer.take();
         // Steam can start vrmonitor outside our job. Ask our own HMD to quit
         // instead of closing a window that may belong to another instance.
@@ -885,6 +922,7 @@ mod tests {
             assert!(both.alignment.is_some());
             let off = launch(true, true, false)?;
             check(&off, [Off; 2], None, None);
+            assert!(off.binding_config.is_none() && both.binding_config.is_none());
             assert!(off.alignment.is_some());
             assert!(off.learning.is_none());
             check(&launch(false, true, true)?, [Private; 2], None, None);
@@ -912,6 +950,8 @@ mod tests {
             );
             fusion_profile::fixture(&runtime, &driver)?;
             let routed = launch(true, true, true)?;
+            assert_eq!(routed.binding_config.as_deref(), Some(config.as_path()));
+            assert!(launch(true, true, false)?.binding_config.is_none());
             assert_eq!(routed.index_fusion, [Ambiguous, Matched]);
             assert_eq!(optional_env(&routed, "PSVRP_FUSION_LEFT"), None);
             assert_eq!(optional_env(&routed, "PSVRP_FUSION_RIGHT").as_deref(), r);

@@ -13,7 +13,7 @@ fn incompatible() -> io::Error {
     io::Error::other("SteamVR 输入配置、仪表盘绑定或手柄模型不兼容")
 }
 
-fn binding_uri(path: &Path) -> io::Result<String> {
+pub(super) fn binding_uri(path: &Path) -> io::Result<String> {
     let path = path.to_str().ok_or_else(incompatible)?;
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     let (drive, rest) = path.split_once(':').ok_or_else(incompatible)?;
@@ -163,14 +163,32 @@ fn profiles(
         let hand = load(&input.join(format!("{side}_profile.json")))?;
         for (path, source) in hand["input_source"].as_object().ok_or_else(incompatible)? {
             if path.starts_with("/input/psvrp_") || path.starts_with("/pose/psvrp_") {
-                map.insert(path.clone(), source.clone());
+                // A shared input (raw pinches, gaze or an imported route sent
+                // to both hands) must stay bindable on both sides of the Index.
+                let mut merged = source.clone();
+                if map.contains_key(path) {
+                    merged
+                        .as_object_mut()
+                        .ok_or_else(incompatible)?
+                        .remove("side");
+                }
+                map.insert(path.clone(), merged);
             }
         }
     }
     for (name, kind) in [
-        ("primary", json!({"type":"button","click":true})),
-        ("smooth", json!({"type":"joystick"})),
-        ("steps", json!({"type":"joystick"})),
+        (
+            "primary",
+            json!({"type":"button","click":true,"binding_image_point":[11,60]}),
+        ),
+        (
+            "smooth",
+            json!({"type":"joystick","binding_image_point":[31,26]}),
+        ),
+        (
+            "steps",
+            json!({"type":"joystick","binding_image_point":[31,26]}),
+        ),
     ] {
         if map.insert(format!("/input/psvrp_{name}"), kind).is_some() {
             return Err(incompatible());
@@ -369,6 +387,8 @@ pub(super) fn fixture(runtime: &Path, driver: &Path) -> io::Result<()> {
     for file in [
         "left_profile.json",
         "right_profile.json",
+        "left_vrchat.json",
+        "right_vrchat.json",
         "menu.json",
         "laser.json",
     ] {
@@ -570,6 +590,36 @@ mod tests {
     }
 
     #[test]
+    fn editor_keeps_single_hand_routes_local_and_shared_routes_on_both_sides() -> io::Result<()> {
+        super::super::tests::with_user_fixture(|root| {
+            let runtime = root.join("steamvr");
+            let driver = root.join("driver");
+            fixture(&runtime, &driver)?;
+            let input = driver.join("resources/input");
+            for side in ["left", "right"] {
+                let file = input.join(format!("{side}_profile.json"));
+                let mut hand = load(&file)?;
+                for entry in hand["input_source"].as_object_mut().unwrap().values_mut() {
+                    entry["side"] = json!(side);
+                }
+                fs::write(file, serde_json::to_vec(&hand)?)?;
+            }
+            let (profile, _) = profiles(&runtime, &INDEX, &input, [true; 2])?;
+            let inputs = &profile["input_source"];
+            assert_eq!(inputs["/input/psvrp_left_move"]["side"], "left");
+            assert_eq!(inputs["/input/psvrp_move"]["side"], "right");
+            for path in [
+                "/input/psvrp_index_pinch",
+                "/input/psvrp_middle_pinch",
+                "/pose/psvrp_gaze",
+            ] {
+                assert!(inputs[path].is_object() && inputs[path].get("side").is_none());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn supplies_missing_skeleton_only_on_the_selected_side() -> io::Result<()> {
         super::super::tests::with_user_fixture(|root| {
             let runtime = root.join("steamvr");
@@ -682,10 +732,8 @@ mod tests {
         let sources = &merged["input_source"];
         assert_eq!(sources["/pose/raw"]["order"], 42);
         assert_eq!(sources["/input/trigger"]["type"], "trigger");
-        assert_eq!(
-            sources["/input/psvrp_primary"],
-            json!({"type":"button","click":true})
-        );
+        assert_eq!(sources["/input/psvrp_primary"]["type"], "button");
+        assert_eq!(sources["/input/psvrp_primary"]["click"], true);
         assert_eq!(sources["/pose/psvrp_gaze"]["type"], "pose");
         for key in ["optical", "held", "index_pinch", "middle_pinch"] {
             assert_eq!(sources[format!("/input/psvrp_{key}")]["click"], true);

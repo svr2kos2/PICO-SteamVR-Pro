@@ -36,7 +36,9 @@ pub fn start(app: &AppHandle) {
             {
                 let app = app.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    if let Err(e) = run(&app, pid, server, nonce) {
+                    if let Err(e) =
+                        helper(pid, Some((server, nonce))).and_then(|cmd| bridge(&app, cmd))
+                    {
                         eprintln!("SteamVR dashboard: {e}");
                     }
                 })
@@ -47,24 +49,46 @@ pub fn start(app: &AppHandle) {
     });
 }
 
-fn run(app: &AppHandle, pid: u32, server: u32, nonce: u128) -> io::Result<()> {
+#[tauri::command]
+pub async fn open_steamvr_bindings(core: tauri::State<'_, Core>) -> Result<(), ()> {
+    let pid = core.pid(false).map_err(|_| ())?;
+    let session = feed::current_dashboard_session(pid).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = helper(pid, session)
+            .and_then(|mut cmd| {
+                cmd.arg("--open-bindings")
+                    .creation_flags(0x08000000)
+                    .status()
+            })
+            .map_err(|e| eprintln!("SteamVR bindings: {e}"))?;
+        status.success().then_some(()).ok_or(())
+    })
+    .await
+    .map_err(|_| ())?
+}
+
+fn helper(pid: u32, session: Option<(u32, u128)>) -> io::Result<Command> {
+    let exe = std::env::current_exe()?
+        .with_file_name("psvrp_lighthouse")
+        .join("psvrp-dashboard.exe");
+    let mut command = Command::new(exe);
+    // SteamVR launched independently uses the user's default OpenVR registry.
+    let Some((server, nonce)) = session else {
+        return Ok(command);
+    };
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?)
         .join(r"PSVRP-Pro\steamvr")
         .join(format!("run-{pid}-{nonce}"));
     let registry = dir.join("openvrpaths.vrpath");
     let paths: serde_json::Value = serde_json::from_slice(&std::fs::read(&registry)?)?;
     let path = |key: &str| paths[key][0].as_str().ok_or(io::ErrorKind::InvalidData);
-    let exe = std::env::current_exe()?
-        .with_file_name("psvrp_lighthouse")
-        .join("psvrp-dashboard.exe");
-    let mut command = Command::new(exe);
     command
         .arg(server.to_string())
         .env("VR_PATHREG_OVERRIDE", registry)
         .env("VR_CONFIG_PATH", path("config")?)
         .env("VR_LOG_PATH", dir.join("logs"))
         .env("VR_OVERRIDE", path("runtime")?);
-    bridge(app, command)
+    Ok(command)
 }
 
 fn bridge(app: &AppHandle, mut command: Command) -> io::Result<()> {

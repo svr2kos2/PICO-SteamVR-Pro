@@ -184,9 +184,9 @@ private:
         if (now<nextScaleRead) return;
         nextScaleRead=now+500;
         auto* settings=VRSettings();
-        constexpr auto section=k_pch_SteamVR_Section;
-        constexpr auto manualKey=k_pch_SteamVR_SupersampleManualOverride_Bool;
-        constexpr auto scaleKey=k_pch_SteamVR_SupersampleScale_Float;
+        const auto section=k_pch_SteamVR_Section;
+        const auto manualKey=k_pch_SteamVR_SupersampleManualOverride_Bool;
+        const auto scaleKey=k_pch_SteamVR_SupersampleScale_Float;
         EVRSettingsError error{};
         const bool manual=settings->GetBool(section,manualKey,&error);
         float scale=0;

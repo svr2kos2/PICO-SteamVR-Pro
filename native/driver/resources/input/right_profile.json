@@ -2,28 +2,31 @@
   "jsonid": "input_profile",
   "controller_type": "psvrp_pro_right",
   "input_bindingui_mode": "controller_handed",
+  "input_bindingui_left": { "image": "{vrlink}/icons/handtracking_left.svg" },
+  "input_bindingui_right": { "image": "{vrlink}/icons/handtracking_right.svg" },
   "input_source": {
     "/pose/raw": {
+      "binding_image_point": [32, 52],
       "type": "pose"
     },
     "/input/skeleton/right": {
       "type": "skeleton",
+      "binding_image_point": [32, 38],
       "side": "right",
       "skeleton": "/skeleton/hand/right"
     },
     "/pose/psvrp_gaze": {
+      "binding_image_point": [25, 8],
       "type": "pose"
     },
     "/input/psvrp_pinch": {
       "type": "button"
     },
-    "/input/psvrp_claim": {
-      "type": "button"
-    },
-    "/input/psvrp_optical": { "type": "button", "click": true },
-    "/input/psvrp_held": { "type": "button", "click": true },
-    "/input/psvrp_index_pinch": { "type": "button", "click": true },
-    "/input/psvrp_middle_pinch": { "type": "button", "click": true },
+    "/input/psvrp_claim": { "type": "button", "click": true, "binding_image_point": [29, 36] },
+    "/input/psvrp_optical": { "type": "button", "click": true, "binding_image_point": [34, 42] },
+    "/input/psvrp_held": { "type": "button", "click": true, "binding_image_point": [29, 48] },
+    "/input/psvrp_index_pinch": { "type": "button", "click": true, "binding_image_point": [25, 13] },
+    "/input/psvrp_middle_pinch": { "type": "button", "click": true, "binding_image_point": [37, 10] },
     "/input/psvrp_scroll_lock": {
       "type": "button"
     },

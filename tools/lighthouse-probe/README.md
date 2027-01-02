@@ -4,6 +4,16 @@ PSVRP 启动个人 SteamVR 环境时自动加载 Lighthouse 代理（私有实�
 
 本文只覆盖**独立诊断代理和探针工具**的使用。
 
+## 离线验证虚拟手柄绑定合并
+
+用 Node.js 24.2 以上版本运行，输出到一个新目录。以同一游戏的原始 Index 绑定为底稿，可传左手、右手或双手保存的绑定文件。
+
+```powershell
+node .\tools\lighthouse-probe\fusion-bindings.mjs .\target\binding-preview .\fusion_profile.json .\index.json .\actions.json .\left.json .\right.json
+```
+
+工具生成一份 `fusion_profile.json` 和它引用的 `fusion_game.json`，不会选择、上传或覆盖游戏绑定。每次都用原始 Index 文件作底稿。测试只合并手势输入，保留原有位姿、骨骼、摇杆和按键。游戏捏合使用独立于仪表盘的原始输入。组合键和自定义掌心摇杆映射暂不支持。游戏自带绑定和个人绑定可能优先于驱动默认绑定，生成文件不能证明游戏已经采用它。
+
 ## 加载诊断代理
 
 先关闭「空间对齐」「手柄自动融合」「使用私有 SteamVR 实例」，退出 PSVRP 和 SteamVR，运行 `.\build.ps1` 后执行：

@@ -502,6 +502,8 @@ export const messages = {
   "imported_wasm_modules_start_disabled_assign_compatible": ["Imported .wasm modules start disabled. Assign compatible targets before enabling. Each output can have multiple targets. Rebind per app in SteamVR Input.", "导入的 .wasm 模块默认停用。点击输出右侧的目标，选择兼容的设备、功能或模块输入，再启用模块。每项输出可发送给多个目标。可在 SteamVR Input 中为各应用改绑动作。", ".wasm は無効で追加。対応先を選び有効化します。複数出力先に対応。アプリ別変更は SteamVR Input で。", "가져온 .wasm은 기본 비활성입니다. 호환 대상을 지정한 뒤 켜세요. 여러 대상이 가능하며 앱별 변경은 SteamVR Input에서 합니다."],
   "restore_defaults": ["Restore defaults", "恢复默认", "初期値に戻す", "기본값 복원"],
   "import_module": ["Import module", "导入模块", "モジュール追加", "모듈 가져오기"],
+  "steamvr_bindings": ["SteamVR bindings", "SteamVR 绑定", "SteamVR バインド", "SteamVR 바인딩"],
+  "steamvr_bindings_failed": ["Couldn’t open bindings. Make sure SteamVR is running and try again.", "无法打开绑定编辑器，请确认 SteamVR 已启动后重试。", "バインドを開けません。SteamVR が起動していることを確認し、再試行してください。", "바인딩을 열 수 없습니다. SteamVR이 실행 중인지 확인한 후 다시 시도하세요."],
   "input_devices_changed_exit_game_and_restart": ["Input devices changed. Exit game and restart stream", "SteamVR 输入设备的配置已更改，请退出游戏并重启串流", "入力変更あり。ゲーム終了後に配信を再起動", "입력 변경됨. 게임 종료 후 스트리밍 재시작"],
   "restart_stream": ["Restart stream", "重启串流", "配信再起動", "스트리밍 재시작"],
   "quit_game_stop_stream_in_overview_start": ["Quit game, stop stream in Overview, start service and reconnect to restart SteamVR.", "退出游戏后，在概览页停止串流，再开启服务并连接头显。SteamVR 会自动重启。", "ゲーム終了後、概要で配信停止、サービス開始、再接続で SteamVR 再起動。", "게임 종료 후 개요에서 스트리밍 중지, 서비스 시작, 재연결 시 SteamVR 재시작."],

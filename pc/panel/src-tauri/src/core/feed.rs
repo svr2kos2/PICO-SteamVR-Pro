@@ -161,6 +161,12 @@ async fn subscribe(
 }
 
 #[cfg(windows)]
+pub async fn current_dashboard_session(pid: u32) -> Result<Option<(u32, u128)>, ()> {
+    let mut reader = subscribe(pid, super::Request::WatchStream).await?;
+    Ok(read_update::<Update>(&mut reader).await?.dashboard)
+}
+
+#[cfg(windows)]
 pub async fn dashboard_session(pid: u32) -> Result<(u32, u128), ()> {
     let mut reader = subscribe(pid, super::Request::WatchStream).await?;
     loop {

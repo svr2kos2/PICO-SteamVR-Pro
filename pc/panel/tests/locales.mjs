@@ -185,6 +185,11 @@ try {
         await page.setViewportSize({ width, height: width === 640 ? 480 : 700 });
         for (const section of phase === "streaming" ? pages : ["overview"]) {
           await open(section);
+          if (section === "input") {
+            const bindings = await page.getByRole("button", { name: translate(language, "steamvr_bindings"), exact: true }).boundingBox();
+            const add = await page.getByRole("button", { name: translate(language, "import_module"), exact: true }).boundingBox();
+            assert(bindings && add && bindings.x < add.x && bindings.y === add.y, language);
+          }
           if (language === "en" || language === "ko") {
             assert.doesNotMatch((await page.locator("main").innerText()).replace("简体中文", "").replace("日本語", ""), /[\u4e00-\u9fff]/);
           }

@@ -320,13 +320,15 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     Server host;
     Backend backend;
     lighthouse::Bridge proxy;
-    route={0,routes::magic,1,sizeof(route),6};
+    route={0,routes::magic,1,sizeof(route),8};
     route.slots[0]={"psvrp_pinch",routes::Right,routes::Button,routes::Index,1,{}};
     route.slots[1]={"psvrp_scroll_lock",routes::Right,routes::Button,routes::Lock,1,{}};
     route.slots[2]={"psvrp_move",routes::Right,routes::Joystick,0,0,{}};
     route.slots[3]={"psvrp_left_pinch",routes::Left,routes::Button,routes::Index,1,{}};
     route.slots[4]={"psvrp_left_scroll_lock",routes::Left,routes::Button,routes::Lock,1,{}};
     route.slots[5]={"psvrp_left_move",routes::Left,routes::Joystick,0,0,{}};
+    route.slots[6]={"psvrp_left_strength",routes::Left,routes::Trigger,0,1,{}};
+    route.slots[7]={"psvrp_strength",routes::Right,routes::Trigger,0,1,{}};
     require(!proxy.init(&host,&backend,name),"dual laser init");
     auto& left=backend.left;
     auto& right=backend.right;
@@ -337,6 +339,10 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     const auto held=host.components.at({22,"/input/psvrp_held/click"});
     const auto rawL=host.components.at({21,"/input/psvrp_index_pinch/click"});
     const auto middleL=host.components.at({21,"/input/psvrp_middle_pinch/click"});
+    const auto rawR=host.components.at({22,"/input/psvrp_index_pinch/click"});
+    const auto middleR=host.components.at({22,"/input/psvrp_middle_pinch/click"});
+    const auto strengthL=host.components.at({21,"/input/psvrp_left_strength/value"});
+    const auto strengthR=host.components.at({22,"/input/psvrp_strength/value"});
     const auto claimR=host.components.at({22,"/input/psvrp_claim/click"});
     const auto aimL=host.components.at({21,"/pose/psvrp_gaze"});
     const auto aimR=host.components.at({22,"/pose/psvrp_gaze"});
@@ -431,6 +437,20 @@ void dualLaser(const wchar_t* name,routes::Snapshot& route) {
     move.active=0;
     tick();
     frame.flags=hands::head_valid;
+    // App bindings copied from the virtual hands use the fused devices'
+    // independent raw edges, even without gaze and with the Dashboard closed.
+    pinchL=pinchR=1;
+    route.slots[1].values[0]=1;
+    route.slots[6].values[0]=.75f;
+    route.slots[7].values[0]=.5f;
+    tick();
+    require(host.values[rawL] && host.values[rawR] && !host.values[middleL] && host.values[middleR] &&
+            host.values[strengthL]==.75f && host.values[strengthR]==.5f,"game pinch components on Index");
+    pinchL=pinchR=route.slots[1].values[0]=0;
+    route.slots[6].values[0]=route.slots[7].values[0]=0;
+    tick();
+    require(!host.values[rawL] && !host.values[rawR] && !host.values[middleR] &&
+            !host.values[strengthL] && !host.values[strengthR],"game pinch release");
     move.active=turn.active=1;
     turn.values[0]=-.8f;
     turn.values[1]=.1f;

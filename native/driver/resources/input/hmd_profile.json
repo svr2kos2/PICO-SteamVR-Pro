@@ -2,16 +2,19 @@
   "jsonid": "input_profile",
   "controller_type": "psvrp_pro_hmd",
   "input_bindingui_mode": "hmd",
+  "input_bindingui_right": { "image": "{indexhmd}/icons/indexhmd.svg" },
   "input_source": {
-    "/input/psvrp_ai": { "type": "button", "click": true },
-    "/input/psvrp_crown": { "type": "button", "click": true },
-    "/input/psvrp_volume_up": { "type": "button", "click": true },
-    "/input/psvrp_volume_down": { "type": "button", "click": true },
-    "/input/psvrp_turn": { "type": "joystick" },
+    "/input/psvrp_ai": { "type": "button", "click": true, "binding_image_point": [127, 62] },
+    "/input/psvrp_crown": { "type": "button", "click": true, "binding_image_point": [137, 35] },
+    "/input/psvrp_volume_up": { "type": "button", "click": true, "binding_image_point": [46, 110] },
+    "/input/psvrp_volume_down": { "type": "button", "click": true, "binding_image_point": [65, 110] },
+    "/input/psvrp_turn": { "type": "joystick", "binding_image_point": [146, 25] },
     "/proximity": {
+      "binding_image_point": [91, 47],
       "type": "button"
     },
     "/pose/raw": {
+      "binding_image_point": [91, 68],
       "type": "pose"
     }
   },

@@ -13,6 +13,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [target.'cfg(windows)'.dependencies]
+tungstenite = "0.30"
+ureq = { version = "3.5", default-features = false }
 adb_client = { version = "4.0.1", default-features = false, features = ["usb"] }
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 rsa = { version = "0.10", default-features = false, features = ["encoding"] }

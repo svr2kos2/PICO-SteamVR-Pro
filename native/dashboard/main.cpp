@@ -2,6 +2,7 @@
 // dedicated WebView in the tray process, never the user's Windows desktop.
 #include "surface.h"
 #include "beam.h"
+#include "bindings.h"
 #include <wincrypt.h>
 #include <charconv>
 #include <string_view>
@@ -31,9 +32,9 @@ int syncResolution(HANDLE server) {
     auto* settings=VRSettings();
     if (property || std::string_view(serial)!="PSVRP-PRO-HMD-1" || !settings ||
         WaitForSingleObject(server,0)!=WAIT_TIMEOUT) return 3;
-    constexpr auto section=k_pch_SteamVR_Section;
-    constexpr auto scale=k_pch_SteamVR_SupersampleScale_Float;
-    constexpr auto manual=k_pch_SteamVR_SupersampleManualOverride_Bool;
+    const auto section=k_pch_SteamVR_Section;
+    const auto scale=k_pch_SteamVR_SupersampleScale_Float;
+    const auto manual=k_pch_SteamVR_SupersampleManualOverride_Bool;
     EVRSettingsError error{};
     if (settings->GetFloat(section,scale,&error)!=1.f || error)
         settings->SetFloat(section,scale,1.f,&error);
@@ -128,8 +129,10 @@ int run(HANDLE server, Buffer& logo) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--open-bindings") return openBindings();
+    const bool bindings = argc == 3 && std::string_view(argv[2]) == "--open-bindings";
     const bool sync=argc==3 && std::string_view(argv[2])=="--sync-resolution";
-    if (!sync && (argc != 2 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE)) return 1;
+    if (!bindings && !sync && (argc != 2 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE)) return 1;
     DWORD pid{};
     const auto end = argv[1] + std::string_view(argv[1]).size();
     auto parsed = std::from_chars(argv[1], end, pid);
@@ -142,7 +145,8 @@ int main(int argc, char** argv) {
     int result = 1;
     if (QueryFullProcessImageNameW(server, 0, path, &size) && size >= 13 &&
         !_wcsicmp(path + size - 13, L"\\vrserver.exe") && WaitForSingleObject(server, 0) == WAIT_TIMEOUT) {
-        if (sync) result=syncResolution(server);
+        if (bindings) result = openBindings();
+        else if (sync) result=syncResolution(server);
         else if (dashboard::readPacket(logo, 4 << 20) && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
             result = run(server, logo);
             CoUninitialize();

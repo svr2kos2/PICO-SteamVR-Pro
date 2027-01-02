@@ -1,9 +1,10 @@
 <script lang="ts">
   import Diagnostic from "./Diagnostic.svelte";
   import { dashboard } from "./dashboard";
+  import { invoke } from "@tauri-apps/api/core";
   import { displayModule, targetName } from "./gestureLabels";
   import { msg } from "./i18n.ts";
-  import { ChevronDown, CircleAlert, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, CircleAlert, ExternalLink, FileUp, Gamepad2, Hand, RotateCcw, Trash2 } from "@lucide/svelte";
   import {
     currentFusionSources, fusionNote, fusionOptions, gestureKinds, type DialChange, type FaceChange, type GestureChange, type Snapshot,
   } from "./model";
@@ -54,6 +55,17 @@
     return ports;
   });
   let confirming = $state<{ remove: string } | "reset" | null>(null);
+  let bindings = $state<"idle" | "opening" | "failed">("idle");
+  async function openBindings() {
+    confirming = null;
+    bindings = "opening";
+    try {
+      await invoke("open_steamvr_bindings");
+      bindings = "idle";
+    } catch {
+      bindings = "failed";
+    }
+  }
   let editing = $state<{ id: string; output: string } | null>(null);
   const selected = $derived(modules.find(m => m.id === editing?.id));
   const output = $derived(selected?.outputs.find(o => o.id === editing?.output));
@@ -130,14 +142,22 @@
       <RotateCcw size={15}/>{msg("restore_defaults")}
     </button>
     {#if !dashboard}
-      <button class="primary" disabled={busy} onclick={() => {
-        confirming = null;
-        edit({ command: "import_gesture" });
-      }}><FileUp size={16}/>{msg("import_module")}</button>
+      <div class="module-actions">
+        <button class="secondary" disabled={busy || bindings === "opening"} onclick={openBindings}>
+          <ExternalLink size={16}/>{msg("steamvr_bindings")}
+        </button>
+        <button class="primary" disabled={busy} onclick={() => {
+          confirming = null;
+          edit({ command: "import_gesture" });
+        }}><FileUp size={16}/>{msg("import_module")}</button>
+      </div>
     {/if}
   {/if}
 </div>
 
+{#if bindings === "failed"}
+  <div class="notice" role="alert"><CircleAlert size={17}/>{msg("steamvr_bindings_failed")}</div>
+{/if}
 {#if (error && !editing) || core.gestures?.error}
   <div class="notice" role="alert">
     <CircleAlert size={17}/><Diagnostic raw={error || core.gestures?.error || ""} action={msg("gestures_unchanged_refresh")}/>
@@ -247,9 +267,11 @@
   .fusion-sources { gap: 6px 14px; margin-top: 6px; flex-wrap: wrap; font-size: 13px }
   .fusion-sources .badge { white-space: normal }
   .fusion-sources .dot { flex-shrink: 0 }
-  .toolbar { margin: 20px 0 12px; gap: 18px }
+  .toolbar { margin: 20px 0 12px; gap: 10px 12px; flex-wrap: wrap; justify-content: flex-end }
+  .module-actions { display: flex; gap: 10px }
   .toolbar .card-title { margin-right: auto }
-  .toolbar .primary { border-radius: 9px; padding: 8px 14px }
+  .toolbar .primary, .toolbar .secondary { border-radius: 9px; padding: 8px 12px }
+  .toolbar .secondary { padding: 7px 11px }
   .toolbar button:disabled, .remove:disabled, .targets:disabled { opacity: .55 }
   .module + .module { margin-top: 12px }
   .module-top { gap: 8px; margin-bottom: 5px }

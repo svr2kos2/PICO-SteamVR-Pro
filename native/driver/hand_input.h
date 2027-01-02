@@ -215,6 +215,15 @@ public:
     }
 };
 
+inline void describeHand(PropertyContainerHandle_t props,bool left) {
+    auto* v=VRProperties();
+    v->SetStringProperty(props,Prop_ManufacturerName_String,"PSVRP");
+    v->SetStringProperty(props,Prop_ModelNumber_String,left?"PSVRP Pro Left Hand":"PSVRP Pro Right Hand");
+    v->SetStringProperty(props,Prop_RenderModelName_String,"{psvrp_pro}/rendermodels/psvrp_pro_hidden");
+    v->SetStringProperty(props,Prop_ControllerType_String,"psvrp_gestures");
+    v->SetStringProperty(props,Prop_InputProfilePath_String,"{psvrp_pro}/input/gestures_profile.json");
+}
+
 class HandController final : public ITrackedDeviceServerDriver {
     const bool left;
     std::mutex lock;
@@ -254,14 +263,9 @@ public:
         if (!in) return VRInitError_Init_InterfaceNotFound;
         auto* v=VRProperties();
         const auto props=v->TrackedDeviceToPropertyContainer(id);
-        v->SetStringProperty(props,Prop_ManufacturerName_String,"PSVRP");
-        v->SetStringProperty(props,Prop_ModelNumber_String,left?"PSVRP Pro Left Hand":"PSVRP Pro Right Hand");
-        v->SetStringProperty(props,Prop_RenderModelName_String,"{psvrp_pro}/rendermodels/psvrp_pro_hidden");
-        v->SetStringProperty(props,Prop_ControllerType_String,left?"psvrp_pro_left":"psvrp_pro_right");
+        describeHand(props,left);
         v->SetInt32Property(props,Prop_ControllerRoleHint_Int32,left?TrackedControllerRole_LeftHand:TrackedControllerRole_RightHand);
         v->SetInt32Property(props,Prop_ControllerHandSelectionPriority_Int32,-1);
-        v->SetStringProperty(props,Prop_InputProfilePath_String,left?"{psvrp_pro}/input/left_profile.json":
-                                                                     "{psvrp_pro}/input/right_profile.json");
         if (in->CreateSkeletonComponent(props,left?"/input/skeleton/left":"/input/skeleton/right",
                 left?"/skeleton/hand/left":"/skeleton/hand/right","/pose/raw",VRSkeletalTracking_Full,
                 nullptr,0,&skeleton) || !skeleton)

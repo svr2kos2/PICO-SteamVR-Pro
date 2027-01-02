@@ -106,6 +106,8 @@ fn main() -> tauri::Result<()> {
             tray_language,
             #[cfg(windows)]
             dashboard::dashboard_keyboard,
+            #[cfg(windows)]
+            dashboard::open_steamvr_bindings,
             core::feed::watch_stream,
             core::feed::unwatch_stream,
             core::feed::watch_inputs,

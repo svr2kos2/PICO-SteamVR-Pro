@@ -95,6 +95,26 @@ SteamVR 启动时会预先注册手势输入和 Dashboard 绑定。头显仅在�
 - **切回手追**：松开按键，手掌距握点 ≥ 15 cm 持续 100 ms；手柄关机立即回切。
 - 融合侧保留原绑定和骨骼等级（Index 为 `Partial`，无原生骨骼机型为 `Estimated` + 固定握姿）。手追态中指摇杆驱动同侧摇杆轴，食指捏合不触发游戏扳机。
 
+**在同一页编辑双手手势**
+
+在「输入」点击「SteamVR 绑定」打开当前游戏的「PSVRP 双手手势」。没有游戏运行时，优先打开已安装的 VRChat 绑定，无需启动游戏。未安装 VRChat 时打开 SteamVR 系统绑定。左栏编辑左手，右栏编辑右手。选择动作集和手势后，保存并选用一份个人绑定。点击「返回」可切换游戏或选择 Valve Index 编辑普通手柄按键。
+
+两种模式共用 `psvrp_gestures`。启动时，PSVRP 从本地 Steam 创意工坊缓存读取旧版已选用的左右手个人绑定，合并成双手页面的初始配置。跳过草稿，保留原文件和原选择。没有缓存的手使用内置模板。关闭融合时，虚拟手柄直接使用 SteamVR 选中的双手绑定，PSVRP 不启动后台同步。VRChat 模板保留 Index 模拟选项。
+
+**Index 融合下编辑游戏手势（试验）**
+
+融合时不注册供编辑用的额外设备。SteamVR 2.19.7 会预载固定路径中的输入配置。PSVRP 仅在本次启动的独立驱动列表中，借用空闲的 `holographic` 资源入口加载双手配置。该资源包只有配置文件，没有驱动 DLL。检测到 Windows Mixed Reality 驱动时会跳过该入口和融合绑定同步。此方法依赖 SteamVR 版本。
+
+连接时，PSVRP 会核对 SteamVR 安装目录中 `resources/webinterface/dashboard/controllerbindingui.js` 的完整哈希。仅在支持融合编辑且脚本版本匹配时，临时给编辑器加上预览发送功能。会话结束时还原脚本。异常退出后下次由 PSVRP 启动 SteamVR 时会尝试恢复。不会覆盖其他版本或用户修改。安装目录只读或版本不匹配时仍可使用保存后同步。
+
+编辑器自动保存双手手势时，会通过页面允许的本机 WebSocket（`ws://localhost`）把同一份 JSON 发给 PSVRP 的临时端口。SteamVR 照常保存和上传。PSVRP 合并连续修改，只使用本地 Index 底稿进行预览，随后按 SteamVR 最终选用的绑定核对结果。查看会话日志 `logs/psvrp_gesture_preview.txt`，`received gesture draft` 表示收到草稿，`applied ... (live preview, ...)` 表示已切换预览。若只出现 `autosave`，则走了保存后同步。
+
+预览不可用、缺少底稿或需恢复创意工坊原方案时，等保存和上传完成、文件稳定约 200 毫秒后再同步。PSVRP 会核对绑定编辑器和创意工坊日志、当前 Steam 账户本次上传的 `250820/remote/binding_config.json`、条目、游戏和控制器。无法确认草稿时可保存并选用个人绑定。个人绑定缺少完成信号时仍等约 10 秒，检测到保存尚未结束时继续等待。
+
+PSVRP 把参与融合一侧的手势合入当前 Index 绑定的本地副本，在 `fusion_profile.json` 中引用它，并请求 SteamVR 选用。切回 Index 页面可检查当前方案是否以 `PSVRP +` 开头。原方案可在 SteamVR 中重新选用，手势未变时 PSVRP 不会抢回选择。
+
+仅处理 SteamVR Input 游戏。姿态、骨骼、震动和掌心摇杆沿用 Index 方案。组合键暂不支持。删除最后一项手势并再次保存后，程序会尝试恢复原 Index 绑定。SteamVR 的游戏绑定选择按手柄类型共享，关闭融合后普通 Index 也可能仍选中该副本。需要时可手动选回原方案。
+
 **Dashboard 指针切换**
 
 视线指向时只显示光标。实体手柄接管后，从手柄尖端显示一条光束。光束由桌面端的 SteamVR 面板进程绘制，使用时请让 PSVRP 保持在托盘运行。

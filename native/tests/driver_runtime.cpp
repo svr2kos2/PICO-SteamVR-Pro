@@ -124,6 +124,7 @@ struct HandHost final : Host {
     bool buttons[7]{};
     float axes[5]{};
     bool roles[2]{};
+    bool pairedType[2]{},pairedProfile[2]{};
     HmdMatrix34_t laser{},leftLaser{},offset[3]{};
 
     bool GetBool(const char* section,const char* key,EVRSettingsError*) override {
@@ -144,6 +145,12 @@ struct HandHost final : Host {
     }
     ETrackedPropertyError WritePropertyBatch(uint64_t h,PropertyWrite_t* v,uint32_t n) override {
         for (uint32_t i=0;i<n;++i) {
+            if (h==21 || h==22) {
+                if (v[i].prop==Prop_ControllerType_String)
+                    pairedType[h-21]=!strcmp(static_cast<const char*>(v[i].pvBuffer),"psvrp_gestures");
+                if (v[i].prop==Prop_InputProfilePath_String)
+                    pairedProfile[h-21]=!strcmp(static_cast<const char*>(v[i].pvBuffer),"{psvrp_pro}/input/gestures_profile.json");
+            }
             if (v[i].prop==Prop_ControllerRoleHint_Int32) {
                 require(h==21 || h==22,"hand property owner");
                 roles[h-21]=*static_cast<int32_t*>(v[i].pvBuffer)==
@@ -354,7 +361,8 @@ void checkHands(bool missingProxy=false) {
     // The first connection can lack hand permission. Keep both roles ready
     // without publishing tracked palms or clicks until a later connection.
     for (int i=0;i<2;++i)
-        require(host.hands[i]->Activate(i+1)==VRInitError_None && host.roles[i],"hand role");
+        require(host.hands[i]->Activate(i+1)==VRInitError_None && host.roles[i] &&
+                host.pairedType[i] && host.pairedProfile[i],"paired hand profile and role");
     provider.RunFrame();
     for (const auto& palm:host.palms)
         require(palm.deviceIsConnected && !palm.poseIsValid,"idle hand before first sample");
@@ -454,6 +462,17 @@ void checkHands(bool missingProxy=false) {
     provider.RunFrame();
     require(!host.buttons[0] && !host.buttons[1] && !host.buttons[4] && sameMatrix(host.laser,identity),
             "gaze expiry left a captured laser");
+    // Both buttons in the standalone left-hand game binding must remain
+    // available even with no valid Dashboard ray or left capture route.
+    for (auto bit:{r::Index,r::Lock}) {
+        sample.pinches[0]=static_cast<uint8_t>(bit);
+        advance();
+        require(host.appButtons[2]==(bit==r::Index) && host.appButtons[3]==(bit==r::Lock) &&
+                !host.buttons[0] && !host.buttons[4],"standalone left pinch lost without gaze");
+        sample.pinches[0]=0;
+        advance();
+        require(!host.appButtons[2] && !host.appButtons[3],"standalone left pinch stuck");
+    }
     frame.flags|=psvrp::hands::gaze_valid;
     index=0;
     advance();
