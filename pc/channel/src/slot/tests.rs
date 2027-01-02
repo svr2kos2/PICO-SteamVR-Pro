@@ -12,7 +12,15 @@ fn fixture(run: impl FnOnce(Shared<'_>, Reader)) {
     // SAFETY: aligned backing store outlives the test. All writes are made
     // through the test's sole Shared handle.
     let mem = unsafe { Shared::from_ptr(words.as_mut_ptr()) };
-    let reader = Reader::new(mem, Config::default(), 100).unwrap();
+    let reader = Reader::new(
+        mem,
+        Config {
+            aadt_codec: Codec::Hevc,
+            ..Config::default()
+        },
+        100,
+    )
+    .unwrap();
     run(mem, reader);
 }
 
@@ -126,7 +134,17 @@ fn shutdown_requires_the_acknowledged_server() {
 
 fn frame(mem: Shared<'_>, seq: u32, tick: u32, data: &[u8]) {
     mem.word(FRAME_SEQ).store(seq.wrapping_sub(1), Release);
-    for (at, value) in [(68, 3840), (72, 1776), (76, data.len() as u32), (88, tick)] {
+    let pair;
+    let data = if data == IDR || data == DELTA {
+        pair = [data, data, &(data.len() as u32).to_le_bytes()].concat();
+        pair.as_slice()
+    } else {
+        data
+    };
+    for offset in [184, 188, RIGHT, RIGHT + 4] {
+        mem.word(offset).store(2602, Relaxed);
+    }
+    for (at, value) in [(68, 2176), (72, 3136), (76, data.len() as u32), (88, tick)] {
         mem.word(at).store(value, Relaxed);
     }
     for (i, value) in POSE.iter().enumerate() {
@@ -220,18 +238,14 @@ fn pose_is_validated_before_publication() {
 fn negotiated_geometry_gaze_and_reset() {
     fixture(|mem, _| {
         let cfg = Config {
-            render: [1920, 1776],
-            coded: [1920, 888],
-            density: [1000, 333],
             preset: 3,
-            eye_tracking: true,
+            aadt_codec: Codec::Hevc,
             ..Config::default()
         };
         let mut reader = Reader::new(mem, cfg, 100).unwrap();
-        assert_eq!(mem.get(VIDEO + 8), 1920);
-        assert_eq!(mem.get(VIDEO + 20), 333);
+        assert_eq!(mem.get(VIDEO + 8), 2176);
         assert_eq!(mem.get(VIDEO + 24), 3);
-        assert_eq!(mem.get(VIDEO + 28), 1);
+        assert_eq!(mem.get(VIDEO + 28), 27);
         let ns = 0x0102_0304_0506_0708;
         mem.write_gaze(ns, [0., 0.6, 0., 0.8], 999);
         assert_eq!(mem.get(144), 2);
@@ -239,94 +253,18 @@ fn negotiated_geometry_gaze_and_reset() {
         assert_eq!(mem.wide(152), ns);
         assert_eq!(f32::from_bits(mem.get(164)), 0.6);
         frame(mem, 2, 101, IDR);
-        assert!(matches!(reader.poll(mem, || 102), Err(Error::InvalidFrame)));
-        frame(mem, 4, 103, IDR);
-        mem.word(68).store(1920, Relaxed);
-        mem.word(72).store(888, Relaxed);
         assert!(reader.poll(mem, || 104).unwrap().is_some());
         reader.reset(mem, 105);
         assert_eq!(mem.wide(152), 0);
     })
 }
-#[test]
-fn narrow_profile_requires_explicit_pvr1_flag_and_exact_geometry() {
-    fixture(|mem, _| {
-        let c = Config {
-            render: [7680, 7104],
-            coded: [4448, 2056],
-            density: [1000, 250],
-            narrow_focus: true,
-            eye_tracking: true,
-            openvr_gaze: true,
-            ..Config::default()
-        };
-        for invalid in [
-            Config {
-                narrow_focus: false,
-                ..c
-            },
-            Config {
-                coded: [6720, 3112],
-                ..c
-            },
-            Config {
-                render: [5088, 4704],
-                ..c
-            },
-            Config {
-                openvr_gaze: false,
-                ..c
-            },
-            Config {
-                density: [1000, 333],
-                ..c
-            },
-        ] {
-            assert!(matches!(
-                Reader::new(mem, invalid, 100),
-                Err(Error::InvalidConfig)
-            ));
-        }
-        Reader::new(mem, c, 100).unwrap();
-        assert_eq!(mem.get(VIDEO + 28), 7);
-        assert_eq!((mem.get(VIDEO + 8), mem.get(VIDEO + 12)), (4448, 2056));
-    })
-}
 
-#[test]
-fn supersampled_render_and_capped_atlas_are_independent() {
-    fixture(|mem, _| {
-        for (render, density, coded) in [
-            ([4800, 4440], [870, 410], [5040, 2328]),
-            ([7680, 7104], [1000, 1000], [7680, 3552]),
-            ([7680, 7104], [750, 250], [5760, 2664]),
-        ] {
-            let cfg = Config {
-                render,
-                density,
-                coded,
-                ..Config::default()
-            };
-            Reader::new(mem, cfg, 101).unwrap();
-            assert_eq!(mem.get(VIDEO), render[0]);
-            assert_eq!(mem.get(VIDEO + 12), coded[1]);
-            let invalid = Config {
-                coded: [coded[0] + 16, coded[1]],
-                ..cfg
-            };
-            assert!(matches!(
-                Reader::new(mem, invalid, 101),
-                Err(Error::InvalidConfig)
-            ));
-        }
-    })
-}
 #[test]
 fn refuses_invalid_profile() {
     fixture(|mem, _| {
         for config in [
             Config {
-                openvr_gaze: true,
+                fps: 45,
                 ..Config::default()
             },
             Config {
@@ -352,6 +290,8 @@ fn refuses_invalid_profile() {
 
 #[test]
 fn annex_b_requires_complete_parameter_sets_before_idr() {
+    let random_access =
+        |bytes: &[u8]| legend::is_idr(bytes, Codec::Hevc).map_err(|_| Error::InvalidAccessUnit);
     assert_eq!(random_access(IDR), Ok(true));
     assert_eq!(random_access(DELTA), Ok(false));
     assert_eq!(random_access(&IDR[7..]), Ok(false)); // no VPS
@@ -453,9 +393,6 @@ fn aadt_configuration_and_frame_focus_use_the_same_tier() {
                 let layout = p.layout(square);
                 let [width, height] = p.coded(square).map(u32::from);
                 let cfg = Config {
-                    legend_plus: true,
-                    eye_tracking: true,
-                    openvr_gaze: true,
                     render: [render.into(); 2],
                     coded: [width, height],
                     density: [1000, layout.outer.into()],
@@ -528,9 +465,6 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
         let mut reader = Reader::new(
             mem,
             Config {
-                legend_plus: true,
-                eye_tracking: true,
-                openvr_gaze: true,
                 render: [2592; 2],
                 coded: [1344; 2],
                 density: [1000, 600],
@@ -560,6 +494,8 @@ fn live_changes_gate_frames_by_config_id_and_keep_tracking() {
         );
         assert!(reader.request_video(mem, 3120, 19, 1, Codec::Avc).is_err());
         assert!(reader.request_video(mem, 3121, 300, 1, Codec::Avc).is_err());
+        assert!(reader.request_video(mem, 3120, 300, 1, Codec::Avc).is_err());
+        mem.word(VIDEO_CAP).store(3, Release);
         reader.request_video(mem, 3120, 300, 1, Codec::Avc).unwrap();
         assert!(reader.request_video(mem, 5184, 200, 1, Codec::Avc).is_err());
         assert_eq!(
@@ -640,9 +576,6 @@ fn vid4_initial_encoder_parameters_match_pvr1() {
         for (aadt_codec, flags) in [(Codec::Avc, 11), (Codec::Hevc, 27), (Codec::Av1, 43)] {
             for preset in [1, 3, 5] {
                 let config = Config {
-                    legend_plus: true,
-                    eye_tracking: true,
-                    openvr_gaze: true,
                     render: [5184; 2],
                     coded: [2176, 3136],
                     density: [1000, 400],
@@ -651,7 +584,7 @@ fn vid4_initial_encoder_parameters_match_pvr1() {
                     ..Config::default()
                 };
                 let reader = Reader::new(mem, config, 100).unwrap();
-                assert_eq!(reader.aadt.unwrap().codec, aadt_codec);
+                assert_eq!(reader.aadt.codec, aadt_codec);
                 assert_eq!((mem.get(VIDEO + 24), mem.get(VIDEO + 28)), (preset, flags));
             }
         }
@@ -665,9 +598,6 @@ fn stereo_avc_recovers_only_on_a_complete_pair_of_keyframes() {
     for height in [3136, 2176] {
         fixture(|mem, _| {
             let config = Config {
-                legend_plus: true,
-                eye_tracking: true,
-                openvr_gaze: true,
                 render: [5184; 2],
                 coded: [2176, height],
                 density: [1000, 400],
@@ -801,11 +731,11 @@ fn bench_aux_snapshot() {
                     focus_ns: 0,
                     focus: [f.left, f.right],
                     opacity: 256,
-                    flags: 0,
+                    flags: 8,
                     aux: f.aux,
                     hevc: f.hevc,
                 };
-                packet.write(&mut wire).unwrap();
+                packet.write_aadt(&mut wire, reader.aadt, false).unwrap();
                 drop(packet);
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(canonical.get_or_insert_with(|| wire.clone()), &wire);

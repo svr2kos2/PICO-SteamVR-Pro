@@ -32,30 +32,28 @@ fn fixed_packets_match_reference() -> io::Result<()> {
 struct Fragmented<'a>(&'a [u8]);
 
 #[test]
-fn vrs_and_dynamic_layout_are_independent_vid4_request_options() -> io::Result<()> {
+fn vid4_negotiates_vrs_and_hand_tracking() -> io::Result<()> {
     let mut request = fixture(EYES);
     let eyes = Optics::read(&mut request.as_slice())?;
-    for (magic, vrs, dynamic) in [
-        (b"XRF2", false, false),
-        (b"XRV1", true, false),
-        (b"XRD0", false, true),
-        (b"XRD1", true, true),
-        (b"XRH0", false, true),
-        (b"XRH1", true, true),
+    for (magic, vrs) in [
+        (b"XRD0", false),
+        (b"XRD1", true),
+        (b"XRH0", false),
+        (b"XRH1", true),
     ] {
         request[..4].copy_from_slice(magic);
         assert_eq!(
-            Optics::read_legend_request(&mut Fragmented(&request))?,
-            (eyes, vrs, dynamic, magic.starts_with(b"XRH"))
+            Optics::read_vid4_request(&mut Fragmented(&request))?,
+            (eyes, vrs, magic.starts_with(b"XRH"))
         );
     }
     assert!(Optics::read(&mut request.as_slice()).is_err());
-    assert!(Optics::read_legend_request(&mut &request[..91]).is_err());
+    assert!(Optics::read_vid4_request(&mut &request[..91]).is_err());
     request[..4].copy_from_slice(b"XRV2");
-    assert!(Optics::read_legend_request(&mut request.as_slice()).is_err());
+    assert!(Optics::read_vid4_request(&mut request.as_slice()).is_err());
     request[..4].copy_from_slice(b"XRV1");
     request[4..8].copy_from_slice(&f32::NAN.to_be_bytes());
-    assert!(Optics::read_legend_request(&mut request.as_slice()).is_err());
+    assert!(Optics::read_vid4_request(&mut request.as_slice()).is_err());
     Ok(())
 }
 
@@ -147,13 +145,13 @@ fn complete_frame_survives_fragmentation_and_recompression() -> io::Result<()> {
 #[test]
 fn only_explicit_psp4_writes_may_set_the_rotation_bit() -> io::Result<()> {
     let mut f = Frame::read(&mut fixture(FRAME).as_slice())?;
-    let mut legacy = Vec::new();
-    f.write(&mut legacy)?;
+    let mut reference = Vec::new();
+    f.write(&mut reference)?;
     let mut live = Vec::new();
     f.write_with_rotation(&mut live, true)?;
     assert!(Frame::read(&mut live.as_slice()).is_err());
     live[119] ^= 8;
-    assert_eq!(live, legacy);
+    assert_eq!(live, reference);
     for unknown in [8, 16, u32::MAX] {
         f.flags = unknown;
         let mut bytes = Vec::new();
@@ -228,4 +226,26 @@ fn reject_corrupt_truncated_and_unnegotiated_frames() {
     bad[120..124].copy_from_slice(&(len + 1).to_be_bytes());
     bad.insert(124 + len as usize, 0);
     assert!(Frame::read(&mut bad.as_slice()).is_err()); // trailing data inside zlib
+}
+
+#[test]
+fn psv1_features_have_a_fixed_big_endian_layout() -> io::Result<()> {
+    use psvrp_protocol::Features;
+    let mut wire = Vec::new();
+    Features::new(0x7ff)?.write(&mut wire)?;
+    assert_eq!(wire, b"PSV1\x00\x00\x07\xff");
+    assert!(Features::read(&mut Fragmented(&wire))?.has(Features::FLOOR));
+    for bit in 0..11 {
+        let flags = 1 << bit | Features::HEVC;
+        let mut wire = Vec::new();
+        Features::new(flags)?.write(&mut wire)?;
+        assert_eq!(
+            Features::read(&mut Fragmented(&wire))?,
+            Features::new(flags)?
+        );
+    }
+    for invalid in [Features::TEN_BIT, Features::PLANAR, 1 << 11, u32::MAX] {
+        assert!(Features::new(invalid).is_err());
+    }
+    Ok(())
 }

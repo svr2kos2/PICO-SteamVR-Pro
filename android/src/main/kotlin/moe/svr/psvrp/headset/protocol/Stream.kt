@@ -15,7 +15,6 @@ private const val FRM9 = 0x46524d39
 private const val XLB1 = 0x584c4231
 private const val CFG1 = 0x43464731
 private const val CTL1 = 0x43544c31
-private const val XHC1 = 0x58484331
 private const val XHC2 = 0x58484332
 private const val XAS1 = 0x58415331
 private const val XAT1 = 0x58415431
@@ -265,14 +264,14 @@ private fun DataInputStream.readDuration() = readInt().toLong() and 0xffffffffL
 internal class Stream private constructor(
     private val input: DataInputStream, private val output: OutputStream,
     config: Config, val optics: Optics?, layout: VideoLayout?,
-    val audio: AudioOffer?, private val version: Version?, anchors: Boolean, private val switchableAnchors: Boolean,
+    val audio: AudioOffer?, private val features: Features?, anchors: Boolean, private val switchableAnchors: Boolean,
     private val vrsSupported: Boolean, private val dynamic: Boolean, private val handsEnabled: Boolean,
     faceEnabled: Boolean,
 ) {
     var config = config
         private set
     private var layout = layout
-    private val eyeTracking = layout?.eyeTracking == true
+    private val eyeTracking = layout != null
     private val anchorRequests = mutableSetOf<Int>()
     private val anchorWrites = mutableSetOf<Int>()
     @Volatile var catalogSent = false
@@ -281,8 +280,8 @@ internal class Stream private constructor(
     // must not be sent as a fresh observation after the second XAT1.
     @Volatile private var anchorEpoch = if (anchors) 1 else 0
     val activeAnchorEpoch: Int get() = anchorEpoch.let { if (it and 1 != 0) it else 0 }
-    // Zero is an older protocol. Even epochs acknowledge a stopped tracker once.
-    @Volatile var faceEpoch = if (version?.face != true) 0 else if (faceEnabled) 3 else 2
+    // Zero means face capture is unavailable. Even epochs acknowledge a stopped tracker once.
+    @Volatile var faceEpoch = if (features?.face != true) 0 else if (faceEnabled) 3 else 2
         private set
     private var reportedFaceEpoch = 0
     private var lastFrame = 0L
@@ -290,84 +289,64 @@ internal class Stream private constructor(
     private var lastPose = 0L
     private val livePlane by lazy(LazyThreadSafetyMode.NONE) { LivePlane() }
 
-    enum class Version(val dualHevc: Boolean = false, val hands: Boolean = false,
-                       val controls: Boolean = false, val spatialOptions: Boolean = false,
-                       val crown: Boolean = false, val setup: Boolean = false, val preview: Boolean = false,
-                       val liveAnchors: Boolean = false, val face: Boolean = false, val floor: Boolean = false,
-                       val telemetry: Boolean = false, val dualAv1: Boolean = false,
-                       val tenBit: Boolean = false, val expandedPlanar: Boolean = false) {
-        PSP3, PSP4, PSP5(dualHevc = true), PSP6(hands = true), PSP7(dualHevc = true, hands = true),
-        PSP8(hands = true, controls = true), PSP9(dualHevc = true, hands = true, controls = true),
-        PSPG(hands = true, controls = true, spatialOptions = true),
-        PSPH(dualHevc = true, hands = true, controls = true, spatialOptions = true),
-        PSPI(hands = true, controls = true, spatialOptions = true, crown = true),
-        PSPJ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true),
-        PSPK(hands = true, controls = true, spatialOptions = true, crown = true, setup = true),
-        PSPL(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true),
-        PSPM(hands = true, controls = true, spatialOptions = true, preview = true),
-        PSPN(dualHevc = true, hands = true, controls = true, spatialOptions = true, preview = true),
-        PSPO(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true),
-        PSPP(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true),
-        PSPQ(hands = true, controls = true, spatialOptions = true, preview = true, liveAnchors = true),
-        PSPR(dualHevc = true, hands = true, controls = true, spatialOptions = true, preview = true, liveAnchors = true),
-        PSPS(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
-        PSPT(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true),
-        PSPU(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
-        PSPV(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true),
-        PSPW(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
-        PSPX(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true),
-        PSPY(hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
-        PSPZ(dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
-        PSQ9(dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
-        PSQ1(dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
-        PSR9(tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
-        PSR1(tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true),
-        PSS9(expandedPlanar = true, tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, telemetry = true),
-        PSS1(expandedPlanar = true, tenBit = true, dualAv1 = true, dualHevc = true, hands = true, controls = true, spatialOptions = true, crown = true, setup = true, preview = true, liveAnchors = true, face = true, floor = true, telemetry = true);
-
-        val requiresVid4 get() = dualHevc || hands
+    /** Wire order matches psvrp_protocol::Features. Consent is per launch. */
+    data class Features(
+        val dualHevc: Boolean = false, val dualAv1: Boolean = false,
+        val tenBit: Boolean = false, val expandedPlanar: Boolean = false,
+        val hands: Boolean = false, val controls: Boolean = false,
+        val spatialOptions: Boolean = false, val setup: Boolean = false,
+        val face: Boolean = false, val floor: Boolean = false, val telemetry: Boolean = false,
+    ) {
+        fun packet(): ByteArray {
+            require(!(tenBit || expandedPlanar) || dualHevc || dualAv1)
+            val flags = listOf(dualHevc, dualAv1, tenBit, expandedPlanar, hands, controls,
+                spatialOptions, setup, face, floor, telemetry).foldIndexed(0) { bit, mask, enabled ->
+                if (enabled) mask or (1 shl bit) else mask
+            }
+            return ByteBuffer.allocate(8).putInt(0x50535631).putInt(flags).array()
+        }
     }
 
     class Offer(
         private val input: DataInputStream, private val output: OutputStream,
         val config: Config, val layout: VideoLayout?,
-        val audio: AudioOffer? = null, val version: Version? = null, val anchors: Boolean = false,
+        val audio: AudioOffer? = null, val features: Features? = null, val anchors: Boolean = false,
         val switchableAnchors: Boolean = false, private val faceEnabled: Boolean = false,
     ) {
         companion object {
-            fun live(input: DataInputStream, output: OutputStream, version: Version): Offer {
+            fun live(input: DataInputStream, output: OutputStream, features: Features): Offer {
                 val video = Config.read(input)
                 require(video.stereo) { "A live stream requires XRF2" }
-                val layout = VideoLayout.read(input, video, version)
+                val layout = VideoLayout.read(input, video, features)
                 val audio = AudioOffer.read(input)
-                val policy = if (version.spatialOptions) {
+                val policy = if (features.spatialOptions) {
                     require(input.readInt() == XAS1) { "Expected XAS1" }
                     input.readInt().also {
-                        require(it in 0..1 || (version.liveAnchors && it == 2)) { "Invalid XAS1" }
+                        require(it in 0..1 || (features.spatialOptions && it == 2)) { "Invalid XAS1" }
                     }
                 } else 0
-                val face = if (version.face) {
+                val face = if (features.face) {
                     require(input.readInt() == XFS1) { "Expected XFS1" }
                     input.readInt().also { require(it in 0..1) { "Invalid XFS1" } } == 1
                 } else false
-                return Offer(input, output, video, layout, audio, version, policy == 1, version.liveAnchors && policy != 0, face)
+                return Offer(input, output, video, layout, audio, features, policy == 1, features.spatialOptions && policy != 0, face)
             }
         }
 
         /** XR must provide real VIEW transforms. No tracking is sent until after the acknowledgement. */
-        fun accept(local: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false,
+        fun accept(local: Optics, peripheralVrs: Boolean = false,
                    handsReady: Boolean = false): Stream {
-            val vid4 = layout?.legend == true && version != null && version != Version.PSP3
+            val vid4 = layout != null && features != null
             val advertiseVrs = peripheralVrs && vid4
-            val advertiseDynamic = (dynamic || version?.requiresVid4 == true) && vid4
-            val advertiseHands = handsReady && version?.hands == true && advertiseDynamic
+            val advertiseDynamic = vid4
+            val advertiseHands = handsReady && features?.hands == true && advertiseDynamic
             val applied = if (config.stereo) {
                 output.write(local.packet(advertiseVrs, advertiseDynamic, advertiseHands))
                 output.flush()
                 // A running driver can retain a different projection after reconnect.
                 Optics.readAck(input)
             } else null
-            return Stream(input, output, config, applied, layout, audio, version, anchors, switchableAnchors,
+            return Stream(input, output, config, applied, layout, audio, features, anchors, switchableAnchors,
                 advertiseVrs, advertiseDynamic, advertiseHands, faceEnabled)
         }
     }
@@ -384,23 +363,22 @@ internal class Stream private constructor(
     private var lastHandsActive: Boolean? = null
 
     @Synchronized fun sendTiming(packet: ByteArray) {
-        check(version?.telemetry == true && lastPose != 0L)
+        check(features?.telemetry == true && lastPose != 0L)
         require(packet.size == 84 && ByteBuffer.wrap(packet).int == 0x58544d31)
         output.write(packet)
         output.flush()
     }
 
     @Synchronized fun sendFloor(generation: Int, source: Int, shiftY: Float) {
-        check(version?.floor == true && lastPose != 0L)
+        check(features?.floor == true && lastPose != 0L)
         require(generation > 0 && source in 0..2 && shiftY in -100f..100f)
         output.write(ByteBuffer.allocate(16).putInt(XFL1).putInt(generation).putInt(source).putFloat(shiftY).array())
         output.flush()
     }
 
     @Synchronized fun sendCrown(snapshot: ByteArray) {
-        check(version?.crown == true && lastPose != 0L)
-        if (version.setup) require(snapshot.size == 72 && ByteBuffer.wrap(snapshot).int == 0x58484932)
-        else require(snapshot.size == 52 && ByteBuffer.wrap(snapshot).int == 0x58484931)
+        check(features?.setup == true && lastPose != 0L)
+        require(snapshot.size == 72 && ByteBuffer.wrap(snapshot).int == 0x58484932)
         output.write(snapshot)
         output.flush()
     }
@@ -439,13 +417,13 @@ internal class Stream private constructor(
     @Synchronized fun sendPose(pose: Pose, gaze: Gaze? = null, hands: Hands? = null,
                                initial: ByteArray? = null, face: Face? = null) {
         require(pose.id > lastPose) { "Non-increasing POS1 id" }
-        require((initial != null) == (lastPose == 0L && version?.setup == true)) { "Unexpected or missing initial XHI2" }
+        require((initial != null) == (lastPose == 0L && features?.setup == true)) { "Unexpected or missing initial XHI2" }
         if (initial != null) require(initial.size == 72 && ByteBuffer.wrap(initial).int == 0x58484932)
         // Preserve the exact first POS1+EYE1 handshake. Decide whether to send a release
         // here, after dropping superseded XR samples, and never interleave RDY1.
         val sample = hands?.takeIf { lastPose != 0L && handsEnabled &&
             (it.active || lastHandsActive != false) }
-        val expression = face?.takeIf { lastPose != 0L && version?.face == true && it.epoch == faceEpoch &&
+        val expression = face?.takeIf { lastPose != 0L && features?.face == true && it.epoch == faceEpoch &&
             (it.epoch and 1 != 0 || reportedFaceEpoch != it.epoch) }
         output.write(pose.packet(eyeTracking, gaze, sample, expression))
         if (initial != null) output.write(initial)
@@ -471,10 +449,10 @@ internal class Stream private constructor(
         readFrame(livePlane.scratch, livePlane, resize, controls, onAnchorRequest, onAnchorWrite, onCrown, onPreview, onAnchorSync, onLeft)
 
     private fun resize(update: ((Config, VideoLayout) -> Unit)?) {
-        require(dynamic && update != null && layout?.legend == true) { "Unnegotiated CFG1" }
+        require(dynamic && update != null && layout != null) { "Unnegotiated CFG1" }
         val video = Config.read(input)
-        val next = VideoLayout.read(input, video, checkNotNull(version))
-        require(next.legend && next != layout &&
+        val next = VideoLayout.read(input, video, checkNotNull(features))
+        require(next != layout &&
             video == config.copy(width = video.width, height = video.height) &&
             (video.width == video.height) == (config.width == config.height)) {
             "CFG1 must change the VID4 resolution or codec"
@@ -499,19 +477,19 @@ internal class Stream private constructor(
                           onLeft: ((Frame) -> Unit)? = null): Frame = with(input) {
         var type = readInt()
         var resized = false
-        while (type == XLB1 || type == CFG1 || type == CTL1 || type == XHC1 || type == XHC2 ||
+        while (type == XLB1 || type == CFG1 || type == CTL1 || type == XHC2 ||
             type == XAS1 || type == XAC1 || type == XAD1 || type == XAW1 || type == XAP1 || type == XFS1) {
             if (type == XLB1) {
                 val value = readInt()
                 // sendPose publishes lastPose after flushing the first pose packet.
                 synchronized(this@Stream) {
-                    require(version?.telemetry == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XLB1" }
+                    require(features?.telemetry == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XLB1" }
                     opaqueRequested = value == 1
                 }
             } else if (type == XFS1) {
                 val value = readInt()
                 synchronized(this@Stream) {
-                    require(version?.face == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XFS1" }
+                    require(features?.face == true && value in 0..1 && lastPose != 0L) { "Unnegotiated or invalid XFS1" }
                     if (faceEpoch and 1 != value) faceEpoch++
                 }
             } else if (type == XAS1) {
@@ -520,16 +498,16 @@ internal class Stream private constructor(
                 switchAnchors(value)
                 onAnchorSync(value == 1)
             } else if (type == XAP1) {
-                require(version?.preview == true && activeAnchorEpoch != 0 && catalogSent && onPreview != null) { "Unnegotiated anchor preview" }
+                require(features?.spatialOptions == true && activeAnchorEpoch != 0 && catalogSent && onPreview != null) { "Unnegotiated anchor preview" }
                 val target = UUID(readLong(), readLong())
                 require(target != UUID(0, 0)) { "Invalid preview UUID" }
                 onPreview(target)
-            } else if (type == XHC1 || type == XHC2) {
-                require(version?.crown == true && version.setup == (type == XHC2) && onCrown != null) {
+            } else if (type == XHC2) {
+                require(features?.setup == true && onCrown != null) {
                     "Unnegotiated headset command"
                 }
                 val command = readInt()
-                val last = if (type == XHC2) 35 else 33
+                val last = 35
                 require(command ushr 6 in 1..65535 && command and 63 <= last) { "Invalid headset command" }
                 onCrown(command)
             } else if (type == XAW1) {
@@ -549,8 +527,8 @@ internal class Stream private constructor(
                     onAnchorRequest(command)
                 }
             } else if (type == CTL1) {
-                require(version?.controls == true && controls != null) { "Unnegotiated CTL1" }
-                controls(Controls.read(input, version.setup))
+                require(features?.controls == true && controls != null) { "Unnegotiated CTL1" }
+                controls(Controls.read(input, features.setup))
             } else {
                 resize(update)
                 resized = true
@@ -560,7 +538,7 @@ internal class Stream private constructor(
         val layout = this@Stream.layout
         if (type == END1) throw HostStopped()
         val hintedLeft = if (type == XSP1) {
-            require(version?.telemetry == true && layout?.legend == true) { "Unnegotiated XSP1" }
+            require(features?.telemetry == true && layout != null) { "Unnegotiated XSP1" }
             readInt().also { type = readInt() }
         } else null
         require(type == FRM9) { "Expected FRM9" }
@@ -576,7 +554,7 @@ internal class Stream private constructor(
         val encodeUs = readDuration()
         val eyeNs = readLong()
         val aadt = layout?.aadt
-        val legend = aadt != null
+        val paired = aadt != null
         val left = readFocus(aadt)
         val right = if (config.stereo) readFocus(aadt) else null
         val opacity = readInt()
@@ -584,22 +562,18 @@ internal class Stream private constructor(
         val plane = Plane.read(input)
         val flags = readInt()
         val validFlags = when {
-            legend -> flags == 8 || (vrsSupported && flags == 24)
+            paired -> flags == 8 || (vrsSupported && flags == 24)
             !config.stereo -> flags in 0..1
-            version == Version.PSP4 || version == Version.PSP5 -> flags in 0..15
             else -> flags in 0..7
         }
         require(validFlags) { "Unnegotiated FRM9 controls" }
         require(eyeNs >= 0 && (flags and 2 == 0 || eyeNs == 0L)) { "Invalid gaze timestamp" }
 
-        if (layout != null) {
-            require((flags and 2 == 0) == layout.foveated) { "FRM9 differs from the negotiated layout" }
-        }
         val size = readInt()
         require(size in 1..MAX_COMPRESSED) { "Invalid zlib length" }
         val compressed = ByteArray(size).also(input::readFully)
-        if (live == null) inflateAuxiliary(compressed, auxiliary) else live.read(compressed, legend)
-        val requireIdr = resized || (version?.requiresVid4 == true && lastFrame == 0L)
+        if (live == null) inflateAuxiliary(compressed, auxiliary) else live.read(compressed, paired)
+        val requireIdr = resized || (features != null && lastFrame == 0L)
         val video = ByteArray(length)
         fun frame(split: Int) = Frame(id, pose, totalUs, encodeUs, eyeNs, left, right, opacity,
             plane, flags, auxiliary, video, split, live?.mask, opaqueRequested)
@@ -621,7 +595,7 @@ internal class Stream private constructor(
             return@with pair
         }
         input.readFully(video)
-        val leftBytes = if (legend) {
+        val leftBytes = if (paired) {
             stereoSplit(video, layout.codec, requireIdr).also {
                 require(hintedLeft == null || it == hintedLeft) { "XSP1 split differs from VID4" }
             }

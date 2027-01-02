@@ -64,14 +64,9 @@ class PreviewAnchorTest {
     private val base = "[1,0,0,1.5, 0,1,0,2, 0,0,1,3]"
     private val rotate = "[0,0,1,4, 0,1,0,5, -1,0,0,6]"
     private val quarter = .70710677f
-    private val zeroes = List(32) { 0 }.toString()
     private fun profile(json: String) = AnchorProfile(7, json.toByteArray())
     private fun v2(m: String, serial: String = "LHB-0123ABCD") =
         """{"kind":"calibration_v2","profile":{"key":$key,"name":"书房","center_m":[9,8,7],"stations":{"$serial":$m}}}"""
-    private fun v1(reported: String) =
-        """{"kind":"calibration_v1","profile":{"key":$key,"name":"客厅","anchor_from_lighthouse":$rotate,
-            "space":{"universe":2,"origin":0,"driver":$zeroes,"frame":$zeroes,
-                     "database":{"LHB-00000002":$base},"reported":{$reported}}}}"""
     private fun read(json: String) = AnchorCatalog(headset, mapOf(id to profile(json))).previewAnchor(id)
 
     @Test fun directStationPoseIgnoresCalibrationCentreAndDoesNotChangePayload() {
@@ -84,15 +79,6 @@ class PreviewAnchorTest {
         assertEquals("LHB-0123ABCD", station.serial)
         assertArrayEquals(floatArrayOf(4f, 5f, 6f, 0f, quarter, 0f, quarter), station.pose, 1e-6f)
         assertArrayEquals(before, catalog.bytes())
-    }
-
-    @Test fun legacyComposesOnlyReportedDriverPosesInTheCorrectOrder() {
-        val anchor = checkNotNull(read(v1(""""LHB-00000001":$base""")))
-        assertEquals("客厅", anchor.name)
-        val station = anchor.stations.single()
-        assertEquals("LHB-00000001", station.serial)
-        assertArrayEquals(floatArrayOf(7f, 7f, 4.5f, 0f, quarter, 0f, quarter), station.pose, 1e-6f)
-        assertTrue(checkNotNull(read(v1(""))).stations.isEmpty())
     }
 
     @Test fun stableAtHalfTurnsAboutEveryAxis() {
@@ -136,6 +122,5 @@ class PreviewAnchorTest {
         assertNull(read(v2(base.replace("1.5", "\"1.5\""))))
         assertNull(read(v2(base.replaceFirst("[1,", "[-1,"))))
         assertNull(read(v2(base.replaceFirst("[1,", "[2,"))))
-        assertNull(read(v1(""""LHB-00000001":[1]""")))
     }
 }

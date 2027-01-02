@@ -4,7 +4,6 @@ import java.io.DataInputStream
 import java.nio.ByteBuffer
 
 internal const val XRF2 = 0x58524632
-private const val XRV1 = 0x58525631
 private const val XRD0 = 0x58524430
 private const val XRD1 = 0x58524431
 private const val XRH0 = 0x58524830
@@ -72,7 +71,6 @@ internal data class Optics(val left: Eye, val right: Eye) {
         val type = when {
             hands -> if (peripheralVrs) XRH1 else XRH0
             dynamic -> if (peripheralVrs) XRD1 else XRD0
-            peripheralVrs -> XRV1
             else -> XRF2
         }
         val buffer = ByteBuffer.allocate(92).putInt(type)

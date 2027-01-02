@@ -21,7 +21,6 @@ pub struct Audio {
     pub uplink: bool,
     pub device_id: Option<String>,
     pub output_id: Option<String>,
-    #[serde(default)]
     pub mic_source: MicSource,
 }
 
@@ -213,10 +212,8 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
     #[test]
-    fn legacy_preferences_and_missing_output_are_independent() {
-        let mut saved: Audio =
-            serde_json::from_str(r#"{"downlink":true,"uplink":false,"device_id":null}"#).unwrap();
-        assert_eq!(saved, Audio::default());
+    fn missing_output_does_not_change_saved_preferences() {
+        let mut saved = Audio::default();
         let file = std::env::temp_dir().join(format!("psvrp-route-{}.json", std::process::id()));
         let new = Audio {
             output_id: Some("speakers".into()),

@@ -5,7 +5,7 @@ const NEW: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21));
 const ID: ResumeId = ResumeId([42; 16]);
 const RETAINED: Peer = Peer {
     ip: OLD,
-    resume: Some(ID),
+    resume: ID,
 };
 
 fn optics() -> Optics {
@@ -95,8 +95,8 @@ fn complete(
     pending: &mut Pending,
     previous: Option<Peer>,
 ) -> io::Result<Peer> {
-    client.write_all(b"PSPH")?;
-    optics().write(client)?;
+    psvrp_protocol::Features::new(0x71)?.write(client)?;
+    send_projection(client)?;
     Pose {
         id: 1,
         sample_ns: 900,
@@ -109,8 +109,8 @@ fn complete(
         .is_none()
     );
     assert_eq!(
-        psvrp_protocol::VideoLayout::read_offer(client)?,
-        (Video::default().layout()?, true)
+        psvrp_protocol::VideoLayout::read(client)?,
+        Video::default().layout()?
     );
     let mut offer = [0; 48];
     client.read_exact(&mut offer)?;
@@ -119,18 +119,13 @@ fn complete(
     assert_eq!(Optics::read(client)?, optics());
     Gaze::MISSING.write(client)?;
     let peer = drive(pending, previous, |_| false)?.unwrap().peer;
-    if let Some(id) = peer.resume {
-        assert!(!offer[8..40].windows(16).any(|bytes| bytes == id.0));
-    }
+    assert!(!offer[8..40].windows(16).any(|bytes| bytes == peer.resume.0));
     Ok(peer)
 }
 
 #[test]
 fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Result<()> {
-    for prefix in [
-        b"PSPQ", b"PSPR", b"PSPS", b"PSPT", b"PSPU", b"PSPV", b"PSPW", b"PSPX", b"PSPY", b"PSPZ",
-        b"PSQ1", b"PSR1", b"PSS1",
-    ] {
+    for bits in [0x40, 0x7ff, 0x771, 0xf3] {
         for policy in [None, Some(false), Some(true)] {
             for resume in [false, true] {
                 let (mut client, mut pending) = pair(OLD)?;
@@ -140,7 +135,7 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                 } else {
                     manual(&mut client, &mut pending, None)?;
                 }
-                client.write_all(prefix)?;
+                psvrp_protocol::Features::new(bits)?.write(&mut client)?;
                 let end = Instant::now() + Duration::from_secs(2);
                 while !matches!(pending.step, Step::Projection(_)) {
                     pending.advance(
@@ -170,136 +165,27 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
                     }
                 );
                 let caps = pending.caps;
-                assert!(caps.hands && caps.controls);
-                let face = matches!(
-                    prefix,
-                    b"PSPU"
-                        | b"PSPV"
-                        | b"PSPW"
-                        | b"PSPX"
-                        | b"PSPY"
-                        | b"PSPZ"
-                        | b"PSQ1"
-                        | b"PSR1"
-                        | b"PSS1"
-                );
-                assert_eq!(caps.av1, matches!(prefix, b"PSQ1" | b"PSR1" | b"PSS1"));
-                assert_eq!(caps.ten_bit, matches!(prefix, b"PSR1" | b"PSS1"));
-                assert_eq!(caps.expanded_planar, prefix == b"PSS1");
-                assert_eq!(
-                    caps.telemetry,
-                    matches!(prefix, b"PSPY" | b"PSPZ" | b"PSQ1" | b"PSR1" | b"PSS1")
-                );
-                assert_eq!(
-                    caps.floor,
-                    matches!(
-                        prefix,
-                        b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1" | b"PSR1" | b"PSS1"
-                    )
-                );
-                if face {
-                    let mut extra = [0; 8];
-                    client.read_exact(&mut extra)?;
-                    assert_eq!(&extra[..7], b"XFS1\0\0\0");
-                    assert_eq!(extra[7], u8::from(resume));
-                }
-                assert_eq!(caps.face, face.then_some(resume));
-                assert_eq!(
-                    caps.hevc,
-                    matches!(
-                        prefix,
-                        b"PSPR"
-                            | b"PSPT"
-                            | b"PSPV"
-                            | b"PSPX"
-                            | b"PSPZ"
-                            | b"PSQ1"
-                            | b"PSR1"
-                            | b"PSS1"
-                    )
-                );
-                assert_eq!(
-                    caps.extended,
-                    matches!(
-                        prefix,
-                        b"PSPS"
-                            | b"PSPT"
-                            | b"PSPU"
-                            | b"PSPV"
-                            | b"PSPW"
-                            | b"PSPX"
-                            | b"PSPY"
-                            | b"PSPZ"
-                            | b"PSQ1"
-                            | b"PSR1"
-                            | b"PSS1"
-                    )
-                );
-                assert_eq!(caps.dial, caps.extended);
-                assert_eq!(caps.anchors, policy.is_some());
+                assert_eq!(caps.spatial.available(), policy.is_some());
                 assert_eq!(caps.anchor_preview, policy.is_some());
-                assert_eq!(caps.multi, policy.is_some());
-                let shared = Shared::default();
-                shared.preferences().private_steamvr = policy.is_some();
-                let launched = shared.connected(OLD, None, Video::default(), optics(), caps, None);
-                assert_eq!(launched.private_steamvr, policy.is_none());
-                assert_eq!(shared.preferences().private_steamvr, policy.is_some());
-                assert_eq!(
-                    caps.spatial,
-                    policy.map_or(alignment::Policy::Unavailable, alignment::Policy::Live)
-                );
+                assert_eq!(caps.dial, bits & 128 != 0);
+                assert_eq!(caps.hevc, bits & 1 != 0);
+                assert_eq!(caps.av1, bits & 2 != 0);
+                assert_eq!(caps.ten_bit, bits & 4 != 0);
+                assert_eq!(caps.expanded_planar, bits & 8 != 0);
+                assert_eq!(caps.face, (bits & 256 != 0).then_some(resume));
+                assert_eq!(caps.floor, bits & 512 != 0);
+                assert_eq!(caps.telemetry, bits & 1024 != 0);
             }
         }
     }
     Ok(())
 }
 
-#[test]
-fn anchor_preview_requires_new_version_resume_and_enabled_policy() -> io::Result<()> {
-    for prefix in [
-        b"PSPG", b"PSPH", b"PSPK", b"PSPL", b"PSPM", b"PSPN", b"PSPO", b"PSPP",
-    ] {
-        for policy in [true, false] {
-            for resume in [true, false] {
-                let (mut client, mut pending) = pair(OLD)?;
-                let previous = resume.then_some((RETAINED, optics()));
-                if resume {
-                    client.write_all(b"RSM1")?;
-                    client.write_all(&ID.0)?;
-                } else {
-                    manual(&mut client, &mut pending, None)?;
-                }
-                client.write_all(prefix)?;
-                let end = Instant::now() + Duration::from_secs(2);
-                while !matches!(pending.step, Step::Projection(_)) {
-                    pending.advance(
-                        Video::default(),
-                        previous,
-                        &audio_live::Control::default(),
-                        Some(policy),
-                        false,
-                    )?;
-                    assert!(Instant::now() < end);
-                    thread::yield_now();
-                }
-                if resume {
-                    let mut tag = [0; 4];
-                    client.read_exact(&mut tag)?;
-                    assert_eq!(&tag, b"OKR1");
-                }
-                let mut offer = [0; 88];
-                client.read_exact(&mut offer)?;
-                assert_eq!(&offer[80..87], b"XAS1\0\0\0");
-                assert_eq!(offer[87], u8::from(policy));
-                assert_eq!(pending.caps.spatial.available(), policy);
-                assert_eq!(
-                    pending.caps.anchor_preview,
-                    policy && matches!(prefix, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP")
-                );
-            }
-        }
-    }
-    Ok(())
+fn send_projection(client: &mut TcpStream) -> io::Result<()> {
+    let mut request = Vec::new();
+    optics().write(&mut request)?;
+    request[..4].copy_from_slice(b"XRD0");
+    client.write_all(&request)
 }
 
 fn initial_headset_report() -> [u8; 72] {
@@ -315,15 +201,14 @@ fn initial_headset_report() -> [u8; 72] {
 
 #[test]
 fn face_follows_optional_hands_and_preserves_framing_after_invalid_flags() -> io::Result<()> {
-    check_face_framing(b"PSPV", false)?;
-    check_face_framing(b"PSPW", true)?;
-    check_face_framing(b"PSPX", true)
+    check_face_framing(false)?;
+    check_face_framing(true)
 }
 
-fn check_face_framing(prefix: &[u8; 4], floor: bool) -> io::Result<()> {
+fn check_face_framing(floor: bool) -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     manual(&mut client, &mut pending, None)?;
-    client.write_all(prefix)?;
+    psvrp_protocol::Features::new(if floor { 0x3f1 } else { 0x1f1 })?.write(&mut client)?;
     let mut request = Vec::new();
     optics().write(&mut request)?;
     request[..4].copy_from_slice(b"XRH1");
@@ -348,9 +233,9 @@ fn check_face_framing(prefix: &[u8; 4], floor: bool) -> io::Result<()> {
             matches!(HeadsetPacket::read(&mut pending.socket)?, HeadsetPacket::Floor(s) if s.y == 0.125)
         );
     }
-    assert!(pending.caps.hands && pending.caps.extended);
+    assert!(pending.caps.hands && pending.caps.dial);
     assert_eq!(pending.caps.face, Some(false));
-    let _ = psvrp_protocol::VideoLayout::read_offer(&mut client)?;
+    let _ = psvrp_protocol::VideoLayout::read(&mut client)?;
     let mut offer = [0; 56];
     client.read_exact(&mut offer)?;
     assert_eq!(&offer[48..], &face::request(false));
@@ -416,8 +301,9 @@ fn check_face_framing(prefix: &[u8; 4], floor: bool) -> io::Result<()> {
 #[test]
 fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
-    client.write_all(b"PSPK")?;
-    optics().write(&mut client)?;
+    manual(&mut client, &mut pending, None)?;
+    psvrp_protocol::Features::new(0xf0)?.write(&mut client)?;
+    send_projection(&mut client)?;
     Pose {
         id: 1,
         sample_ns: 900,
@@ -455,7 +341,7 @@ fn automatic_resume_tracks_a_new_address_only_after_complete_tracking() -> io::R
     let id = manual(&mut client, &mut pending, None)?;
     let retained = complete(&mut client, &mut pending, None)?;
     assert_eq!(retained.ip, OLD);
-    assert!(retained.resume == Some(id));
+    assert!(retained.resume == id);
 
     let (mut client, mut pending) = pair(NEW)?;
     let deadline = pending.deadline;
@@ -482,20 +368,17 @@ fn automatic_resume_tracks_a_new_address_only_after_complete_tracking() -> io::R
     assert_eq!(pending.deadline, deadline);
     let resumed = complete(&mut client, &mut pending, Some(retained))?;
     assert_eq!(resumed.ip, NEW);
-    assert!(resumed.resume == Some(id));
+    assert!(resumed.resume == id);
     Ok(())
 }
 
 #[test]
-fn manual_rejoin_rotates_id_and_legacy_rejoin_clears_it() -> io::Result<()> {
+fn manual_rejoin_rotates_id() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     let id = manual(&mut client, &mut pending, Some(RETAINED))?;
     assert!(id != ID);
     let next = complete(&mut client, &mut pending, Some(RETAINED))?;
-    assert!(next.resume == Some(id));
-    let (mut client, mut pending) = pair(OLD)?;
-    let legacy = complete(&mut client, &mut pending, Some(next))?;
-    assert!(legacy.resume.is_none());
+    assert!(next.resume == id);
     Ok(())
 }
 
@@ -505,17 +388,7 @@ fn wrong_or_missing_session_and_manual_ip_change_receive_end_before_video() -> i
         (OLD, None, b"RSM1", Some(ID)),
         (OLD, Some(RETAINED), b"RSM1", Some(ResumeId([0; 16]))),
         (NEW, Some(RETAINED), b"RSM1", Some(ResumeId([1; 16]))),
-        (
-            OLD,
-            Some(Peer {
-                ip: OLD,
-                resume: None,
-            }),
-            b"RSM1",
-            Some(ID),
-        ),
         (NEW, Some(RETAINED), b"NEW1", None),
-        (NEW, Some(RETAINED), b"PSPH", None),
     ] {
         let (mut client, mut pending) = pair(ip)?;
         client.write_all(tag)?;
@@ -562,7 +435,7 @@ fn abandoned_prefixes_cannot_extend_deadline_or_start_a_new_session() -> io::Res
         ))?
         .is_none()
     );
-    client.write_all(b"PSPH")?;
+    psvrp_protocol::Features::new(0x71)?.write(&mut client)?;
     let err = drive(&mut pending, None, |_| false).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     let mut reply = [0; 8];

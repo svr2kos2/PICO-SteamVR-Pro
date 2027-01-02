@@ -44,17 +44,17 @@ try {
       if (command !== "status") throw Error(command);
       const phase = sessionStorage.phase || "listening";
       if (phase === "offline") throw Error();
-      const video = window.savedVideo ?? { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40,
-        inner: 100, codec: "av1_444_10", preset: 1, render_size: 3120, mbps: 600 };
+      const video = window.savedVideo ?? { quad_views: false,
+        codec: "av1_444_10", preset: 1, render_size: 3120, mbps: 600 };
       return {
         phase, video, peer: phase === "streaming" ? "192.168.1.3" : null,
-        share_inputs: false, sharing_error: null, index_fusion: false, private_steamvr: false,
+        share_inputs: false, sharing_error: null, fusion_preset: "off", fusion_presets: [], private_steamvr: false,
         face: {
           settings: { enabled: false, output: "vrchat", direct_gaze: true, gain_x: 100, gain_up: 100, gain_down: 100,
             pitch_offset: 0, yaw_offset: 0, jaw_gain: 100, smile_gain: 100, wink_latch: true, smoothing_ms: 0 },
           state: "off", route: "none", upper: false, lower: false, gaze: false, face_active: null, eye_active: null,
         },
-        dial: { enabled: true, rotation: "passthrough", press: "off" },
+        dial: { rotation: "passthrough", press: "off" },
         capture: { settings: 0, home: false },
         passthrough: { enabled: true, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false },
         alignment: {
@@ -72,7 +72,7 @@ try {
         stream: { address: sessionStorage.address || "192.168.1.2",
           error: phase === "error" ? sessionStorage.failure : null,
           passthrough_supported: true,
-          headset_input: { live: true, extended: true, passthrough: false, arm_active: false, arm_supported: true,
+          headset_input: { live: true, passthrough: false, arm_active: false, arm_supported: true,
             authorized: true, bound: true, focused: true, power_allowlisted: true, mask_enabled: false }, telemetry: phase === "streaming" ? { samples: 90, actual_mbps: 552, fresh_fps: 90, decode_p95_ms: 8, reuse_pct: 0 } : null, active_video: phase === "streaming" ? video : null,
           gaze_active: true, hands_enabled: true, hands_active: [true, false],
           fps: 90, encode_us: 1250, dynamic_supported: true, hevc_supported: true, av1_supported: true },

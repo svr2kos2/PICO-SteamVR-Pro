@@ -180,8 +180,7 @@ impl Host {
         self.mapping.shared().applied_optics()
     }
 
-    /// Current native fusion diagnostics in left, right order. A legacy
-    /// driver leaves the zero-initialized word untouched.
+    /// Current native fusion diagnostics in left, right order.
     pub fn fusion_sources(&self) -> [u8; 2] {
         self.mapping.shared().fusion_sources()
     }
@@ -208,12 +207,12 @@ impl Host {
         self.mapping.shared().steamvr_scale()
     }
 
-    /// Driver request, retained across socket resets. Does not alter XRF1.
+    /// Driver request, retained across socket resets.
     pub fn set_projection_correction(&self, calibrated: bool) {
         self.mapping.shared().set_projection_correction(calibrated);
     }
 
-    /// Driver receipt: 0 pending/legacy, 1 native, 2 calibrated, 3 unavailable.
+    /// Driver receipt: 0 pending, 1 native, 2 calibrated, 3 unavailable.
     pub fn projection_mode(&self) -> u32 {
         self.mapping.shared().projection_mode()
     }
@@ -223,7 +222,7 @@ impl Host {
         self.mapping.shared().set_encoder(backend);
     }
 
-    /// A zero receipt is pending or a legacy driver. Errors are HRESULTs.
+    /// A zero receipt means the driver is still starting. Errors are HRESULTs.
     pub fn encoder_status(&self) -> Result<u32, u32> {
         self.mapping.shared().encoder_status()
     }

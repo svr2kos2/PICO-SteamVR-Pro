@@ -28,7 +28,7 @@
   const pressEnabled = $derived(!!(capture.settings & 2));
   const usesPassthrough = $derived((rotationEnabled && dial.rotation === "passthrough") ||
     (pressEnabled && dial.press === "passthrough_toggle"));
-  const report = $derived(streaming && input?.live && input.extended ? input : null);
+  const report = $derived(streaming && input?.live ? input : null);
   const needsGrant = $derived(report && !(report.accessibility ?? report.authorized));
   const rebinding = $derived(setup?.rebind && setup.busy);
 
@@ -36,7 +36,7 @@
     const value = element.value;
     element.value = dial[field];
     if (value !== dial[field]) {
-      void edit({ command: "set_dial", args: { settings: { ...dial, enabled: true, [field]: value } } });
+      void edit({ command: "set_dial", args: { settings: { ...dial, [field]: value } } });
     }
   }
 
@@ -114,9 +114,6 @@
       {#if (pressEnabled || capture.home) && !input?.paused}<p>{msg("hold_dial_3_s_to_pause_control")}</p>{/if}
 
       {#if streaming && input?.live}
-        {#if !input.extended}
-          <p class="warning" role="status">{msg("update_headset_app_and_reconnect")}</p>
-        {:else}
           {#if input.accessibility === true && input.service_bound === false}
             <p role="status">{msg("accessibility_allowed_waiting_for_service")}</p>
             {#if input.allow_input && input.authorized && !input.bound && !rebinding}
@@ -153,7 +150,6 @@
             <p role="status"><Diagnostic raw={setup.message} action={msg("adb_verify")}/></p>
           {/if}
           {#if setup?.error}<div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={setup.error} action={msg("retry_adb")}/></div>{/if}
-        {/if}
       {/if}
     </div>
 

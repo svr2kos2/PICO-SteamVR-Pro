@@ -183,12 +183,8 @@ public:
             history={};
             return base->renderedFocus(tier);
         }
-        if (!video.dynamic() || !video.eyeTracking()) {
-            history={};
-            return {};
-        }
         const auto margin=tier.valid() && !(base && base->systemOnly) ? lab::gazeMargin() : 0.f;
-        return captureFocus(header,pose,projection,GetTickCount(),video.narrow(),tier,&history,margin,epoch);
+        return captureFocus(header,pose,projection,GetTickCount(),tier,&history,margin,epoch);
     }
 
     DirectUV mapping(const DirectLayer &first,const DirectLayer &layer,int eye,
@@ -230,7 +226,7 @@ public:
 
     HRESULT init(ID3D11Device *dev,const StereoProjection &optics,float tanHalf,
                  const pvr1::VideoConfig& config=pvr1::default_video,bool enableQuad=false) {
-        if (!config.valid() || (config.narrow() && enableQuad)) return E_INVALIDARG;
+        if (!config.valid()) return E_INVALIDARG;
         if (!dev || (!optics.measured() && !(tanHalf>0 && std::isfinite(tanHalf)))) return E_INVALIDARG;
         *this=DirectComposite{};
         device=dev;
@@ -271,7 +267,6 @@ public:
                 return detailImage.SampleLevel(linearClamp,(detailRect.xy+px)*detailRect.zw,0).rgb;
             }
             #endif
-            #if AADT
             cbuffer Mesh : register(b1) { float4 axis[31]; };
             struct Vertex { float4 pos:SV_Position; float2 uv:TEXCOORD0; float2 t:TEXCOORD1; };
             Vertex vertex(uint id:SV_VertexID) {
@@ -282,55 +277,9 @@ public:
                 o.t=float2(x.w,y.w);
                 return o;
             }
-            #else
-            struct Vertex { float4 pos:SV_Position; float2 uv:TEXCOORD0; };
-            Vertex vertex(uint id:SV_VertexID) {
-                Vertex o;
-                o.pos=float4(id==2?3:-1,id==1?3:-1,0,1);
-                o.uv=o.pos.xy*float2(.5,-.5)+.5;
-                return o;
-            }
-            #endif
             float2 texcoord(Map m,float2 q) {
                 return clamp(m.bounds.xy+q*m.bounds.zw,m.limit.xy,m.limit.zw);
             }
-            #if NARROW
-            // Texels per unit eye UV. Solve the symmetric density integral
-            // around the FRM9 centre. Both shoulders fit even at grid limits.
-            float2 sourceUV(float2 packedUV, out float2 footprint) {
-                float2 E=1/encodedTexel, K=float2(7680,7104), L=K/6;
-                float2 halfBand=.5*(E-L)/(K-L), center=origin+.125;
-                float2 u=(packedUV-.5)*E-L*(center-.5);
-                float2 z=abs(u)-K*(halfBand-.015);
-                float2 span=.015*(K+L);
-                float2 slope=sqrt(lerp(K*K,L*L,saturate(z/span)));
-                float2 x=halfBand-.015 + min(z,0)/K + 2*clamp(z,0,span)/(K+slope)
-                         + max(z-span,0)/L;
-                footprint=1/slope;
-                return center+sign(u)*x;
-            }
-            #elif PACKED
-            // Invert the client's integrated density. Mirror each axis at the
-            // centre of the high-resolution band so both edges share one solve.
-            float2 sourceUV(float2 packedUV, out float2 footprint) {
-                float density=.75*outer+.25*inner;
-                float2 t=packedUV*density-outer*origin;
-                float2 side=step(.125*inner,t);
-                float2 edge=lerp(origin,.75-origin,side);
-                float2 w=min(.035,edge);
-                t=lerp(t,.25*inner-t,side);
-                // The transition has integrated length w*(inner+outer).
-                // 2*z/(outer+slope) is the stable root of the quadratic.
-                // A band touching an image edge has w=0 and no transition.
-                float2 z=t+outer*w;
-                float2 span=(inner+outer)*w;
-                float2 slope=sqrt(lerp(outer*outer,inner*inner,saturate(z/max(span,1e-8))));
-                float2 x=edge-w + min(z,0)/outer + 2*clamp(z,0,span)/(outer+slope)
-                            + max(z-span,0)/inner;
-                footprint=encodedTexel*density/slope;
-                return lerp(x,1-x,side);
-            }
-            #endif
             float4 pixel(Vertex p):SV_Target {
                 float2 uv=p.uv;
                 #ifdef COVERAGE
@@ -343,7 +292,6 @@ public:
                 #endif
                 #else
                 float4 color;
-                #if AADT
                 // Interpolate the same 31x31 mesh the receiver uses. Select
                 // mip levels with a smooth centre-to-periphery transition.
                 float2 scale=lerp(inner,outer,smoothstep(.0625,.1875,abs(p.t-origin)));
@@ -365,33 +313,12 @@ public:
                 } else
                 #endif
                 color=image[0].SampleGrad(linearClamp,texcoord(map[0],uv),float2(delta.x,0),float2(0,delta.y));
-                #else
-                #if FILTER_SOURCE
-                float2 footprint=encodedTexel;
-                #if PACKED
-                uv=sourceUV(uv,footprint);
-                #endif
-                // Both foveation and supersampling can shrink the scene.
-                // Keep each tap inside this eye's bounds, including flipped V.
-                float2 delta=min(footprint/3,.5*max(footprint-1/sourceExtent,0));
-                [branch] if (any(delta>0)) {
-                    float2 crossDelta=delta*float2(1,-1);
-                    color=.25*(image[0].SampleLevel(linearClamp,texcoord(map[0],uv-delta),0)
-                              +image[0].SampleLevel(linearClamp,texcoord(map[0],uv+delta),0)
-                              +image[0].SampleLevel(linearClamp,texcoord(map[0],uv-crossDelta),0)
-                              +image[0].SampleLevel(linearClamp,texcoord(map[0],uv+crossDelta),0));
-                } else
-                #endif
-                color=image[0].SampleLevel(linearClamp,texcoord(map[0],uv),0);
-                #endif
-                #if defined(QUAD_DETAIL) && PACKED
+                #ifdef QUAD_DETAIL
                 // Both formats sample detail in eye UV. The encoder's
                 // snapped origin may differ from the submitted projection.
                 float2 offset=uv-detailUV.xy;
                 float2 extent=detailUV.zw;
-                #if AADT
                 float2 footprint=abs(du);
-                #endif
                 float2 border=min(offset,extent-offset);
                 [branch] if (reserved.x>0 && all(border>=0)) {
                     // The narrow view covers the exact crop in tangent space.
@@ -433,7 +360,6 @@ public:
                 #else
                 float3 c=saturate(color.rgb);
                 float3 rgb=c<=.0031308 ? 12.92*c : 1.055*pow(c,1./2.4)-.055;
-                #if AADT
                 // In planar mode each tile carries one full-resolution component
                 // in neutral grey. The 4:2:0 encoder can only subsample neutral UV.
                 if (encodedTexel.x>=1.) {
@@ -443,34 +369,28 @@ public:
                     if (encodedTexel.x==3.) v=.5+(rgb.r-y)/1.5748;
                     return float4(v.xxx,1.);
                 }
-                #endif
                 return float4(rgb,color.a);
                 #endif
             }
         )";
         ComPtr<ID3DBlob> v;
-        const D3D_SHADER_MACRO vsDefs[]={{"AADT",video.aadt()?"1":"0"},{nullptr,nullptr}};
-        HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,vsDefs,nullptr,"vertex","vs_5_0",0,0,&v,nullptr);
+        HRESULT hr=D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"vertex","vs_5_0",0,0,&v,nullptr);
         if (FAILED(hr)) return hr;
         hr=dev->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&vs);
         if (FAILED(hr)) return hr;
         // Keep the common scene-only and scene+system paths branch-free
         // with respect to layer count, even on a 7680x3552 output surface.
         const char *variants[]={"1","2","16"};
-        const bool downsample=video.render_width>video.video_width/2 || video.render_height>video.video_height;
         // Coverage only tracks system layers. It is independent of which
         // colour shader supplied the opaque game underneath.
-        const bool band=video.aadt() && video.video_height!=video.video_width;
+        const bool band=video.video_height!=video.video_width;
         for (int pass=0;pass<3;++pass) {
-            if (pass==1 && (!enableQuad || !video.dynamic())) continue;
+            if (pass==1 && (!enableQuad)) continue;
             if (pass==2 && !band) continue;
             auto& target=pass==2?bandPs:pass==1?quadPs:ps;
             for (int i=0;i<3;++i) {
                 const D3D_SHADER_MACRO defs[]={
-                    {"LAYERS",variants[i]},{"PACKED",video.dynamic()?"1":"0"},
-                    {"NARROW",video.narrow()?"1":"0"},
-                    {"AADT",video.aadt()?"1":"0"},
-                    {"FILTER_SOURCE",(video.dynamic() || downsample)?"1":"0"},
+                    {"LAYERS",variants[i]},
                     {pass?(pass==2?"COVERAGE":"QUAD_DETAIL"):nullptr,pass?"1":nullptr},{nullptr,nullptr}};
                 ComPtr<ID3DBlob> f;
                 hr=D3DCompile(shader,sizeof(shader)-1,nullptr,defs,nullptr,"pixel","ps_5_0",0,0,&f,nullptr);
@@ -480,15 +400,15 @@ public:
             }
         }
         D3D11_SAMPLER_DESC s{};
-        s.Filter=video.aadt()?D3D11_FILTER_MIN_MAG_MIP_LINEAR:D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-        s.MaxLOD=video.aadt()?D3D11_FLOAT32_MAX:0;
+        s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        s.MaxLOD=D3D11_FLOAT32_MAX;
         s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
         s.ComparisonFunc=D3D11_COMPARISON_NEVER;
         s.MaxAnisotropy=1;
         hr=dev->CreateSamplerState(&s,&sampler);
         if (FAILED(hr)) return hr;
         D3D11_BUFFER_DESC d{};
-        if (video.aadt()) {
+        {
             static constexpr auto mesh=aadt::triangles();
             D3D11_SUBRESOURCE_DATA data{mesh.data(),0,0};
             d.BindFlags=D3D11_BIND_INDEX_BUFFER;
@@ -517,12 +437,12 @@ public:
         target->GetDesc(&out);
         if ((out.Width&1) || out.Format!=(video.tenBit()?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM) ||
             out.SampleDesc.Count!=1 || out.ArraySize!=1) return E_INVALIDARG;
-        if ((video.narrow() || video.aadt()) && (out.Width!=video.video_width || out.Height!=video.video_height))
+        if ((out.Width!=video.video_width || out.Height!=video.video_height))
             return E_INVALIDARG;
         ComPtr<ID3D11RenderTargetView> rtv[2];
         HRESULT hr=device->CreateRenderTargetView(target,nullptr,&rtv[0]);
         if (FAILED(hr)) return hr;
-        if (video.aadt()) {
+        {
             if (!right || right==target || !focus.eye[0].validAadt(tier) || !focus.eye[1].validAadt(tier))
                 return E_INVALIDARG;
             D3D11_TEXTURE2D_DESC other{};
@@ -530,11 +450,11 @@ public:
             if (other.Width!=out.Width || other.Height!=out.Height || other.Format!=out.Format ||
                 other.SampleDesc.Count!=1 || other.ArraySize!=1) return E_INVALIDARG;
             if (FAILED(hr=device->CreateRenderTargetView(right,nullptr,&rtv[1]))) return hr;
-        } else if (right) return E_INVALIDARG;
+        }
         const unsigned count=unsigned(layers.size());
-        if (band!=Band::Skip && (!video.aadt() || out.Height==out.Width || !bandPs[0])) return E_INVALIDARG;
+        if (band!=Band::Skip && (out.Height==out.Width || !bandPs[0])) return E_INVALIDARG;
         const bool quad=layers.front().quad;
-        const bool systemAtlas=video.aadt() && !quad && count==1 && layers.front().systemOnly;
+        const bool systemAtlas=!quad && count==1 && layers.front().systemOnly;
         auto& shader=(quad?quadPs:ps)[std::min(count,3u)-1];
         if (!shader) return E_INVALIDARG;
         Parameters params[2]{};
@@ -546,18 +466,13 @@ public:
             // White uses the single-layer shader, even when switching scenes.
             p.systemOnly=band==Band::Coverage && count==1 && layers.front().systemOnly;
             if(systemAtlas)p.reserved[0]=1.f;
-            if (video.aadt()) {
+            {
                 // Colour pixels per unit of the fixed curve. Its central
                 // slope is 3/2, so both tier families reconstruct 1:1 here.
                 p.inner=2.f*tier.render/3.f;
                 p.outer=p.inner*tier.outer/1000.f;
                 p.origin[0]=aadt::gaze(tier,focus.eye[e].x);
                 p.origin[1]=aadt::gaze(tier,focus.eye[e].y);
-            } else {
-                p.inner=video.inner_permille*.001f;
-                p.outer=video.outer_permille*.001f;
-                p.origin[0]=focus.eye[e].x/3840.f;
-                p.origin[1]=focus.eye[e].y/3552.f;
             }
             p.encodedTexel[0]=video.planar()?1.f:2.f/out.Width;
             p.encodedTexel[1]=1.f/out.Height;
@@ -574,7 +489,7 @@ public:
                     p.sourceExtent[1]=d.Height*std::abs(m.bounds[3]);
                 }
                 if (!(m.limit[0]<=m.limit[2] && m.limit[1]<=m.limit[3])) return E_INVALIDARG;
-                const bool strip=video.aadt() && i==0 && quad && layer.color[0]==layer.color[1];
+                const bool strip=i==0 && quad && layer.color[0]==layer.color[1];
                 if (strip) {
                     D3D11_BOX box{};
                     if (!wideBox(m,d.Width,d.Height,box)) return E_INVALIDARG;
@@ -584,7 +499,7 @@ public:
                     views[e][i]=views[0][i];
                     scratch[e][i]={};
                 } else {
-                    hr=input(ctx,src,d,scratch[e][i],views[e][i],video.aadt() && i==0 && !systemAtlas);
+                    hr=input(ctx,src,d,scratch[e][i],views[e][i],i==0 && !systemAtlas);
                     if (FAILED(hr)) return hr;
                 }
             }
@@ -604,7 +519,7 @@ public:
                 p.detailRect[0]=float(frame.detailX[e]);
                 p.detailRect[2]=1.f/d.Width;
                 p.detailRect[3]=1.f/d.Height;
-                if (video.aadt() || frame.appProjection) {
+                {
                     const auto& rect=frame.detailUV[e];
                     // An angularly shifted inset can straddle the wide edge.
                     // Clip in the shader, keeping the original texture scale.
@@ -615,18 +530,15 @@ public:
                         } else if (!(a>=0 && s>0 && a+s<=1.000001f)) return E_INVALIDARG;
                     }
                     std::copy_n(rect,4,p.detailUV);
-                } else {
-                    std::copy_n(p.origin,2,p.detailUV);
-                    p.detailUV[2]=p.detailUV[3]=.25f;
                 }
             }
         }
         // The encoder owns this context. Unbind the swap textures and target
         // before the keyed mutex is released and NVENC consumes the output.
-        if (video.aadt()) {
+        {
             ctx->IASetIndexBuffer(indices.Get(),DXGI_FORMAT_R16_UINT,0);
             ctx->VSSetConstantBuffers(1,1,grid.GetAddressOf());
-        } else ctx->OMSetRenderTargets(1,rtv[0].GetAddressOf(),nullptr);
+        }
         ctx->OMSetBlendState(nullptr,nullptr,~0u);
         ctx->RSSetState(nullptr);
         ctx->IASetInputLayout(nullptr);
@@ -641,7 +553,7 @@ public:
             ctx->PSSetShaderResources(0,count,srv);
             if(quad) ctx->PSSetShaderResources(16,1,detail[e].GetAddressOf());
             ctx->UpdateSubresource(cb.Get(),0,nullptr,&params[e],0,0);
-            if (video.aadt()) {
+            {
                 const aadt::Grid mesh(tier,focus.eye[e]);
                 ctx->UpdateSubresource(grid.Get(),0,nullptr,&mesh,0,0);
                 ctx->OMSetRenderTargets(1,rtv[e].GetAddressOf(),nullptr);
@@ -663,10 +575,6 @@ public:
                     ctx->DrawIndexed(30*30*6,0,0);
                     ctx->PSSetShader(shader.Get(),nullptr,0);
                 }
-            } else {
-                D3D11_VIEWPORT viewport{e*out.Width*.5f,0,out.Width*.5f,float(out.Height),0,1};
-                ctx->RSSetViewports(1,&viewport);
-                ctx->Draw(3,0);
             }
         }
         ID3D11ShaderResourceView *nulls[maxLayers]{};

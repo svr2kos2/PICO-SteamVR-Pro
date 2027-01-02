@@ -24,7 +24,7 @@ PC 核心把头姿、双手关节和模块输入交给无导入的 Wasm 模块�
 
 ### 升级手势配置
 
-配置保存为 v4（Wasm ABI 仍为 v2）。读取旧版配置时，若右手内置食指/中指输出仍绑定 `steamvr.right` 且左手对应项未配置、总数未超 96，会自动为左手补齐 `steamvr.left`，已有自定义或已解绑项均保留。所有 SteamVR 手势输出经私有 `PRT1` 传递，公开 `PHN1` 不受影响。
+手势配置使用 v4。所有 SteamVR 手势输出经私有 `PRT1` 传递，公开 `PHN1` 不受影响。
 
 ## 导入与绑定
 
@@ -117,4 +117,4 @@ rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib -C pani
 | `trackpad` | `x`, `y` ∈ `−1..=1`，`touch` 为 `0`/`1` | `Output::trackpad(x, y, touch)` |
 | `pose` | 绝对位置 `xyz`（米，\|v\| ≤ 1000）+ 四元数 `xyzw`（模长平方 `0.98..=1.02`） | `Output::pose(xyz_xyzw)` |
 
-宿主兼容旧 ABI v1（固定 1528 字节输入、8 字节按钮/单轴输出），新模块统一使用 v2。源码见 [gestures.rs](../../pc/core/src/gestures.rs) 与 [routing.rs](../../pc/core/src/gestures/routing.rs)。
+宿主和模块统一使用 Wasm ABI v2。源码见 [gestures.rs](../../pc/core/src/gestures.rs) 与 [routing.rs](../../pc/core/src/gestures/routing.rs)。

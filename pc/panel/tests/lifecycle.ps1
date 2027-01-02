@@ -122,7 +122,7 @@ function Assert-CoreReady([Diagnostics.Process]$Process, [string]$Name) {
             $reply = ConvertFrom-Json -InputObject $line
             if ($reply.ok -ne $true -or $reply.status.phase -cne 'idle') { throw 'Expected an idle core.' }
             # This fixture deliberately omits the driver, so neither service may listen.
-            if (!$reply.status.video -or $reply.status.video.scale -lt 50 -or $reply.status.video.scale -gt 400 -or $reply.status.video.scale % 5) {
+            if (!$reply.status.video -or $reply.status.video.render_size -notin 1728,1920,2208,2592,3120,3480,4320,5184) {
                 throw 'Missing or invalid video settings.'
             }
         } finally { $reader.Dispose() }

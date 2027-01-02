@@ -32,7 +32,13 @@ fn native_frame(producer: &Path, optics: Optics, pose: Pose, reference: Frame) -
         return Err("the native test requires initial pose 1".into());
     }
     let name = format!(r"Local\PSVRP_Pro_Probe_{}", std::process::id());
-    let mut host = Host::create(&name, Config::default())?;
+    let mut host = Host::create(
+        &name,
+        Config {
+            aadt_codec: psvrp_protocol::Codec::Hevc,
+            ..Config::default()
+        },
+    )?;
     let file = std::env::temp_dir().join(format!("psvrp-{}.h265", std::process::id()));
     let mut output = File::create_new(&file)?;
     let run = || -> Result<Frame> {
@@ -50,7 +56,7 @@ fn native_frame(producer: &Path, optics: Optics, pose: Pose, reference: Frame) -
             .spawn()?;
         let result = (|| -> Result<Frame> {
             while started.elapsed() < Duration::from_secs(5) {
-                if let Some(picture) = host.try_frame()? {
+                if let Some(mut picture) = host.try_frame()? {
                     if host.applied_optics() != Some((child.id(), optics.0)) {
                         return Err("native producer did not acknowledge XRF1".into());
                     }
@@ -60,6 +66,14 @@ fn native_frame(producer: &Path, optics: Optics, pose: Pose, reference: Frame) -
                     {
                         return Err("PVR1 returned the wrong pose or a non-IDR".into());
                     }
+                    // The external probe returns its single reference image after verifying both eyes.
+                    let (left, right) = psvrp_protocol::legend::split_pair(&picture.hevc)?;
+                    if left != right || picture.left != [2602; 2] || picture.right != picture.left {
+                        return Err("inconsistent probe pair".into());
+                    }
+                    picture.hevc.truncate(left.len());
+                    picture.left = reference.focus[0];
+                    picture.right = reference.focus[1];
                     if session.submit(picture, 0)? != crate::session::Outcome::Enqueued {
                         return Err("reference frame was dropped".into());
                     }

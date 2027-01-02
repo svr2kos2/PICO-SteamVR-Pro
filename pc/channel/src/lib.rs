@@ -1,4 +1,4 @@
-//! Host side of the packed-stereo PVR1 Win64 shared-memory interface.
+//! Host side of the dual-stream PVR1 Win64 shared-memory interface.
 //!
 //! One host writes poses and consumes encoded frames. A single native producer
 //! owns each frame slot until publication, and cannot reuse it until ACK.
@@ -27,11 +27,6 @@ pub struct Config {
     pub coded: [u32; 2],
     pub density: [u32; 2],
     pub preset: u32,
-    pub eye_tracking: bool,
-    pub openvr_gaze: bool,
-    pub narrow_focus: bool,
-    pub legend_plus: bool,
-    /// VID4 only. Single-stream legacy profiles always use HEVC.
     pub aadt_codec: psvrp_protocol::Codec,
 }
 
@@ -41,14 +36,10 @@ impl Default for Config {
             mbps: 100,
             fps: 90,
             tan_half: 1.15,
-            render: [1920, 1776],
-            coded: [3840, 1776],
-            density: [1000, 1000],
+            render: [5184; 2],
+            coded: [2176, 3136],
+            density: [1000, 400],
             preset: 1,
-            eye_tracking: false,
-            openvr_gaze: false,
-            narrow_focus: false,
-            legend_plus: false,
             aadt_codec: psvrp_protocol::Codec::Avc,
         }
     }
@@ -67,7 +58,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::InvalidConfig => "invalid packed stereo configuration",
+            Self::InvalidConfig => "invalid VID4 configuration",
             Self::InvalidOptics => "invalid eye projection or transform",
             Self::OpticsAlreadySet => "projection is immutable for this mapping",
             Self::InvalidPose => "invalid PVR1 position, orientation or IPD",

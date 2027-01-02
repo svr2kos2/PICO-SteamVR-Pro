@@ -46,8 +46,8 @@ class InputBridge : Service() {
 
     private fun receive(message: Message) {
         val caller = message.replyTo ?: return
-        if (message.arg2 !in 0..63) return
-        val selection = message.arg2 or (if (message.data.getBoolean(Wire.OBSERVE_KEY)) Wire.OBSERVE else 0)
+        if (message.arg2 !in 0..127) return
+        val selection = message.arg2
         val now = SystemClock.elapsedRealtime()
         val sent = message.data.getLong(Wire.SENT)
         if (sent <= 0 || now - sent !in 0 until Wire.TIMEOUT) return

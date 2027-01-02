@@ -60,7 +60,6 @@ export type GestureChange =
   | { command: "bind_gesture"; args: { id: string; output: string; targets: string[] } };
 
 export type Dial = {
-  enabled: true;
   rotation: "passthrough" | "volume" | "brightness";
   press: "off" | "passthrough_toggle";
 };
@@ -164,7 +163,6 @@ export type HeadsetInput = {
   held: number;
   events: number;
   presses: number;
-  extended: boolean;
   allow_input: boolean;
   accessibility: boolean | null;
   service_bound: boolean | null;
@@ -214,13 +212,10 @@ export function headsetReport(snapshot: Snapshot) {
   const online = snapshot.phase === "streaming";
   const stream = online ? snapshot.stream : null;
   const input = stream?.headset_input;
-  const report = input?.live && input.extended ? input : null;
+  const report = input?.live ? input : null;
   const setup = snapshot.headset_setup;
   const supported = stream?.passthrough_supported;
-  // Older peers may receive CTL1 without reporting picture state or
-  // supporting segmented passthrough and overlay protection.
-  const legacy = input ? input.live && !input.extended : supported != null;
-  const extensionUnsupported = legacy || (!!report && !report.arm_supported);
+  const extensionUnsupported = !!report && !report.arm_supported;
   const wantArms = !!snapshot.passthrough?.arms;
   const flags = armFlagRequirements(wantArms);
   const flagsReady = !!report && flags.every(f => report[f.field] === f.expected);
@@ -247,7 +242,7 @@ export function headsetReport(snapshot: Snapshot) {
   const armAlert = armIssue === "error" ? armError : armIssue && armWarnings[armIssue];
   const armHint = armIssue && armHints[armIssue];
   return { report, flags, flagsReady, armIssue, armError, armAlert, armHint, armStatus, active: report?.passthrough ?? null,
-    legacy, supported, extensionUnsupported };
+    supported, extensionUnsupported };
 }
 
 // Projection is selected on the PC and reported by the driver, even without headset input.
@@ -383,10 +378,7 @@ function available(value: number | null): value is number {
 }
 
 export function stationSource(alignment: Pick<Alignment, "station_source" | "stations">): StationSource {
-  // Older cores only supplied per-station values. Even then keep one source
-  // for the entire table, including stations with no estimate.
-  return alignment.station_source ??
-    (alignment.stations.some(s => available(s.openhouse_uncertainty_mm)) ? "openhouse" : "database");
+  return alignment.station_source ?? "database";
 }
 
 const millimetres = () => new Intl.NumberFormat(locale(), { maximumFractionDigits: 3 });
@@ -411,11 +403,8 @@ export type AnchorDetails = {
   anchor: string;
   format: string | null;
   revision: number;
-  universe: string | null;
-  origin: string | null;
-  anchor_from_lighthouse: Matrix3x4 | null;
   center_m?: [number, number, number] | null;
-  stations: (StationPose & { anchor_from_station?: Matrix3x4 | null })[];
+  stations: { serial: string; anchor_from_station: Matrix3x4 }[];
   station_check?: {
     summary: string;
     rows: {
@@ -519,14 +508,9 @@ export const encoderPresets = [
 
 export type Video = {
   // Fixed IPC fields select the VID4 layout. Scale does not describe the per-eye resolution.
-  scale: number;
-  foveated: boolean;
   quad_views: boolean;
   sync_steamvr_resolution?: boolean;
   encoder?: "auto" | "nvenc" | "amf";
-  legend_plus: boolean;
-  outer: number;
-  inner: number;
   codec: typeof codecs[number]["value"];
   preset: typeof encoderPresets[number]["value"];
   render_size: number;
@@ -596,9 +580,8 @@ export type Snapshot = Audio & {
   peer: string | null;
   video: Video;
   private_steamvr?: boolean;
-  index_fusion?: boolean;
-  fusion_preset?: string;
-  fusion_presets?: Device[];
+  fusion_preset: string;
+  fusion_presets: Device[];
   share_inputs: boolean;
   sharing_error: string | null;
   wireless_adb?: { automatic: boolean; busy: boolean; message: string | null; error: string | null } | null;
@@ -684,7 +667,6 @@ export function fusionNote(snapshot: Snapshot) {
   const [left, right] = sides?.map(s => fusionLabels[s] ?? msg("update_desktop_app")) ?? [];
   const result = left === right ? left : msg("left_0_right_1", left, right);
   const saved = snapshot.fusion_preset;
-  if (saved !== undefined) {
     const active = snapshot.stream?.fusion_preset;
     if (active == null || (active === "off" && saved === "off")) return "";
     const { names, unavailable } = fusionOptions(snapshot);
@@ -692,10 +674,6 @@ export function fusionNote(snapshot: Snapshot) {
     const note = msg("current_0_1", current, result && active !== "off" ? " · " + result : "");
     if (active === saved || unavailable) return note;
     return note + (saved === "off" ? msg("fusion_off_next_launch") : msg("next_launch_0", names.get(saved)));
-  }
-  if (!sides || (!snapshot.index_fusion && sides.every(s => s === "off"))) return "";
-  const pending = (sides[0] !== "off") !== snapshot.index_fusion;
-  return msg("current_0", result) + (pending ? msg("fusion_next_launch_0", snapshot.index_fusion ? msg("enable") : msg("disable")) : "");
 }
 
 // PVR1 fusion_sources is independent of the raw PICO hand tracking badges.
@@ -729,7 +707,6 @@ export const qualityLevels = ([
 ] as const).map(({ key, size }) => ({
   get name() { return msg(key); },
   size,
-  outer: size < 3000 ? 60 : 40,
   color: size < 3000 ? size / 2 : 5 * size / 12,
 }));
 
@@ -738,14 +715,13 @@ export function validBitrate(mbps: number): boolean {
 }
 
 export function validVideo(v: Video): boolean {
-  return v.legend_plus && v.foveated && typeof v.quad_views === "boolean"
+  return typeof v.quad_views === "boolean"
     && (v.sync_steamvr_resolution === undefined || typeof v.sync_steamvr_resolution === "boolean")
     && (v.encoder === undefined || ["auto", "nvenc", "amf"].includes(v.encoder))
-    && v.scale === 200 && v.inner === 100
     && codecs.some(codec => codec.value === v.codec)
     && (!codecMode(v.codec).planar || v.render_size <= 3120)
     && encoderPresets.some(preset => preset.value === v.preset)
-    && qualityLevels.some(level => level.size === v.render_size && level.outer === v.outer)
+    && qualityLevels.some(level => level.size === v.render_size)
     && validBitrate(v.mbps);
 }
 

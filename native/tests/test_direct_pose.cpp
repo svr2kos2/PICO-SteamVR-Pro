@@ -216,7 +216,7 @@ static void gazeHysteresis() {
             g[1]=++now;
             ++g[2];
             const auto raw=headGaze(h,head,now);
-            const auto f=captureFocus(h,head,optics,now,false,tier,&held,margin,epoch);
+            const auto f=captureFocus(h,head,optics,now,tier,&held,margin,epoch);
             assert(f.ns==g[2] && raw.ns==f.ns);
             assert(headGaze(h,head,now).x==raw.x);
             for(const auto& c:f.eye)
@@ -247,7 +247,7 @@ static void gazeHysteresis() {
         g[2]=1;
         assert(at(.4f,.5f,2)==lo); // clock reset
         g[2]=0;
-        assert(!captureFocus(h,head,optics,now,false,tier,&held,.5f,2).ns);
+        assert(!captureFocus(h,head,optics,now,tier,&held,.5f,2).ns);
         assert(at(.6f,.5f,2)==hi);
         assert(at(.4f,0)==lo && at(.6f,.25f)==hi);
     }
@@ -267,121 +267,43 @@ static void gaze() {
     assert(forward.ns && forward.tick==UINT32_MAX-40 && std::abs(forward.x)<1e-5f && std::abs(forward.y)<1e-5f &&
            std::abs(forward.z+1)<1e-5f);
     assert(!headGaze(h,head,50).ns);
-    auto f=captureFocus(h,head,optics,49); // wraps, age 90
-    assert(f.ns==0x3312345678ULL);
-    assert(f.eye[0].x==1620 && f.eye[1].x==1260 && f.eye[0].y==1512 && f.eye[1].y==1512);
-    auto centre=[](const Focus& v) {
-        assert(!v.ns);
-        for (const auto& crop:v.eye) assert(crop.x==1440 && crop.y==1332);
-    };
-    centre(captureFocus(h,head,optics,50));
+    constexpr auto tier=aadt_profile::profile(5184);
+    assert(captureFocus(h,head,optics,49,tier).ns==0x3312345678ULL);
     g[0]=3;
-    centre(captureFocus(h,head,optics,49));
+    assert(!captureFocus(h,head,optics,49,tier).ns);
     g[0]=4;
     g[2]=g[3]=0;
-    centre(captureFocus(h,head,optics,49));
+    assert(!captureFocus(h,head,optics,49,tier).ns);
     g[2]=1;
     g[6]=0x7fc00000;
-    centre(captureFocus(h,head,optics,49));
+    assert(!captureFocus(h,head,optics,49,tier).ns);
     head.xyzw[1]=0; head.xyzw[3]=1;
     g[6]=0;
     g[5]=std::bit_cast<uint32_t>(.6f); g[7]=std::bit_cast<uint32_t>(.8f);
     const auto left=headGaze(h,head,49);
     assert(std::abs(left.x+.96f)<1e-5f && std::abs(left.z+.28f)<1e-5f);
-    auto extreme=captureFocus(h,head,optics,49);
-    assert(extreme.ns==1 && extreme.eye[0].x==0 && extreme.eye[1].x==0);
-    g[5]=std::bit_cast<uint32_t>(-.6f);
-    extreme=captureFocus(h,head,optics,49);
-    assert(extreme.ns==1 && extreme.eye[0].x==2880 && extreme.eye[1].x==2880);
+    const auto extreme=captureFocus(h,head,optics,49,tier);
+    assert(extreme.ns==1 && extreme.eye[0].x==tier.snap(0));
     g[5]=0;
     g[7]=std::bit_cast<uint32_t>(1.f);
-    optics.eyes[1].y=-.1f;
-    optics.eyes[1].w=std::sqrt(.99f);
-    f=captureFocus(h,head,optics,49);
-    assert(f.ns==1 && f.eye[0].x==1620 && f.eye[1].x<1260);
-    // A stale or absent narrow-layout ray must use head-forward, even if
-    // the head is currently yawed in world space. It is not a gaze sample.
     for (int i=0;i<2;++i) {
         const float a=i?-.08726646f:.08726646f;
         optics.eyes[i]={-1.0912549f,1.0912549f,.9324737f,-.9324737f,i?.032f:-.032f,
                         0,0,0,sinf(a/2),0,cosf(a/2)};
     }
-    auto forwardCrop=[](const Focus& v,uint64_t ns) {
-        assert(v.ns==ns && v.eye[0].x==1584 && v.eye[1].x==1296);
-        for (const auto& crop:v.eye) assert(crop.y==1332 && crop.valid());
-    };
-    constexpr auto tier=aadt_profile::profile(5184);
     auto forwardAadt=[&](const Focus& v,uint64_t ns) {
         assert(v.ns==ns && v.eye[0].x==2802 && v.eye[1].x==2377);
         for (const auto& crop:v.eye) assert(crop.y==2602 && crop.validAadt(tier));
     };
-    forwardCrop(captureFocus(h,head,optics,49,true),1);
-    forwardAadt(captureFocus(h,head,optics,49,false,tier),1);
+    forwardAadt(captureFocus(h,head,optics,49,tier),1);
     head=sample(3);
-    forwardCrop(captureFocus(h,head,optics,50,true),0);
-    forwardAadt(captureFocus(h,head,optics,50,false,tier),0);
-    centre(captureFocus(h,head,optics,50));
-    g[0]=5;
-    forwardCrop(captureFocus(h,head,optics,49,true),0);
-    g[0]=6;
-    g[2]=0;
-    forwardCrop(captureFocus(h,head,optics,49,true),0);
-    g[2]=123;
-    const auto right=captureFocus(h,head,optics,49,true);
-    assert(right.ns==123 && right.eye[0].x==2880 && right.eye[1].x==2880);
-    assert(pvr1::default_video.valid() && !pvr1::default_video.dynamic());
-    auto c=pvr1::default_video;
-    c.video_width=3832;
-    assert(!c.valid());
-    c={960,888,720,336,750,250,5,0};
-    assert(c.valid() && c.dynamic());
-    c.preset=2;
-    assert(!c.valid());
-    c={3840,3552,7680,3552,1000,1000,3,0};
-    assert(c.valid());
-    c.input_flags=2;
-    assert(!c.valid());
-    c.input_flags=4;
-    assert(!c.valid());
-    c.input_flags=3;
-    assert(c.valid() && c.eyeTracking() && c.openVrGaze() && !c.dynamic());
-    c.outer_permille=0;
-    assert(!c.valid());
-    // Continuous densities, quantization and independent capping of the axes.
-    static_assert(pvr1::VideoConfig{4800,4440,5040,2328,870,410,1,0}.valid());
-    static_assert(pvr1::VideoConfig{7680,7104,7680,3552,1000,1000,5,0}.valid());
-    static_assert(pvr1::VideoConfig{7680,7104,7680,3552,999,670,3,0}.valid());
-    static_assert(pvr1::VideoConfig{7680,1776,7680,1776,1000,1000,1,0}.valid());
-    static_assert(pvr1::VideoConfig{1920,7104,3840,3552,1000,1000,1,0}.valid());
-    static_assert(!pvr1::VideoConfig{4800,4440,5040,2336,870,410,1,0}.valid());
-    static_assert(!pvr1::VideoConfig{7688,7104,7680,3552,1000,1000,1,0}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7112,7680,3552,1000,1000,1,0}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7104,7680,3552,1000,671,1,0}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7104,7680,3552,749,670,1,0}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7104,7680,3552,1001,670,1,0}.valid());
-    constexpr pvr1::VideoConfig narrow{7680,7104,4448,2056,1000,250,1,7};
-    static_assert(narrow.valid() && narrow.narrow() && narrow.dynamic()
-                  && narrow.eyeTracking() && narrow.openVrGaze());
-    constexpr pvr1::VideoConfig ordinary{5088,4704,4448,2056,1000,250,1,3};
-    static_assert(ordinary.valid() && !ordinary.narrow());
-    static_assert(!pvr1::VideoConfig{5088,4704,4448,2056,1000,250,1,7}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7104,6720,3112,1000,250,1,7}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7104,4448,2056,1000,251,1,7}.valid());
-    static_assert(!pvr1::VideoConfig{7680,7104,4448,2056,999,250,1,7}.valid());
-    c=narrow;
-    for (uint32_t preset:{1u,2u,3u,4u,5u}) {
-        c.preset=preset;
-        assert(c.valid()==bool(preset%2));
-    }
-    for (uint32_t flags=0;flags<16;++flags) {
-        c.input_flags=flags;
-        assert(c.valid()==(flags==7));
-    }
+    forwardAadt(captureFocus(h,head,optics,50,tier),0);
+    assert(!pvr1::VideoConfig{}.valid());
 }
 
 static void aadtModel() {
     constexpr pvr1::VideoConfig pair{5184,5184,2176,3136,1000,400,1,11};
-    static_assert(pair.valid() && pair.aadt() && pair.avc() && !pair.narrow() && pair.dynamic());
+    static_assert(pair.valid() && pair.avc());
     static_assert(pvr1::VideoConfig{5184,5184,2176,2176,1000,400,1,11}.valid());
     static_assert(!pvr1::VideoConfig{5184,5184,2176,2160,1000,400,1,11}.valid());
     static_assert(!pvr1::VideoConfig{5184,5184,4352,3136,1000,400,1,11}.valid());
@@ -401,15 +323,14 @@ static void aadtModel() {
     request.codec=1;
     auto hevc=request.requested(pair);
     assert(hevc && !hevc->avc() && hevc->preset==5 && hevc->input_flags==27);
-    assert(!request.requested(pvr1::default_video));
+    assert(!request.requested({}));
     request.preset=0;
-    assert(!request.requested(pair)); // preset zero requires both extension words zero
+    assert(!request.requested(pair));
     request.codec=0;
     request.render_size=3120;
-    auto legacy=request.requested(*hevc);
-    assert(legacy && !legacy->avc() && legacy->preset==5 && legacy->render_width==3120);
+    assert(!request.requested(*hevc));
     request.preset=3;
-    auto avc=request.requested(*legacy);
+    auto avc=request.requested(*hevc);
     assert(avc && avc->avc() && avc->preset==3 && avc->input_flags==11);
     request.codec=2;
     auto av1=request.requested(*hevc);

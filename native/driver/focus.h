@@ -7,12 +7,12 @@ namespace pvr {
 // Immutable for one texture submission. A zero timestamp denotes a fallback
 // position. Uniform frames never consult gaze.
 struct Focus {
-    pvr1::Crop eye[2]{{1440,1332},{1440,1332}};
+    pvr1::Crop eye[2]{};
     uint64_t ns{};
 };
 
 // OpenVR accepts a single HMD-local ray. Keep it unquantized, before the
-// Atlas projection, edge clamp and crop rounding applied separately per eye.
+// AADT projection and focus grid rounding applied separately per eye.
 struct HeadGaze {
     float x{}, y{}, z{-1};
     uint32_t tick{}; // PVR1 receipt time, not the later SteamVR update time.
@@ -68,11 +68,7 @@ struct FocusHistory {
 };
 
 inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,
-                          const aadt_profile::Profile& tier={},const FocusHistory* history=nullptr) noexcept {
-    // Legacy layouts retain their fixed virtual coordinates at every resolution.
-    auto origin=[](float uv, float dimension) {
-        return uint32_t(std::round((std::clamp(uv,.125f,.875f)-.125f)*dimension/36))*36;
-    };
+                          const aadt_profile::Profile& tier,const FocusHistory* history=nullptr) noexcept {
     Focus result;
     result.ns=ray.ns;
     for (int side=0;side<2;++side) {
@@ -88,8 +84,7 @@ inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,
         }
         const float u=(local(0)/d-eye.left)/(eye.right-eye.left);
         const float v=(eye.up-local(1)/d)/(eye.up-eye.down);
-        if (!tier.valid()) result.eye[side]={origin(u,3840),origin(v,3552)};
-        else if (history) {
+        if (history) {
             const auto& held=history->previous.eye[side];
             result.eye[side]={history->snap(tier,u,held.x),history->snap(tier,v,held.y)};
         } else result.eye[side]={tier.snap(u),tier.snap(v)};
@@ -98,8 +93,8 @@ inline Focus projectFocus(const HeadGaze& ray, const StereoProjection& optics,
 }
 
 inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
-                          const StereoProjection& optics, uint32_t now, bool narrow=false,
-                          const aadt_profile::Profile& tier={},FocusHistory* history=nullptr,
+                          const StereoProjection& optics, uint32_t now,
+                          const aadt_profile::Profile& tier,FocusHistory* history=nullptr,
                           float margin=0,uint64_t epoch=0) noexcept {
     const auto ray=headGaze(header,pose,now);
     const bool enabled=history && tier.valid() && ray.ns && margin>0 && margin<=.5f;
@@ -112,7 +107,7 @@ inline Focus captureFocus(pvr1::Header& header, const Pose& pose,
         if (tracked.ns) return tracked;
     }
     // With canted eyes the middle of either texture can miss a head-forward
-    // target. The narrow fallback projects head-local -Z without reporting gaze.
-    return (narrow || tier.valid()) ? projectFocus(HeadGaze{},optics,tier) : Focus{};
+    // Project head-local -Z without reporting a gaze sample.
+    return projectFocus(HeadGaze{},optics,tier);
 }
 } // namespace pvr

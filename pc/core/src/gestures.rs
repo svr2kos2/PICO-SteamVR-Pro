@@ -13,7 +13,7 @@ pub use worker::HandWorker;
 
 use crate::settings;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use psvrp_channel::input::{MAX_ROUTES, Signal};
+use psvrp_channel::input::Signal;
 use psvrp_protocol::{Hands, Pose};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,7 +41,6 @@ const INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/index.wasm"));
 enum Kind {
     Button = 1,
     Trigger = 2,
-    #[serde(alias = "axis")]
     Joystick = 3,
     Trackpad = 4,
     Pose = 5,
@@ -76,19 +75,13 @@ fn valid_name(name: &str) -> bool {
 }
 impl Manifest {
     fn validate(&self) -> Result<(), String> {
-        if !matches!(self.api, 1 | 2)
+        if self.api != 2
             || self.inputs.len() > MAX_OUTPUTS
-            || (self.api == 1
-                && (!self.inputs.is_empty()
-                    || self
-                        .outputs
-                        .iter()
-                        .any(|o| !matches!(o.kind, Kind::Button | Kind::Joystick))))
             || !valid_id(&self.id)
             || !valid_name(&self.name)
             || !(1..=MAX_OUTPUTS).contains(&self.outputs.len())
         {
-            return Err("手势模块需要 v1 或 v2 声明、有效的标识和名称以及 1 至 12 个输出。".into());
+            return Err("手势模块需要 v2 声明、有效的标识和名称以及 1 至 12 个输出。".into());
         }
         for ports in [&self.inputs, &self.outputs] {
             for (i, o) in ports.iter().enumerate() {
@@ -151,105 +144,13 @@ fn defaults() -> Vec<Entry> {
     ]
 }
 
-// The development preview used a single Dashboard action per output. Only
-// migrate equivalent defaults; never turn an imported gesture into a game key.
 fn decode(mut json: Value) -> Result<Vec<Entry>, String> {
-    let version = json.get("version").and_then(Value::as_u64);
-    let mut entries: Vec<Entry> = match version {
-        Some(2..=CONFIG_VERSION) => serde_json::from_value(json["modules"].take()),
-        None if json.is_array() => {
-            migrate_preview(json.as_array_mut().unwrap())?;
-            serde_json::from_value(json)
-        }
-        _ => return Err("手势配置版本无效。".into()),
+    if json.get("version").and_then(Value::as_u64) != Some(CONFIG_VERSION) {
+        return Err("手势配置版本无效。".into());
     }
-    .map_err(|_| "手势配置无效。".to_string())?;
-    if matches!(version, None | Some(2)) {
-        // Old movement links to other modules could only target trackpad
-        // inputs. A joystick cannot drive them. Preserve device routes and
-        // all other bindings rather than failing the entire configuration.
-        for entry in &mut entries {
-            if entry.id == "psvrp.middle"
-                && let Some(targets) = entry.bindings.get_mut("movement")
-            {
-                targets.retain(|target| !target.starts_with("module:"));
-            }
-        }
-    }
-    if version.unwrap_or(0) < 4 {
-        add_left_defaults(&mut entries);
-    }
-    Ok(entries)
+    serde_json::from_value(json["modules"].take()).map_err(|_| "手势配置无效。".to_string())
 }
 
-// Older configurations only had right-hand outputs. Add the new SteamVR
-// defaults where the corresponding route was retained, without copying any
-// custom actions or displacing a user's existing routes at the slot limit.
-fn add_left_defaults(entries: &mut [Entry]) {
-    let mut routes = entries
-        .iter()
-        .flat_map(|e| e.bindings.values().flatten())
-        .filter(|t| t.starts_with("steamvr."))
-        .count();
-    for entry in entries {
-        let keys = match entry.id.as_str() {
-            "psvrp.middle" => ["pinch", "movement"],
-            "psvrp.index" => ["pinch", "strength"],
-            _ => continue,
-        };
-        for key in keys {
-            if routes < MAX_ROUTES
-                && entry
-                    .bindings
-                    .get(key)
-                    .is_some_and(|v| v.iter().any(|t| t == "steamvr.right"))
-                && let std::collections::btree_map::Entry::Vacant(slot) =
-                    entry.bindings.entry(format!("left_{key}"))
-            {
-                slot.insert(vec!["steamvr.left".into()]);
-                routes += 1;
-            }
-        }
-    }
-}
-
-fn migrate_preview(items: &mut Vec<Value>) -> Result<(), String> {
-    // Only the unversioned preview stored the old HMD defaults. Once the
-    // user edits their bindings an explicit HMD choice must survive reload.
-    if !items.iter().any(|m| m["id"] == "psvrp.index") {
-        if items.len() < 2 {
-            return Err("缺少系统手势。".into());
-        }
-        let mut std = defaults();
-        for (i, item) in items.iter_mut().enumerate() {
-            let mappings = item["bindings"].as_object_mut().ok_or("绑定配置无效。")?;
-            for (key, action) in mappings {
-                *action = match (i, key.as_str(), action.as_str()) {
-                    (0, "up", Some("dashboard_close")) | (0, "down", Some("dashboard_open")) => {
-                        json!(["steamvr.left"])
-                    }
-                    (1, "pinch", Some("scroll_hold")) => json!(["steamvr.right"]),
-                    _ => json!([]),
-                };
-            }
-        }
-        items[1]["bindings"]["movement"] = items[1]["bindings"]["pinch"].clone();
-        items.insert(2, serde_json::to_value(std.pop()).unwrap());
-    }
-    for item in items {
-        let keys: &[&str] = match item["id"].as_str() {
-            Some("psvrp.middle") => &["pinch", "movement"],
-            Some("psvrp.index") => &["pinch"],
-            _ => continue,
-        };
-        for &key in keys {
-            if item["bindings"][key] == json!(["steamvr.hmd"]) {
-                item["bindings"][key] = json!(["steamvr.right"]);
-            }
-        }
-    }
-    Ok(())
-}
 #[derive(Clone, Copy, Default)]
 struct Indicator {
     last: Option<Instant>,

@@ -151,7 +151,7 @@ try {
           } else if (command === "set_home_capture") {
             window.testState.capture.home = args.enabled;
             const input = window.testState.stream?.headset_input;
-            if (input?.live && input.extended && input.authorized && input.allow_input) input.pending = true;
+            if (input?.live && input.authorized && input.allow_input) input.pending = true;
           } else if (command === "set_passthrough") {
             if (window.rejectPassthrough) throw "无法保存透视设置。";
             window.testState.passthrough = args;
@@ -229,13 +229,9 @@ try {
           if (window.pauseMode) await new Promise(resolve => { window.releaseMode = resolve; });
           // Keep the currently running SteamVR instance intact.
           window.testState.private_steamvr = args.enabled;
-        } else if (command === "set_index_fusion") {
-          if (window.rejectFusion) throw "无法保存融合设置。";
-          window.testState.index_fusion = args.enabled;
         } else if (command === "set_fusion_preset") {
           if (window.rejectFusion) throw "无法保存手柄预设。";
           window.testState.fusion_preset = args.preset;
-          window.testState.index_fusion = args.preset !== "off";
         } else if (command === "alignment_details") {
           const result = structuredClone(window.testState);
           const item = result.alignment.anchors.find(a => a.target === args.target);
@@ -244,21 +240,21 @@ try {
           result.alignment.details = {
             target: window.mismatchedTarget ? "f".repeat(32) : item.target,
             anchor: item.anchor + "-fcac-4314-a08b-4e65ab76caf0",
-            format: item.saved ? "calibration_v1" : item.name ? "note_v1" : null,
+            format: item.saved ? "calibration_v2" : item.name ? "note_v1" : null,
             revision: item.saved ? 17 : item.name ? 1 : 0,
-            universe: item.saved ? "18446744073709551615" : null, origin: item.saved ? "LHB-3" : null,
-            anchor_from_lighthouse: item.saved ? [0, 0, 1, -9.01, 0, 1, 0, 2.123, -1, 0, 0, 0.187] : null,
+            center_m: item.saved ? [0, 0, .45] : null,
             station_check: structuredClone(window.stationCheck),
             stations: item.saved ? [
-              { serial: "LHB-3", database: pose(0, 0, 0), reported: pose(0.0000123456789, -0.000011, -0.11) },
-              { serial: "LHB-4", database: [1, 0, 0, 1.234567, 0, 0, -1, 2.5678, 0, 1, 0, -0.5432], reported: null },
-              { serial: "LHB-5", database: null, reported: [1, -1e-8, -1e-8, 3, -1e-8, -1, 0, 1, -1e-8, 0, -1, 5] },
+              { serial: "LHB-1", anchor_from_station: [0, 0, 1, -9.01, 0, 1, 0, 2.123, -1, 0, 0, 0.187] },
+              { serial: "LHB-3", anchor_from_station: pose(0.0000123456789, -0.000011, -0.11) },
+              { serial: "LHB-4", anchor_from_station: [1, 0, 0, 1.234567, 0, 0, -1, 2.5678, 0, 1, 0, -0.5432] },
+              { serial: "LHB-5", anchor_from_station: [1, -1e-8, -1e-8, 3, -1e-8, -1, 0, 1, -1e-8, 0, -1, 5] },
             ] : [],
           };
           if (item.saved && window.stationPoseProfile) {
             Object.assign(result.alignment.details, {
-              format: "calibration_v2", universe: null, origin: null,
-              anchor_from_lighthouse: null, center_m: window.stationPoseProfile.center,
+              format: "calibration_v2",
+              center_m: window.stationPoseProfile.center,
               stations: [
                 { serial: "LHB-3", database: null, reported: null,
                   anchor_from_station: [0, 0, 1, -1.23, 0, 1, 0, 2.3456, -1, 0, 0, 0.187] },
@@ -390,7 +386,9 @@ try {
     window.restartResult = {
       phase: "listening", peer: null,
       share_inputs: false, sharing_error: null,
-      video: { scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600 },
+      alignment: { enabled: false, catalog_ready: false, phase: "disabled", message: "", devices: 0,
+        anchors: [], stations: [], targets: [], saved: 0, applied: false, can_add: false, can_cancel: false },
+      video: { quad_views: false, codec: "avc", preset: 1, render_size: 5184, mbps: 600 },
       stream: {
         address: "192.168.1.2", listen_port: 9944, error: null, active_video: null, gaze_active: false, hfov_deg: null,
         dynamic_supported: false, hevc_supported: false, video_error: null,
@@ -787,7 +785,6 @@ try {
   await page.mouse.up();
   await page.waitForFunction(() => window.testState.video.render_size === 2592);
   assert.equal(await videoWrites(), beforeDrag + 1);
-  assert.equal(await page.evaluate(() => window.testState.video.outer), 60);
 
   // Coalesce changes across both sliders even if the user leaves the page.
   const beforeKeys = await videoWrites();
@@ -804,7 +801,7 @@ try {
   assert.equal(await videoWrites(), beforeKeys + 1);
   await text("画面").click();
   assert.deepEqual(await page.evaluate(() => window.testState.video), {
-    scale: 200, foveated: true, quad_views: false, legend_plus: true, outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 550,
+    quad_views: false, codec: "avc", preset: 1, render_size: 5184, mbps: 550,
   });
   await page.evaluate(() => {
     const state = window.testState;
@@ -900,7 +897,7 @@ try {
   await text("5184 × 5184").waitFor();
   const nextVideo = await page.evaluate(() => window.testState.video);
   assert.deepEqual(nextVideo, {
-    ...await page.evaluate(() => window.testState.stream.active_video), render_size: 2208, outer: 60,
+    ...await page.evaluate(() => window.testState.stream.active_video), render_size: 2208,
   });
   await page.evaluate(() => {
     window.holdVideo = false;
@@ -943,7 +940,7 @@ try {
   assert.equal(await rate.inputValue(), "625");
   assert.equal(await quality.inputValue(), "2");
 
-  // A legacy headset keeps receiving AVC and accepts live bitrate and preset changes.
+  // An AVC-only headset keeps receiving AVC and accepts live bitrate and preset changes.
   await page.evaluate(() => {
     window.testState.stream.dynamic_supported = false;
     window.testState.stream.hevc_supported = false;
@@ -962,7 +959,7 @@ try {
   assert(await hevc.isChecked());
   assert.equal(await quality.inputValue(), "5");
   assert.equal(await text("正在应用…").count(), 0);
-  // Show the actual legacy stream while the saved preference remains HEVC.
+  // Show the actual AVC stream while the saved preference remains HEVC.
   await text("概览").click();
   assert(await overviewVideo.getByText("2208 × 2208").isVisible());
   assert(await overviewVideo.getByText("AVC").isVisible());
@@ -1376,8 +1373,6 @@ async function checkAlignment(page, text) {
   await text("环境").click();
   assert(await page.getByRole("region", { name: "环境设置", exact: true }).isVisible());
   assert.equal(await text("环境").getAttribute("aria-current"), "page");
-  assert(await text("当前核心不支持空间对齐，请更新桌面程序。").isVisible());
-  assert.equal(await toggle.count(), 0); // A core without this optional feature.
   const start = await page.evaluate(() => {
     window.beforeAlignment = structuredClone(window.testState);
     Object.assign(window.testState, {
@@ -1414,7 +1409,7 @@ async function checkAlignment(page, text) {
   assert.equal(await deleteAnchor.count(), 0);
   assert.equal(await room.count(), 0);
   assert(await text("开启空间对齐后可用").isVisible());
-  await checkHelp(page, "空间对齐", /多点校准.*自动恢复对齐.*关闭后撤销偏移并停止同步.*旧版头显应用需更新/);
+  await checkHelp(page, "空间对齐", /多点校准.*自动恢复对齐.*关闭后撤销偏移并停止同步/);
   await checkHelp(page, "空间锚点", /添加、绑定或更新锚点.*当前变换.*保存到头显/);
   await page.evaluate(() => {
     window.testState.private_steamvr = false;
@@ -1439,7 +1434,7 @@ async function checkAlignment(page, text) {
   assert(await toggle.isEnabled());
   assert.equal(await page.getByText(/停止串流后可更改开关/).count(), 0);
   assert(await text("等待头显同步锚点").isVisible());
-  await checkHelp(page, "空间锚点", /旧版头显客户端请更新后重连/);
+  await checkHelp(page, "空间锚点", /等待头显完成锚点同步/);
   // A permission prompt on the headset may keep the initial sync pending.
   // It must be possible to turn the feature off without waiting for it.
   await page.evaluate(() => {
@@ -1518,7 +1513,7 @@ async function checkAlignment(page, text) {
     Object.assign(state, {
       phase: "active", applied: true, can_add: false,
       current: { source: "anchor", transform: [1, 0, 0, 1.25, 0, 1, 0, 0, 0, 0, 1, -1.5] },
-      station_universe: "18446744073709551615", station_status_known: true, online_stations: 1, valid_stations: 0,
+      station_universe: "18446744073709551615", station_status_known: true, station_source: "openhouse", online_stations: 1, valid_stations: 0,
       stations: [
         { serial: "LHB-019ABE35", origin: true, connected: true, valid: false,
           openhouse_uncertainty_mm: 0.125, database_variance: 0,
@@ -1549,7 +1544,7 @@ async function checkAlignment(page, text) {
   assert(await text("部分基站在线，驱动位姿待上报").isVisible());
   await checkHelp(page, "基站状态", /驱动暂未提供有效的位置和朝向/);
   assert(await text("已保存 3 台基站（保存时驱动位姿有效 2 台）").isVisible());
-  assert.match(await text("暂时无法从头显删除锚点").getAttribute("data-tooltip"), /旧版头显客户端请更新后重连/);
+  assert.match(await text("暂时无法从头显删除锚点").getAttribute("data-tooltip"), /等待头显完成锚点同步/);
   assert.equal(await deleteAnchor.count(), 0);
   assert(await remove.isEnabled());
   assert(await text("添加锚点").isDisabled());
@@ -1593,9 +1588,6 @@ async function checkAlignment(page, text) {
   assert.equal(await preview.count(), 0);
   assert.equal(await text("当前使用").count(), 0);
   assert.equal(await text("重新校准").count(), 0);
-  await page.evaluate(() => { window.testState.alignment.message = "已撤销对齐。旧版头显仍在同步锚点，重新连接后停止同步。"; });
-  await pollStatus(page);
-  assert(await page.getByText(/旧版头显仍在同步锚点/).isVisible());
   await text("概览").click();
   assert.equal(await page.locator("#overview-environment .aligned").count(), 0);
   assert.doesNotMatch(await page.locator("#overview-environment").innerText(), /基站|台在线|空间锚点|空间对齐/);
@@ -2064,7 +2056,7 @@ async function checkAnchorComparison(page, room) {
     [...el.querySelectorAll("li")].every(row => row.scrollWidth <= row.clientWidth + 1)));
   assert.deepEqual(page.viewportSize(), { width: 640, height: 480 });
   assert.deepEqual(await dialog.locator("h3").allTextContents().then(headings =>
-    headings.map(h => h.trim().slice(0, 4))), ["相对变换", "基站比对", "基站位姿"]);
+    headings.map(h => h.trim().slice(0, 4))), ["基站比对", "基站位姿"]);
   const before = await page.evaluate(() => {
     window.stationCheck.summary = "轮询不应改写快照";
     return window.calls.length;
@@ -2214,7 +2206,7 @@ async function checkCachedAnchors(page, text, room) {
   const dialog = page.getByRole("dialog");
   await dialog.getByText("上次同步 · 只读 · 已绑定").waitFor();
   assert.equal(await dialog.getByRole("heading", { name: /基站比对/ }).count(), 0);
-  assert.equal(await dialog.getByText("历史数据库", { exact: true }).count(), 2);
+  assert.equal(await dialog.getByText("基站 → 锚点", { exact: true }).count(), 4);
   await page.keyboard.press("Escape");
   await page.evaluate(() => {
     window.testState.phase = "streaming";
@@ -2245,23 +2237,19 @@ async function checkAnchorDetails(page, room) {
   const open = room.getByRole("button", { name: "详细信息" });
   await open.click();
   await dialog.getByText("0a36fd28-fcac-4314-a08b-4e65ab76caf0").waitFor();
-  assert(await dialog.getByText("calibration_v1").isVisible());
+  assert(await dialog.getByText("calibration_v2").isVisible());
   assert(await dialog.getByText("修订号 17").isVisible());
-  assert(await dialog.getByText("18446744073709551615").isVisible());
   assert(await dialog.getByText("未定位 · 已绑定").isVisible());
-  assert.equal(await dialog.getByText("LHB-3").count(), 2);
+  assert(await dialog.getByText("LHB-3").isVisible());
   assert(await dialog.getByText("LHB-5").isVisible());
-  assert.equal(await dialog.getByText("历史数据库", { exact: true }).count(), 2);
-  assert.equal(await dialog.getByText("保存时驱动", { exact: true }).count(), 2);
-  await checkHelp(page, "基站位姿", /历史数据库坐标不参与比对/);
-  const matrix = dialog.locator("details").filter({ hasText: "Lighthouse → 锚点" });
+  const matrix = dialog.locator("details").first();
   const coordinates = await matrix.locator("summary").innerText();
   assert.match(coordinates, /-9\.010.*2\.123.*0\.187/s);
   assert.match(coordinates, /偏航\s*90\.00°.*俯仰\s*0\.00°.*滚转\s*0\.00°/s);
   assert(await dialog.getByText(/Y-X-Z 内旋/).isVisible());
   assert(await dialog.getByText(/滚转合并到偏航/).isVisible());
   const previews = dialog.locator("summary");
-  assert.equal(await previews.count(), 5);
+  assert.equal(await previews.count(), 4);
   assert.equal(await dialog.locator("details[open]").count(), 0);
   assert.match(await previews.last().innerText(), /偏航\s*-180\.00°.*滚转\s*-180\.00°/s);
   assert(!(await previews.nth(1).innerText()).includes("-0.000"));
@@ -2269,7 +2257,7 @@ async function checkAnchorDetails(page, room) {
   assert(await previews.evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth + 1)));
   await matrix.locator("summary").click();
   assert(await matrix.locator("pre").isVisible());
-  const driver = dialog.locator("details").filter({ hasText: "驱动" }).first();
+  const driver = previews.nth(1).locator("..");
   await driver.locator("summary").click();
   const raw = await driver.locator("pre").innerText();
   assert(raw.includes("0.0000123456789"));
@@ -2316,7 +2304,6 @@ async function checkFusionPresets(page, text) {
   const refresh = () => pollStatus(page);
   // A previously disabled user opens the panel before starting SteamVR.
   await page.evaluate(() => {
-    window.testState.index_fusion = false;
     window.testState.fusion_preset = "off";
     window.testState.fusion_presets = [
       { id: "fixture", name: "本机手柄" }, { id: "wand", name: "另一种手柄" },
@@ -2369,7 +2356,7 @@ async function checkFusionPresets(page, text) {
   await select.selectOption("off");
   await page.getByText(/下次启动将关闭融合/).waitFor();
   assert(await select.isDisabled());
-  assert.equal(await page.evaluate(() => window.testState.index_fusion), false);
+  assert.equal(await select.inputValue(), "off");
   await page.evaluate(() => { window.testState.private_steamvr = false; });
   await refresh();
 }
@@ -2406,7 +2393,7 @@ async function checkHeadsetSetup(page, text) {
     };
     window.testState.stream.passthrough_supported = true;
     window.testState.stream.headset_input = {
-      live: true, extended: true, settings: 0, allow_input: true, accessibility: false,
+      live: true, settings: 0, allow_input: true, accessibility: false,
       service_bound: false, can_open_by_app: true, mask_enabled: null, home: false, passthrough: false,
       arm_supported: true, arm_unavailable: false, arm_active: false,
       focused: true, authorized: false, bound: false, rotating: false, pending: false, failed: false,
@@ -2480,7 +2467,7 @@ async function checkHeadsetSetup(page, text) {
   await text("概览").click();
   assert.equal(await armWarning.count(), 0); // Accessibility can still be off.
   await text("输入").click();
-  // An older APK may confirm the grant without reporting its power setting.
+  // The headset may confirm the grant without reporting its power setting.
   await page.evaluate(() => {
     delete window.testState.stream.headset_input.power_allowlisted;
     window.testState.headset_setup.message = "无障碍已授权，头显未回报电池优化状态。";
@@ -2564,9 +2551,6 @@ async function checkHeadsetSetup(page, text) {
   assert.equal(await page.getByText(/不支持排除浮窗/).count(), 0);
   await report({ arm_supported: false, mask_enabled: false });
   await page.getByText(/不支持排除浮窗/).waitFor();
-  await report({ extended: false });
-  await text("头显应用不回报画面状态").waitFor();
-  await page.getByText(/不支持排除浮窗/).waitFor();
   await page.evaluate(() => {
     window.savedInput = window.testState.stream.headset_input;
     delete window.testState.stream.headset_input;
@@ -2610,9 +2594,9 @@ async function checkHeadsetSetup(page, text) {
   ]);
   await page.evaluate(() => { window.testState.phase = "streaming"; });
   await page.evaluate(() => { window.testState.headset_setup.arm_sync_needs_adb = true; });
-  await report({ extended: true, arm_supported: true, arm_unavailable: false, mask_enabled: false });
+  await report({ arm_supported: true, arm_unavailable: false, mask_enabled: false });
   await armWarning.waitFor();
-  await report({ extended: true, mask_enabled: true, allow_input: true, accessibility: true, authorized: true,
+  await report({ mask_enabled: true, allow_input: true, accessibility: true, authorized: true,
     service_bound: true, bound: true, passthrough: false });
   await armWarning.waitFor({ state: "detached" });
   // Turning arms off while headset mask_enabled=true prompts disable, hides while syncing, and clears once confirmed.
@@ -2661,7 +2645,7 @@ async function checkHeadsetSetup(page, text) {
   }]);
   await text("已选透视投影，等待驱动回报。").waitFor();
   await page.evaluate(() => { window.testState.phase = "streaming"; });
-  await report({ live: false, extended: false });
+  await report({ live: false });
   await driver("native");
   await text("已选透视投影，驱动正在使用头显原始投影。").waitFor();
   await driver("unavailable");
@@ -2670,7 +2654,7 @@ async function checkHeadsetSetup(page, text) {
   await driver("calibrated");
   await text("驱动正在使用透视投影。").waitFor();
   await passthrough.click();
-  await report({ live: true, extended: true, passthrough: true });
+  await report({ live: true, passthrough: true });
   assert(await projection.isChecked());
   await report({ passthrough: false });
   await text("驱动正在使用透视投影。").waitFor();
@@ -2850,7 +2834,7 @@ async function checkDial(page, text) {
   await page.evaluate(() => {
     window.savedStream = window.testState.stream;
     Object.assign(window.testState, {
-      phase: "idle", stream: null, dial: { enabled: true, rotation: "passthrough", press: "off" },
+      phase: "idle", stream: null, dial: { rotation: "passthrough", press: "off" },
       capture: { settings: 0, home: false },
       passthrough: { enabled: false, arms: false, protect_overlay: false, projection_correction: false, vrchat_osc: false },
       headset_setup: { can_configure: false, busy: false, arm_sync_busy: false, error: null, arm_sync_error: null, message: null },
@@ -2909,9 +2893,9 @@ async function checkDial(page, text) {
   assert.equal(await back.count(), 0);
   await text("输入").click();
   assert.deepEqual(await page.evaluate(() => window.dialChanges.filter(c => typeof c !== "number")), [
-    { enabled: true, rotation: "brightness", press: "off" },
-    { enabled: true, rotation: "volume", press: "off" },
-    { enabled: true, rotation: "volume", press: "passthrough_toggle" },
+    { rotation: "brightness", press: "off" },
+    { rotation: "volume", press: "off" },
+    { rotation: "volume", press: "passthrough_toggle" },
   ]);
   const switches = dial.getByRole("checkbox");
   assert.equal(await switches.count(), 5);
@@ -2929,7 +2913,7 @@ async function checkDial(page, text) {
     window.testState.phase = "streaming";
     window.testState.stream = window.savedStream;
     window.testState.stream.headset_input = {
-      live: true, extended: true, allow_input: true, settings: 0, home: false, focused: true, authorized: false, bound: false,
+      live: true, allow_input: true, settings: 0, home: false, focused: true, authorized: false, bound: false,
       rotating: false, pending: false, failed: false, paused: false, navigation: false,
       intercept: 0, held: 0, events: 0, presses: 0,
     };
@@ -2990,35 +2974,9 @@ async function checkDial(page, text) {
 
 async function checkGestures(page, text) {
   await text("输入").click();
-  await text("当前核心不支持手势模块，请更新桌面程序。").waitFor();
-  const fusion = page.getByRole("switch", { name: "手柄自动融合" });
-  assert.equal(await fusion.count(), 0); // Older core
   await page.evaluate(() => {
-    window.testState.index_fusion = false;
-    window.testState.private_steamvr = true;
-    window.testState.stream.index_fusion = ["off", "off"];
-  });
-  await pollStatus(page);
-  await page.getByText(/请先在「设置」关闭私有/).waitFor();
-  await checkHelp(page, "手柄自动融合", /个人环境.*手追.*Lighthouse.*只支持一种手柄型号.*Index 1.0 优先使用内置配置.*首次正常注册.*学习.*下次启动 SteamVR.*部分型号不兼容/);
-  assert(await fusion.isDisabled());
-  await page.evaluate(() => {
-    window.testState.private_steamvr = false;
-    window.rejectFusion = true;
-  });
-  await pollStatus(page);
-  await fusion.click();
-  await text("无法保存融合设置。").waitFor();
-  assert(!(await fusion.isChecked()));
-  const before = await page.evaluate(() => {
-    window.rejectFusion = false;
-    return structuredClone(window.testState);
-  });
-  await fusion.click();
-  await page.getByText(/下次启动将开启融合/).waitFor();
-  assert(await fusion.isChecked());
-  assert.deepEqual(await page.evaluate(() => window.testState), { ...before, index_fusion: true });
-  await page.evaluate(() => {
+    window.testState.fusion_preset = "auto";
+    window.testState.stream.fusion_preset = "auto";
     window.testState.stream.index_fusion = ["matched", "ambiguous"];
     window.testState.stream.fusion_sources = [1, 2];
   });
@@ -3044,11 +3002,9 @@ async function checkGestures(page, text) {
     window.testState.stream.fusion_sources = [2, 1];
   });
   await pollStatus(page);
-  await page.getByText(/本次启动 · 已启用学习配置/).waitFor();
+  await page.getByText(/已启用学习配置/).waitFor();
   await live.getByText("左手 · 实体手柄").waitFor();
   await live.getByText("右手 · PICO 手追").waitFor();
-  await fusion.click();
-  await page.getByText(/下次启动将关闭融合/).waitFor();
   assert(await live.isVisible());
   await page.evaluate(() => { window.testState.phase = "reconnecting"; });
   await pollStatus(page);
@@ -3060,7 +3016,6 @@ async function checkGestures(page, text) {
   await pollStatus(page);
   await live.getByText("左手 · 注册失败，已回退普通手追").waitFor();
   await live.getByText("右手 · 暂无有效追踪").waitFor();
-  assert(await fusion.evaluate(button => button.getBoundingClientRect().right <= innerWidth));
   await checkFusionPresets(page, text);
   await checkDial(page, text);
   await page.evaluate(() => {

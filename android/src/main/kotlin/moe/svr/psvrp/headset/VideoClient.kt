@@ -28,7 +28,6 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -138,7 +137,7 @@ internal class VideoClient(
     val crownCommands = ArrayBlockingQueue<Int>(8)
     @Volatile var xrPresentation = XrPresentation.HIDDEN
     @Volatile private var lastVideoMs = 0L
-    val crownLive get() = sent > 0 && !stopped.get() && offer.version?.crown == true
+    val crownLive get() = sent > 0 && !stopped.get() && offer.features?.setup == true
     fun crownReady(): Boolean {
         val frame = lastVideoMs
         return crownLive && CrownState.canCapture(xrPresentation, SystemClock.elapsedRealtime(), frame)
@@ -148,7 +147,7 @@ internal class VideoClient(
         wake.offer(Unit)
     }
     private lateinit var offer: Stream.Offer
-    private data class Targets(val left: Surface, val right: Surface?)
+    private data class Targets(val left: Surface, val right: Surface)
     private class Resize(config: Config, layout: VideoLayout) {
         val video = intArrayOf(config.width, config.height, layout.renderWidth, if (layout.codec.tenBit) 1 else 0)
         val ready = CompletableFuture<Targets>()
@@ -156,7 +155,6 @@ internal class VideoClient(
     private val resizing = AtomicReference<Resize?>()
     private lateinit var targets: Targets
     private val wake = ArrayBlockingQueue<Unit>(1)
-    private val submitted = ConcurrentHashMap<Long, FrameMetadata>()
     private val worker = thread(start = false, name = "PVS input") { receive() }
     private var timingDirectory: File? = null
     private var poseId = 0L
@@ -175,8 +173,8 @@ internal class VideoClient(
     val preview = AtomicReference<UUID?>()
 
     /** Called on the XR worker before creating an instance or requesting permissions. */
-    fun negotiate(anchors: Boolean, resumable: Boolean, resumeId: ByteArray?, crown: Boolean,
-                  liveAnchors: Boolean, face: Boolean): Stream.Offer {
+    fun negotiate(anchors: Boolean, resumeId: ByteArray?, crown: Boolean,
+                  face: Boolean): Stream.Offer {
         // Advertise dual HEVC only when a regular decoder exists. Actual instance
         // and resolution limits are checked when the two codecs are configured.
         val hevc = try {
@@ -187,26 +185,26 @@ internal class VideoClient(
             Log.w(TAG, "Unable to query HEVC support, using AVC", error)
             false
         }
-        offer = startup.negotiate(hevc, hands = true, controls = true, anchors = anchors,
-            resumable = resumable, resumeId = resumeId, crown = crown, setup = crown,
-            liveAnchors = liveAnchors, face = face, floor = true, telemetry = true, av1 = hevc && av1Decoder != null,
+        offer = startup.negotiate(Stream.Features(
+            dualHevc = hevc, dualAv1 = av1Decoder != null,
             tenBit = hevc && av1Ten != null && hevcTen != null,
-            expandedPlanar = packedHevc != null && packedAv1 != null && packedAv1Ten != null)
-        if (offer.version?.telemetry == true) timings = XrTimings()
-        Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " version=" + offer.version)
+            expandedPlanar = hevc && packedHevc != null && packedAv1 != null && packedAv1Ten != null,
+            hands = true, controls = true, spatialOptions = anchors, setup = crown,
+            face = face, floor = true, telemetry = true,
+        ), resumeId)
+        if (offer.features?.telemetry == true) timings = XrTimings()
+        Log.i(TAG, "PVS9 " + offer.config + " " + offer.layout + " features=" + offer.features)
         return offer
     }
 
     fun awaitPermission(decision: CompletableFuture<Boolean>) = startup.awaitPermission(decision)
 
     fun enableTiming(filesDir: File) {
-        val layout = requireNotNull(offer.layout)
-        if (layout.narrowAtlas || layout.legend) timingDirectory = filesDir
+        timingDirectory = filesDir
     }
 
-    fun start(target: Surface, right: Surface? = null) {
+    fun start(target: Surface, right: Surface) {
         if (stopped.get()) return
-        check((right != null) == (offer.layout?.legend == true)) { "Unexpected decoder surface count" }
         val request = resizing.get()
         targets = Targets(target, right)
         if (request == null) {
@@ -242,7 +240,6 @@ internal class VideoClient(
         if (stopped.get()) return false
         val pose = Pose(++poseId, ns, values.transform(), ipd)
         val gaze = when {
-            offer.layout?.eyeTracking != true -> null
             sweep != null -> sweep(pose)
             else -> Gaze.tracked(ns, sensorNs, values)
         }
@@ -270,7 +267,7 @@ internal class VideoClient(
                 stream.sendCatalog(store.catalog)
                 if (stream.catalogSent) Log.i(TAG, "XAL1 count=" + store.ids.size / 16)
             }
-            if (offer.version?.crown == true) repeat(2) { crownReports.poll()?.let(stream::sendCrown) }
+            if (offer.features?.setup == true) repeat(2) { crownReports.poll()?.let(stream::sendCrown) }
             if (!stream.catalogSent || (latestAnchor.get() == null && acknowledgements.isEmpty())) return
             if (store?.hasAccess() != true) return
             // A write already committed before the switch still needs an acknowledgement.
@@ -296,10 +293,10 @@ internal class VideoClient(
     fun takeAnchorRequest() = anchorRequests.poll()?.bytes()
 
     // Plane classification stays local. No anchor catalog or Lighthouse is required.
-    val canCheckFloor get() = offer.version?.floor == true && !stopped.get()
+    val canCheckFloor get() = offer.features?.floor == true && !stopped.get()
 
     fun onFloor(generation: Int, source: Int, shiftY: Float): Boolean {
-        if (offer.version?.floor != true || stopped.get()) return false
+        if (offer.features?.floor != true || stopped.get()) return false
         latestFloor.set(Floor(generation, source, shiftY))
         wake.offer(Unit)
         return true
@@ -374,10 +371,10 @@ internal class VideoClient(
     /** Own both drains and their PTS map as one decoder generation. */
     private inner class Decoders(config: Config, codec: VideoCodec, targets: Targets,
                                  private val timing: DecodeTiming?) : AutoCloseable {
-        val stereo = if (targets.right != null) StereoOutputs(frames, timing) else null
+        val stereo = StereoOutputs(frames, timing)
         val retired = AtomicBoolean()
         val base = decoded
-        private val label = if (stereo != null) "$codec left" else codec.name
+        private val label = "$codec left"
         private val rightLabel = "$codec right"
         private val left = openCodec(config, targets.left, codec, label)
         private var right: MediaCodec? = null
@@ -386,14 +383,13 @@ internal class VideoClient(
 
         init {
             try {
-                right = targets.right?.let { openCodec(config, it, codec, rightLabel) }
+                val decoder = openCodec(config, targets.right, codec, rightLabel)
+                right = decoder
                 drain = thread(name = "PVS output") {
-                    try { output(left, timing, this@Decoders, 0, label) } catch (error: Exception) { fail(error) }
+                    try { output(left, this@Decoders, 0, label) } catch (error: Exception) { fail(error) }
                 }
-                right?.let { decoder ->
-                    rightDrain = thread(name = "PVS output R") {
-                        try { output(decoder, timing, this@Decoders, 1, rightLabel) } catch (error: Exception) { fail(error) }
-                    }
+                rightDrain = thread(name = "PVS output R") {
+                    try { output(decoder, this@Decoders, 1, rightLabel) } catch (error: Exception) { fail(error) }
                 }
             } catch (error: Throwable) {
                 close()
@@ -406,7 +402,7 @@ internal class VideoClient(
         fun queueLeft(frame: Frame) {
             val slot = prepare(left, frame.video, 0, frame.leftBytes, label)
             lastPts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
-            checkNotNull(stereo).beginLeft(lastPts, frame)
+            stereo.beginLeft(lastPts, frame)
             leftQueued = true
             stereo.entering(0, lastPts)
             left.queueInputBuffer(slot, 0, frame.leftBytes, lastPts, 0)
@@ -418,28 +414,24 @@ internal class VideoClient(
                 val slot = prepare(decoder, frame.video, frame.leftBytes, frame.rightBytes, rightLabel)
                 val row = timing?.input(frame, receivedNs, lastPts) ?: -1
                 val metadata = FrameMetadata(frame, applied, row, receivedNs)
-                val pts = checkNotNull(stereo).finishLeft(frame, metadata)
+                val pts = stereo.finishLeft(frame, metadata)
                 stereo.entering(1, pts)
                 decoder.queueInputBuffer(slot, 0, frame.rightBytes, pts, 0)
                 leftQueued = false
                 return
             }
             val slot = prepare(left, frame.video, 0, frame.leftBytes, label)
-            val rightSlot = right?.let {
-                prepare(it, frame.video, frame.leftBytes, frame.rightBytes, rightLabel)
-            }
+            val decoder = checkNotNull(right)
+            val rightSlot = prepare(decoder, frame.video, frame.leftBytes, frame.rightBytes, rightLabel)
             val pts = maxOf(lastPts + 1, System.nanoTime() / 1_000)
             lastPts = pts
             val row = timing?.input(frame, receivedNs, pts) ?: -1
             val metadata = FrameMetadata(frame, applied, row, receivedNs)
-            if (stereo != null) stereo.queue(pts, metadata) else {
-                check(submitted.size < 64) { "HEVC output stalled" }
-                submitted[pts] = metadata
-            }
-            if (receivedNs != 0L) stereo?.entering(0, pts)
+            stereo.queue(pts, metadata)
+            if (receivedNs != 0L) stereo.entering(0, pts)
             left.queueInputBuffer(slot, 0, frame.leftBytes, pts, 0)
-            if (receivedNs != 0L) stereo?.entering(1, pts)
-            right?.queueInputBuffer(checkNotNull(rightSlot), 0, frame.rightBytes, pts, 0)
+            if (receivedNs != 0L) stereo.entering(1, pts)
+            decoder.queueInputBuffer(rightSlot, 0, frame.rightBytes, pts, 0)
         }
 
         override fun close() {
@@ -458,9 +450,9 @@ internal class VideoClient(
         try {
             // The PC is waiting for the real VIEW poses after negotiation.
             val request = optics.get(45, TimeUnit.SECONDS)
-            val stream = startup.accept(request.optics, request.peripheralVrs, dynamic = true,
+            val stream = startup.accept(request.optics, request.peripheralVrs,
                 handsReady = request.handsReady) {
-                Log.w(TAG, "Projection interrupted (${it.javaClass.simpleName}), retrying ${offer.version}")
+                Log.w(TAG, "Projection interrupted (${it.javaClass.simpleName}), retrying ${offer.features}")
             }
             accepted = stream
             // Use the accepted policy even after a projection retry, wake or preview.
@@ -499,7 +491,7 @@ internal class VideoClient(
                         observation?.let { it.epoch == anchorEpoch && it.report.canPreview(id) } == true)
                         preview.compareAndSet(null, id)
                 }, onAnchorSync = ::anchorSync, onLeft = { checkNotNull(codecs).queueLeft(it) }, resize = resize)
-                if (offer.version?.crown == true) lastVideoMs = SystemClock.elapsedRealtime()
+                if (offer.features?.setup == true) lastVideoMs = SystemClock.elapsedRealtime()
                 val receivedNs = if (timing != null || timings != null) System.nanoTime() else 0L
                 latestFrame = frame.id
                 if (++received == 1L) {
@@ -520,42 +512,32 @@ internal class VideoClient(
             codecs?.close()
             timing?.close()
             writer?.join(500)
-            submitted.clear()
             Log.i(TAG, "End poses=$sent received=$received decoded=$decoded" + (codecs?.stereo?.let { " " + it.stats() } ?: ""))
         }
     }
 
-    private fun output(codec: MediaCodec, timing: DecodeTiming?, generation: Decoders, eye: Int, label: String) {
+    private fun output(codec: MediaCodec, generation: Decoders, eye: Int, label: String) {
         val stereo = generation.stereo
         val info = MediaCodec.BufferInfo()
         while (!stopped.get() && !generation.retired.get()) {
             val slot = codec.dequeueOutputBuffer(info, 10_000)
-            val outputNs = if ((timing != null || stereo != null) && slot >= 0) System.nanoTime() else 0L
+            val outputNs = if (slot >= 0) System.nanoTime() else 0L
             if (slot == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) Log.i(TAG, "$label output " + codec.outputFormat)
             if (slot < 0) continue
             if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                 codec.releaseOutputBuffer(slot, false)
                 continue
             }
-            if (stereo != null) {
-                val pts = info.presentationTimeUs
-                stereo.dequeued(eye, pts, outputNs)
-                val beforeNs = System.nanoTime()
-                codec.releaseOutputBuffer(slot, true)
-                val completed = stereo.released(eye, pts, beforeNs, System.nanoTime())
-                if (completed != 0L) {
-                    decoded = generation.base + completed
-                    if (completed == 1L || completed % 180L == 0L)
-                        Log.i(TAG, "poses=$sent received=$received decoded=$completed " + stereo.stats())
-                }
-                continue
-            }
-            val metadata = checkNotNull(submitted.remove(info.presentationTimeUs)) { "Unknown codec PTS" }
-            frames.submit(info.presentationTimeUs, metadata)
-            val beforeNs = if (timing != null) System.nanoTime() else 0L
+            val pts = info.presentationTimeUs
+            stereo.dequeued(eye, pts, outputNs)
+            val beforeNs = System.nanoTime()
             codec.releaseOutputBuffer(slot, true)
-            timing?.released(metadata.timingRow, outputNs, beforeNs, System.nanoTime())
-            if (++decoded % 180L == 0L) Log.i(TAG, "poses=$sent received=$received decoded=$decoded")
+            val completed = stereo.released(eye, pts, beforeNs, System.nanoTime())
+            if (completed != 0L) {
+                decoded = generation.base + completed
+                if (completed == 1L || completed % 180L == 0L)
+                    Log.i(TAG, "poses=$sent received=$received decoded=$completed " + stereo.stats())
+            }
         }
     }
 

@@ -11,11 +11,6 @@ use windows_sys::Win32::System::{
     Threading::GetCurrentProcess,
 };
 
-pub(super) enum Grant {
-    Legacy(tokio::sync::oneshot::Receiver<()>),
-    Named(Panel),
-}
-
 pub(super) struct Panel {
     nonce: String,
     keepalive: Option<OwnedHandle>,
@@ -77,21 +72,11 @@ impl Panel {
 }
 
 /// Wait for the panel to assign the Windows job before listening or launching
-/// any workers. Only the original one-byte grant uses EOF as a stop signal.
-pub(super) fn grant(mut input: impl io::Read + Send + 'static) -> io::Result<Grant> {
+/// any workers.
+pub(super) fn grant(mut input: impl io::Read) -> io::Result<Panel> {
     let mut token = [0];
     input.read_exact(&mut token)?;
     match token {
-        [1] => {
-            let (stop, signal) = tokio::sync::oneshot::channel();
-            std::thread::Builder::new()
-                .name("core-owner".into())
-                .spawn(move || {
-                    let _ = input.read(&mut token);
-                    let _ = stop.send(());
-                })?;
-            Ok(Grant::Legacy(signal))
-        }
         [2] => {
             let mut bytes = [0; 16];
             input.read_exact(&mut bytes)?;
@@ -101,11 +86,11 @@ pub(super) fn grant(mut input: impl io::Read + Send + 'static) -> io::Result<Gra
             }
             let nonce = format!("{:032x}", u128::from_be_bytes(bytes));
             let job = own_job(&nonce)?;
-            Ok(Grant::Named(Panel {
+            Ok(Panel {
                 nonce,
                 keepalive: (token == [1]).then_some(job),
                 stopping: false,
-            }))
+            })
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
@@ -125,13 +110,10 @@ mod tests {
     };
 
     #[test]
-    fn legacy_grant_stops_at_eof_and_malformed_grants_are_rejected() {
+    fn malformed_grants_are_rejected() {
         assert!(grant(io::empty()).is_err());
         assert!(grant(&[0_u8][..]).is_err());
-        let Grant::Legacy(stop) = grant(&[1_u8][..]).unwrap() else {
-            panic!("expected legacy grant");
-        };
-        stop.blocking_recv().unwrap();
+        assert!(grant(&[1_u8][..]).is_err());
         let mut bytes = [2; 18];
         for len in [1, 16, 17, 18] {
             assert!(grant(io::Cursor::new(bytes[..len].to_vec())).is_err());
@@ -146,9 +128,7 @@ mod tests {
         // instance of this one test receives the v2 grant through stdin.
         const CHILD: &str = "PSVRP_TEST_CORE_JOB";
         if let Ok(nonce) = std::env::var(CHILD) {
-            let Grant::Named(mut panel) = grant(io::stdin())? else {
-                panic!("expected named grant");
-            };
+            let mut panel = grant(io::stdin())?;
             assert_eq!(panel.nonce, nonce);
             assert_eq!(panel.keepalive.is_some(), nonce.ends_with('1'));
             for action in [Action::Detach, Action::Attach, Action::Stop] {

@@ -46,8 +46,6 @@ struct VideoLayout {
     int width, height;              // Encoded canvas, one eye for VID4, SBS otherwise.
     int renderWidth, renderHeight;  // PC source per eye, possibly supersampled.
     float inner, outer;
-    bool narrowAtlas=false;
-    bool legend=false;
     bool tenBit=false;
 };
 
@@ -69,7 +67,7 @@ struct VideoMix {
     // Only mode 3 (or a square canvas with no band) can ignore alpha.
     // Decide again on repeats: passthrough and brightness are display controls.
     bool canUseOpaque(const Meta& m,const VideoLayout& v,bool hasMask) const {
-        return v.legend && m.opaqueRequested==1.f && !hasMask && !arms &&
+        return m.opaqueRequested==1.f && !hasMask && !arms &&
                m.opacity==1.f && brightness==1.f && passthrough==0.f &&
                (extended || v.width==v.height);
     }
@@ -100,59 +98,17 @@ inline ProjectedEye project(const Meta& m,const XrView& v,unsigned side,const Vi
     ProjectedEye out{v.pose,v.fov,{}};
     auto& s=out.sampling;
     s.optics=source.fov;
-    s.packing={m.focus[side].x,m.focus[side].y,video.width*(video.legend?1.f:.5f),float(video.height)};
+    s.packing={m.focus[side].x,m.focus[side].y,float(video.width),float(video.height)};
     s.crop=crop;
     // VID4's sampling density is set by the mesh. Use z for the latched FRM9 opacity.
-    s.settings={video.legend?2.f:m.uniform,float(side),video.legend?m.opacity:video.inner,video.outer};
+    s.settings={2.f,float(side),m.opacity,video.outer};
     // The VID4 mesh is defined in the original source frustum. Delegate the
     // change in viewing direction to the compositor, including on repeats.
-    if (video.legend || m.openxrRotation!=0.f) {
-        // invEye * invHead is world -> source eye. Its inverse includes cant.
-        out.pose.orientation=inverse(compose(invEye,invHead));
-        const auto f=source.fov;
-        out.fov={atanf(f.x),atanf(f.y),atanf(f.z),atanf(f.w)};
-        s.fov=f;
-        s.rotation={0,0,0,1};
-    } else {
-        const auto f=v.fov;
-        s.fov={tanf(f.angleLeft),tanf(f.angleRight),tanf(f.angleUp),tanf(f.angleDown)};
-        s.rotation=compose(invEye,compose(invHead,v.pose.orientation));
-    }
+    // invEye * invHead is world -> source eye. Its inverse includes cant.
+    out.pose.orientation=inverse(compose(invEye,invHead));
+    const auto f=source.fov;
+    out.fov={atanf(f.x),atanf(f.y),atanf(f.z),atanf(f.w)};
+    s.fov=f;
+    s.rotation={0,0,0,1};
     return out;
-}
-
-// Bound the latched FRM9 tile in the submitted eye's tangent plane. A reused
-// decoder image keeps its original tile even as the display pose changes.
-inline bool detailFov(const Push& wide,XrFovf& out,bool narrowAtlas=false) noexcept {
-    const float u=wide.packing.x/3840.f,v=wide.packing.y/3552.f;
-    const auto f=wide.fov,s=wide.optics;
-    if (wide.settings.x!=0 || !(u>=0 && u<=.75f && v>=0 && v<=.75f) ||
-        !(s.x<s.y && s.z>s.w && f.x<f.y && f.z>f.w) ||
-        !std::isfinite(f.x) || !std::isfinite(f.y) || !std::isfinite(f.z) || !std::isfinite(f.w)) return false;
-
-    // Undo only stream.vert's rotation. Roll can make any corner an extremum.
-    const auto toView=inverse(wide.rotation);
-    float left=f.y,right=f.x,up=f.w,down=f.z;
-    // VID3 keeps the old focus grid and centre, with 1.25 layer pixels per
-    // central atlas sample. The wider feathered shoulders belong to the shader.
-    constexpr auto detail=projection::narrowPlan.detail;
-    const float rx=narrowAtlas ? detail.width/(2*1.25f*7680.f) : .125f;
-    const float ry=narrowAtlas ? detail.height/(2*1.25f*7104.f) : .125f;
-    for (float x:{u+.125f-rx,u+.125f+rx}) for (float y:{v+.125f-ry,v+.125f+ry}) {
-        const auto ray=rotate(toView,{s.x+(s.y-s.x)*x,s.z+(s.w-s.z)*y,-1.f});
-        if (!(ray.z < -1e-5f)) return false;
-        const float tx=ray.x/-ray.z,ty=ray.y/-ray.z;
-        if (!std::isfinite(tx) || !std::isfinite(ty)) return false;
-        left=std::min(left,tx);
-        right=std::max(right,tx);
-        up=std::max(up,ty);
-        down=std::min(down,ty);
-    }
-    left=std::max(left,f.x);
-    right=std::min(right,f.y);
-    up=std::min(up,f.z);
-    down=std::max(down,f.w);
-    if (!(right-left>1e-5f && up-down>1e-5f)) return false;
-    out={atanf(left),atanf(right),atanf(up),atanf(down)};
-    return true;
 }

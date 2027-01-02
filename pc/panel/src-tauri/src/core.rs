@@ -29,40 +29,25 @@ struct Network {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    network: Option<Network>,
+    network: Network,
     phase: String,
     peer: Option<String>,
     stream: Option<Stream>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lab: Option<Lab>,
+    lab: Lab,
     video: Video,
-    #[serde(default)]
     private_steamvr: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    index_fusion: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fusion_preset: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fusion_presets: Option<Vec<Device>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dial: Option<Dial>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    face: Option<face::Report>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capture: Option<Capture>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    passthrough: Option<Passthrough>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    headset_setup: Option<HeadsetSetup>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wireless_adb: Option<WirelessAdb>,
+    fusion_preset: String,
+    fusion_presets: Vec<Device>,
+    dial: Dial,
+    face: face::Report,
+    capture: Capture,
+    passthrough: Passthrough,
+    headset_setup: HeadsetSetup,
+    wireless_adb: WirelessAdb,
     share_inputs: bool,
     sharing_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gestures: Option<gestures::Gestures>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    alignment: Option<Alignment>,
+    gestures: gestures::Gestures,
+    alignment: Alignment,
     #[serde(flatten)]
     audio: Audio,
     devices: Vec<Device>,
@@ -131,14 +116,17 @@ struct AnchorDetails {
     anchor: String,
     format: Option<String>,
     revision: u64,
-    universe: Option<String>,
-    origin: Option<String>,
-    anchor_from_lighthouse: Option<[f64; 12]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     center_m: Option<[f64; 3]>,
-    stations: Vec<StationDetails>,
+    stations: Vec<AnchorStation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     station_check: Option<StationCheck>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AnchorStation {
+    serial: String,
+    anchor_from_station: [f64; 12],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -161,8 +149,6 @@ struct StationDetails {
     serial: String,
     database: Option<[f64; 12]>,
     reported: Option<[f64; 12]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    anchor_from_station: Option<[f64; 12]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -249,7 +235,6 @@ impl AlignmentAction {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dial {
-    enabled: bool,
     rotation: Rotation,
     press: DialPress,
 }
@@ -320,26 +305,18 @@ struct HeadsetInput {
     held: u8,
     events: u64,
     presses: u32,
-    #[serde(default)]
-    extended: bool,
-    #[serde(default)]
     allow_input: bool,
     accessibility: Option<bool>,
     service_bound: Option<bool>,
     power_allowlisted: Option<bool>,
     can_open_by_app: Option<bool>,
     mask_enabled: Option<bool>,
-    #[serde(default)]
     home: bool,
     passthrough: Option<bool>,
-    #[serde(default)]
     arm_supported: bool,
-    #[serde(default)]
     gaze_sampling: Option<bool>,
     xr_focused: Option<bool>,
-    #[serde(default)]
     arm_active: bool,
-    #[serde(default)]
     arm_unavailable: bool,
 }
 
@@ -435,40 +412,24 @@ enum Encoder {
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
-    // All VID4 levels retain the legacy legend_plus selector.
-    scale: u16,
-    foveated: bool,
     quad_views: bool,
-    #[serde(default = "default_steamvr_sync")]
     sync_steamvr_resolution: bool,
-    #[serde(default)]
     encoder: Encoder,
-    legend_plus: bool,
-    outer: u8,
-    inner: u8,
     codec: Codec,
     preset: u8,
     render_size: u16,
     mbps: u16,
 }
 
-fn default_steamvr_sync() -> bool {
-    true
-}
-
 impl Video {
     fn valid(&self) -> bool {
-        self.legend_plus
-            && self.foveated
-            && self.scale == 200
-            && self.inner == 100
-            && (!matches!(
-                self.codec,
-                Codec::Hevc444 | Codec::HevcPlanar8 | Codec::Av1Planar8 | Codec::Av1Planar10
-            ) || self.render_size <= 3120)
+        (!matches!(
+            self.codec,
+            Codec::Hevc444 | Codec::HevcPlanar8 | Codec::Av1Planar8 | Codec::Av1Planar10
+        ) || self.render_size <= 3120)
             && matches!(
-                (self.render_size, self.outer),
-                (1728 | 1920 | 2208 | 2592, 60) | (3120 | 3480 | 4320 | 5184, 40)
+                self.render_size,
+                1728 | 1920 | 2208 | 2592 | 3120 | 3480 | 4320 | 5184
             )
             && matches!(self.preset, 1 | 3 | 5)
             && (20..=1000).contains(&self.mbps)
@@ -515,9 +476,6 @@ enum Request {
         id: String,
     },
     SetPrivateSteamvr {
-        enabled: bool,
-    },
-    SetIndexFusion {
         enabled: bool,
     },
     SetFusionPreset {
@@ -594,7 +552,7 @@ impl Payload for Status {
             && self.stream.as_ref().is_none_or(|s| {
                 s.quad_mode == QuadMode::Stereo || active.is_some_and(|v| v.quad_views)
             })
-            && self.face.as_ref().is_none_or(|face| face.settings.valid())
+            && self.face.settings.valid()
     }
 }
 
@@ -848,14 +806,6 @@ pub async fn set_private_steamvr(
 }
 
 #[tauri::command]
-pub async fn set_index_fusion(
-    core: tauri::State<'_, crate::lifecycle::Core>,
-    enabled: bool,
-) -> Result<Status, String> {
-    send(core.pid(false)?, Request::SetIndexFusion { enabled }).await
-}
-
-#[tauri::command]
 pub async fn set_fusion_preset(
     core: tauri::State<'_, crate::lifecycle::Core>,
     preset: String,
@@ -868,14 +818,7 @@ pub async fn set_dial(
     core: tauri::State<'_, crate::lifecycle::Core>,
     settings: Dial,
 ) -> Result<Status, String> {
-    send(
-        core.pid(false)?,
-        Request::SetDial(Dial {
-            enabled: true,
-            ..settings
-        }),
-    )
-    .await
+    send(core.pid(false)?, Request::SetDial(settings)).await
 }
 
 #[tauri::command]
@@ -999,10 +942,27 @@ mod tests {
     use super::*;
     use tokio::{net::windows::named_pipe::ServerOptions, runtime::Builder};
 
-    const SAMPLE: &str = concat!(
-        r#"{"ok":true,"status":{"phase":"idle","peer":null,"stream":null,"share_inputs":false,"sharing_error":null,"downlink":true,"uplink":false,"device_id":null,"devices":[],"output_id":null,"outputs":[],"mic_source":"UNPROCESSED","audio_error":null,"active_audio":null,"downlink_active":false,"uplink_active":false,"video":{"scale":200,"foveated":true,"quad_views":false,"legend_plus":true,"outer":40,"inner":100,"codec":"avc","preset":1,"render_size":5184,"mbps":600}}}"#,
-        "\n"
-    );
+    const SAMPLE: &str = include_str!("../tests/status.json");
+
+    #[test]
+    fn requires_current_core_sections() {
+        for section in [
+            "dial",
+            "capture",
+            "lab",
+            "alignment",
+            "network",
+            "gestures",
+            "headset_setup",
+            "wireless_adb",
+            "face",
+            "passthrough",
+        ] {
+            let mut sample: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+            sample["status"].as_object_mut().unwrap().remove(section);
+            assert!(serde_json::from_value::<Status>(sample["status"].clone()).is_err());
+        }
+    }
 
     #[test]
     fn commands_have_the_same_shape_as_the_core() {
@@ -1027,8 +987,6 @@ mod tests {
         use serde_json::json;
         let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
         let status = &mut raw["status"];
-        let old: Status = serde_json::from_value(status.clone()).unwrap();
-        assert!(old.network.is_none());
         status["network"] = json!({
             "adapters":[{"id":"eth","name":"LAN","addresses":["10.0.0.1","10.0.0.2"]}],
             "selected":{"id":"eth","name":"LAN"}, "active":null
@@ -1051,13 +1009,11 @@ mod tests {
     fn lab_settings_round_trip_for_defaults_and_manual_overrides() {
         use serde_json::json;
         let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
-        let old: Status = serde_json::from_value(raw["status"].clone()).unwrap();
-        assert!(old.lab.is_none());
         for (flags, gaze_steps) in [(27, 1), (0, 0), (2, 2)] {
             raw["status"]["lab"] = json!({ "flags": flags, "gaze_steps": gaze_steps });
             let status: Status = serde_json::from_value(raw["status"].clone()).unwrap();
             assert_eq!(
-                serde_json::to_value(Request::SetLab(status.lab.unwrap())).unwrap(),
+                serde_json::to_value(Request::SetLab(status.lab)).unwrap(),
                 json!({ "op": "set_lab", "flags": flags, "gaze_steps": gaze_steps })
             );
         }
@@ -1096,8 +1052,6 @@ mod tests {
     fn wireless_adb_support_is_explicit_and_commands_have_no_device_parameters() {
         use serde_json::json;
         let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
-        let old: Status = serde_json::from_value(raw["status"].clone()).unwrap();
-        assert!(old.wireless_adb.is_none());
         for enabled in [true, false] {
             assert_eq!(
                 serde_json::to_value(Request::SetAutoWirelessAdb { enabled }).unwrap(),
@@ -1140,8 +1094,6 @@ mod tests {
         use serde_json::json;
         let mut raw = serde_json::from_str::<serde_json::Value>(SAMPLE).unwrap();
         let status = &mut raw["status"];
-        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
-        assert!(legacy.alignment.is_none());
         status["alignment"] = json!({
             "enabled":true, "catalog_ready":true, "cached":false, "phase":"conflict", "message":"当前可见的锚点相互冲突。",
             "devices":2, "saved":2, "applied":false, "can_add":false,
@@ -1176,38 +1128,10 @@ mod tests {
             serde_json::to_value(live).unwrap()["alignment"],
             status["alignment"]
         );
-        // Older cores don't report station availability or headset deletion.
-        let mut previous = status["alignment"].clone();
-        for key in [
-            "external_active",
-            "can_manual",
-            "current",
-            "targets",
-            "online_stations",
-            "valid_stations",
-            "station_universe",
-            "station_source",
-            "station_status_known",
-            "catalog_ready",
-            "cached",
-            "stations",
-        ] {
-            previous.as_object_mut().unwrap().remove(key);
-        }
-        let anchor = previous["anchors"][0].as_object_mut().unwrap();
-        anchor.remove("can_delete");
-        anchor.remove("can_preview");
-        let old: Alignment = serde_json::from_value(previous).unwrap();
-        assert!(!old.anchors[0].can_preview);
-        assert!(old.current.is_none());
-        assert!(!old.can_manual && old.targets.is_empty() && old.manual.is_none());
-        assert!(!old.station_status_known && !old.anchors[0].can_delete && !old.catalog_ready);
-        assert!(!old.cached && old.stations.is_empty() && old.station_universe.is_none());
-        assert!(old.station_source.is_none() && old.anchors[1].station_summary.is_none());
         status["alignment"]["cached"] = json!(true);
         status["alignment"]["catalog_ready"] = json!(false);
         let cached: Status = serde_json::from_value(status.clone()).unwrap();
-        assert!(cached.alignment.unwrap().cached);
+        assert!(cached.alignment.cached);
         assert_eq!(
             serde_json::to_value(Request::SetAlignment { enabled: true }).unwrap(),
             json!({"op":"set_alignment","enabled":true})
@@ -1282,12 +1206,10 @@ mod tests {
         let matrix = [1., 0., 0., 1.25, 0., 1., 0., -2., 0., 0., 1., 0.5];
         let mut value = json!({
             "target":target, "anchor":"aec28acd-f404-412c-b882-05fa1158ca05",
-            "format":"calibration_v1","revision":17,
-            "universe":"18446744073709551615","origin":"LHB-1",
-            "anchor_from_lighthouse":matrix,
+            "format":"calibration_v2","revision":17,"center_m":[0.,0.,0.45],
             "stations":[
-                {"serial":"LHB-1","database":matrix,"reported":matrix},
-                {"serial":"LHB-2","database":null,"reported":matrix}
+                {"serial":"LHB-1","anchor_from_station":matrix},
+                {"serial":"LHB-2","anchor_from_station":matrix}
             ]
         });
         let details: AnchorDetails = serde_json::from_value(value.clone()).unwrap();
@@ -1303,7 +1225,7 @@ mod tests {
         });
         let details: AnchorDetails = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(details).unwrap(), value);
-        value["stations"][0]["database"] = json!([1., 2., 3.]);
+        value["stations"][0]["anchor_from_station"] = json!([1., 2., 3.]);
         assert!(serde_json::from_value::<AnchorDetails>(value).is_err());
     }
 
@@ -1312,10 +1234,10 @@ mod tests {
         use serde_json::json;
         let mut value = json!({
             "target":"af".repeat(16),"anchor":"aec28acd-f404-412c-b882-05fa1158ca05",
-            "format":"calibration_v2","revision":18,"universe":"37","origin":"LHB-1",
-            "anchor_from_lighthouse":null,"center_m":[0.25,1.8,-0.65],
+            "format":"calibration_v2","revision":18,
+            "center_m":[0.25,1.8,-0.65],
             "stations":[{
-                "serial":"LHB-1","database":null,"reported":null,
+                "serial":"LHB-1",
                 "anchor_from_station":[1.,0.,0.,-1.25,0.,1.,0.,2.,0.,0.,1.,0.5]
             }]
         });
@@ -1335,8 +1257,8 @@ mod tests {
         for (format, revision) in [(None, 0), (Some("note_v1"), 1)] {
             let details: AnchorDetails = serde_json::from_value(json!({
                 "target":"f".repeat(32), "anchor":"aec28acd-f404-412c-b882-05fa1158ca05",
-                "format":format, "revision":revision, "universe":null, "origin":null,
-                "anchor_from_lighthouse":null, "stations":[]
+                "format":format, "revision":revision,
+                 "stations":[]
             }))
             .unwrap();
             assert_eq!(details.format.as_deref(), format);
@@ -1373,19 +1295,8 @@ mod tests {
             "frames":0,"dropped":0,"fps":0.0,"encode_us":0,"gaze_active":false,
             "vrs_supported":false,"dynamic_supported":false,"hevc_supported":false
         });
-        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
-        assert!(!legacy.private_steamvr);
-        assert!(legacy.index_fusion.is_none());
-        assert!(legacy.fusion_preset.is_none() && legacy.fusion_presets.is_none());
-        assert_eq!(legacy.stream.as_ref().unwrap().steamvr_running, None);
-        assert_eq!(legacy.stream.unwrap().private_steamvr, None);
 
         for enabled in [true, false] {
-            assert_eq!(
-                serde_json::to_value(Request::SetIndexFusion { enabled }).unwrap(),
-                serde_json::json!({"op":"set_index_fusion","enabled":enabled})
-            );
-            status["index_fusion"] = enabled.into();
             status["stream"]["steamvr_running"] = enabled.into();
             status["stream"]["index_fusion"] = serde_json::json!(["matched", "ambiguous"]);
             status["stream"]["fusion_sources"] = serde_json::json!([4, null]);
@@ -1400,7 +1311,6 @@ mod tests {
                 assert_eq!(parsed.private_steamvr, enabled);
                 assert_eq!(parsed.stream.as_ref().unwrap().private_steamvr, active);
                 let result = serde_json::to_value(parsed).unwrap();
-                assert_eq!(result["index_fusion"], enabled);
                 assert_eq!(result["stream"]["steamvr_running"], enabled);
                 assert_eq!(
                     result["stream"]["fusion_sources"],
@@ -1438,7 +1348,6 @@ mod tests {
                 serde_json::to_value(request).unwrap(),
                 json!({"op":"set_fusion_preset","preset":preset})
             );
-            status["index_fusion"] = json!(preset != "off");
             status["fusion_preset"] = json!(preset);
             for active in [None, Some("test_wand")] {
                 status["stream"]["fusion_preset"] = json!(active);
@@ -1464,37 +1373,20 @@ mod tests {
             "frames":0,"dropped":0,"fps":0.0,"encode_us":0,"gaze_active":false,
             "vrs_supported":false,"dynamic_supported":false,"hevc_supported":false
         });
-        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
-        assert!(legacy.dial.is_none() && legacy.headset_setup.is_none());
-        assert!(legacy.passthrough.is_none() && legacy.capture.is_none());
-        assert!(legacy.stream.unwrap().headset_input.is_none());
         status["stream"]["headset_input"] = json!({
             "live":true, "settings":19, "paused":false, "pending":true, "failed":false,
             "focused":true, "authorized":true, "bound":true, "navigation":true,
             "rotating":true, "intercept":3, "held":2, "events":987, "presses":6
         });
-        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
-        let input = legacy.stream.unwrap().headset_input.unwrap();
-        assert!(!input.extended && input.accessibility.is_none() && input.passthrough.is_none());
-        assert!(input.power_allowlisted.is_none());
         status["stream"]["passthrough_supported"] = json!(true);
         status["capture"] = json!({"settings":5, "home":false});
         status["passthrough"] = json!({"enabled":true, "arms":false, "protect_overlay":true});
-        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
-        let saved = legacy.passthrough.unwrap();
-        assert!(
-            saved.enabled && !saved.arms && saved.protect_overlay && !saved.projection_correction
-        );
-        assert!(!saved.vrchat_osc);
         status["passthrough"]["projection_correction"] = json!(true);
         status["passthrough"]["vrchat_osc"] = json!(true);
         status["headset_setup"] = json!({
             "busy":false, "arm_sync_busy":false, "arm_sync_pending":true, "can_configure":true,
             "error":null, "arm_sync_error":null, "message":"等待头显应用确认"
         });
-        let legacy: HeadsetSetup = serde_json::from_value(status["headset_setup"].clone()).unwrap();
-        assert!(!legacy.arm_sync_needs_adb);
-        assert!(legacy.rebind.is_none());
         status["headset_setup"]["rebind"] = json!(true);
         status["headset_setup"]["arm_sync_pending"] = json!(false);
         status["headset_setup"]["arm_sync_needs_adb"] = json!(true);
@@ -1503,7 +1395,7 @@ mod tests {
             .unwrap()
             .extend(
                 json!({
-                    "extended":true,"allow_input":true,"accessibility":true,"service_bound":false,
+                    "allow_input":true,"accessibility":true,"service_bound":false,
                     "can_open_by_app":false,"mask_enabled":true,"home":true,"passthrough":null,
                     "arm_supported":true,"arm_active":false,"arm_unavailable":false,"gaze_sampling":true,
                     "xr_focused":false
@@ -1520,7 +1412,7 @@ mod tests {
         }
         for rotation in ["passthrough", "volume", "brightness"] {
             for press in ["off", "passthrough_toggle"] {
-                status["dial"] = json!({"enabled":true, "rotation":rotation, "press":press});
+                status["dial"] = json!({"rotation":rotation, "press":press});
                 let parsed: Status = serde_json::from_value(status.clone()).unwrap();
                 let result = serde_json::to_value(&parsed).unwrap();
                 assert_eq!(result["dial"], status["dial"]);
@@ -1533,8 +1425,8 @@ mod tests {
                     status["stream"]["headset_input"]
                 );
                 assert_eq!(
-                    serde_json::to_value(Request::SetDial(parsed.dial.unwrap())).unwrap(),
-                    json!({"op":"set_dial", "enabled":true, "rotation":rotation, "press":press})
+                    serde_json::to_value(Request::SetDial(parsed.dial)).unwrap(),
+                    json!({"op":"set_dial", "rotation":rotation, "press":press})
                 );
             }
         }
@@ -1557,8 +1449,6 @@ mod tests {
             "frames":0, "dropped":0, "fps":0.0, "encode_us":0, "gaze_active":false,
             "vrs_supported":false, "dynamic_supported":false, "hevc_supported":false
         });
-        let legacy: Status = serde_json::from_value(status.clone()).unwrap();
-        assert!(legacy.stream.unwrap().projection_mode.is_none());
         for saved in [false, true] {
             status["passthrough"] = json!({
                 "enabled":false, "arms":false, "protect_overlay":true, "projection_correction":saved, "vrchat_osc":!saved
@@ -1643,14 +1533,13 @@ mod tests {
             }
         }
         for size in [1728, 1920, 2208, 2592, 3120, 3480, 4320, 5184] {
-            for outer in [60, 40] {
-                let level = Video {
+            assert!(
+                Video {
                     render_size: size,
-                    outer,
                     ..video
-                };
-                assert_eq!(level.valid(), outer == if size < 3000 { 60 } else { 40 });
-            }
+                }
+                .valid()
+            );
         }
         for rate in [20, 21, 600, 1000] {
             video.mbps = rate;
@@ -1665,12 +1554,7 @@ mod tests {
         assert!(video.valid());
         let valid = serde_json::to_value(video).unwrap();
         for (field, value) in [
-            ("legend_plus", false.into()),
-            ("foveated", false.into()),
-            ("scale", 100.into()),
-            ("outer", 39.into()),
             ("render_size", 4096.into()),
-            ("inner", 99.into()),
             ("preset", 2.into()),
             ("preset", 7.into()),
         ] {
@@ -1687,13 +1571,8 @@ mod tests {
                 SAMPLE.replace("\"codec\":\"avc\",", ""),
                 SAMPLE.replace("\"codec\":\"avc\"", "\"codec\":\"vp9\""),
                 SAMPLE.replace("\"render_size\":5184,", ""),
-                SAMPLE.replace("\"render_size\":5184", "\"render_size\":1728"),
-                SAMPLE.replace("\"legend_plus\":true,", ""),
-                SAMPLE.replace("\"legend_plus\":true", "\"legend_plus\":false"),
-                SAMPLE.replace(
-                    "\"legend_plus\":true",
-                    "\"legend_plus\":true,\"narrow_focus\":true",
-                ),
+                SAMPLE.replace("\"render_size\":5184", "\"render_size\":4096"),
+                SAMPLE.replace("\"render_size\":5184", "\"render_size\":5184,\"scale\":200"),
             ] {
                 assert_eq!(
                     response::<Status>(stale.as_bytes()).await.unwrap_err(),
@@ -1718,15 +1597,14 @@ mod tests {
         video.codec = Codec::Hevc;
         video.preset = 5;
         video.render_size = 2592;
-        video.outer = 60;
         video.quad_views = true;
         let request = serde_json::to_value(Request::SetVideo(video)).unwrap();
         assert_eq!(
             request,
             serde_json::json!({
-                "op":"set_video", "scale":200, "foveated":true, "quad_views":true, "encoder":"amf",
+                "op":"set_video", "quad_views":true, "encoder":"amf",
                 "sync_steamvr_resolution":false,
-                "legend_plus":true, "outer":60, "inner":100, "codec":"hevc", "preset":5, "render_size":2592, "mbps":750
+                "codec":"hevc", "preset":5, "render_size":2592, "mbps":750
             })
         );
     }
@@ -1747,7 +1625,6 @@ mod tests {
             status["video"]["codec"] = "hevc".into();
             status["video"]["preset"] = 3.into();
             status["video"]["render_size"] = 2208.into();
-            status["video"]["outer"] = 60.into();
             let line = format!("{raw}\n");
             let saved = response::<Status>(line.as_bytes()).await.unwrap();
             let stream = saved.stream.unwrap();
@@ -1776,13 +1653,13 @@ mod tests {
             assert!(!stream.dynamic_supported);
             assert_eq!(stream.video_error.as_deref(), Some("码率调整失败"));
             assert!(stream.error.is_none());
-            raw["status"]["stream"]["active_video"]["outer"] = 60.into();
+            raw["status"]["stream"]["active_video"]["render_size"] = 2501.into();
             let line = format!("{raw}\n");
             assert_eq!(
                 response::<Status>(line.as_bytes()).await.unwrap_err(),
                 INVALID
             );
-            raw["status"]["stream"]["active_video"]["outer"] = 40.into();
+            raw["status"]["stream"]["active_video"]["render_size"] = 5184.into();
             raw["status"]["stream"]["quad_mode"] = "gaze".into();
             assert!(
                 response::<Status>(format!("{raw}\n").as_bytes())

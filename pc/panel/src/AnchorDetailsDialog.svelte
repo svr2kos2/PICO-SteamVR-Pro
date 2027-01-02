@@ -69,20 +69,12 @@
               {msg("not_recorded")}
             {/if}
           </dd>
-        {:else}
-          <dt>{msg("room_id")}</dt><dd>{info.universe ?? msg("not_recorded")}</dd>
-          <dt>{msg("origin_station")}</dt><dd>{info.origin ?? msg("not_recorded")}</dd>
         {/if}
-        {#if info.anchor_from_lighthouse || info.stations.length}
+        {#if info.stations.length}
           <dt>{msg("euler_angles")}</dt><dd data-tooltip={msg("yaw_y_pitch_x_roll_z")}>{msg("intrinsic_y_x_z")}</dd>
         {/if}
       </dl>
-      {#if info.anchor_from_lighthouse}
-        <h3>{msg("relative_transform")} <Help label={msg("relative_transform")} text={msg("lighthouse_position_m_and_orientation_in_anchor")}/></h3>
-        <div class="card">
-          <PoseRow source={msg("lighthouse_anchor")} matrix={info.anchor_from_lighthouse}/>
-        </div>
-      {:else if !anchor.saved}
+      {#if !anchor.saved}
         <p>{msg("link_alignment_to_record_transforms_and_stations")}</p>
       {/if}
       {#if compare && info.station_check}
@@ -118,27 +110,15 @@
       {/if}
       {#if info.stations.length || anchor.saved}
         <h3>{msg("station_poses")} <span>{msg("total")} {info.stations.length} {msg("units")}</span>
-          <Help label={msg("station_poses")} text={info.format === "calibration_v2"
-            ? msg("station_poses_relative_to_anchor_restoration_combines")
-            : msg("saved_lighthouse_position_m_and_orientation_historical")}/>
+          <Help label={msg("station_poses")} text={msg("station_poses_relative_to_anchor_restoration_combines")}/>
         </h3>
         {#if !info.stations.length}<p>{msg("no_station_coordinates_at_save")}</p>{/if}
         {#each info.stations as station (station.serial)}
           <div class="card">
             <div class="serial">
               <strong>{station.serial}</strong>
-              {#if info.origin === station.serial}<span>{msg("origin_station")}</span>{/if}
             </div>
-            {#if info.format === "calibration_v2"}
-              {#if station.anchor_from_station}
-                <PoseRow source={msg("station_anchor")} matrix={station.anchor_from_station}/>
-              {:else}
-                <p class="missing">{msg("relative_pose_missing")}</p>
-              {/if}
-            {:else}
-              {#if station.reported}<PoseRow source={msg("driver_at_save")} matrix={station.reported}/>{/if}
-              {#if station.database}<PoseRow source={msg("historical_database")} matrix={station.database}/>{/if}
-            {/if}
+            <PoseRow source={msg("station_anchor")} matrix={station.anchor_from_station}/>
           </div>
         {/each}
       {/if}
@@ -171,7 +151,6 @@
   dl { display: grid; grid-template-columns: 84px 1fr; gap: 7px }
   dd { margin: 0; user-select: text }
   .version, .center { display: flex; flex-wrap: wrap; gap: 5px 18px }
-  p.missing { margin: 10px 14px }
   .version span + span { color: var(--secondary) }
   h3 { margin-top: 16px; font-size: 15px }
   p { margin-top: 5px }
@@ -189,5 +168,4 @@
     .offsets { margin-left: 0; width: 100% }
   }
   .serial { padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--inset-bg) }
-  .serial span { font-size: 12px; color: var(--success); background: var(--success-bg); border-radius: 5px; padding: 1px 6px; white-space: nowrap }
 </style>

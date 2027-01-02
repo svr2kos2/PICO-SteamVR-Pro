@@ -6,7 +6,6 @@ use super::Control;
 pub(crate) enum Policy {
     #[default]
     Unavailable,
-    Fixed,
     Live(bool),
 }
 
@@ -18,7 +17,7 @@ impl Policy {
     pub fn offer(self) -> u8 {
         match self {
             Self::Unavailable => 0,
-            Self::Fixed | Self::Live(true) => 1,
+            Self::Live(true) => 1,
             Self::Live(false) => 2,
         }
     }
@@ -72,9 +71,7 @@ impl SpatialSync {
     }
 
     pub fn off_message(&self) -> &'static str {
-        if self.policy == Policy::Fixed {
-            "已撤销对齐。旧版头显仍在同步锚点，重新连接后停止同步。"
-        } else if self.changing() {
+        if self.changing() {
             "正在停止头显锚点同步。"
         } else {
             ""
@@ -263,25 +260,5 @@ mod tests {
         assert_eq!(s.next_packet().unwrap()[7], 0);
         assert!(s.confirm(false));
         assert!(!s.confirm(false));
-    }
-
-    #[test]
-    fn fixed_client_drops_poses_locally_without_writing_unknown_packets() {
-        let c = Arc::new(Control::default());
-        let session = c.start(None, Policy::Fixed, false, true);
-        let r = snapshot(1);
-        catalog::install_for_test(&c, &r, entry(r.visible[0].0));
-        c.switch(false);
-        c.report_at(r.clone(), [0.; 3]);
-        assert!(c.status(false).message.contains("旧版头显"));
-        assert!(c.take_request().is_none());
-        c.switch(true);
-        assert!(!c.status(true).anchors[0].visible);
-        c.report_at(r, [0.; 3]);
-        assert!(c.status(true).anchors[0].visible);
-        assert!(c.take_request().is_none());
-        c.switch(false);
-        session.disconnect();
-        assert!(c.status(false).message.is_empty());
     }
 }

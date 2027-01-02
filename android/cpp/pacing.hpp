@@ -17,8 +17,8 @@ constexpr int layerProfile(Trial t,int segment) {
 constexpr int64_t standardWindowNs=5000000;
 constexpr int64_t tightWindowNs=2000000;
 
-constexpr Mode defaultMode(bool narrowAtlas,int fps) {
-    return narrowAtlas && fps==90 ? Mode::Balanced : Mode::Original;
+constexpr Mode defaultMode(int fps) {
+    return fps==90 ? Mode::Balanced : Mode::Original;
 }
 
 // Each method is exercised twice within one uninterrupted 90 Hz stream.

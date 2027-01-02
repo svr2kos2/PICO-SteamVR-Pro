@@ -40,6 +40,10 @@ impl Cache {
                             && d.target.bytes().all(|c| c.is_ascii_hexdigit())
                             && d.anchor.len() == 36
                             && d.anchor.is_ascii()
+                            && matches!(
+                                d.format.as_deref(),
+                                None | Some("note_v1" | "calibration_v2")
+                            )
                             && d.stations.len() <= 128
                     })
             })
@@ -67,7 +71,7 @@ impl Cache {
         s.cached = !rows.is_empty();
         for row in rows.iter() {
             let d = &row.details;
-            let saved = d.center_m.is_some() || d.anchor_from_lighthouse.is_some();
+            let saved = d.center_m.is_some();
             s.saved += usize::from(saved);
             s.anchors.push(Anchor {
                 target: d.target.clone(),
@@ -78,7 +82,7 @@ impl Cache {
                 live_stations: d
                     .stations
                     .iter()
-                    .filter(|b| b.reported.is_some() || b.anchor_from_station.is_some())
+                    .filter(|b| b.anchor_from_station.is_some())
                     .count(),
                 ..Default::default()
             });
@@ -97,7 +101,7 @@ mod tests {
     #[test]
     fn while_waiting_for_reconnect_only_station_status_remains_live() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, Policy::Fixed, false, true);
+        let session = c.start(None, Policy::Live(true), false, true);
         let r = snapshot(1);
         let key = r.visible[0].0;
         catalog::install_for_test(&c, &r, entry(key));
@@ -131,7 +135,7 @@ mod tests {
         p.name = "书房".into();
         {
             let c = Arc::new(Control::new(path.clone()));
-            let _session = c.start(None, Policy::Fixed, false, true);
+            let _session = c.start(None, Policy::Live(true), false, true);
             catalog::install_for_test(&c, &r, p);
             c.report(r.clone());
             assert!(!c.status(true).cached);
@@ -153,7 +157,7 @@ mod tests {
             c.action(Action::Rename, Some(&key.target()), Some("拒绝"))
                 .is_err()
         );
-        let session = c.start(None, Policy::Fixed, false, true);
+        let session = c.start(None, Policy::Live(true), false, true);
         assert!(c.status(true).cached);
         assert!(c.state.lock().unwrap().catalog.find(key).is_none());
         assert!(c.take_request().is_none());

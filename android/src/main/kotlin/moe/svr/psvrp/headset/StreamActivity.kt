@@ -48,8 +48,8 @@ private class SessionProblem(val reason: Int) : IllegalStateException("Headset e
 @Suppress("unused") // Private methods below are also called from the native OpenXR worker.
 class StreamActivity : Activity() {
     private external fun render(predictionMs: Int, probe: Boolean, gaze: Boolean, hands: Boolean, width: Int, height: Int,
-                                renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, narrowAtlas: Boolean, legend: Boolean, tenBit: Boolean,
-                                fps: Int, timingPath: String?, comparePairs: Boolean, compareThreshold: Boolean,
+                                renderWidth: Int, renderHeight: Int, inner: Int, outer: Int, tenBit: Boolean,
+                                fps: Int, timingPath: String?,
                                 compareLayers: Int, controls: Boolean, face: Boolean)
     private external fun renderAnchor(id: ByteArray, stations: FloatArray, serials: Array<String>)
     @Volatile private var previewSession: PreviewSessions.Session? = null
@@ -170,13 +170,12 @@ class StreamActivity : Activity() {
                         progress.setText(R.string.reconnecting)
                         requireViewById<View>(R.id.progress_bar).visibility = View.VISIBLE
                     }
-                    val offer = video.negotiate(anchors, resumable, resumeId, allowCrown,
-                        liveAnchors = granted, face = allowFace)
+                    val offer = video.negotiate(anchors, resumeId, allowCrown, allowFace)
                     runOnUiThread { progress.setText(R.string.starting_video) }
                     val layout = requireNotNull(offer.layout)
-                    val gaze = layout.eyeTracking && !forceCenter &&
+                    val gaze = !forceCenter &&
                         allow(video, EYE_PERMISSION, REQUEST_EYE, eyeDecision)
-                    val hands = offer.version?.hands == true && !skipHands &&
+                    val hands = offer.features?.hands == true && !skipHands &&
                         allow(video, HAND_PERMISSION, REQUEST_HAND, handDecision)
                     if (anchors && offer.switchableAnchors) {
                         // Instance extensions must be selected before the first frame.
@@ -209,32 +208,29 @@ class StreamActivity : Activity() {
                     }
                     // BD requires the OS recording permission even in DEFAULT mode.
                     // No microphone source is authorized by this branch.
-                    val face = allowFace && offer.version?.face == true
+                    val face = allowFace && offer.features?.face == true
                     if (face && allow(video, FACE_PERMISSION, REQUEST_FACE, faceDecision))
                         allow(video, Manifest.permission.RECORD_AUDIO, REQUEST_MIC, micDecision)
                     if (closed || isFinishing || (resuming && generation != wake.generation)) return@attempt
-                    if (layout.eyeTracking && probe && forceCenter) sweep = createFocusSweep()
+                    if (probe && forceCenter) sweep = createFocusSweep()
                     Log.i(TAG, "Eye input enabled=$gaze forceCenter=${forceCenter && sweep == null}")
                     Log.i(TAG, "Hand input enabled=$hands")
                     System.loadLibrary("psvrp_headset")
-                    if (offer.version?.setup == true) video.handshake = checkNotNull(crown).prepare()
+                    if (offer.features?.setup == true) video.handshake = checkNotNull(crown).prepare()
                     // Only an explicitly armed, one-session debug comparison. No timing
                     // collection or profile changes on ordinary launches or reconnect.
-                    val diagnostic = !resuming && debug && (layout.narrowAtlas || layout.legend) && offer.config.fps == 90
+                    val diagnostic = !resuming && debug && offer.config.fps == 90
                     val layers = if (diagnostic && !probe) intent.getIntExtra("compareLayers", 0)
                         .takeIf { it in 1..2 } ?: 0 else 0
-                    val pairTest = diagnostic && layout.narrowAtlas && layers == 0
-                    val threshold = pairTest && intent.getBooleanExtra("comparePairWindow", false)
-                    val pairs = pairTest && !threshold && File(filesDir, "xr-pairs.once").delete()
-                    val timing = if (diagnostic && (layers != 0 || threshold || pairs || File(filesDir, "xr-timing.once").delete())) {
+                    val timing = if (diagnostic && (layers != 0 || File(filesDir, "xr-timing.once").delete())) {
                         video.enableTiming(filesDir)
                         File(filesDir, "pick.csv").absolutePath
                     } else null
                     deadline = System.nanoTime() + 100_000_000_000L
                     runOnUiThread { progress.setText(R.string.waiting_video) }
                     render(prediction, probe, gaze, hands, offer.config.width, offer.config.height,
-                        layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.narrowAtlas, layout.legend, layout.codec.tenBit,
-                        offer.config.fps, timing, pairs, threshold, layers, offer.version?.controls == true, face)
+                        layout.renderWidth, layout.renderHeight, layout.inner, layout.outer, layout.codec.tenBit,
+                        offer.config.fps, timing, layers, offer.features?.controls == true, face)
                 }
             } catch (_: Stream.HostStopped) {
                 Log.i(TAG, "Session cancelled by PC")
@@ -560,11 +556,6 @@ class StreamActivity : Activity() {
             it.audio.setPresentation(state)
             runOnUiThread { if (it === client) crown?.refresh(blur = !focused) }
         }
-    }
-
-    private fun openDecoder(surface: Surface) {
-        target = surface
-        if (!closed) checkNotNull(client).start(surface)
     }
 
     private fun onStereoSurfaces(left: Surface, right: Surface) {

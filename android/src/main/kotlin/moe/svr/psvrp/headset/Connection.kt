@@ -3,11 +3,9 @@ package moe.svr.psvrp.headset
 import moe.svr.psvrp.headset.protocol.END1
 import moe.svr.psvrp.headset.protocol.Stream
 import java.io.DataInputStream
-import java.io.EOFException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.SocketException
 
 internal const val STREAM_PORT = 9944
 private const val RSM1 = 0x52534d31
@@ -34,23 +32,10 @@ internal fun lanAddress(host: String, port: Int): InetSocketAddress {
 internal class Connection(host: String, port: Int) {
     val address = lanAddress(host, port)
 
-    class NoReply : EOFException("Host closed before sending a video offer")
-
-    /** Null is permitted only for a legacy host closing on NEW1 before the first reply byte. */
-    fun session(input: DataInputStream, output: OutputStream, resumeId: ByteArray?): ByteArray? {
+    fun session(input: DataInputStream, output: OutputStream, resumeId: ByteArray?): ByteArray {
         if (resumeId == null) {
             output.write("NEW1".toByteArray(Charsets.US_ASCII))
             output.flush()
-            input.mark(1)
-            val first = try {
-                input.read()
-            } catch (error: SocketException) {
-                // Android can report either ECONNRESET or "Connection reset".
-                if (error.message?.contains("reset", ignoreCase = true) != true) throw error
-                return null
-            }
-            if (first < 0) return null
-            input.reset()
         } else {
             require(resumeId.size == RESUME_ID_BYTES && resumeId.any { it != 0.toByte() })
             output.write("RSM1".toByteArray(Charsets.US_ASCII) + resumeId)
@@ -69,17 +54,9 @@ internal class Connection(host: String, port: Int) {
         return issued
     }
 
-    fun negotiate(input: DataInputStream, output: OutputStream, version: Stream.Version): Stream.Offer {
-        output.write(version.name.toByteArray(Charsets.US_ASCII))
+    fun negotiate(input: DataInputStream, output: OutputStream, features: Stream.Features): Stream.Offer {
+        output.write(features.packet())
         output.flush()
-        // Older cores close on unknown requests. Never downgrade on a timeout,
-        // an explicit END1, or a malformed or truncated response.
-        if (version != Stream.Version.PSP3) {
-            input.mark(1)
-            val first = try { input.read() } catch (_: SocketException) { -1 }
-            if (first < 0) throw NoReply()
-            input.reset()
-        }
-        return Stream.Offer.live(input, output, version)
+        return Stream.Offer.live(input, output, features)
     }
 }

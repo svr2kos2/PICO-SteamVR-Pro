@@ -180,7 +180,6 @@ function Invoke-QuadProbe($Info,[string]$Label,[int]$Timeout){
             Wait-QuadTier $before $RenderSize
             $next=$saved.video.PSObject.Copy()
             $next.render_size=$SwitchTo
-            $next.outer=if($SwitchTo -lt 3000){60}else{40}
             $null=Invoke-QuadControl $core set_video $next
             Wait-QuadTier $before $SwitchTo
             Complete-QuadProgram $before 'before' $Timeout
@@ -207,7 +206,6 @@ if(!$Headset){
 if ($saved.stream.phase -ne 'listening' -or (Get-Process vrserver,vrmonitor,vrcompositor -ErrorAction SilentlyContinue)){
     throw 'Requires idle PSVRP listener and SteamVR stopped.'
 }
-if(!$TextureApi -and !$saved.video.foveated){throw 'Enable and save foveated encoding before testing.'}
 $log="$root/session-$(Get-Date -Format yyyyMMdd-HHmmssff)"
 $private="$log/local"
 $null=New-Item -Path "$private/openvr","$private/PSVRP-Pro" -ItemType Directory -Force
@@ -219,25 +217,45 @@ $paths=Get-Content "$env:LOCALAPPDATA/openvr/openvrpaths.vrpath" -Raw |ConvertFr
 $saved.video.quad_views=[bool]$Integration
 if(!$Headset){
     $saved.video.render_size=$RenderSize
-    $saved.video.outer=if($RenderSize -lt 3000){60}else{40}
     $saved.video.codec=$Codec
     $saved.video.mbps=180
     $saved.video.preset=1
 }
 $ext=if($Codec -eq 'avc'){'h264'}else{'h265'}
 @{share_inputs=$false;private_steamvr=$true}|ConvertTo-Json|Set-Content "$private/PSVRP-Pro/settings-v1.json" -Encoding utf8
-@{downlink=$false;uplink=$false;device_id=$null;output_id=$null}|ConvertTo-Json|Set-Content "$private/PSVRP-Pro/audio-v1.json" -Encoding utf8
+@{downlink=$false;uplink=$false;device_id=$null;output_id=$null;mic_source='UNPROCESSED'}|ConvertTo-Json|Set-Content "$private/PSVRP-Pro/audio-v1.json" -Encoding utf8
 $saved.video|ConvertTo-Json -Depth 5|Set-Content "$private/PSVRP-Pro/video-v1.json" -Encoding utf8
 $info=[Diagnostics.ProcessStartInfo]::new("$root/psvrp-core.exe",'serve --managed')
 $info.Environment['LOCALAPPDATA']=(Resolve-Path $private).Path
 if($Timing){$info.Environment['PSVRP_TIMING_PROBE']='1'}
 $info.RedirectStandardInput=$true
+# Match the panel's managed startup. Keep the job open until the isolated core stops.
+if (-not ('QuadProbeJob' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class QuadProbeJob {
+    [DllImport("kernel32.dll", EntryPoint="CreateJobObjectW", ExactSpelling=true, CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern SafeFileHandle Create(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", EntryPoint="AssignProcessToJobObject", SetLastError=true)]
+    public static extern bool Assign(SafeFileHandle job, SafeProcessHandle process);
+}
+"@
+}
+$nonce=[Security.Cryptography.RandomNumberGenerator]::GetBytes(16)
+$token=[Convert]::ToHexString($nonce).ToLowerInvariant()
+$job=[QuadProbeJob]::Create([IntPtr]::Zero,"Local\PSVRP.Pro.Core.Job.$token")
+if($job.IsInvalid){throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())}
 $null=Invoke-QuadControl $panelCore stop_stream
 try{
     $null=Wait-QuadPhase $panelCore idle
     $core=Start-QuadProgram $info
     try {
-        $core.StandardInput.BaseStream.WriteByte(1)
+        if(![QuadProbeJob]::Assign($job,$core.SafeHandle)){
+            throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+        $core.StandardInput.BaseStream.Write([byte[]](@(2)+$nonce+@(0)),0,18)
         $core.StandardInput.BaseStream.Flush()
         $ready=$core.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(6)).GetAwaiter().GetResult()
         if($ready -notlike 'READY *'){throw 'Test core did not start.'}
@@ -349,15 +367,21 @@ try{
     }finally{
         try{
             if(!$core.HasExited){
-                $null=Invoke-QuadControl $core stop_stream
-                $null=Wait-QuadPhase $core idle 25
+                try {
+                    $null=Invoke-QuadControl $core stop_stream
+                    $null=Wait-QuadPhase $core idle 25
+                } finally {
+                    $null=Invoke-QuadControl $core panel_owner ([pscustomobject]@{nonce=$token;action='stop'})
+                }
             }
         }finally{
             $core.StandardInput.Close()
-            if($core.WaitForExit(12000)){$core.StandardError.ReadToEnd()|Set-Content "$log/core.log"}
+            if(!$core.WaitForExit(12000)){$core.Kill();$core.WaitForExit()}
+            $core.StandardError.ReadToEnd()|Set-Content "$log/core.log"
         }
     }
 }finally{
+    $job.Dispose()
     if(!$panelCore.HasExited -and (Invoke-QuadControl $panelCore).stream.phase -eq 'idle'){
         $null=Invoke-QuadControl $panelCore start_stream
         $null=Wait-QuadPhase $panelCore listening

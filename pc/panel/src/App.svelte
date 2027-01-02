@@ -50,9 +50,9 @@
   let switching = $state(false);
   let streamError = $state("");
   const settingCommands = {
-    share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr", index_fusion: "set_index_fusion",
+    share_inputs: "set_input_sharing", private_steamvr: "set_private_steamvr",
   };
-  let settingErrors = $state({ share_inputs: "", private_steamvr: "", index_fusion: "" });
+  let settingErrors = $state({ share_inputs: "", private_steamvr: "", fusion_preset: "" });
   const wirelessAdb = $derived(core?.wireless_adb);
   let wirelessAdbError = $state("");
   let independent = $state<boolean | null>(null);
@@ -140,7 +140,7 @@
     if (core?.share_inputs !== value.share_inputs) settingErrors.share_inputs = "";
     if (core?.private_steamvr !== value.private_steamvr) settingErrors.private_steamvr = "";
     if (core?.wireless_adb?.automatic !== value.wireless_adb?.automatic) wirelessAdbError = "";
-    if (core?.index_fusion !== value.index_fusion || core?.fusion_preset !== value.fusion_preset) settingErrors.index_fusion = "";
+    if (core?.fusion_preset !== value.fusion_preset) settingErrors.fusion_preset = "";
     if (core?.alignment?.phase !== value.alignment?.phase || core?.phase !== value.phase) alignmentError = "";
     if (core?.phase !== value.phase) faceError = dialError = passthroughError = "";
     const newSession = core?.phase !== value.phase || core?.peer !== value.peer;
@@ -163,7 +163,7 @@
     if (manual) {
       clearMessage();
       streamError = "";
-      settingErrors = { share_inputs: "", private_steamvr: "", index_fusion: "" };
+      settingErrors = { share_inputs: "", private_steamvr: "", fusion_preset: "" };
       wirelessAdbError = "";
       alignmentError = "";
       gestureError = "";
@@ -253,7 +253,7 @@
     }
   }
 
-  async function saveSetting(key: keyof typeof settingCommands, preset?: string) {
+  async function saveSetting(...[key, preset]: [keyof typeof settingCommands] | ["fusion_preset", string]) {
     if (saving || switching || !core) return;
     switching = true;
     ++ticket;
@@ -261,7 +261,7 @@
     settingErrors[key] = "";
     try {
       // Keep the last confirmed value until the core has persisted the change.
-      const updated = preset === undefined
+      const updated = key !== "fusion_preset"
         ? await invoke<Snapshot>(settingCommands[key], { enabled: !core[key] })
         : await invoke<Snapshot>("set_fusion_preset", { preset });
       applySnapshot(updated);
@@ -645,7 +645,7 @@
       {#if core}
         <InputSettings {core} error={gestureError} {dialError} {faceError} busy={saving || switching} edit={editInput}
           {showSection}
-          fusionError={settingErrors.index_fusion} setFusion={preset => saveSetting("index_fusion", preset)} />
+          fusionError={settingErrors.fusion_preset} setFusion={preset => saveSetting("fusion_preset", preset)} />
       {:else}
         {@render offlineNotice(msg("loading_input_settings"))}
       {/if}
@@ -662,8 +662,6 @@
       {:else if core.alignment}
         <AlignmentSettings alignment={core.alignment} session={core.phase} {steamVrRunning} privateMode={steamVr.active ?? steamVr.saved}
           busy={saving || switching} error={alignmentError} edit={editAlignment} {readDetails}/>
-      {:else}
-        <div class="notice" role="status"><CircleAlert size={17}/>{msg("update_the_desktop_app_for_spatial_alignment")}</div>
       {/if}
     </section>
   {:else if page === "settings"}

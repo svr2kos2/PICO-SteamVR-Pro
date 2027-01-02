@@ -20,7 +20,6 @@ class Bridge {
         uint64_t ns{};
         Gaze ray{};
         bool dynamic{};
-        pvr1::Crop crop[2]{{1440,1332},{1440,1332}};
         Region region[2]{};
         XrFovf fov[4]{};
     } recent[8]{};
@@ -135,10 +134,7 @@ public:
         for(unsigned i=0;i<2;i++) {
             info.fov[i]=views[i].fov;
             auto& region=info.region[i];
-            if(!render) {
-                if(info.ns)info.crop[i]=legacyCrop(region);
-                region={info.crop[i].x/3840.f,info.crop[i].y/3552.f,.25f,.25f};
-            } else if(!info.ns) {
+            if(!info.ns) {
                 // Head-forward generally does not pass through the centre
                 // of either asymmetric/canted eye's projection.
                 constexpr float forward[]={0,0,-1};
@@ -230,7 +226,7 @@ private:
         frame.tick=GetTickCount64();
         frame.gazeNs=match->ns;
         if(exact){
-            std::copy_n(match->crop,2,frame.crop);
+            frame.crop[0]=frame.crop[1]={};
             std::copy_n(match->region,2,frame.region);
         } else {
             // Motion of an inset alone does not prove eye tracking. The

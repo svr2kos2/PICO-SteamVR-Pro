@@ -16,29 +16,7 @@ static constexpr bool matches(const pvr1::VideoConfig& video, Size wide, Size de
            g.detail.width == detail.width && g.detail.height == detail.height;
 }
 
-// 50%, 100%, 200% with 100% center and the UI's 33% (333 per mille).
-// The 50% inset height is exactly 444, so the tie must round up to 448.
-static_assert(matches({1920,1776,1920,888,1000,333,1,0}, {640,592}, {480,448}));
-static_assert(matches({3840,3552,3840,1776,1000,333,1,1}, {1280,1184}, {960,888}));
-static_assert(matches({7680,7104,7680,3552,1000,333,1,3}, {2560,2368}, {1920,1776}));
-
-// Project Wingman packs the two wide views followed by both insets.
-constexpr auto packed = geometry({1920,1776,1920,888,1000,333,1,0});
-static_assert(packed.strip().width == 2240 && packed.strip().height == 592);
-static_assert(packed.left(0) == 0 && packed.left(1) == 640);
-static_assert(packed.left(2) == 1280 && packed.left(3) == 1760);
-static_assert(packed.left(3) + packed.detail.width == packed.strip().width);
-
-// Minimum settings, intermediate independent sliders, capped supersampling.
-static_assert(matches({960,888,720,336,750,250,5,0}, {240,224}, {184,168}));
-static_assert(matches({4800,4440,5040,2328,870,410,3,1}, {1968,1824}, {1048,968}));
-static_assert(matches({7680,7104,7680,3552,1000,667,1,3}, {5120,4736}, {1920,1776}));
-static_assert(matches({7680,7104,7680,3552,1000,670,1,3}, {5144,4760}, {1920,1776}));
-
-// Uniform video and inconsistent packet dimensions must not advertise four views.
-static_assert(matches(pvr1::default_video, {}, {}));
-static_assert(matches({3840,3552,7680,3552,1000,1000,1,1}, {}, {}));
-static_assert(matches({3840,3552,3840,1784,1000,333,1,1}, {}, {}));
+static_assert(matches({}, {}, {}));
 constexpr pvr1::VideoConfig legend{5184,5184,2176,3136,1000,400,1,11};
 static_assert(matches(legend,{2072,2072},{1728,1728}));
 static_assert(matches({1728,1728,896,1408,1000,600,1,27},{1040,1040},{576,576}));
@@ -101,7 +79,8 @@ static void quadProjections() {
     assert(writer.connect(pid,true));
     auto& q=*writer.data;
     q.owner=pid;
-    q.video={1920,1776,1920,888,1000,333,1,3};
+    q.video=legend;
+    q.activeRender=legend.render_width;
     q.rotation[0][3]=q.rotation[1][3]=1.f;
     Bridge layer;
     q.signature=0x32515650;
@@ -171,9 +150,9 @@ static void submittedProjections() {
     q.owner=pid;
     q.rotation[0][3]=q.rotation[1][3]=1;
     q.signature=signature;
-    for(bool atlas:{false,true}){
-        q.video=atlas?pvr1::VideoConfig{1920,1776,1920,888,1000,333,1,3}:legend;
-        q.activeRender=atlas?0:legend.render_width;
+    {
+        q.video=legend;
+        q.activeRender=legend.render_width;
         Bridge layer;
         assert(layer.open(pid));
         XrView v[4]{};
@@ -216,8 +195,8 @@ static void submittedProjections() {
             assert(std::abs(r.x-uv(submitted[2].fov.angleLeft))<1e-6f);
             assert(std::abs(r.x+r.width-uv(submitted[2].fov.angleRight))<1e-6f);
             assert(std::abs(r.y-uv(-submitted[2].fov.angleUp))<1e-6f);
-            assert(r.width>(atlas?.25f:.34f) && validProjection(copy,copy.render));
-            assert(copy.crop[0].x==appProjection.x && legacyCrop(r).valid());
+            assert(r.width>.34f && validProjection(copy,copy.render));
+            assert(copy.crop[0].x==appProjection.x);
             auto malformed=copy;
             malformed.crop[1]={};
             assert(!validProjection(malformed,copy.render));
@@ -428,7 +407,7 @@ static void liveRecommendations() {
         assert(!bad.open(pid));
         assert(!applicationGeometry(geometry(q.video),invalid).wide.width);
     }
-    assert(!applicationGeometry(packed,5184).wide.width);
+    assert(!applicationGeometry({},5184).wide.width);
     std::puts("Live recommendations 3120 -> 5184, all tiers, concurrent old/new applications passed");
 }
 

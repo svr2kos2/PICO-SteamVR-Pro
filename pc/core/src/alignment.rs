@@ -718,7 +718,6 @@ mod tests {
             request: 0,
             result: 0,
             created: [0; 16],
-            multi: true,
             visible: (1..=n)
                 .map(|i| {
                     (
@@ -877,7 +876,7 @@ mod tests {
     #[test]
     fn live_station_deltas_only_appear_for_the_requested_visible_anchor() {
         let c = Arc::new(Control::default());
-        let session = c.start(None, Policy::Fixed, false, true);
+        let session = c.start(None, Policy::Live(true), false, true);
         let report = snapshot(2);
         let key = report.visible[0].0;
         let mut p = entry(key);
@@ -982,7 +981,7 @@ mod tests {
         c.report(snapshot(1));
         drop(session);
         assert!(c.state.lock().unwrap().last.is_none());
-        let _s = c.start(None, Policy::Fixed, false, true);
+        let _s = c.start(None, Policy::Live(true), false, true);
         let r = snapshot(1);
         catalog::install_for_test(&c, &r, entry(r.visible[0].0));
         assert_eq!(c.status(true).phase, "blocked");

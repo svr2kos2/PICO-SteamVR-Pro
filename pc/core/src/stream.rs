@@ -314,8 +314,6 @@ impl Shared {
         self.preferences.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn save_preferences(&self, update: impl FnOnce(&mut Preferences)) -> Result<(), String> {
-        // Serialize the first APK migration with panel edits. Video readers
-        // keep seeing the old snapshot until the atomic rename completes.
         let path = self.preference_file.lock().unwrap();
         let mut next = self.preferences().clone();
         update(&mut next);
@@ -334,29 +332,17 @@ impl Shared {
             let mut next = initial.unwrap_or_default();
             let prefs = self.preferences();
             next.remap(prefs.dial);
-            next.configure(prefs.capture);
+            next.configure(Some(prefs.capture));
             next
         });
-        let inherited = link.as_mut().and_then(dial::Link::inherit);
         // Only a fully admitted socket can reach here. Trigger an immediate
         // non-blocking arm-flag sync if ADB is already connected.
         if let Some(target) = self.setup_target(link.as_ref()) {
             let _ = self.setup.sync_arms(target, false);
         }
-        drop(link);
-        self.inherit_capture(inherited);
-    }
-    fn inherit_capture(&self, capture: Option<Capture>) {
-        if let Some(capture) = capture
-            && let Err(e) = self.save_preferences(|p| {
-                p.capture.get_or_insert(capture);
-            })
-        {
-            eprintln!("Cannot save initial headset controls: {e}");
-        }
     }
     fn receive_headset(&self, sample: dial::Sample) -> io::Result<()> {
-        let inherited = {
+        {
             let mut link = self.headset();
             let link = link.as_mut().ok_or(io::ErrorKind::InvalidData)?;
             link.receive(sample, Instant::now())?;
@@ -365,9 +351,7 @@ impl Shared {
             if let Some(target) = self.setup_target(Some(link)) {
                 self.setup.poll_arms(target);
             }
-            link.inherit()
-        };
-        self.inherit_capture(inherited);
+        }
         Ok(())
     }
     fn setup_target(&self, link: Option<&dial::Link>) -> Option<setup::Target> {
@@ -452,7 +436,7 @@ impl Shared {
                 rotation_supported: true,
                 passthrough_supported: caps.controls,
                 vrs_supported: caps.vrs,
-                dynamic_supported: caps.dynamic,
+                dynamic_supported: true,
                 hevc_supported: caps.hevc,
                 av1_supported: caps.av1,
                 ten_bit_supported: caps.ten_bit,
@@ -574,8 +558,7 @@ impl Controller {
     pub fn dial(&self) -> Dial {
         self.shared.preferences().dial
     }
-    pub fn save_dial(&mut self, mut next: Dial) -> Result<(), String> {
-        next.enabled = true;
+    pub fn save_dial(&mut self, next: Dial) -> Result<(), String> {
         self.save_preferences(|prefs| prefs.dial = next)?;
         if let Some(link) = self.shared.headset().as_mut() {
             link.remap(next);
@@ -583,10 +566,10 @@ impl Controller {
         Ok(())
     }
     pub fn capture(&self) -> Capture {
-        self.shared.preferences().capture.unwrap_or_default()
+        self.shared.preferences().capture
     }
     fn edit_capture(&mut self, edit: impl FnOnce(&mut Capture)) -> Result<(), String> {
-        self.save_preferences(|p| edit(p.capture.get_or_insert_default()))?;
+        self.save_preferences(|p| edit(&mut p.capture))?;
         if let Some(link) = self.shared.headset().as_mut() {
             link.configure(Some(self.capture()));
         }
@@ -673,9 +656,6 @@ impl Controller {
     pub fn private_steamvr(&self) -> bool {
         self.shared.preferences().private_steamvr
     }
-    pub fn index_fusion(&self) -> bool {
-        self.shared.preferences().index_fusion
-    }
     pub fn fusion_preset(&self) -> String {
         self.shared.preferences().fusion_preset().to_owned()
     }
@@ -745,9 +725,6 @@ impl Controller {
     }
     pub fn save_private_steamvr(&mut self, enabled: bool) -> Result<(), String> {
         self.save_preferences(|prefs| prefs.private_steamvr = enabled)
-    }
-    pub fn save_index_fusion(&mut self, enabled: bool) -> Result<(), String> {
-        self.save_fusion_preset(if enabled { "auto" } else { "off" }.to_owned())
     }
     pub fn save_fusion_preset(&mut self, preset: String) -> Result<(), String> {
         if preset != "off" && self.private_steamvr() {
@@ -1097,10 +1074,9 @@ impl HeadsetPacket {
                     _ => Err(io::ErrorKind::InvalidData.into()),
                 }
             }
-            b"XHI1" | b"XHI2" => dial::Sample::read(input, packet[3] == b'2').map(Self::Dial),
+            b"XHI2" => dial::Sample::read(input).map(Self::Dial),
             b"XAL1" => alignment::Inventory::read(input).map(Self::Catalog),
             b"XAK1" => alignment::Ack::read(input).map(Self::Ack),
-            b"XRA2" => alignment::Report::read(input).map(Self::Anchor),
             b"XRA3" => alignment::Report::read_all(input).map(Self::Anchor),
             b"HND1" => Hands::read(&mut packet[..4].chain(input))
                 .map(Box::new)
@@ -1141,7 +1117,8 @@ enum LayoutSwitch {
 
 #[derive(Debug)]
 enum Step {
-    Version,
+    Greeting,
+    Capabilities,
     ResumeId,
     Projection(Video),
     Tracking(Video, Optics),
@@ -1169,11 +1146,11 @@ impl ResumeId {
 #[derive(Clone, Copy)]
 struct Peer {
     ip: IpAddr,
-    resume: Option<ResumeId>,
+    resume: ResumeId,
 }
 
 enum Greeting {
-    Legacy,
+    Pending,
     Manual(ResumeId),
     Automatic(ResumeId),
 }
@@ -1189,10 +1166,8 @@ struct Negotiated {
 struct Capabilities {
     telemetry: bool,
     floor: bool,
-    // None for legacy peers. Some(false) still permits a live capture request.
+    // None when the client has not opted in. Some(false) still permits a live capture request.
     face: Option<bool>,
-    anchors: bool,
-    multi: bool,
     offered_private: Option<bool>,
     spatial: alignment::Policy,
     anchor_preview: bool,
@@ -1201,11 +1176,9 @@ struct Capabilities {
     ten_bit: bool,
     expanded_planar: bool,
     vrs: bool,
-    dynamic: bool,
     hands: bool,
     controls: bool,
     dial: bool,
-    extended: bool,
 }
 
 impl Capabilities {
@@ -1220,32 +1193,25 @@ impl Capabilities {
                 other => other,
             };
         }
-        if desired.codec == Codec::Av1 && (!self.av1 || desired.encoder == settings::Encoder::Amf) {
+        if matches!(desired.codec.without_packing(), Codec::Av1 | Codec::Av1Ten)
+            && (!self.av1 || desired.encoder == settings::Encoder::Amf)
+        {
             desired.codec = Codec::Hevc;
         }
-        if !self.hevc {
+        if !self.hevc && !matches!(desired.codec.without_packing(), Codec::Av1 | Codec::Av1Ten) {
             desired.codec = Codec::Avc;
         }
         desired
     }
 
     fn live_target(self, active: Video, desired: Video) -> Video {
-        if self.dynamic {
-            // The driver's texture sets and the implicit layer belong to
-            // vrserver. Keep them unchanged across live edits and standby.
-            self.compatible_video(Video {
-                quad_views: active.quad_views,
-                encoder: active.encoder,
-                ..desired
-            })
-        } else {
-            // Changing the encoder preset or bitrate never needs a new decoder.
-            Video {
-                mbps: desired.mbps,
-                preset: desired.preset,
-                ..active
-            }
-        }
+        // The driver's texture sets and the implicit layer belong to
+        // vrserver. Keep them unchanged across live edits and standby.
+        self.compatible_video(Video {
+            quad_views: active.quad_views,
+            encoder: active.encoder,
+            ..desired
+        })
     }
 }
 
@@ -1273,8 +1239,8 @@ impl Pending {
             headset: None,
             caps: Capabilities::default(),
             ip,
-            greeting: Greeting::Legacy,
-            step: Step::Version,
+            greeting: Greeting::Pending,
+            step: Step::Greeting,
             deadline: Instant::now() + HELLO_TIMEOUT,
             data: [0; 92],
             used: 0,
@@ -1284,7 +1250,7 @@ impl Pending {
     // A headset may still be waiting on eye permission or XR focus. A clean
     // cancellation is distinguishable from a socket lost during wake-up.
     fn cancel(mut self) {
-        if !matches!(self.step, Step::Version) || !matches!(self.greeting, Greeting::Legacy) {
+        if !matches!(self.step, Step::Greeting) || !matches!(self.greeting, Greeting::Pending) {
             self.end();
         }
     }
@@ -1298,9 +1264,9 @@ impl Pending {
     // owner only after its projection and first tracking sample validate.
     fn admitted_peer(&mut self, retained: Option<Peer>) -> io::Result<Peer> {
         let (allowed, resume) = match self.greeting {
-            Greeting::Automatic(id) => (retained.and_then(|p| p.resume) == Some(id), Some(id)),
-            Greeting::Manual(id) => (retained.is_none_or(|p| p.ip == self.ip), Some(id)),
-            Greeting::Legacy => (retained.is_none_or(|p| p.ip == self.ip), None),
+            Greeting::Automatic(id) => (retained.map(|p| p.resume) == Some(id), id),
+            Greeting::Manual(id) => (retained.is_none_or(|p| p.ip == self.ip), id),
+            Greeting::Pending => return Err(io::ErrorKind::InvalidData.into()),
         };
         if !allowed {
             self.end();
@@ -1325,7 +1291,8 @@ impl Pending {
         }
         loop {
             let length = match self.step {
-                Step::Version => 4,
+                Step::Greeting => 4,
+                Step::Capabilities => 8,
                 Step::ResumeId => 16,
                 Step::Projection(_) => 92,
                 Step::Tracking(_, _) => 80, // POS1 followed by EYE1, even when gaze is missing.
@@ -1350,138 +1317,45 @@ impl Pending {
                     self.greeting = Greeting::Automatic(ResumeId(id));
                     self.admitted_peer(peer)?;
                     self.socket.write_all(b"OKR1")?;
-                    self.step = Step::Version;
+                    self.step = Step::Capabilities;
                 }
-                Step::Version => {
-                    // One optional prefix only. NEW1 and plain PSPx retain
-                    // the original same-IP rule when SteamVR is standing by.
-                    if matches!(self.greeting, Greeting::Legacy) && &self.data[..4] == b"RSM1" {
-                        self.step = Step::ResumeId;
-                        continue;
-                    }
-                    self.admitted_peer(peer)?;
-                    if matches!(self.greeting, Greeting::Legacy) && &self.data[..4] == b"NEW1" {
+                Step::Greeting => match &self.data[..4] {
+                    b"RSM1" => self.step = Step::ResumeId,
+                    b"NEW1" => {
                         let id = ResumeId::fresh()?;
+                        self.greeting = Greeting::Manual(id);
+                        self.admitted_peer(peer)?;
                         let mut reply = [0; 20];
                         reply[..4].copy_from_slice(b"RSM1");
                         reply[4..].copy_from_slice(&id.0);
                         self.socket.write_all(&reply)?;
-                        self.greeting = Greeting::Manual(id);
-                        continue;
+                        self.step = Step::Capabilities;
                     }
-                    let input = &self.data[..length];
-                    if !matches!(
-                        input,
-                        b"PSP4"
-                            | b"PSP5"
-                            | b"PSP6"
-                            | b"PSP7"
-                            | b"PSP8"
-                            | b"PSP9"
-                            | b"PSPA"
-                            | b"PSPB"
-                            | b"PSPC"
-                            | b"PSPD"
-                            | b"PSPE"
-                            | b"PSPF"
-                            | b"PSPG"
-                            | b"PSPH"
-                            | b"PSPI"
-                            | b"PSPJ"
-                            | b"PSPK"
-                            | b"PSPL"
-                            | b"PSPM"
-                            | b"PSPN"
-                            | b"PSPO"
-                            | b"PSPP"
-                            | b"PSPQ"
-                            | b"PSPR"
-                            | b"PSPS"
-                            | b"PSPT"
-                            | b"PSPU"
-                            | b"PSPV"
-                            | b"PSPW"
-                            | b"PSPX"
-                            | b"PSPY"
-                            | b"PSPZ"
-                            | b"PSQ1"
-                            | b"PSQ9"
-                            | b"PSR1"
-                            | b"PSR9"
-                            | b"PSS1"
-                            | b"PSS9"
-                    ) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unsupported VID4 handshake",
-                        ));
-                    }
-                    self.caps.hevc = matches!(
-                        input,
-                        b"PSP5"
-                            | b"PSP7"
-                            | b"PSP9"
-                            | b"PSPB"
-                            | b"PSPD"
-                            | b"PSPF"
-                            | b"PSPH"
-                            | b"PSPJ"
-                            | b"PSPL"
-                            | b"PSPN"
-                            | b"PSPP"
-                            | b"PSPR"
-                            | b"PSPT"
-                            | b"PSPV"
-                            | b"PSPX"
-                            | b"PSPZ"
-                            | b"PSQ1"
-                            | b"PSQ9"
-                            | b"PSR1"
-                            | b"PSR9"
-                            | b"PSS1"
-                            | b"PSS9"
-                    );
-                    self.caps.expanded_planar = matches!(input, b"PSS1" | b"PSS9");
-                    self.caps.ten_bit =
-                        self.caps.expanded_planar || matches!(input, b"PSR1" | b"PSR9");
-                    self.caps.av1 = self.caps.ten_bit || matches!(input, b"PSQ1" | b"PSQ9");
-                    self.caps.telemetry = self.caps.av1 || matches!(input, b"PSPY" | b"PSPZ");
-                    self.caps.floor = matches!(
-                        input,
-                        b"PSPW" | b"PSPX" | b"PSPY" | b"PSPZ" | b"PSQ1" | b"PSR1" | b"PSS1"
-                    );
-                    self.caps.face = (self.caps.floor || matches!(input, b"PSPU" | b"PSPV"))
-                        .then_some(face_enabled);
-                    let switchable = self.caps.face.is_some()
-                        || matches!(input, b"PSPQ" | b"PSPR" | b"PSPS" | b"PSPT");
-                    let preview =
-                        switchable || matches!(input, b"PSPM" | b"PSPN" | b"PSPO" | b"PSPP");
-                    self.caps.extended = self.caps.face.is_some()
-                        || matches!(
-                            input,
-                            b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP" | b"PSPS" | b"PSPT"
-                        );
-                    self.caps.dial = self.caps.extended || matches!(input, b"PSPI" | b"PSPJ");
-                    let catalog = preview || self.caps.dial || matches!(input, b"PSPG" | b"PSPH");
-                    let negotiated = catalog || matches!(input, b"PSPE" | b"PSPF");
-                    self.caps.offered_private = catalog.then_some(alignment.is_none());
-                    self.caps.spatial = match alignment {
-                        Some(on) if switchable => alignment::Policy::Live(on),
-                        Some(true) if catalog => alignment::Policy::Fixed,
-                        _ => alignment::Policy::Unavailable,
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                },
+                Step::Capabilities => {
+                    self.admitted_peer(peer)?;
+                    let flags = psvrp_protocol::Features::read(&mut &self.data[..length])?;
+                    use psvrp_protocol::Features as F;
+                    self.caps = Capabilities {
+                        hevc: flags.has(F::HEVC),
+                        av1: flags.has(F::AV1),
+                        ten_bit: flags.has(F::TEN_BIT),
+                        expanded_planar: flags.has(F::PLANAR),
+                        hands: flags.has(F::HANDS),
+                        controls: flags.has(F::CONTROLS),
+                        dial: flags.has(F::HEADSET),
+                        telemetry: flags.has(F::TELEMETRY),
+                        floor: flags.has(F::FLOOR),
+                        face: flags.has(F::FACE).then_some(face_enabled),
+                        offered_private: flags.has(F::ANCHORS).then_some(alignment.is_none()),
+                        spatial: match alignment {
+                            Some(on) if flags.has(F::ANCHORS) => alignment::Policy::Live(on),
+                            _ => alignment::Policy::Unavailable,
+                        },
+                        ..Default::default()
                     };
-                    // Preview suspends this socket. The headset needs a resume
-                    // ID for this connection to return to the running game.
-                    self.caps.anchor_preview = preview
-                        && self.caps.spatial.available()
-                        && !matches!(self.greeting, Greeting::Legacy);
-                    self.caps.multi =
-                        self.caps.spatial.available() || matches!(input, b"PSPC" | b"PSPD");
-                    self.caps.anchors = self.caps.multi || matches!(input, b"PSPA" | b"PSPB");
-                    self.caps.controls = negotiated
-                        || self.caps.anchors
-                        || matches!(input, b"PSP8" | b"PSP9" | b"PSQ9" | b"PSR9" | b"PSS9");
-                    self.caps.hands = self.caps.controls || matches!(input, b"PSP6" | b"PSP7");
+                    self.caps.anchor_preview = self.caps.spatial.available();
                     // A reconnect must match the encoder still running in the
                     // driver. Keep its codec even across standby.
                     if previous.is_some() && video.codec != self.caps.compatible_video(video).codec
@@ -1492,10 +1366,10 @@ impl Pending {
                         ));
                     }
                     let video = self.caps.compatible_video(video);
-                    video.layout()?.write_offer(&mut self.socket, true)?;
+                    video.layout()?.write(&mut self.socket)?;
                     self.audio = Some(audio.offer(&mut self.socket)?);
-                    if negotiated {
-                        let mut policy = *b"XAS1\0\0\0\0";
+                    if flags.has(F::ANCHORS) {
+                        let mut policy = *b"XAS1\0\0\0\x02";
                         policy[7] = self.caps.spatial.offer();
                         self.socket.write_all(&policy)?;
                     }
@@ -1508,14 +1382,13 @@ impl Pending {
                 Step::Projection(v) => {
                     // Reuse the applied projection for this SteamVR session,
                     // but always negotiate VRS again for the new renderer.
-                    let (requested, vrs_supported, dynamic, hands) =
-                        Optics::read_legend_request(&mut &self.data[..length])?;
+                    let (requested, vrs_supported, hands) =
+                        Optics::read_vid4_request(&mut &self.data[..length])?;
                     if hands && !self.caps.hands {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     self.caps.hands = hands;
                     self.caps.vrs = vrs_supported;
-                    self.caps.dynamic = dynamic;
                     let applied = previous.map_or(requested, |(_, optics)| optics);
                     applied.write(&mut self.socket)?;
                     self.step = Step::Tracking(v, applied);
@@ -1526,14 +1399,14 @@ impl Pending {
                         if &self.data[..4] != b"XHI2" {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
-                        let sample = dial::Sample::read(&mut &self.data[4..length], true)?;
+                        let sample = dial::Sample::read(&mut &self.data[4..length])?;
                         let mut link = dial::Link::default();
                         link.receive(sample, Instant::now())?;
                         self.headset = Some(link);
                         first
                     } else {
                         let first = Tracking::read(&mut &self.data[..length])?;
-                        if self.caps.extended {
+                        if self.caps.dial {
                             self.step = Step::Headset(v, optics, first);
                             continue;
                         }
@@ -1542,11 +1415,7 @@ impl Pending {
                     let peer = self.admitted_peer(peer)?;
                     self.socket.set_nonblocking(false)?;
                     // A decoder/swapchain rebuild may briefly pause POS1.
-                    self.socket.set_read_timeout(Some(if self.caps.dynamic {
-                        CHANGE_TIMEOUT
-                    } else {
-                        Duration::from_secs(2)
-                    }))?;
+                    self.socket.set_read_timeout(Some(CHANGE_TIMEOUT))?;
                     self.socket
                         .set_write_timeout(Some(Duration::from_secs(2)))?;
                     return Ok(Some(Negotiated {
@@ -1611,7 +1480,7 @@ impl Live {
             video.quad_views,
             hands.as_ref().map(|h| h.sources.as_slice()),
             prefs.private_steamvr,
-            prefs.index_fusion,
+            prefs.fusion_preset() != "off",
             prefs.fusion_preset(),
         )?;
         Ok(Self {
@@ -1853,7 +1722,7 @@ fn serve(shared: &Shared, driver: &Path, mut sockets: network::Listeners) -> io:
             s.index_fusion = Some(run.runtime.index_fusion());
         });
         let sound = shared.audio.start(client.audio, run.peer.ip);
-        // Include changes saved during negotiation or a previous legacy connection.
+        // Include changes saved during negotiation.
         shared.video_changed.store(true, Release);
         run.station_session.take();
         let alignment = (!run.private_steamvr).then(|| {
@@ -2058,10 +1927,7 @@ fn pump(
                         continue;
                     }
                     HeadsetPacket::Dial(sample) => {
-                        if !caps.dial
-                            || caps.extended != sample.extended()
-                            || shared.receive_headset(sample).is_err()
-                        {
+                        if !caps.dial || shared.receive_headset(sample).is_err() {
                             break;
                         }
                         continue;
@@ -2087,7 +1953,7 @@ fn pump(
                         continue;
                     }
                     HeadsetPacket::Anchor(report) => {
-                        if !caps.anchors || caps.multi != report.multi {
+                        if !caps.spatial.available() {
                             break;
                         }
                         if caps.spatial.available() {
@@ -2113,7 +1979,7 @@ fn pump(
                             timing.resized(invalidate());
                             tcp_stats = telemetry::TcpStats::default();
                         }
-                        if !caps.dynamic || last.lock().unwrap().ready.replace(render).is_some() {
+                        if last.lock().unwrap().ready.replace(render).is_some() {
                             break;
                         }
                         continue;
@@ -2765,7 +2631,7 @@ mod tests {
         }];
         assert!(core.save_fusion_preset("fixture_pad".into()).is_ok());
         assert_eq!(core.fusion_preset(), "fixture_pad");
-        assert!(core.index_fusion());
+        assert_ne!(core.fusion_preset(), "off");
         assert_eq!(core.status().fusion_preset, None);
         let saved = fs::read(&path)?;
         core.fusion_presets.clear();
@@ -2778,7 +2644,7 @@ mod tests {
         assert!(core.save_fusion_preset("auto".into()).is_err());
         assert_eq!(Preferences::load(&path).fusion_preset(), "fixture_pad");
         core.save_fusion_preset("off".into()).unwrap();
-        assert!(!core.index_fusion());
+        assert_eq!(core.fusion_preset(), "off");
         assert!(core.private_steamvr());
         fs::remove_file(path)?;
         fs::remove_dir(dir)
@@ -2918,7 +2784,6 @@ mod tests {
             assert_eq!(preset(), None);
             let launched = connect(None);
             assert_eq!(launched.private_steamvr, mode);
-            assert_eq!(launched.index_fusion, mode);
             assert_eq!(
                 launched.fusion_preset(),
                 if mode { "fixture_pad" } else { "off" }
@@ -2952,7 +2817,7 @@ mod tests {
         }
         let next = connect(None);
         assert!(!next.private_steamvr);
-        assert!(!next.index_fusion);
+        assert_eq!(next.fusion_preset(), "off");
         shared.listening(Some(&io::Error::other("launch failed")));
         assert_eq!(active(), None);
         assert_eq!(preset(), None);
@@ -2982,14 +2847,12 @@ mod tests {
                 quad_views: !quad_views,
                 encoder: settings::Encoder::Amf,
                 render_size: 1920,
-                outer: 60,
                 mbps: 210,
                 codec: Codec::Hevc,
                 preset: 3,
                 ..active
             };
             let dynamic = Capabilities {
-                dynamic: true,
                 hevc: true,
                 ..Capabilities::default()
             };
@@ -3002,14 +2865,6 @@ mod tests {
                     ..requested
                 }
             );
-            assert_eq!(
-                Capabilities::default().live_target(active, requested),
-                Video {
-                    mbps: 210,
-                    preset: 3,
-                    ..active
-                }
-            );
         }
     }
 
@@ -3018,22 +2873,12 @@ mod tests {
         let old = Video::default();
         let next = Video {
             render_size: 1920,
-            outer: 60,
             mbps: 80,
             preset: 5,
             codec: Codec::Hevc,
             ..old
         };
         let mut caps = Capabilities::default();
-        assert_eq!(
-            caps.live_target(old, next),
-            Video {
-                mbps: 80,
-                preset: 5,
-                ..old
-            }
-        );
-        caps.dynamic = true;
         assert_eq!(
             caps.live_target(old, next),
             Video {
@@ -3081,79 +2926,18 @@ mod tests {
     }
 
     #[test]
-    fn multi_anchor_capability_requires_an_explicit_new_handshake() -> io::Result<()> {
-        for (prefix, hevc, multi) in [
-            (b"PSPA", false, false),
-            (b"PSPB", true, false),
-            (b"PSPC", false, true),
-            (b"PSPD", true, true),
-            (b"PSPE", false, false),
-            (b"PSPF", true, false),
-            (b"PSPG", false, true),
-            (b"PSPH", true, true),
-            (b"PSPI", false, true),
-            (b"PSPJ", true, true),
-            (b"PSPK", false, true),
-            (b"PSPL", true, true),
-            (b"PSPM", false, true),
-            (b"PSPN", true, true),
-            (b"PSPO", false, true),
-            (b"PSPP", true, true),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            let mut client = TcpStream::connect(listener.local_addr()?)?;
-            let (socket, addr) = listener.accept()?;
-            let mut pending = Pending::new(socket, addr.ip())?;
-            client.write_all(prefix)?;
-            while matches!(pending.step, Step::Version) {
-                pending.advance(
-                    Video::default(),
-                    None,
-                    &audio_live::Control::default(),
-                    Some(true),
-                    false,
-                )?;
-                thread::yield_now();
-            }
-            let caps = pending.caps;
-            assert!(caps.hands && caps.controls);
-            assert_eq!(caps.anchors, !matches!(prefix, b"PSPE" | b"PSPF"));
-            assert_eq!((caps.hevc, caps.multi), (hevc, multi));
-            assert!(!caps.anchor_preview, "no NEW1 or RSM1");
-            assert_eq!(
-                caps.extended,
-                matches!(prefix, b"PSPK" | b"PSPL" | b"PSPO" | b"PSPP")
-            );
-            assert_eq!(
-                caps.dial,
-                matches!(prefix, b"PSPI" | b"PSPJ") || caps.extended
-            );
-            assert_eq!(
-                caps.spatial.available(),
-                matches!(prefix, b"PSPG" | b"PSPH" | b"PSPM" | b"PSPN") || caps.dial
-            );
-            if matches!(prefix, b"PSPE" | b"PSPF") || caps.spatial.available() {
-                let mut offer = [0; 88];
-                client.read_exact(&mut offer)?;
-                assert_eq!(&offer[80..87], b"XAS1\0\0\0");
-                assert_eq!(offer[87], u8::from(caps.spatial.available()));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn direct_av1_offer_has_telemetry_without_launcher_features() -> io::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let mut client = TcpStream::connect(listener.local_addr()?)?;
         let (socket, addr) = listener.accept()?;
         let mut pending = Pending::new(socket, addr.ip())?;
-        client.write_all(b"PSQ9")?;
+        client.write_all(b"NEW1")?;
+        psvrp_protocol::Features::new(0x433)?.write(&mut client)?;
         let video = Video {
             codec: Codec::Av1,
             ..Video::default()
         };
-        while matches!(pending.step, Step::Version) {
+        while !matches!(pending.step, Step::Projection(_)) {
             pending.advance(
                 video,
                 None,
@@ -3162,12 +2946,13 @@ mod tests {
                 true,
             )?;
         }
+        client.read_exact(&mut [0; 20])?;
         let mut offer = [0; 80];
         client.read_exact(&mut offer)?;
         assert_eq!(offer[39], 5);
         let caps = pending.caps;
         assert!(caps.av1 && caps.hevc && caps.telemetry && caps.controls && caps.hands);
-        assert!(!caps.anchors && !caps.floor && !caps.dial && caps.face.is_none());
+        assert!(!caps.floor && !caps.dial && caps.face.is_none());
         Ok(())
     }
 
@@ -3177,8 +2962,9 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr()?)?;
         let (socket, addr) = listener.accept()?;
         let mut pending = Pending::new(socket, addr.ip())?;
-        client.write_all(b"PSPH")?;
-        while matches!(pending.step, Step::Version) {
+        client.write_all(b"NEW1")?;
+        psvrp_protocol::Features::new(0x71)?.write(&mut client)?;
+        while !matches!(pending.step, Step::Projection(_)) {
             pending.advance(
                 Video::default(),
                 None,
@@ -3187,17 +2973,18 @@ mod tests {
                 false,
             )?;
         }
+        client.read_exact(&mut [0; 20])?;
         let mut offer = [0; 88];
         client.read_exact(&mut offer)?;
-        assert_eq!(&offer[80..], b"XAS1\0\0\0\0");
+        assert_eq!(&offer[80..], b"XAS1\0\0\0\x02");
         let caps = pending.caps;
         assert!(caps.controls && caps.hevc && caps.hands);
-        assert!(!caps.anchors && !caps.spatial.available() && !caps.multi);
+        assert_eq!(caps.spatial, alignment::Policy::Live(false));
         Ok(())
     }
 
     #[test]
-    fn psp4_downgrades_a_saved_hevc_choice_before_sending_the_offer() -> io::Result<()> {
+    fn avc_only_client_downgrades_a_saved_hevc_choice_before_sending_the_offer() -> io::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let mut client = TcpStream::connect(listener.local_addr()?)?;
         client.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -3208,8 +2995,9 @@ mod tests {
             preset: 5,
             ..Video::default()
         };
-        client.write_all(b"PSP4")?;
-        while matches!(pending.step, Step::Version) {
+        client.write_all(b"NEW1")?;
+        psvrp_protocol::Features::new(0)?.write(&mut client)?;
+        while !matches!(pending.step, Step::Projection(_)) {
             pending.advance(
                 video,
                 None,
@@ -3229,6 +3017,7 @@ mod tests {
                 ..video
             }
         );
+        client.read_exact(&mut [0; 20])?;
         assert_eq!(
             psvrp_protocol::VideoLayout::read(&mut client)?,
             chosen.layout()?
@@ -3300,11 +3089,10 @@ mod tests {
     fn direct_negotiation_and_tracking() -> io::Result<()> {
         for (i, render_size) in AadtProfile::SIZES.into_iter().enumerate() {
             let (valid_gaze, vrs_supported) = (i & 1 != 0, i & 2 != 0);
-            let dynamic_supported = i & 4 != 0;
             let hevc_supported = i & 2 != 0;
             let hand_protocol = i & 1 != 0;
-            let controls = hand_protocol && dynamic_supported;
-            let hands_ready = hand_protocol && dynamic_supported;
+            let controls = hand_protocol;
+            let hands_ready = hand_protocol;
             let video = Video {
                 render_size,
                 codec: if hevc_supported {
@@ -3312,7 +3100,6 @@ mod tests {
                 } else {
                     Codec::Avc
                 },
-                outer: if render_size < 3000 { 60 } else { 40 },
                 ..Video::default()
             };
             let tcp = TcpListener::bind("127.0.0.1:0")?;
@@ -3336,54 +3123,47 @@ mod tests {
                 Gaze::MISSING
             };
             let expected_layout = video.layout()?;
-            assert!(expected_layout.legend_plus);
+
             let client = thread::spawn(move || -> io::Result<()> {
                 let mut s = TcpStream::connect(addr)?;
                 s.set_read_timeout(Some(Duration::from_secs(3)))?;
-                s.write_all(match (hand_protocol, hevc_supported) {
-                    (false, false) => b"PSP4",
-                    (false, true) => b"PSP5",
-                    (true, false) if controls => b"PSP8",
-                    (true, true) if controls => b"PSP9",
-                    (true, false) => b"PSP6",
-                    (true, true) => b"PSP7",
-                })?;
-                assert_eq!(
-                    psvrp_protocol::VideoLayout::read_offer(&mut s)?,
-                    (expected_layout, true)
-                );
+                s.write_all(b"NEW1")?;
+                s.read_exact(&mut [0; 20])?;
+                psvrp_protocol::Features::new(
+                    u32::from(hevc_supported)
+                        | u32::from(hand_protocol) << 4
+                        | u32::from(controls) << 5,
+                )?
+                .write(&mut s)?;
+                assert_eq!(psvrp_protocol::VideoLayout::read(&mut s)?, expected_layout);
                 let mut header = [0; 40];
                 s.read_exact(&mut header)?;
                 assert_eq!(&header[..6], b"AUD1\x01\x00");
                 assert_ne!(&header[6..8], &[0, 0]);
                 let mut request = Vec::new();
                 optics.write(&mut request)?;
-                request[..4].copy_from_slice(match (dynamic_supported, vrs_supported) {
-                    (false, false) => b"XRF2",
-                    (false, true) => b"XRV1",
-                    (true, false) if hands_ready => b"XRH0",
-                    (true, true) if hands_ready => b"XRH1",
-                    (true, false) => b"XRD0",
-                    (true, true) => b"XRD1",
+                request[..4].copy_from_slice(match (hands_ready, vrs_supported) {
+                    (false, false) => b"XRD0",
+                    (false, true) => b"XRD1",
+                    (true, false) => b"XRH0",
+                    (true, true) => b"XRH1",
                 });
                 s.write_all(&request)?;
                 assert_eq!(Optics::read(&mut s)?, optics);
                 first.write(&mut s)?;
                 gaze.write(&mut s)?;
-                if dynamic_supported {
-                    let mut magic = [0; 4];
-                    s.read_exact(&mut magic)?;
-                    assert_eq!(&magic, b"CFG1");
-                    let next = psvrp_protocol::VideoLayout::read(&mut s)?;
-                    assert_eq!(
-                        next,
-                        AadtProfile::new(1728)?.layout(expected_layout.square_aadt)
-                    );
-                    s.write_all(b"RDY1")?;
-                    s.write_all(&u32::from(next.render_width).to_be_bytes())?;
-                    Pose { id: 2, ..first }.write(&mut s)?;
-                    gaze.write(&mut s)?;
-                }
+                let mut magic = [0; 4];
+                s.read_exact(&mut magic)?;
+                assert_eq!(&magic, b"CFG1");
+                let next = psvrp_protocol::VideoLayout::read(&mut s)?;
+                assert_eq!(
+                    next,
+                    AadtProfile::new(1728)?.layout(expected_layout.square_aadt)
+                );
+                s.write_all(b"RDY1")?;
+                s.write_all(&u32::from(next.render_width).to_be_bytes())?;
+                Pose { id: 2, ..first }.write(&mut s)?;
+                gaze.write(&mut s)?;
                 Ok(())
             });
             let (stream, src) = tcp.accept()?;
@@ -3399,7 +3179,7 @@ mod tests {
                     valid_gaze.then_some((
                         Peer {
                             ip: src.ip(),
-                            resume: None,
+                            resume: ResumeId([7; 16]),
                         },
                         optics,
                     )),
@@ -3410,25 +3190,22 @@ mod tests {
                     assert_eq!(chosen, video);
                     assert!(pending.audio.is_some());
                     assert_eq!(pending.caps.vrs, vrs_supported);
-                    assert_eq!(pending.caps.dynamic, dynamic_supported);
                     assert_eq!(pending.caps.hevc, hevc_supported);
                     assert_eq!(pending.caps.hands, hands_ready);
                     assert_eq!(pending.caps.controls, controls);
                     assert_eq!(applied, optics);
                     assert_eq!(horizontal_fov(applied), 90.);
                     assert_eq!(sample, Tracking { pose: first, gaze });
-                    if dynamic_supported {
-                        AadtProfile::new(1728)?
-                            .layout(expected_layout.square_aadt)
-                            .write_change(&mut pending.socket)?;
-                        assert!(matches!(
-                            HeadsetPacket::read(&mut pending.socket)?,
-                            HeadsetPacket::Ready(1728)
-                        ));
-                        assert!(
-                            matches!(HeadsetPacket::read(&mut pending.socket)?, HeadsetPacket::Sample(s) if s.pose.id == 2 && s.gaze == gaze)
-                        );
-                    }
+                    AadtProfile::new(1728)?
+                        .layout(expected_layout.square_aadt)
+                        .write_change(&mut pending.socket)?;
+                    assert!(matches!(
+                        HeadsetPacket::read(&mut pending.socket)?,
+                        HeadsetPacket::Ready(1728)
+                    ));
+                    assert!(
+                        matches!(HeadsetPacket::read(&mut pending.socket)?, HeadsetPacket::Sample(s) if s.pose.id == 2 && s.gaze == gaze)
+                    );
                     break;
                 }
                 thread::sleep(Duration::from_millis(1));
@@ -3468,12 +3245,12 @@ mod tests {
         assert_eq!(decoded.opacity, frame.opacity);
         assert_eq!(decoded.aux, frame.aux);
         assert_eq!(decoded.hevc, frame.hevc);
-        for (tag, flags) in [(b"XRV1", 24), (b"XRD0", 8), (b"XRD1", 24), (b"XRF2", 8)] {
+        for (tag, flags) in [(b"XRD0", 8), (b"XRD1", 24), (b"XRH0", 8), (b"XRH1", 24)] {
             let mut request = Vec::new();
             Optics([-0.032, 0.032].map(|x| [-1., 1., 1., -1., x, 0., 0., 0., 0., 0., 1.]))
                 .write(&mut request)?;
             request[..4].copy_from_slice(tag);
-            let (_, capable, _, _) = Optics::read_legend_request(&mut request.as_slice())?;
+            let (_, capable, _) = Optics::read_vid4_request(&mut request.as_slice())?;
             let mut next = Vec::new();
             frame.write_aadt(&mut next, profile, capable)?;
             assert_eq!(next[119], flags);
@@ -3515,9 +3292,10 @@ mod tests {
         for _ in 0..2 {
             let mut s = TcpStream::connect(addr)?;
             s.set_read_timeout(Some(Duration::from_secs(2)))?;
-            s.write_all(b"PSP4")?;
-            let (_, tracking) = psvrp_protocol::VideoLayout::read_offer(&mut s)?;
-            assert!(tracking);
+            s.write_all(b"NEW1")?;
+            s.read_exact(&mut [0; 20])?;
+            psvrp_protocol::Features::new(0)?.write(&mut s)?;
+            psvrp_protocol::VideoLayout::read(&mut s)?;
             let mut audio = [0; 40];
             s.read_exact(&mut audio)?;
             assert_eq!(&audio[..4], b"AUD1");

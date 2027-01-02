@@ -28,8 +28,7 @@ struct CopyFrame {
     Region region[2]{};
     uint32_t packed{}, consumed{}, render{};
 };
-// Both eyes carry this tag for application-projected rectangles. Derive
-// the Atlas encoder crop from the focus UV at the receiver in that case.
+// Both eyes carry this tag for application-projected rectangles.
 constexpr pvr1::Crop appProjection{0x31564f46,0}; // FOV1
 inline bool validAppRegion(const Region& r) noexcept {
     const auto axis=[](float origin,float size,float focus) {
@@ -40,13 +39,12 @@ inline bool validAppRegion(const Region& r) noexcept {
 }
 template<class T>
 inline bool validProjection(const T& frame,uint32_t render) noexcept {
-    if(frame.render!=render || frame.gazeNs>INT64_MAX)return false;
+    if(!render || frame.render!=render || frame.gazeNs>INT64_MAX)return false;
     if(frame.crop[0].x==appProjection.x || frame.crop[1].x==appProjection.x)
         return frame.crop[0].x==appProjection.x && frame.crop[1].x==appProjection.x &&
                !frame.crop[0].y && !frame.crop[1].y &&
                validAppRegion(frame.region[0]) && validAppRegion(frame.region[1]);
-    return render ? validRegion(frame.region[0],render) && validRegion(frame.region[1],render)
-                  : frame.crop[0].valid() && frame.crop[1].valid();
+    return validRegion(frame.region[0],render) && validRegion(frame.region[1],render);
 }
 constexpr unsigned slotCount=12, producerFence=slotCount, consumerFence=slotCount+1;
 inline void resourceName(wchar_t (&s)[112],DWORD owner,DWORD pid,uint64_t session,unsigned index){

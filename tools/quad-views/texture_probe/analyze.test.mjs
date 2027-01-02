@@ -9,12 +9,12 @@ function report(input) {
     return JSON.parse(stdout)[0];
 }
 
-test('legacy ID-only logs retain timing, phase and policy statistics', () => {
+test('explicit content IDs retain timing, phase and policy statistics', () => {
     const { checks, overall: s, phase, buckets } = report(`
-        APP 1 warmup 1000 0 800 1000 2000 11000000
-        APP 2 fast 3000 10000 12000 13000 14000 22000000
-        APP 3 slow 16000 20000 35000 36000 37000 44000000
-        APP 4 tail 1000 40000 41000 41000 42000 55000000
+        APP 1 warmup 1000 0 800 1000 2000 11000000 1
+        APP 2 fast 3000 10000 12000 13000 14000 22000000 2
+        APP 3 slow 16000 20000 35000 36000 37000 44000000 3
+        APP 4 tail 1000 40000 41000 41000 42000 55000000 4
         PRESENT 0 0 0 0 0 0 0 0 0
         PRESENT 1 1100 1 1 1 1 1 1 0
         PRESENT 2 13500 2 2 2 2 2 2 1
@@ -100,4 +100,13 @@ test('queued GPU copies compare completed serials to the published content and i
     assert.equal(phase.reuse.pendingAtPresent, 1);
     assert.deepEqual(phase.reuse.gateMs, [null, null]);
     assert.deepEqual(s.gateMs, [1.4, 3]);
+});
+
+test('rejects absent image IDs and incomplete GPU timing records', () => {
+    for (const suffix of ['', ' 1 1400', ' invalid']) {
+        assert.throws(() => report(`
+            APP 1 fast 1000 0 900 1000 2000 11000000${suffix}
+            PRESENT 0 1100 1 1 1 1 1 1 0
+        `), /Invalid or duplicate timing record/);
+    }
 });

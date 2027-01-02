@@ -1,4 +1,4 @@
-//! One XHI1 subscription and one acknowledged XHC1 command per video socket.
+//! One XHI2 subscription and one acknowledged XHC2 command per video socket.
 //! Only the video writer applies fresh, coalesced deltas to the shared CTL1.
 use super::setup::Target;
 use crate::gestures::Environment;
@@ -22,7 +22,6 @@ const CROWN: u8 = 2;
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub(super) struct Status {
-    extended: bool,
     allow_input: bool,
     accessibility: Option<bool>,
     service_bound: Option<bool>,
@@ -96,14 +95,11 @@ pub(super) struct Sample {
     events: u64,
     presses: [u32; 4],
     report: u32,
-    extra: Option<Extra>,
+    extra: Extra,
 }
 
 impl Sample {
-    pub(super) fn extended(self) -> bool {
-        self.extra.is_some()
-    }
-    pub(super) fn read(input: &mut impl Read, extended: bool) -> io::Result<Self> {
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         let mut raw = [0; 48];
         input.read_exact(&mut raw)?;
         let word = |i: usize| u32::from_be_bytes(raw[i..i + 4].try_into().unwrap());
@@ -115,17 +111,15 @@ impl Sample {
             events: u64::from_be_bytes(raw[20..28].try_into().unwrap()),
             presses: std::array::from_fn(|i| word(28 + i * 4)),
             report: word(44),
-            extra: if extended {
+            extra: {
                 let mut bits = [0; 4];
                 let mut nonce = [0; 16];
                 input.read_exact(&mut bits)?;
                 input.read_exact(&mut nonce)?;
-                Some(Extra {
+                Extra {
                     bits: u32::from_be_bytes(bits),
                     nonce,
-                })
-            } else {
-                None
+                }
             },
         };
         let flags = sample.flags;
@@ -144,7 +138,7 @@ impl Sample {
                 .enumerate()
                 .any(|(i, n)| *n != 0 && sample.intercept() & (1 << i) == 0)
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid XHI1"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid XHI2"));
         }
         Ok(sample)
     }
@@ -159,14 +153,14 @@ impl Sample {
         self.report & 0x2000 != 0
     }
     fn authorized(self) -> bool {
-        self.report & 1 != 0 && self.extra.is_none_or(|x| x.bits & 1 != 0)
+        self.report & 1 != 0 && self.extra.bits & 1 != 0
     }
     fn held(self) -> u8 {
         (self.flags >> 4) as u8 & 15
     }
     // XHI2 display-only bits. Never use these for SteamVR, CTL1 or capture.
     fn observation(self) -> Option<(u8, u8)> {
-        let bits = self.extra?.bits;
+        let bits = self.extra.bits;
         if bits & (1 << 17) == 0
             || !self.authorized()
             || self.report & 2 == 0
@@ -190,7 +184,7 @@ impl Sample {
 
     fn follows(self, prev: Self) -> bool {
         self.seq > prev.seq
-            && self.extra.map(|x| x.nonce) == prev.extra.map(|x| x.nonce)
+            && self.extra.nonce == prev.extra.nonce
             && self.ack() >= prev.ack()
             && (self.epoch > prev.epoch
                 || self.epoch == prev.epoch
@@ -252,11 +246,8 @@ impl SteamInput {
     }
 }
 
-fn command(serial: u16, action: u8, extended: bool) -> [u8; 8] {
-    let mut bytes = *b"XHC1\0\0\0\0";
-    if extended {
-        bytes[3] = b'2';
-    }
+fn command(serial: u16, action: u8) -> [u8; 8] {
+    let mut bytes = *b"XHC2\0\0\0\0";
     bytes[4..].copy_from_slice(&((u32::from(serial) << 6) | u32::from(action)).to_be_bytes());
     bytes
 }
@@ -282,19 +273,6 @@ impl Link {
         }
         self.desired = capture;
         self.failure = None;
-    }
-
-    // Never infer an all-off choice from a pre-authorization placeholder.
-    pub(super) fn inherit(&mut self) -> Option<Capture> {
-        let (_, s) = self.last?;
-        if self.desired.is_some() || !s.authorized() {
-            return None;
-        }
-        self.desired = Some(Capture {
-            settings: s.settings(),
-            home: s.extra.is_some_and(Extra::home),
-        });
-        self.desired
     }
 
     pub(super) fn remap(&mut self, mapping: Dial) {
@@ -358,11 +336,11 @@ impl Link {
     }
 
     pub(super) fn xr_focused(&self, now: Instant) -> Option<bool> {
-        self.live(now)?.extra?.check(28)
+        self.live(now)?.extra.check(28)
     }
 
     pub(super) fn update_overview(&self, now: Instant, next: &mut super::InputUpdate) {
-        if let Some(x) = self.live(now).and_then(|s| s.extra) {
+        if let Some(x) = self.live(now).map(|s| s.extra) {
             next.gaze_sampling = x.check(26);
             next.xr_focused = x.check(28);
             next.arm_active = Some(x.bits & (1 << 13) != 0);
@@ -377,11 +355,11 @@ impl Link {
         // which the APK handles without changing the room's opacity.
         let extended = self
             .last
-            .and_then(|(_, s)| s.extra)
+            .map(|(_, s)| s.extra)
             .is_some_and(Extra::arm_supported);
         let mask_ready = self
             .live(now)
-            .and_then(|s| s.extra)
+            .map(|s| s.extra)
             .is_some_and(|x| x.check(5) == Some(true) && x.check(7) == Some(true));
         Environment::new(pass, extended, mask_ready)
     }
@@ -389,7 +367,7 @@ impl Link {
     pub(super) fn target(&self, arms: Option<bool>, now: Instant) -> Option<Target> {
         use crate::adb::{ACCESSIBILITY, CAN_OPEN, MASK_OFF, MASK_ON};
         let sample = self.live(now)?;
-        let x = sample.extra?;
+        let x = sample.extra;
         if x.nonce == [0; 16] {
             return None;
         }
@@ -427,7 +405,7 @@ impl Link {
         if next.ack() > self.serial || self.last.is_some_and(|(_, prev)| !next.follows(prev)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid XHI1 sequence",
+                "invalid XHI2 sequence",
             ));
         }
         if let Some(request) = &self.request
@@ -436,9 +414,7 @@ impl Link {
             let failed = match request.action {
                 PAUSE => !next.paused(),
                 RESUME => next.paused(),
-                HOME_OFF | HOME_ON => next
-                    .extra
-                    .is_none_or(|x| x.home() != (request.action == HOME_ON)),
+                HOME_OFF | HOME_ON => next.extra.home() != (request.action == HOME_ON),
                 mask => next.settings() != mask,
             };
             self.failure = failed.then_some(request.action);
@@ -468,8 +444,7 @@ impl Link {
         let mask = self.desired.map_or(31, |c| c.settings);
         let active = next.active() & mask;
         let Some(prev) = previous.filter(|p| {
-            self.mapping.enabled
-                && active != 0
+            active != 0
                 && active == p.active() & mask
                 && p.epoch == next.epoch
                 && !self.request.as_ref().is_some_and(|r| r.action == PAUSE)
@@ -525,10 +500,9 @@ impl Link {
         self.expire(now);
         let current = self.live(now);
         let s = current.unwrap_or_default();
-        let x = s.extra.unwrap_or_default();
+        let x = s.extra;
         Status {
-            extended: self.last.is_some_and(|(_, s)| s.extra.is_some()),
-            allow_input: s.extra.map_or(s.report & 1 != 0, |e| e.bits & 1 != 0),
+            allow_input: x.bits & 1 != 0,
             accessibility: x.check(1),
             service_bound: x.check(3),
             power_allowlisted: x.check(15),
@@ -576,7 +550,7 @@ impl Link {
         }
         let action = if desired.settings != s.settings() {
             desired.settings
-        } else if s.extra.is_some_and(|x| x.home() != desired.home) {
+        } else if s.extra.home() != desired.home {
             if desired.home { HOME_ON } else { HOME_OFF }
         } else {
             if !matches!(self.failure, Some(PAUSE | RESUME)) {
@@ -627,11 +601,7 @@ impl Link {
                 return None;
             }
             r.sent = Some(now);
-            Some(command(
-                self.serial,
-                r.action,
-                self.last.is_some_and(|(_, s)| s.extra.is_some()),
-            ))
+            Some(command(self.serial, r.action))
         });
         let motion = self
             .motion

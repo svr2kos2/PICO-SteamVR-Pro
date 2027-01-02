@@ -54,10 +54,11 @@ internal data class SetupSnapshot(
     fun packet(state: CrownState, navigation: Boolean, passthrough: PassthroughReport?, nonce: ByteArray,
                presentation: XrPresentation? = null): ByteArray {
         require(nonce.size == 16)
-        val base = state.packet(authorized, bound == true, navigation)
+        val bytes = ByteBuffer.allocate(72)
+        state.writeReport(bytes, authorized, bound == true, navigation)
         // The initial handshake precedes XR. Do not infer focus from input capture.
         val focus = tri(presentation?.let { it == XrPresentation.FOCUSED }) shl 28
-        return ByteBuffer.allocate(72).put(base).putInt(0, 0x58484932)
+        return bytes
             .putInt(flags(state.home, passthrough) or state.observation or focus).put(nonce).array()
     }
 }
@@ -94,12 +95,12 @@ internal object HeadsetSetup {
             PackageManager.SIGNATURE_MATCH
     } catch (_: RuntimeException) { false }
 
-    fun read(context: Context, modern: Boolean, trusted: Boolean = trustedInput(context)): SetupSnapshot {
+    fun read(context: Context, trusted: Boolean = trustedInput(context)): SetupSnapshot {
         val grant = if (trusted) granted(context) else false
-        val mask = if (modern) try {
+        val mask = try {
             maskStatus()
-        } catch (_: LinkageError) { 0 } else 0
-        val powerAllowlisted = if (modern && trusted) try {
+        } catch (_: LinkageError) { 0 }
+        val powerAllowlisted = if (trusted) try {
             context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(InputProtocol.PACKAGE)
         } catch (_: RuntimeException) { null } else null
         return SetupSnapshot(grant, false, mask, powerAllowlisted)

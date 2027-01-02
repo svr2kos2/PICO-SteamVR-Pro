@@ -181,11 +181,16 @@ fn main() -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(b"PSP5")?;
-    let (layout, eye_tracking) = VideoLayout::read_offer(&mut stream)?;
-    if !layout.legend_plus {
-        return Err(invalid("expected a VID4 stereo stream"));
+    stream.write_all(b"NEW1")?;
+    let mut welcome = [0; 20];
+    stream.read_exact(&mut welcome)?;
+    if &welcome[..4] != b"RSM1" || welcome[4..].iter().all(|&v| v == 0) {
+        return Err(invalid("missing session ID"));
     }
+    use psvrp_protocol::Features;
+    Features::new(Features::HEVC)?.write(&mut stream)?;
+    let layout = VideoLayout::read(&mut stream)?;
+    let eye_tracking = true;
     let initial = AadtProfile::new(layout.render_width)?.with_codec(layout.codec);
     let profile = switch.unwrap_or(initial).with_codec(layout.codec);
     if switch.is_some() && profile == initial {
@@ -223,9 +228,7 @@ fn main() -> io::Result<()> {
     ]);
     let mut request = Vec::new();
     optics.write(&mut request)?;
-    if switch.is_some() {
-        request[..4].copy_from_slice(b"XRD0");
-    }
+    request[..4].copy_from_slice(b"XRD0");
     stream.write_all(&request)?;
     if Optics::read(&mut stream)? != optics {
         return Err(invalid("XRF2 mismatch"));
@@ -274,17 +277,15 @@ fn main() -> io::Result<()> {
                 if offset != 0 && number == 1 && !legend::pair_is_idr(&frame.hevc, profile.codec)? {
                     return Err(invalid("first stereo pair after CFG1 is not IDR"));
                 }
-                if (frame.flags & 2 == 0) != layout.foveated() {
+                if frame.flags & 2 != 0 {
                     return Err(invalid("wrong FRM9 sampling mode"));
                 }
                 if frame.focus_ns != 0 {
-                    if !layout.foveated()
-                        || !eye_tracking
-                        || samples
-                            .lock()
-                            .unwrap()
-                            .binary_search(&frame.focus_ns)
-                            .is_err()
+                    if samples
+                        .lock()
+                        .unwrap()
+                        .binary_search(&frame.focus_ns)
+                        .is_err()
                     {
                         return Err(invalid("unmatched EYE1 timestamp"));
                     }
@@ -325,7 +326,7 @@ fn main() -> io::Result<()> {
             if let Some(csv) = &mut metadata {
                 csv.flush()?;
             }
-            if layout.foveated() && eye_tracking {
+            {
                 println!("synthetic gaze {gazes}/{frames} left focus x {min}..{max}");
                 if gazes < 2 || max - min < 25 {
                     return Err(invalid("gaze did not move"));

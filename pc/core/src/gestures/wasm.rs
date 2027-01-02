@@ -159,7 +159,7 @@ impl Processor {
             .process
             .call(&mut self.store, ())
             .map_err(|_| "执行出错或超出每帧预算")? as usize;
-        let stride = if manifest.api == 1 { 8 } else { 32 };
+        let stride = 32;
         let bytes = self
             .memory
             .data(&self.store)
@@ -175,9 +175,6 @@ impl Processor {
             let mut values = [0.; 7];
             for (v, b) in values.iter_mut().zip(chunk[4..].as_chunks::<4>().0.iter()) {
                 *v = f32::from_le_bytes(*b);
-            }
-            if manifest.api == 1 && output.kind == Kind::Joystick {
-                values.swap(0, 1);
             }
             *slot = check(output.kind, active, values)?;
         }

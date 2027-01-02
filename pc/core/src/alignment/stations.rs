@@ -192,7 +192,7 @@ mod tests {
     fn independent_room_uses_only_matching_live_poses_and_origin_metadata() {
         let (mut reply, _) = fixture();
         let native = reply.private_room([2; 32]).unwrap();
-        assert!(native.valid() && native.openhouse && native.database.is_empty());
+        assert!(native.openhouse && native.database.is_empty());
         assert_eq!(native.origin, 1);
         assert_eq!(
             native.level_reference(),
@@ -200,11 +200,6 @@ mod tests {
         );
         assert!(native.room_stations.contains_key(&rooms::serial(2)));
         assert!(!native.reported.contains_key(&rooms::serial(2)));
-        // No database is necessary for a persistent origin. Telemetry and
-        // live mode, however, are not a part of the saved calibration.
-        let saved: Space = serde_json::from_value(serde_json::to_value(&native).unwrap()).unwrap();
-        assert!(saved.valid() && !saved.openhouse && saved.room_stations.is_empty());
-        assert_eq!(saved.origin, 1);
         reply.station_states[0].valid = false;
         let partial = reply.private_room([2; 32]).unwrap();
         assert_eq!(partial.level_reference(), None);
@@ -243,12 +238,6 @@ mod tests {
                 .all(|s| s.openhouse_uncertainty_mm.is_none())
         );
         assert_eq!(status.stations[1].database_variance, None);
-        assert!(
-            serde_json::to_value(&space)
-                .unwrap()
-                .get("room_stations")
-                .is_none()
-        );
     }
     #[test]
     fn standing_readback_is_display_only() {

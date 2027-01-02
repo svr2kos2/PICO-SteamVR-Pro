@@ -11,13 +11,13 @@ function parse(text) {
         const bad = () => { throw new Error(`Invalid or duplicate timing record: ${raw}`); };
         if (type === 'APP') {
             const [id, , targetUs, begin, ready, before, after] = numbers;
-            const content = /^\d+$/.test(s[8]) ? Number(s[8]) : id; // Legacy probes drew every submission.
-            if (s.length < 8 || apps.has(id) || !Number.isSafeInteger(id) || id < 1 ||
+            const content = Number(s[8]);
+            if ((s.length !== 9 && s.length !== 11) || apps.has(id) || !Number.isSafeInteger(id) || id < 1 ||
                 !Number.isSafeInteger(content) || content < 1 ||
                 ![targetUs, begin, ready, before, after].every(Number.isFinite) ||
                 !(begin <= ready && ready <= before && before <= after)) bad();
             const app = { id, content, phase: s[1], targetUs, before, after, duration: before - begin };
-            if (s.length >= 11) {
+            if (s.length === 11) {
                 const gateUs = Number(s[9]);
                 app.completedAtSubmit = Number(s[10]);
                 if (![gateUs, app.completedAtSubmit].every(n => Number.isSafeInteger(n) && n >= 0)) bad();
@@ -26,10 +26,10 @@ function parse(text) {
             apps.set(id, app);
         } else {
             const [seq, time, left, right, dl, dr, ready, before, after] = numbers;
-            if (s.length < 9 || presents.has(seq) ||
+            if ((s.length !== 9 && s.length !== 10) || presents.has(seq) ||
                 !numbers.every(n => Number.isSafeInteger(n) && n >= 0)) bad();
             const sample = { seq, time, left, right, dl, dr, ready, before, after };
-            if (s.length >= 10) {
+            if (s.length === 10) {
                 sample.completedAtPresent = Number(s[9]);
                 if (!Number.isSafeInteger(sample.completedAtPresent) || sample.completedAtPresent < 0) bad();
             }

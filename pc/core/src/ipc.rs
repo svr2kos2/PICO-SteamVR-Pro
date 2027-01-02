@@ -132,9 +132,8 @@ enum Request {
         enabled: bool,
         arms: bool,
         protect_overlay: bool,
-        // Keep newer preferences intact when a legacy panel sends a partial update.
-        projection_correction: Option<bool>,
-        vrchat_osc: Option<bool>,
+        projection_correction: bool,
+        vrchat_osc: bool,
     },
     HeadsetControl {
         action: u8,
@@ -150,9 +149,6 @@ enum Request {
         id: String,
     },
     SetPrivateSteamvr {
-        enabled: bool,
-    },
-    SetIndexFusion {
         enabled: bool,
     },
     SetFusionPreset {
@@ -247,9 +243,8 @@ fn dispatch(
             enabled,
             arms,
             protect_overlay,
-            projection_correction: projection_correction
-                .unwrap_or_else(|| stream.passthrough().projection_correction),
-            vrchat_osc: vrchat_osc.unwrap_or_else(|| stream.passthrough().vrchat_osc),
+            projection_correction,
+            vrchat_osc,
         }),
         Request::HeadsetControl { action } => stream.headset_control(action),
         Request::SetInputSharing { enabled } => stream.save_sharing(enabled),
@@ -257,7 +252,6 @@ fn dispatch(
         Request::EnableWirelessAdb {} => stream.enable_wireless_adb(),
         Request::SetListenInterface { id } => stream.save_listen_interface(id),
         Request::SetPrivateSteamvr { enabled } => stream.save_private_steamvr(enabled),
-        Request::SetIndexFusion { enabled } => stream.save_index_fusion(enabled),
         Request::SetFusionPreset { preset } => stream.save_fusion_preset(preset),
         Request::SetAlignment { enabled } => stream.save_alignment(enabled),
         Request::ManualCalibration { change } => stream.manual_calibration(change),
@@ -302,7 +296,6 @@ fn dispatch(
         "gestures":stream.gestures.status(),
         "openxr_rotation":stream.openxr_rotation(),
         "private_steamvr":stream.private_steamvr(),
-        "index_fusion":stream.index_fusion(),
         "fusion_preset":stream.fusion_preset(),
         "fusion_presets":stream.fusion_presets(),
         "alignment":alignment.unwrap_or_else(||stream.alignment_status()),
@@ -437,18 +430,8 @@ pub fn serve(state_dir: Option<PathBuf>, managed: bool) -> io::Result<()> {
         return runtime.block_on(listen(NAME, &path, false, None));
     }
     let pipe_name = format!("{NAME}.{}", std::process::id());
-    match owner::grant(io::stdin())? {
-        owner::Grant::Legacy(stop) => runtime.block_on(async {
-            tokio::select! {
-                biased;
-                _ = stop => Ok(()),
-                result = listen(&pipe_name, &path, true, None) => result,
-            }
-        }),
-        owner::Grant::Named(panel) => {
-            runtime.block_on(listen(&pipe_name, &path, true, Some(panel)))
-        }
-    }
+    let panel = owner::grant(io::stdin())?;
+    runtime.block_on(listen(&pipe_name, &path, true, Some(panel)))
 }
 
 #[cfg(test)]
@@ -513,7 +496,7 @@ mod tests {
         assert_eq!(reply["status"]["lab"], base);
         assert_eq!(
             r["status"]["dial"],
-            json!({"enabled":true,"rotation":"passthrough","press":"off"})
+            json!({"rotation":"passthrough","press":"off"})
         );
         assert_eq!(r["status"]["capture"], json!({"settings":0,"home":false}));
         assert_eq!(
@@ -566,14 +549,11 @@ mod tests {
         assert!(r["status"]["output_id"].is_null());
         assert!(r["status"]["active_audio"].is_null());
         assert_eq!(r["status"]["mic_source"], "UNPROCESSED");
-        assert_eq!(r["status"]["video"]["scale"], 200);
-        assert_eq!(r["status"]["video"]["legend_plus"], true);
         assert_eq!(r["status"]["video"]["render_size"], 5184);
         assert_eq!(r["status"]["video"]["mbps"], 600);
         assert_eq!(r["status"]["video"]["codec"], "avc");
         assert_eq!(r["status"]["video"]["preset"], 1);
         assert_eq!(r["status"]["stream"]["hevc_supported"], false);
-        assert_eq!(r["status"]["video"]["foveated"], true);
         assert_eq!(r["status"]["video"]["quad_views"], false);
         assert!(r["status"]["video"].get("narrow_focus").is_none());
         assert_eq!(r["status"]["phase"], "idle");
@@ -587,7 +567,6 @@ mod tests {
         assert_eq!(r["status"]["private_steamvr"], false);
         assert_eq!(r["status"]["network"]["selected"], Value::Null);
         assert!(r["status"]["network"]["adapters"].is_array());
-        assert_eq!(r["status"]["index_fusion"], false);
         assert_eq!(r["status"]["fusion_preset"], "off");
         assert_eq!(
             r["status"]["stream"].get("fusion_preset"),
@@ -615,8 +594,6 @@ mod tests {
             |enabled: bool| format!("{{\"op\":\"set_input_sharing\",\"enabled\":{enabled}}}\n");
         let private =
             |enabled: bool| format!("{{\"op\":\"set_private_steamvr\",\"enabled\":{enabled}}}\n");
-        let fusion =
-            |enabled: bool| format!("{{\"op\":\"set_index_fusion\",\"enabled\":{enabled}}}\n");
         let preset = |id: &str| format!("{{\"op\":\"set_fusion_preset\",\"preset\":\"{id}\"}}\n");
         for invalid in [
             r#"{"op":"configure_headset"}"#,
@@ -678,8 +655,12 @@ mod tests {
             assert!(saved().network().selected.is_none());
         }
         assert!(saved().share_inputs());
-        let dial = exchange(&name, b"{\"op\":\"set_dial\",\"enabled\":false,\"rotation\":\"brightness\",\"press\":\"passthrough_toggle\"}\n").await?;
-        let expected = json!({"enabled":true,"rotation":"brightness","press":"passthrough_toggle"});
+        let dial = exchange(
+            &name,
+            b"{\"op\":\"set_dial\",\"rotation\":\"brightness\",\"press\":\"passthrough_toggle\"}\n",
+        )
+        .await?;
+        let expected = json!({"rotation":"brightness","press":"passthrough_toggle"});
         assert_eq!(dial["status"]["dial"], expected);
         assert_eq!(json!(saved().dial()), expected);
         let press = exchange(&name, b"{\"op\":\"headset_control\",\"action\":18}\n").await?;
@@ -694,9 +675,7 @@ mod tests {
         );
         assert_eq!(json!(saved().capture()), home["status"]["capture"]);
         for (enabled, arms, correction, expected) in [
-            (true, false, None, false),
             (false, true, Some(true), true),
-            (true, true, None, true),
             (true, true, Some(false), false),
         ] {
             let mut pass = json!({"enabled":enabled,"arms":arms,"protect_overlay":true});
@@ -713,32 +692,26 @@ mod tests {
             assert_eq!(json!(saved().passthrough()), pass);
         }
         assert!(saved().share_inputs());
-        let matched = exchange(&name, fusion(true).as_bytes()).await?;
-        assert_eq!(matched["status"]["index_fusion"], true);
+        let matched = exchange(&name, preset("auto").as_bytes()).await?;
         assert_eq!(matched["status"]["fusion_preset"], "auto");
         assert_eq!(matched["status"]["alignment"]["enabled"], false);
         assert_eq!(matched["status"]["stream"]["index_fusion"], Value::Null);
-        assert!(saved().index_fusion());
+        assert_eq!(saved().fusion_preset(), "auto");
         let off = exchange(&name, preset("off").as_bytes()).await?;
-        assert_eq!(off["status"]["index_fusion"], false);
         assert_eq!(off["status"]["fusion_preset"], "off");
         assert_eq!(saved().fusion_preset(), "off");
         let auto = exchange(&name, preset("auto").as_bytes()).await?;
-        assert_eq!(auto["status"]["index_fusion"], true);
         assert_eq!(auto["status"]["fusion_preset"], "auto");
         assert_eq!(
             auto["status"]["fusion_presets"],
             r["status"]["fusion_presets"]
         );
         let selected = exchange(&name, private(true).as_bytes()).await?;
-        assert_eq!(selected["status"]["index_fusion"], true);
-        assert_eq!(exchange(&name, fusion(false).as_bytes()).await?["ok"], true);
-        assert_eq!(exchange(&name, fusion(true).as_bytes()).await?["ok"], false);
+        assert_eq!(exchange(&name, preset("off").as_bytes()).await?["ok"], true);
         assert_eq!(
             exchange(&name, preset("auto").as_bytes()).await?["ok"],
             false
         );
-        assert!(!saved().index_fusion());
         assert_eq!(saved().fusion_preset(), "off");
         assert_eq!(selected["ok"], true);
         assert_eq!(selected["status"]["private_steamvr"], true);
@@ -760,11 +733,11 @@ mod tests {
         assert!(!dir.join("video-v1.json").exists());
         let change = |mbps: u16| {
             format!(
-                r#"{{"op":"set_video","scale":200,"legend_plus":true,"foveated":true,"inner":100,"outer":40,"preset":1,"mbps":{mbps}}}"#
+                r#"{{"op":"set_video","quad_views":false,"sync_steamvr_resolution":true,"encoder":"auto","codec":"avc","render_size":5184,"preset":1,"mbps":{mbps}}}"#
             ) + "\n"
         };
         assert_eq!(exchange(&name, change(19).as_bytes()).await?["ok"], false);
-        let stale = change(250).replace("\"scale\"", "\"narrow_focus\":true,\"scale\"");
+        let stale = change(250).replace("\"render_size\"", "\"narrow_focus\":true,\"render_size\"");
         assert_eq!(exchange(&name, stale.as_bytes()).await?["ok"], false);
         let video = exchange(&name, change(250).as_bytes()).await?;
         assert!(video["status"]["video"].get("narrow_focus").is_none());
@@ -774,21 +747,18 @@ mod tests {
         assert_eq!(video["status"]["share_inputs"], true);
         assert_eq!(video["status"]["openxr_rotation"], true);
         assert!(video["status"].get("peripheral_vrs").is_none());
-        assert_eq!(video["status"]["video"]["scale"], 200);
-        assert_eq!(video["status"]["video"]["inner"], 100);
-        assert_eq!(video["status"]["video"]["outer"], 40);
         assert_eq!(video["status"]["video"]["render_size"], 5184);
         let mut tier = video["status"]["video"].clone();
         tier["op"] = "set_video".into();
         tier["render_size"] = 2592.into();
-        // A mismatched density must not overwrite the previous save.
+        tier["outer"] = 40.into();
         let command = |value: &Value| format!("{value}\n");
         assert_eq!(
             exchange(&name, command(&tier).as_bytes()).await?["ok"],
             false
         );
         assert_eq!(saved().video().render_size, 5184);
-        tier["outer"] = 60.into();
+        tier.as_object_mut().unwrap().remove("outer");
         tier["quad_views"] = true.into();
         let applied = exchange(&name, command(&tier).as_bytes()).await?;
         assert_eq!(applied["status"]["video"]["render_size"], 2592);
@@ -836,21 +806,6 @@ mod tests {
         assert!(saved().openxr_rotation());
         assert_eq!(saved().video().mbps, 250);
         let prefs = dir.join("settings-v1.json");
-        for legacy in [false, true] {
-            let old = format!(
-                r#"{{"share_inputs":true,"openxr_rotation":false,"peripheral_vrs":{legacy}}}"#
-            );
-            std::fs::write(&prefs, &old)?;
-            let mut controller = saved();
-            assert!(controller.share_inputs());
-            assert!(!controller.private_steamvr());
-            assert!(!controller.index_fusion());
-            assert_eq!(std::fs::read_to_string(&prefs)?, old);
-            controller.save_sharing(false).unwrap();
-            let stored: Value = serde_json::from_slice(&std::fs::read(&prefs)?)?;
-            assert_eq!(stored["share_inputs"], false);
-            assert!(stored.get("peripheral_vrs").is_none());
-        }
         std::fs::write(&prefs, br#"{"share_inputs":true}"#)?;
         assert!(saved().share_inputs());
         assert!(!saved().private_steamvr());
@@ -868,7 +823,6 @@ mod tests {
         );
         let unchanged = exchange(&name, b"{\"op\":\"status\"}\n").await?;
         assert_eq!(unchanged["status"]["fusion_preset"], "off");
-        assert_eq!(unchanged["status"]["index_fusion"], false);
         assert_eq!(
             exchange(&name, private(true).as_bytes()).await?["ok"],
             false

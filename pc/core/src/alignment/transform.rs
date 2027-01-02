@@ -132,7 +132,6 @@ pub(crate) struct Report {
     pub(super) request: u32,
     pub(super) result: u32,
     pub(super) created: [u8; 16],
-    pub(crate) multi: bool,
 }
 
 fn pose(data: &[u8]) -> Option<Rigid> {
@@ -167,40 +166,7 @@ impl Report {
     }
     // Original one-anchor clients remain read-only. They cannot assert that
     // other visible anchors agree, so they cannot drive automatic recovery.
-    pub fn read(input: &mut impl Read) -> io::Result<Self> {
-        let mut b = [0; 68];
-        input.read_exact(&mut b)?;
-        let headset = b[8..24].try_into().unwrap();
-        let mut r = Self {
-            state: word(&b, 0),
-            generation: word(&b, 4),
-            headset,
-            visible: vec![],
-            request: 0,
-            result: 0,
-            created: [0; 16],
-            multi: false,
-        };
-        let key = Key {
-            headset,
-            anchor: b[24..40].try_into().unwrap(),
-        };
-        if headset == [0; 16] || r.generation == 0 || r.state > 4 {
-            return Ok(r.unavailable());
-        }
-        if r.state == 1 {
-            let Some(p) = pose(&b[40..]) else {
-                return Ok(r.unavailable());
-            };
-            if key.anchor == [0; 16] {
-                return Ok(r.unavailable());
-            }
-            r.visible.push((key, p));
-        } else if b[24..].iter().any(|&v| v != 0) {
-            return Ok(r.unavailable());
-        }
-        Ok(r)
-    }
+
     pub fn read_all(input: &mut impl Read) -> io::Result<Self> {
         let mut b = [0; 52];
         input.read_exact(&mut b)?;
@@ -220,7 +186,6 @@ impl Report {
             request: word(&b, 24),
             result: word(&b, 28),
             created: b[32..48].try_into().unwrap(),
-            multi: true,
         };
         let mut valid = matches!(r.state, 0 | 1 | 2 | 4)
             && (r.state == 1) == (count > 0)
@@ -273,28 +238,6 @@ mod tests {
             m.0[0] = bad;
             assert!(!m.valid());
         }
-    }
-
-    #[test]
-    fn reject_malformed_anchor_without_using_stale_pose() {
-        let mut b = [0u8; 68];
-        b[3] = 1;
-        b[7] = 23;
-        b[8] = 12;
-        b[24] = 19;
-        b[40..44].copy_from_slice(&1.25f32.to_be_bytes());
-        b[64..].copy_from_slice(&1f32.to_be_bytes());
-        let r = Report::read(&mut &b[..]).unwrap();
-        assert_eq!(r.visible[0].1.0[3], 1.25);
-        assert_eq!(r.generation, 23);
-        for i in [3, 7, 8, 24, 64] {
-            let mut bad = b;
-            bad[i] = 0;
-            assert!(Report::read(&mut &bad[..]).unwrap().visible.is_empty());
-        }
-        b[40..44].copy_from_slice(&f32::NAN.to_be_bytes());
-        assert!(Report::read(&mut &b[..]).unwrap().visible.is_empty());
-        assert!(Report::read(&mut &b[..67]).is_err());
     }
 
     #[test]

@@ -74,8 +74,6 @@ impl AadtProfile {
             codec: self.codec,
             inner: 1000,
             outer: if self.render < 3000 { 600 } else { 400 },
-            narrow_focus: false,
-            legend_plus: true,
             square_aadt: square,
         }
     }

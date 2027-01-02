@@ -41,8 +41,8 @@
   const codecName = (value: Video["codec"]) => codecs.find(c => c.value === value)?.name;
 
   function editQuality(index: number) {
-    const { size, outer } = qualityLevels[index];
-    edit({ ...video, render_size: size, outer,
+    const { size } = qualityLevels[index];
+    edit({ ...video, render_size: size,
       codec: codecFor(family, mode.ten, mode.planar && size <= 3120) });
   }
 

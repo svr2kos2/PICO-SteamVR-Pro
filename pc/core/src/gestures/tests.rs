@@ -256,24 +256,6 @@ fn middle_stick_holds_position_and_releases_both_axes() {
     assert_eq!(released.values, [0.; 7]);
 }
 
-#[test]
-fn migrate_old_pad_links_without_resetting_devices_or_new_joystick_links() {
-    let mut items = defaults();
-    let previous = targets(["steamvr.left", "module:old.pad:input"]);
-    items[1]
-        .bindings
-        .insert("movement".into(), previous.clone());
-    items[0].enabled = false;
-    for old in [json!(items), json!({"version":2,"modules":items})] {
-        let entries = decode(old).unwrap();
-        assert_eq!(entries[1].bindings["movement"], targets(["steamvr.left"]));
-        assert!(!entries[0].enabled);
-        assert!(Pipeline::compile(&entries).is_ok());
-    }
-    let current = decode(json!({"version":3,"modules":items})).unwrap();
-    assert_eq!(current[1].bindings["movement"], previous);
-}
-
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "psvrp-gesture-test-{}-{}",
@@ -285,57 +267,6 @@ fn temp_dir() -> PathBuf {
     ));
     fs::create_dir(&dir).unwrap();
     dir
-}
-
-#[test]
-fn old_config_adds_only_missing_left_defaults_and_unbind_survives_reload() {
-    let mut old = defaults();
-    for e in &mut old {
-        e.bindings.retain(|key, _| !key.starts_with("left_"));
-    }
-    for v in [2, 3] {
-        let entries = decode(json!({"version":v,"modules":old})).unwrap();
-        assert_eq!(json!(entries), json!(defaults()));
-    }
-    old[1].enabled = false;
-    old[1].bindings.insert("movement".into(), Vec::new());
-    old[2]
-        .bindings
-        .insert("strength".into(), targets(["psvrp.volume"]));
-    old[2]
-        .bindings
-        .insert("pinch".into(), targets(["steamvr.right", "psvrp.mic_mute"]));
-    let dir = temp_dir();
-    let path = dir.join("gestures-v1.json");
-    fs::write(&path, json!({"version":3,"modules":old}).to_string()).unwrap();
-    let mut lib = Library::load(path.clone());
-    assert!(lib.error.is_none());
-    let [_, middle, index] = &lib.entries[..] else {
-        panic!()
-    };
-    assert!(!middle.enabled);
-    assert!(!middle.bindings.contains_key("left_movement"));
-    assert_eq!(index.bindings["strength"], targets(["psvrp.volume"]));
-    assert!(!index.bindings.contains_key("left_strength"));
-    assert_eq!(index.bindings["pinch"], old[2].bindings["pinch"]);
-    assert_eq!(index.bindings["left_pinch"], targets(["steamvr.left"]));
-    lib.bind("psvrp.index", "left_pinch".into(), Vec::new())
-        .unwrap();
-    lib.bind(
-        "psvrp.middle",
-        "left_pinch".into(),
-        targets(["psvrp.mic_mute"]),
-    )
-    .unwrap();
-    let restored = Library::load(path.clone());
-    assert_eq!(restored.status(), lib.status());
-    assert!(restored.entries[2].bindings["left_pinch"].is_empty());
-    assert_eq!(
-        restored.entries[1].bindings["left_pinch"],
-        targets(["psvrp.mic_mute"])
-    );
-    fs::remove_file(path).unwrap();
-    fs::remove_dir(dir).unwrap();
 }
 
 #[test]
@@ -642,7 +573,6 @@ fn a_static_gesture_does_not_overwrite_a_dial_adjustment() {
     ] {
         c.dial(
             Dial {
-                enabled: true,
                 rotation,
                 ..Dial::default()
             },
@@ -681,19 +611,6 @@ fn wake_preserves_audio_choices_without_replaying_gestures() {
 }
 
 #[test]
-fn migrate_defaults_without_assigning_custom_actions() {
-    let items = decode(json!([
-        {"id":"psvrp.swipes","enabled":true,"bindings":{"up":"none","down":"dashboard_open"}},
-        {"id":"psvrp.middle","enabled":false,"bindings":{"pinch":"scroll_hold"}}
-    ]))
-    .unwrap();
-    assert!(items[0].bindings["up"].is_empty());
-    assert_eq!(items[1].bindings["movement"], targets(["steamvr.right"]));
-    assert!(!items[1].enabled);
-    assert!(Pipeline::compile(&items).is_ok());
-}
-
-#[test]
 fn button_adjustments_require_release_and_cancel_opposites() {
     let mut c = routing::Controls::default();
     c.update([None; 5], [false; 6]);
@@ -707,29 +624,19 @@ fn button_adjustments_require_release_and_cancel_opposites() {
 }
 
 #[test]
-fn right_pointer_migrates_only_old_single_target_defaults() {
-    let mut preview = defaults();
-    preview[1]
-        .bindings
-        .insert("pinch".into(), targets(["steamvr.hmd"]));
-    preview[1].bindings.insert("movement".into(), Vec::new());
-    preview[2].bindings.insert(
-        "pinch".into(),
-        targets(["steamvr.hmd", "psvrp.volume_down"]),
+fn current_config_only() {
+    let entries = defaults();
+    for old in [
+        json!(entries),
+        json!({"version":2,"modules":entries}),
+        json!({"version":3,"modules":entries}),
+    ] {
+        assert!(decode(old).is_err());
+    }
+    assert_eq!(
+        decode(json!({"version": CONFIG_VERSION, "modules":entries}))
+            .unwrap()
+            .len(),
+        entries.len()
     );
-    let entries = decode(json!(preview)).unwrap();
-    assert_eq!(entries[1].bindings["pinch"], targets(["steamvr.right"]));
-    assert!(entries[1].bindings["movement"].is_empty());
-    assert_eq!(entries[2].bindings["pinch"], preview[2].bindings["pinch"]);
-    let custom = decode(json!({"version":2,"modules":preview})).unwrap();
-    assert_eq!(custom[1].bindings["pinch"], targets(["steamvr.hmd"]));
-    let graph = Pipeline::compile(&defaults()).unwrap().graph;
-    let buttons = graph
-        .sources
-        .iter()
-        .filter(|s| s.component.flags != 0)
-        .map(|s| (s.component.device, s.component.flags))
-        .collect::<Vec<_>>();
-    assert_eq!(buttons, [(1, 2), (2, 2), (1, 1), (2, 1)]);
-    assert!(graph.sources.iter().all(|s| s.component.device != 0));
 }

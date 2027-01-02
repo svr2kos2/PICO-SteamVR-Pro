@@ -97,11 +97,11 @@ test("overview follows each active audio route independently from the saved sett
 
 test("controller fusion reports launch results separately from the saved preference", () => {
   const note = (enabled, left, right = left) => fusionNote({
-    index_fusion: enabled, phase: "reconnecting", stream: { index_fusion: [left, right] },
+    fusion_preset: enabled ? "auto" : "off", phase: "reconnecting", stream: { fusion_preset: left === "off" ? "off" : "auto", index_fusion: [left, right] },
   });
   assert.equal(fusionNote(base), "");
   assert.equal(note(false, "off"), "");
-  assert.match(note(true, "off"), /未开启.*下次启动将开启/);
+  assert.match(note(true, "off"), /下次启动将使用/);
   assert.match(note(false, "matched"), /已启用 Index 1.0 内置配置.*下次启动将关闭/);
   assert.match(note(true, "matched", "missing"), /左手已启用 Index 1.0 内置配置.*右手未找到/);
   assert.match(note(true, "ambiguous", "stock_profile"), /配置冲突.*手柄原版配置/);
@@ -145,7 +145,7 @@ test("fusion sources follow the active driver and clear during standby", () => {
 });
 
 test("fusion presets reflect only the local catalog and never replace a saved selection", () => {
-  const snapshot = { index_fusion: false, fusion_preset: "off", fusion_presets: [] };
+  const snapshot = { fusion_preset: "off", fusion_presets: [] };
   assert.deepEqual([...fusionOptions(snapshot).names.values()], ["关闭", "自动识别"]);
   snapshot.fusion_presets.push({ id: "fixture", name: "本机手柄" });
   assert.deepEqual([...fusionOptions(snapshot).names.values()], ["关闭", "自动识别", "本机手柄"]);
@@ -175,12 +175,11 @@ test("preset changes compare the saved id to the actual SteamVR launch id", () =
   assert.match(note("missing", "missing", "unavailable"), /预设已不可用，保留普通输入/);
 });
 
-test("one uncertainty source per room, including old cores and genuine zeros", () => {
+test("one uncertainty source per room, including genuine zeros", () => {
   const driver = { connected: true, valid: true, reported: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] };
   const known = { ...driver, openhouse_uncertainty_mm: 0, database_variance: 0.0000240486934 };
   const missing = { ...driver, openhouse_uncertainty_mm: null, database_variance: 0 };
   const stations = [missing, known];
-  assert.equal(stationSource({ stations }), "openhouse");
   assert.equal(stationSource({ station_source: "database", stations }), "database");
   assert.equal(stationSource({ station_source: "openhouse", stations: [missing] }), "openhouse");
   assert.equal(stationSource({ stations: [missing] }), "database");
@@ -236,7 +235,7 @@ test("tiny negative values never display a negative zero or change the raw pose"
 test("no offline arm warnings or old reports when a headset disconnects", () => {
   for (const phase of ["idle", "listening", "connected", "reconnecting", "error"]) {
     const saved = { enabled: true, arms: true, protect_overlay: true };
-    const headset_input = { live: true, extended: true, arm_supported: true, passthrough: true };
+    const headset_input = { live: true, arm_supported: true, passthrough: true };
     const result = headsetReport({ ...base, phase, passthrough: saved, stream: { headset_input } });
     assert.equal(result.report, null);
     assert.equal(result.flagsReady, false);
@@ -246,7 +245,7 @@ test("no offline arm warnings or old reports when a headset disconnects", () => 
 });
 
 test("only two current APK flags gate arms, independently of accessibility and room passthrough", () => {
-  const input = { live: true, extended: true, allow_input: false, authorized: false, bound: false,
+  const input = { live: true, allow_input: false, authorized: false, bound: false,
     accessibility: false, service_bound: false, arm_supported: true, can_open_by_app: false, mask_enabled: true, passthrough: true };
   const read = (extra, arms = true, setup = {}, enabled = true) => headsetReport({
     ...base, phase: "streaming", passthrough: { enabled, arms, protect_overlay: false },
@@ -283,7 +282,6 @@ test("only two current APK flags gate arms, independently of accessibility and r
   assert.match(unknown.armStatus, /尚未确认/);
   assert.equal(read({ passthrough: null }).active, null);
   assert.equal(read({ live: false }, true, needsAdb).armAlert, null);
-  assert.equal(read({ extended: false }).armIssue, "unsupported");
   assert.equal(read({ arm_supported: false }).armIssue, "unsupported");
   assert.equal(read({ arm_unavailable: true }).armIssue, "runtime");
   const mismatch = { mask_enabled: false };
@@ -315,25 +313,24 @@ test("PC projection selection and driver acknowledgment are independent of heads
   assert.match(read(false, "calibrated").text, /已选头显原始投影.*驱动正在使用透视投影/);
   assert.match(read(true, "native").text, /已选透视投影.*驱动正在使用头显原始投影/);
   assert.equal(read(false, "native").text, "驱动正在使用头显原始投影。");
-  const legacy = { passthrough_supported: false, headset_input: { live: false, extended: false } };
+  const legacy = { passthrough_supported: false, headset_input: { live: false } };
   assert.deepEqual(read(true, "calibrated", legacy), { warning: false, text: "驱动正在使用透视投影。" });
   assert(read(true, "unavailable").warning);
   assert.match(read(true, "unavailable").text, /透视投影不可用.*头显原始投影/);
 });
 
-test("known legacy clients, no heartbeat, and missing status are distinct", () => {
+test("heartbeats and passthrough capability are independent", () => {
   const read = stream => headsetReport({ ...base, phase: "streaming", passthrough: { enabled: true, arms: true }, stream });
   assert.match(read({}).armStatus, /等待头显回报/);
   for (const supported of [false, true]) {
     const client = read({ passthrough_supported: supported });
     assert.equal(client.supported, supported);
-    assert(client.legacy && client.extensionUnsupported);
+    assert(!client.extensionUnsupported);
   }
-  assert(read({ headset_input: { live: true, extended: false } }).extensionUnsupported);
-  const interrupted = read({ passthrough_supported: true, headset_input: { live: false, extended: true } });
+  const interrupted = read({ passthrough_supported: true, headset_input: { live: false } });
   assert.equal(interrupted.armAlert, null);
   assert.match(interrupted.armStatus, /等待头显回报/);
-  assert(!interrupted.legacy && !interrupted.extensionUnsupported);
+  assert(!interrupted.extensionUnsupported);
 });
 
 test("headset capture distinguishes confirmed preferences from active subscriptions", () => {
@@ -345,7 +342,7 @@ test("headset capture distinguishes confirmed preferences from active subscripti
   for (const [changes, label] of [
     [{ live: false }, "头显输入已中断"],
     [{ paused: true, focused: false }, "本次接管已暂停"],
-    [{ extended: true, allow_input: false, authorized: false }, "等待无障碍授权"],
+    [{ allow_input: false, authorized: false }, "等待无障碍授权"],
     [{ rotating: false, intercept: 0, home: true, settings: 0 }, "已拦截系统菜单"],
     [{ authorized: false, bound: false }, "等待无障碍授权"],
     [{ bound: false }, "等待输入服务"],
@@ -448,8 +445,8 @@ test("cannot retain a new device that disappeared while editing", () => {
 });
 
 const video = {
-  scale: 200, foveated: true, quad_views: false, legend_plus: true,
-  outer: 40, inner: 100, codec: "avc", preset: 1, render_size: 5184, mbps: 600,
+  quad_views: false,
+  codec: "avc", preset: 1, render_size: 5184, mbps: 600,
 };
 
 test("SteamVR resolution sync defaults on without making an encoder change", () => {
@@ -484,9 +481,8 @@ test("quality steps pair each render target with its AADT colour area and outer 
   const colors = [864, 960, 1104, 1296, 1300, 1450, 1800, 2160];
   assert.deepEqual(qualityLevels.map(q => q.size), sizes);
   for (const [i, q] of qualityLevels.entries()) {
-    const draft = { ...video, render_size: sizes[i], outer: i < 4 ? 60 : 40 };
+    const draft = { ...video, render_size: sizes[i] };
     assert(validVideo(draft));
-    assert(!validVideo({ ...draft, outer: i < 4 ? 40 : 60 }));
     assert.equal(videoChanged(video, draft), i !== 7);
     const preview = picture(q, 100);
     assert.equal(preview.render, `${sizes[i]} × ${sizes[i]}`);
@@ -504,11 +500,10 @@ test("AADT accepts AVC, HEVC and AV1 at P1, P3 or P5", () => {
     }
   }
   for (const changes of [
-    { scale: 100 }, { outer: 41 }, { inner: 99 }, { quad_views: "true" }, { quad_views: undefined },
+    { quad_views: "true" }, { quad_views: undefined },
     { codec: undefined }, { codec: "HEVC" }, { codec: "vp9" },
     { encoder: "unknown" }, { encoder: null },
     { preset: 2 }, { preset: 4 }, { preset: 7 }, { preset: "1" },
-    { foveated: false }, { legend_plus: false }, { legend_plus: undefined },
     { render_size: 5000 }, { render_size: 5184.1 }, { render_size: undefined },
   ]) assert(!validVideo({ ...video, ...changes }));
 });
@@ -530,7 +525,7 @@ test("only pending live changes request fast status updates", () => {
   assert(!pending({}, { active_video: quad }));
   assert(pending({ quad_views: true, mbps: 400 }));
   for (const codec of ["hevc444", "hevc444_8", "av1_444_8", "av1_444_10"]) {
-    assert(validVideo({ ...video, codec, render_size: 2592, outer: 60 }));
+    assert(validVideo({ ...video, codec, render_size: 2592 }));
     assert(!validVideo({ ...video, codec }));
   }
   assert(!pending({ codec: "hevc10" }, { active_video: { ...video, codec: "hevc" } }));

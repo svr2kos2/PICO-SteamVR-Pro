@@ -20,7 +20,7 @@ impl State {
             && self.can_manage()
             && self
                 .current()
-                .is_some_and(|r| r.multi && r.state == 1 && r.result != 1)
+                .is_some_and(|r| r.state == 1 && r.result != 1)
     }
 
     fn preview_target(&self, key: Key) -> bool {
@@ -75,7 +75,7 @@ mod tests {
 
     fn setup(preview: bool) -> (Arc<Control>, Session, Report) {
         let c = Arc::new(Control::default());
-        let session = c.start(None, Policy::Fixed, preview, true);
+        let session = c.start(None, Policy::Live(true), preview, true);
         let mut r = snapshot(2);
         r.visible[1].0.anchor = std::array::from_fn(|i| i as u8);
         catalog::install_for_test(&c, &r, entry(r.visible[0].0));

@@ -1,4 +1,4 @@
-//! PSPY/Z telemetry. All headset deltas use CLOCK_MONOTONIC. The PC clock
+//! PSV1 telemetry. All headset deltas use CLOCK_MONOTONIC. The PC clock
 //! only measures host work; no unsynchronised cross-machine subtraction.
 use serde::Serialize;
 use std::{

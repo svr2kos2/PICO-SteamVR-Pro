@@ -20,7 +20,7 @@
     faceError: string;
     showSection: (section: "passthrough") => void;
     fusionError: string;
-    setFusion: (preset?: string) => Promise<void>;
+    setFusion: (preset: string) => Promise<void>;
     edit: (change: GestureChange | DialChange | FaceChange) => Promise<boolean>;
   } = $props();
 
@@ -30,9 +30,7 @@
   const activeInputs = $derived(currentFusionSources(core));
   const fusionHelp = $derived(
     msg("use_personal_steamvr_enable_pico_hands_and") +
-    (core.fusion_preset !== undefined
-      ? msg("presets_match_one_model_auto_checks_presets")
-      : msg("index_1_0_uses_built_in_settings")) +
+    msg("presets_match_one_model_auto_checks_presets") +
     msg("pick_up_a_controller_for_dashboard_laser")
   );
   const gestureHints: Record<string, string> = $derived({
@@ -61,7 +59,6 @@
   const output = $derived(selected?.outputs.find(o => o.id === editing?.output));
 </script>
 
-{#if core.fusion_preset !== undefined || core.index_fusion !== undefined}
   <section class="settings-card fusion" aria-labelledby="fusion-label">
     <div class="option">
       <span class="tile"><Gamepad2 size={18}/></span>
@@ -92,7 +89,6 @@
           {/if}
         </div>
       </div>
-      {#if core.fusion_preset !== undefined}
         <div class="preset">
           <select aria-labelledby="fusion-label" aria-describedby="fusion-note" value={core.fusion_preset}
             disabled={busy || (core.private_steamvr && core.fusion_preset === "off")}
@@ -108,17 +104,11 @@
           </select>
           <ChevronDown size={15}/>
         </div>
-      {:else}
-        <button class="switch" role="switch" aria-labelledby="fusion-label" aria-describedby="fusion-note"
-          aria-checked={core.index_fusion} disabled={busy || (core.private_steamvr && !core.index_fusion)}
-          onclick={() => setFusion()}></button>
-      {/if}
     </div>
     {#if fusionError}
       <div class="notice" role="alert"><CircleAlert size={17}/><Diagnostic raw={fusionError} action={msg("settings_unconfirmed_refresh")}/></div>
     {/if}
   </section>
-{/if}
 
 {#if core.face}
   <FaceSettings report={core.face} error={faceError} {busy} {edit} />
@@ -148,10 +138,9 @@
   {/if}
 </div>
 
-{#if (error && !editing) || core.gestures?.error || !core.gestures}
+{#if (error && !editing) || core.gestures?.error}
   <div class="notice" role="alert">
-    <CircleAlert size={17}/>{#if error || core.gestures?.error}<Diagnostic raw={error || core.gestures?.error} action={msg("gestures_unchanged_refresh")}/>
-    {:else}{msg("update_desktop_app_for_gesture_modules")}{/if}
+    <CircleAlert size={17}/><Diagnostic raw={error || core.gestures?.error || ""} action={msg("gestures_unchanged_refresh")}/>
   </div>
 {/if}
 {#if core.gestures?.restart_required}

@@ -96,7 +96,7 @@ class DirectVideo {
     std::vector<uint8_t> opaquePlane;
     std::unique_ptr<Encoder[]> encoder;
     std::vector<uint8_t> joined;
-    unsigned streams=1;
+    static constexpr unsigned streams=2;
     uint32_t frame=0;
     pvr1::VideoConfig config{};
     uint32_t mbps=0,configId=0;
@@ -164,7 +164,7 @@ class DirectVideo {
         // The colour viewport is identical on both canvases. Only the
         // tall canvas has storage for a separate alpha band.
         std::vector<uint32_t> canvas;
-        if (layout.aadt()) {
+        {
             canvas.resize(d.Width*d.Height,layout.tenBit()?0xc0000000u:0xff000000u);
             const auto tier=layout.tier();
             if (d.Height==tier.height) {
@@ -176,7 +176,7 @@ class DirectVideo {
         D3D11_SUBRESOURCE_DATA initial{canvas.data(),d.Width*4,0};
         Slots next;
         for (auto& s:next) for (unsigned i=0;i<streams;++i) {
-            const auto hr=dev->CreateTexture2D(&d,layout.aadt()?&initial:nullptr,&s.target[i]);
+            const auto hr=dev->CreateTexture2D(&d,&initial,&s.target[i]);
             if (FAILED(hr)) throw hr;
         }
         return next;
@@ -266,13 +266,13 @@ class DirectVideo {
 
     void encode(std::unique_lock<std::mutex>& guard,const Submission& sample) {
         const bool recover=pvr1::Atomic(channel->request_idr).exchange(0,std::memory_order_acq_rel)!=0;
-        const bool idr=recover || frame%(streams==2 ? aadtGop : channel->header.fps)==0;
+        const bool idr=recover || frame%aadtGop==0;
         const auto submitQpc=qpcNow();
         // Dispatch both sessions before waiting on either eye. No partial
         // access unit is published. A failure restarts the pair together.
         for (unsigned i=0;i<streams;++i) encoder[i].submit(active,frame,idr);
         auto payload=encoder[0].finish(guard,frame);
-        if (streams==2) {
+        {
             const auto right=encoder[1].finish(guard,frame);
             const auto left=uint32_t(payload.size());
             if (left<5 || right.size()<5 || left+right.size()+4>pvr1::max_hevc) throw E_UNEXPECTED;
@@ -316,8 +316,7 @@ class DirectVideo {
         auto lastOutput=Steady::now();
         while (!quitting.load()) {
             const auto wake=[this] { return pending>=0 || quitting.load(); };
-            if (streams==2) ready.wait_for(guard,std::chrono::milliseconds(5),wake);
-            else ready.wait(guard,wake);
+            ready.wait_for(guard,std::chrono::milliseconds(5),wake);
             if (quitting.load()) break;
             // Poll ACK on the worker only. No new access unit is made until
             // the prior one has been consumed, so the prediction chain holds.
@@ -328,7 +327,7 @@ class DirectVideo {
             // Do not age out a fresh drawing solely because opening the new
             // encoder sessions took longer than one display interval.
             const auto now=Steady::now();
-            if (streams==2) handleRequest(guard);
+            handleRequest(guard);
             if (pending<0 || quitting.load()) continue;
             active=std::exchange(pending,-1);
             const auto &s=slots[active].timing;
@@ -376,15 +375,14 @@ public:
             configId=0;
         }
         try {
-            streams=config.aadt()?2:1;
             openAdapter(static_cast<Backend>(pvr1::Atomic(slot.encoder_request).load()));
-            renderSide.store(config.aadt()?config.render_width:0);
+            renderSide.store(config.render_width);
             // A constant valid RG8 plane avoids GPU readback in opaque mode.
             opaquePlane.resize(pvr1::aux_bytes);
             for (size_t i=0; i<opaquePlane.size(); i+=2) opaquePlane[i]=255;
             quitting=false;
             wakeHost.open(slot);
-            const auto extra=config.aadt()?encoder[0].extraCodecs():0u;
+            const auto extra=encoder[0].extraCodecs();
             worker=std::thread(&DirectVideo::run,this);
             if (extra) pvr1::Atomic(slot.video_control.capability).store(extra,std::memory_order_release);
             pvr1::Atomic(slot.encoder_active).store(uint32_t(backend),std::memory_order_release);
@@ -434,7 +432,7 @@ public:
                           DirectComposite& composite, const std::vector<DirectLayer>& layers) {
         if (!guard.owns_lock() || guard.mutex()!=&device || !channel) return E_UNEXPECTED;
         if (FAILED(failure)) return std::exchange(failure,S_OK);
-        if (streams==2) composite.selectTier(config);
+        composite.selectTier(config);
         const int index=active==0 ? 1 : 0;
         pending=-1;
         Slot &slot=slots[index];
@@ -444,11 +442,11 @@ public:
         // its render-time gaze only after selecting this slot's active tier.
         const bool quad=!layers.empty() && layers.front().quad;
         const Focus focus=composite.snapshot(channel->header,source,source.epoch,layers.empty()?nullptr:&layers.front());
-        slot.timing={source,qpcNow(),Steady::now(),focus,config.dynamic()?0u:1u,quad,
+        slot.timing={source,qpcNow(),Steady::now(),focus,0u,quad,
                      layers.size()==1 && layers.front().systemOnly};
         // The band is part of each encoder surface. Clear each reused slot
         // once when overlays disappear, the setting changes or a peer leaves.
-        const bool requested=streams==2 && config.video_height!=config.video_width &&
+        const bool requested=config.video_height!=config.video_width &&
             pvr1::Atomic(channel->overlay_band).load(std::memory_order_acquire)==1;
         const auto band=DirectComposite::selectBand(layers,requested,slot.hasCoverage);
         auto hr=composite.draw(context.Get(),layers,slot.target[0].Get(),slot.timing.focus,slot.target[1].Get(),band);

@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 
-/** Version fallback and the initial projection exchange can retry before the first POS1. */
+/** The initial projection exchange can retry before the first POS1. */
 internal class Startup(
     private val connection: Connection,
     private val newSocket: () -> Socket = { Socket() },
@@ -25,7 +25,6 @@ internal class Startup(
     private lateinit var original: Stream.Offer
     private var interrupted: IOException? = null
     private var attempted = false
-    private var requestSession = false
     private var requestedId: ByteArray? = null
     @Volatile private var acceptedId: ByteArray? = null
 
@@ -41,30 +40,13 @@ internal class Startup(
         return current.getOutputStream()
     }
 
-    private fun connect(version: Stream.Version, retry: Boolean): Stream.Offer {
+    private fun connect(features: Stream.Features, retry: Boolean): Stream.Offer {
         // Each replacement before POS1 needs a new offer. Only an explicit
         // wake-up or preview return may send RSM1 with the original session's ID.
         acceptedId = null
-        var output = open(retry)
-        val id = if (requestSession) connection.session(input, output, requestedId) else null
-        if (requestSession && id == null) {
-            check(requestedId == null)
-            requestSession = false
-            replaceSocket()
-            output = open(retry = true)
-        }
-        // A legacy peer may have rejected NEW1. Never offer a preview that
-        // would strand the user without a way back to their SteamVR session.
-        val actual = if (id == null && version.preview) withoutPreview(version) else version
-        return connection.negotiate(input, output, actual).also { acceptedId = id }
-    }
-
-    private fun withoutPreview(version: Stream.Version) = when (version) {
-        Stream.Version.PSS1, Stream.Version.PSR1, Stream.Version.PSQ1, Stream.Version.PSPZ, Stream.Version.PSPX, Stream.Version.PSPV, Stream.Version.PSPT, Stream.Version.PSPP -> Stream.Version.PSPL
-        Stream.Version.PSPY, Stream.Version.PSPW, Stream.Version.PSPU, Stream.Version.PSPS, Stream.Version.PSPO -> Stream.Version.PSPK
-        Stream.Version.PSPR, Stream.Version.PSPN -> Stream.Version.PSPH
-        Stream.Version.PSPQ, Stream.Version.PSPM -> Stream.Version.PSPG
-        else -> version
+        val output = open(retry)
+        val id = connection.session(input, output, requestedId)
+        return connection.negotiate(input, output, features).also { acceptedId = id }
     }
 
     private fun replaceSocket() {
@@ -77,80 +59,10 @@ internal class Startup(
         runCatching { previous.close() }
     }
 
-    fun negotiate(hevc: Boolean = false, hands: Boolean = false, controls: Boolean = false,
-                  anchors: Boolean = false, resumable: Boolean = false, resumeId: ByteArray? = null,
-                  crown: Boolean = false, setup: Boolean = false, liveAnchors: Boolean = anchors,
-                  face: Boolean = false, floor: Boolean = false, telemetry: Boolean = false,
-                  av1: Boolean = false, tenBit: Boolean = false, expandedPlanar: Boolean = false): Stream.Offer {
-        requestSession = resumable || resumeId != null
+    fun negotiate(features: Stream.Features, resumeId: ByteArray? = null): Stream.Offer {
         requestedId = resumeId?.copyOf()
-        val preview = anchors && requestSession
-        val first = when {
-            preview && liveAnchors && setup && face && floor && telemetry && hevc && av1 ->
-                if (tenBit && expandedPlanar) Stream.Version.PSS1 else if (tenBit) Stream.Version.PSR1 else Stream.Version.PSQ1
-            preview && liveAnchors && setup && face && floor && telemetry -> if (hevc) Stream.Version.PSPZ else Stream.Version.PSPY
-            preview && liveAnchors && setup && face && floor -> if (hevc) Stream.Version.PSPX else Stream.Version.PSPW
-            preview && liveAnchors && setup && face -> if (hevc) Stream.Version.PSPV else Stream.Version.PSPU
-            preview && liveAnchors && setup -> if (hevc) Stream.Version.PSPT else Stream.Version.PSPS
-            preview && liveAnchors && !crown -> if (hevc) Stream.Version.PSPR else Stream.Version.PSPQ
-            preview && setup -> if (hevc) Stream.Version.PSPP else Stream.Version.PSPO
-            preview && !crown -> if (hevc) Stream.Version.PSPN else Stream.Version.PSPM
-            setup && hevc -> Stream.Version.PSPL
-            setup -> Stream.Version.PSPK
-            crown && hevc -> Stream.Version.PSPJ
-            crown -> Stream.Version.PSPI
-            anchors && hevc -> Stream.Version.PSPH
-            anchors -> Stream.Version.PSPG
-            controls && hevc && av1 && telemetry -> if (tenBit && expandedPlanar) Stream.Version.PSS9 else if (tenBit) Stream.Version.PSR9 else Stream.Version.PSQ9
-            controls && hevc -> Stream.Version.PSP9
-            controls -> Stream.Version.PSP8
-            hands && hevc -> Stream.Version.PSP7
-            hands -> Stream.Version.PSP6
-            hevc -> Stream.Version.PSP5
-            else -> Stream.Version.PSP4
-        }
-        var version = first
-        while (true) {
-            try {
-                original = connect(version, retry = version != first)
-                return original
-            } catch (e: Connection.NoReply) {
-                val tried = if (requestSession) version else withoutPreview(version)
-                version = when (tried) {
-                    Stream.Version.PSS1 -> Stream.Version.PSR1
-                    Stream.Version.PSS9 -> Stream.Version.PSR9
-                    Stream.Version.PSR1 -> Stream.Version.PSQ1
-                    Stream.Version.PSR9 -> Stream.Version.PSQ9
-                    Stream.Version.PSQ1 -> Stream.Version.PSPZ
-                    Stream.Version.PSPZ -> Stream.Version.PSPX
-                    Stream.Version.PSPY -> Stream.Version.PSPW
-                    Stream.Version.PSPX -> Stream.Version.PSPV
-                    Stream.Version.PSPW -> Stream.Version.PSPU
-                    Stream.Version.PSPV -> Stream.Version.PSPT
-                    Stream.Version.PSPU -> Stream.Version.PSPS
-                    Stream.Version.PSPT -> Stream.Version.PSPP
-                    Stream.Version.PSPS -> Stream.Version.PSPO
-                    Stream.Version.PSPR -> Stream.Version.PSPN
-                    Stream.Version.PSPQ -> Stream.Version.PSPM
-                    Stream.Version.PSPP, Stream.Version.PSPO, Stream.Version.PSPN, Stream.Version.PSPM -> withoutPreview(tried)
-                    Stream.Version.PSPL -> Stream.Version.PSPJ
-                    Stream.Version.PSPK -> Stream.Version.PSPI
-                    Stream.Version.PSPJ -> Stream.Version.PSPH
-                    Stream.Version.PSPI -> Stream.Version.PSPG
-                    Stream.Version.PSPH -> Stream.Version.PSP9
-                    Stream.Version.PSPG -> Stream.Version.PSP8
-                    Stream.Version.PSQ9 -> Stream.Version.PSP9
-                    Stream.Version.PSP9 -> Stream.Version.PSP7
-                    Stream.Version.PSP8 -> Stream.Version.PSP6
-                    Stream.Version.PSP7 -> Stream.Version.PSP5
-                    Stream.Version.PSP6 -> Stream.Version.PSP4
-                    Stream.Version.PSP5 -> Stream.Version.PSP4
-                    Stream.Version.PSP4 -> Stream.Version.PSP3
-                    Stream.Version.PSP3 -> throw e
-                }
-                replaceSocket()
-            }
-        }
+        original = connect(features, retry = false)
+        return original
     }
 
     private fun recoverable(error: IOException) = active.get() != null &&
@@ -189,20 +101,19 @@ internal class Startup(
         return decision.getNow(false)
     }
 
-    fun accept(optics: Optics, peripheralVrs: Boolean = false, dynamic: Boolean = false,
+    fun accept(optics: Optics, peripheralVrs: Boolean = false,
                handsReady: Boolean = false,
                onRetry: (IOException) -> Unit = {}): Stream {
         check(!attempted)
         attempted = true
-        val resize = dynamic && original.layout?.legend == true
         fun reconnect(error: IOException): Stream.Offer {
             if (!recoverable(error)) throw error
             replaceSocket()
             onRetry(error)
-            val next = connect(checkNotNull(original.version), retry = true)
+            val next = connect(checkNotNull(original.features), retry = true)
             if (!(next.config == original.config && next.layout == original.layout &&
-                next.version?.floor == original.version?.floor &&
-                next.version?.telemetry == original.version?.telemetry &&
+                next.features?.floor == original.features?.floor &&
+                next.features?.telemetry == original.features?.telemetry &&
                 next.switchableAnchors == original.switchableAnchors &&
                 (original.switchableAnchors || next.anchors == original.anchors))) throw SettingsChanged()
             if (input.available() > 0) checkStop()
@@ -219,23 +130,10 @@ internal class Startup(
             reconnect(error)
         }
         try {
-            return initial.accept(optics, peripheralVrs, resize, handsReady)
+            return initial.accept(optics, peripheralVrs, handsReady)
         } catch (error: IOException) {
-            val modern = original.version?.requiresVid4 == true
-            if (initial !== original && (!resize || modern)) throw error
-            val next = reconnect(error)
-            // A host answering PSP5 or newer already understands XRD0/XRD1.
-            if (modern) return next.accept(optics, peripheralVrs, dynamic = true, handsReady = handsReady)
-            // Older VID4 hosts may only accept XRV1 or even just XRF2.
-            // Downgrade strictly before the first POS1, never on a live session.
-            if (resize && peripheralVrs) {
-                try {
-                    return next.accept(optics, peripheralVrs = true)
-                } catch (legacy: IOException) {
-                    return reconnect(legacy).accept(optics)
-                }
-            }
-            return next.accept(optics)
+            if (initial !== original) throw error
+            return reconnect(error).accept(optics, peripheralVrs, handsReady)
         }
     }
 

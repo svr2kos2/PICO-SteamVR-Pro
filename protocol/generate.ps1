@@ -55,20 +55,7 @@ Write-Packet xrf2 @(
     foreach ($x in -0.032,0.032) { Get-Floats @(-1,1,1,-1, $x,0,0, 0,0,0,1) }
 )
 Write-Packet pos1 ($ascii.GetBytes('POS1') + $pose + $location)
-# PSPI/J. Serial 7 selects rotation, AI and crown. The sample acknowledges
-# that request after a quarter turn counter-clockwise with the crown held.
-Write-Packet xhc1 @(
-    $ascii.GetBytes('XHC1')
-    Get-Ints @((7 -shl 6) -bor 19)
-)
-Write-Packet xhi1 @(
-    $ascii.GetBytes('XHI1')
-    Get-Ints @(0x327, 11, 3)
-    ConvertTo-NetworkBytes (-1257L)
-    ConvertTo-NetworkBytes 42L
-    Get-Ints @(1, 2, 0, 0, 0x0007d303)
-)
-# PSPK/L. The home-menu setting is independent of the original five options.
+# XHC2 selects controls, XHI2 acknowledges the same serial.
 Write-Packet xhc2 @(
     $ascii.GetBytes('XHC2')
     Get-Ints @((7 -shl 6) -bor 35)

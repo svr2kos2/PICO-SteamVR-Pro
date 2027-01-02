@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &name,
         Config {
             mbps: 120,
-            fps: 45,
+            aadt_codec: psvrp_protocol::Codec::Hevc,
             tan_half: 1.25,
             ..Config::default()
         },
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     host.set_optics(eyes)?;
     assert_eq!(host.applied_optics(), None);
     assert!(!host.frame_event_ready());
-    assert!(!host.wait_frame_hint()); // absent or legacy producer
+    assert!(!host.wait_frame_hint()); // producer not connected
     let mut pose = [1.0, -2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 0.064];
     host.publish_pose(ID, pose)?;
     let mut child = Command::new(
@@ -42,14 +42,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!host.wait_frame_hint()); // automatic reset, unread slot still valid
     let first = host.try_frame()?.ok_or("did not receive IDR")?;
     assert_eq!(host.applied_optics(), Some((child.id(), eyes)));
-    assert!(first.keyframe && first.live_depth);
+    assert!(first.keyframe && !first.live_depth);
     assert_eq!(first.seq, 2);
     assert_eq!(first.pose_id, ID);
     assert_eq!(first.pose, pose);
     assert_eq!(first.focus_ns, 0x123456789);
     assert_eq!(
         (first.left, first.right, first.focus_flags),
-        ([36, 72], [2880, 2664], 2)
+        ([2602; 2], [2377; 2], 0)
     );
     assert_eq!(first.encode_us, 900);
     assert_eq!(
@@ -82,12 +82,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(second.seq, 4);
     assert_eq!((second.pose_id, second.pose), (ID + 1, pose));
     assert!(!second.keyframe && !second.live_depth);
-    assert_eq!((second.left, second.right), ([1440, 1332], [1440, 1332]));
+    assert_eq!((second.left, second.right), ([2602; 2], [2602; 2]));
     assert_eq!(second.focus_flags, 0);
     // All frames remain independently readable even after the native process
     // has reused the slot and closed its view.
-    assert_eq!(first.hevc.last(), Some(&0x91));
-    assert_eq!(second.hevc.last(), Some(&0x92));
+    assert_eq!(
+        psvrp_protocol::legend::split_pair(&first.hevc)?.0.last(),
+        Some(&0x91)
+    );
+    assert_eq!(
+        psvrp_protocol::legend::split_pair(&second.hevc)?.1.last(),
+        Some(&0x92)
+    );
     assert_eq!(first.aux.len(), AUX_BYTES);
     assert_eq!(second.aux.len(), AUX_BYTES);
     assert!(first.aux.iter().all(|&x| x == 0x8a));

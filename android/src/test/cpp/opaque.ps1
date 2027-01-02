@@ -24,8 +24,8 @@ foreach ($mode in 'general','opaque') {
     if (!($instructions -match ' Pow ') -or !($instructions -match 'OpFOrdLessThanEqual')) {
         throw "Missing sRGB transfer in $mode shader"
     }
-    if ($mode -eq 'opaque' -and ($loads -ne 1 -or $mask -or ($instructions -match 'StorageBuffer'))) {
-        throw 'Opaque shader still depends on alpha coverage or additional image samples'
+    if ($mode -eq 'opaque' -and ($loads -ne 3 -or !($instructions -match 'OpBranchConditional') -or $mask -or ($instructions -match 'StorageBuffer'))) {
+        throw 'Opaque shader must sample Y and conditionally sample U/V without alpha coverage'
     }
     if ($mode -eq 'general' -and ($loads -lt 2 -or !$mask)) {
         throw 'General shader lost alpha coverage'

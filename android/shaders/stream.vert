@@ -3,7 +3,6 @@
 #extension GL_EXT_fragment_shading_rate : require
 #endif
 layout(location=0) out vec3 ray;
-layout(constant_id=1) const bool legend=false;
 layout(constant_id=2) const uint renderSide=1u;
 layout(constant_id=3) const uint colorSide=1u;
 layout(constant_id=4) const uint outerDensity=400u;
@@ -50,17 +49,9 @@ void legendVertex() {
     }
 #endif
 }
-void projectRay(vec2 uv,out vec3 ray) {
-    vec3 d=vec3(mix(fov.x,fov.y,uv.x),mix(fov.z,fov.w,uv.y),-1.);
-    vec3 t=2.*cross(rotation.xyz,d);
-    ray=d+(rotation.w*t+cross(rotation.xyz,t));
-}
 void main() {
 #ifdef PSVRP_PERIPHERAL_VRS
     gl_PrimitiveShadingRateEXT=0;
 #endif
-    if (legend) { legendVertex(); return; }
-    vec2 uv=vec2((gl_VertexIndex<<1)&2, gl_VertexIndex&2);
-    gl_Position=vec4(uv*2.-1.,0.,1.);
-    projectRay(uv,ray);
+    legendVertex();
 }

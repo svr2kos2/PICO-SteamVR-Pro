@@ -14,7 +14,7 @@ internal data class PreviewAnchor(val id: UUID, val name: String, val stations: 
 
 private val stationId = Regex("LHB-[0-9A-F]{8}")
 
-/** Read-only projection of the PC's calibration_v1/v2 payload. Never rewrite its bytes. */
+/** Read-only projection of the PC's calibration_v2 payload. Never rewrite its bytes. */
 internal fun AnchorCatalog.previewAnchor(id: UUID): PreviewAnchor? {
     val payload = profiles[id]?.payload ?: return null
     if (payload.isEmpty()) return PreviewAnchor(id, "", emptyList())
@@ -29,19 +29,9 @@ internal fun AnchorCatalog.previewAnchor(id: UUID): PreviewAnchor? {
         val key = profile.getJSONObject("key")
         require(profile.length() == 4 && key.length() == 2 &&
             key.uuid("headset") == installation && key.uuid("anchor") == id)
-        val stations = when (kind) {
-            "calibration_v2" -> {
-                profile.getJSONArray("center_m").numbers(3)
-                profile.getJSONObject("stations").stations(null)
-            }
-            "calibration_v1" -> {
-                // As in rooms::Profile::capture, only use the driver's saved observations.
-                // Database entries can be offline, historical or in another coordinate frame.
-                val transform = profile.getJSONArray("anchor_from_lighthouse").rigid()
-                profile.getJSONObject("space").getJSONObject("reported").stations(transform)
-            }
-            else -> return null
-        }
+        if (kind != "calibration_v2") return null
+        profile.getJSONArray("center_m").numbers(3)
+        val stations = profile.getJSONObject("stations").stations()
         PreviewAnchor(id, profile.name(), stations)
     } catch (_: Exception) {
         // A damaged or newer profile must not hide the rest of the local catalog.
@@ -62,18 +52,11 @@ private fun JSONObject.uuid(field: String): UUID {
     return ByteArray(16) { (bytes.get(it) as Int).also { b -> require(b in 0..255) }.toByte() }.anchorId()
 }
 
-private fun JSONObject.stations(anchorFromLighthouse: DoubleArray?): List<PreviewStation> {
-    require(length() in (if (anchorFromLighthouse == null) 1 else 0)..128)
+private fun JSONObject.stations(): List<PreviewStation> {
+    require(length() in 1..128)
     return keys().asSequence().sorted().map { serial ->
-        val saved = getJSONArray(serial).rigid()
-        val pose = if (anchorFromLighthouse == null) {
-            require(serial.matches(stationId) && serial != "LHB-00000000")
-            saved
-        } else {
-            require(serial.length in 1..127 && serial.all { it in '!'..'~' })
-            anchorFromLighthouse.compose(saved)
-        }
-        PreviewStation(serial, pose.toPose())
+        require(serial.matches(stationId) && serial != "LHB-00000000")
+        PreviewStation(serial, getJSONArray(serial).rigid().toPose())
     }.toList()
 }
 
@@ -97,13 +80,6 @@ private fun JSONArray.rigid(): DoubleArray {
         }
     }
     return m
-}
-
-private fun DoubleArray.compose(rhs: DoubleArray) = DoubleArray(12) { i ->
-    val row = (i / 4) * 4
-    val col = i % 4
-    val translation = if (col == 3) this[row + 3] else 0.0
-    translation + (0..2).sumOf { this[row + it] * rhs[4 * it + col] }
 }
 
 private fun DoubleArray.toPose(): FloatArray {

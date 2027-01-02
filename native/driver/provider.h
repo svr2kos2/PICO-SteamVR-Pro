@@ -260,7 +260,7 @@ public:
         channel=&slot;
         video=pvr1::video_config(slot);
         optics=StereoProjection::from(*request);
-        calibrated=video.aadt() ? calibratedProjection(optics) : std::nullopt;
+        calibrated=calibratedProjection(optics);
         projectionMode.store(requestedProjection());
         return true;
     }
@@ -282,18 +282,17 @@ public:
         if (id==k_unTrackedDeviceIndex_Hmd) alignment.open(true);
         notifiedRender=video.render_width;
         nextScaleRead=0;
-        if (video.aadt()) pvr1::Atomic(channel->video_control.capability).fetch_or(3,std::memory_order_release);
+        pvr1::Atomic(channel->video_control.capability).fetch_or(3,std::memory_order_release);
         LARGE_INTEGER hz{};
         QueryPerformanceFrequency(&hz);
         frequency=hz.QuadPart;
         char line[208];
-        sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, %s %ux%u, %sdensity %u/%u, P%u, %u Mbps)",
+        sprintf_s(line,"psvrp_pro: HMD activated (XRF1, render %ux%u per eye, %s %ux%u, density %u/%u, P%u, %u Mbps)",
                   video.render_width,video.render_height,
                   video.planar()?(video.av1()?(video.tenBit()?"AADT planar AV1 10-bit":"AADT planar AV1"):
                                   (video.tenBit()?"AADT planar HEVC10":"AADT planar HEVC")):video.tenBit()?(video.av1()?"AADT dual AV1 10-bit":"AADT dual HEVC10"):
-                  video.av1()?"AADT dual AV1 per eye":video.aadt()?(video.avc()?"AADT dual AVC per eye":"AADT dual HEVC per eye"):"HEVC",
+                  video.av1()?"AADT dual AV1 per eye":(video.avc()?"AADT dual AVC per eye":"AADT dual HEVC per eye"),
                   video.video_width,video.video_height,
-                  video.narrow() ? "narrow focus 1/6, base " : "",
                   video.inner_permille,video.outer_permille,video.preset,channel->header.mbps);
         VRDriverLog()->Log(line);
         return VRInitError_None;
@@ -304,7 +303,7 @@ public:
         alignment.close();
         if (index!=k_unTrackedDeviceIndexInvalid)
             pvr1::Atomic(channel->projection_mode).store(0,std::memory_order_release);
-        if (index!=k_unTrackedDeviceIndexInvalid && video.aadt()) {
+        if (index!=k_unTrackedDeviceIndexInvalid) {
             pvr1::Atomic(channel->steamvr_scale).store(0,std::memory_order_release);
             pvr1::Atomic(channel->video_control.capability).store(0,std::memory_order_release);
         }
@@ -336,9 +335,8 @@ public:
         const bool present=scheduled!=0;
         std::lock_guard guard(publisher);
         if (index==k_unTrackedDeviceIndexInvalid) return;
-        if (present && !video.aadt()) return;
         // Notify from RunFrame, outside the NVENC and Direct Mode locks.
-        if (!present && video.aadt()) {
+        if (!present) {
             updateProjection();
             const auto render=direct.currentRenderSide();
             updateResolutionScale();
@@ -361,7 +359,7 @@ public:
         routes.buttons(active ? pvr1::Atomic(channel->headset_input).load(std::memory_order_acquire) : 0);
         const bool transition=active ? (!fresh(old,now) || sample->pose.id<old.id) : old.tick!=0;
         if (transition) pair={};
-        if (video.aadt() && active) {
+        if (active) {
             pair.observe(*sample);
             if (previous.pose.id) pair.older=previous;
         }
@@ -388,7 +386,7 @@ public:
             if (transition) ++epoch;
             p.epoch=epoch;
             p.pulse=pulse;
-            if (video.aadt() && old.tick && old.epoch==p.epoch) {
+            if (old.tick && old.epoch==p.epoch) {
                 repeated += p.id==old.id;
                 skipped += p.id>old.id+1;
                 missedPulse += pulse>old.pulse+1;

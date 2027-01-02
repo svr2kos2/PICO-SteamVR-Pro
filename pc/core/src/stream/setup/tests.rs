@@ -118,7 +118,7 @@ fn accessibility_enable_strips_arm_flags_confirms_and_scopes_to_nonce() {
 }
 
 #[test]
-fn input_setup_repairs_only_the_missing_setting_and_tolerates_legacy_reports() {
+fn input_setup_repairs_only_the_missing_setting_and_tolerates_unavailable_power_status() {
     for (accessibility, power_allowlisted, expected) in [
         (false, None, adb::ACCESSIBILITY | adb::POWER_ALLOWLIST),
         (false, Some(true), adb::ACCESSIBILITY),
@@ -150,12 +150,12 @@ fn input_setup_repairs_only_the_missing_setting_and_tolerates_legacy_reports() {
             .unwrap()
             .contains("等待")
     );
-    let legacy = control.status(Some(Target {
+    let unreported = control.status(Some(Target {
         power_allowlisted: None,
         ..granted
     }));
-    assert!(legacy.message.unwrap().contains("未回报"));
-    assert!(legacy.error.is_none());
+    assert!(unreported.message.unwrap().contains("未回报"));
+    assert!(unreported.error.is_none());
 }
 
 #[test]

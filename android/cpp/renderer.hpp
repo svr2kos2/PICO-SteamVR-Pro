@@ -22,20 +22,19 @@ class Renderer {
 public:
     Renderer();
     ~Renderer();
-    XrGraphicsBindingVulkan2KHR init(XrInstance xr,XrSystemId system,bool legend);
+    XrGraphicsBindingVulkan2KHR init(XrInstance xr,XrSystemId system);
     bool peripheralVrsSupported() const;
     bool opaqueDrawn() const;
     void setup(XrInstance xr,XrSystemId system,XrSession session,Receiver& callback,const VideoLayout& video,
                int retryUs,bool probe);
 #ifdef PSVRP_DEBUG_READBACK
-    void enableLayerTrial(XrSession session);
+    void enableLayerTrial();
     void stopLayerTrial();
 #endif
-    void acquire(int profile);
+    void acquire();
     void release();
     enum class Pick { Empty, Waiting, Ready, RetryReady, RetryEmpty };
     Pick pick(Receiver& callback,pacing::Pick& timing,int64_t cutoffNs);
     uint32_t draw(const XrView* views, XrCompositionLayerProjectionView (&projection)[2][2],VideoMix mix);
-    void disableDetail();
     void close(XrSession session=XR_NULL_HANDLE);
 };

@@ -2,11 +2,7 @@ use super::transform::{Key, Rigid};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 pub(super) fn hash(bytes: &[u8]) -> [u8; 32] {
     digest(&SHA256, bytes).as_ref().try_into().unwrap()
@@ -23,8 +19,7 @@ pub(super) struct Station {
 }
 
 type Bases = BTreeMap<String, Rigid>;
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Space {
     pub universe: u64,
     pub origin: u64,
@@ -36,11 +31,9 @@ pub(super) struct Space {
     pub reported: Bases,
     // Only for the current station table. Never use variance to select an
     // anchor or serialize a diagnostic change into an existing calibration.
-    #[serde(skip)]
     pub room_stations: BTreeMap<String, Option<f64>>,
     // The managed OpenHouse room is identified by driver + universe.
     // It has no SteamVR database and no database frame hash.
-    #[serde(skip)]
     pub openhouse: bool,
 }
 
@@ -226,41 +219,12 @@ impl Space {
         }
         Ok(space)
     }
-    pub fn count(&self) -> usize {
-        self.database
-            .keys()
-            .chain(self.reported.keys())
-            .collect::<BTreeSet<_>>()
-            .len()
-    }
     pub fn live_count(&self) -> usize {
         self.reported.len()
     }
-    pub fn valid(&self) -> bool {
-        self.universe != 1
-            && (!self.database.is_empty()
-                || (self.frame == [0; 32]
-                    && (self.origin == 0 || (self.universe > 1 && self.origin <= u32::MAX as u64))))
-            && self.count() <= 128
-            && self.database.iter().chain(&self.reported).all(|(s, m)| {
-                !s.is_empty()
-                    && s.len() <= 127
-                    && s.bytes().all(|b| b.is_ascii_graphic())
-                    && m.valid()
-            })
-    }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct LegacyProfile {
-    pub key: Key,
-    pub name: String,
-    pub space: Space,
-    pub anchor_from_lighthouse: Rigid,
-}
-
 // LOCAL anchors are created 45 cm along -Z from the head with identity
-// rotation. This also gives older records a centre without a pose stream.
+// rotation.
 pub(super) const CREATION_CENTER: [f64; 3] = [0., 0., 0.45];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -313,12 +277,9 @@ impl Profile {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct Details {
     revision: u32,
-    format: Option<String>,
+    pub format: Option<String>,
     pub target: String,
     pub anchor: String,
-    universe: Option<String>,
-    origin: Option<String>,
-    pub anchor_from_lighthouse: Option<Rigid>,
     pub center_m: Option<[f64; 3]>,
     pub stations: Vec<StationDetail>,
     // Live diagnostics never enter a stored profile or the offline preview.
@@ -328,33 +289,24 @@ pub(super) struct Details {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct StationDetail {
     serial: String,
-    database: Option<Rigid>,
-    pub reported: Option<Rigid>,
     pub anchor_from_station: Option<Rigid>,
 }
 impl Details {
     pub fn from_profile(p: &Profile, revision: u32) -> Self {
-        let mut details = Self::new(p.key, None, revision, Some("calibration_v2"));
+        let mut details = Self::new(p.key, revision, Some("calibration_v2"));
         details.center_m = Some(p.center_m);
         details.stations = p
             .stations
             .iter()
             .map(|(id, &pose)| StationDetail {
                 serial: id.clone(),
-                database: None,
-                reported: None,
                 anchor_from_station: Some(pose),
             })
             .collect();
         details
     }
 
-    pub fn new(
-        key: Key,
-        profile: Option<&LegacyProfile>,
-        revision: u32,
-        format: Option<&'static str>,
-    ) -> Self {
+    pub fn new(key: Key, revision: u32, format: Option<&'static str>) -> Self {
         let hex = format!("{:032x}", u128::from_be_bytes(key.anchor));
         let anchor = format!(
             "{}-{}-{}-{}-{}",
@@ -364,35 +316,13 @@ impl Details {
             &hex[16..20],
             &hex[20..]
         );
-        let space = profile.map(|p| &p.space);
-        let mut stations = vec![];
-        if let Some(s) = space {
-            for id in s
-                .database
-                .keys()
-                .chain(s.reported.keys())
-                .collect::<BTreeSet<_>>()
-            {
-                stations.push(StationDetail {
-                    serial: id.to_owned(),
-                    database: s.database.get(id).copied(),
-                    reported: s.reported.get(id).copied(),
-                    anchor_from_station: None,
-                });
-            }
-        }
         Self {
             target: key.target(),
             revision,
             format: format.map(str::to_owned),
             anchor,
-            universe: space
-                .filter(|s| s.universe > 1)
-                .map(|s| s.universe.to_string()),
-            origin: space.filter(|s| s.origin != 0).map(|s| serial(s.origin)),
-            anchor_from_lighthouse: profile.map(|p| p.anchor_from_lighthouse),
             center_m: None,
-            stations,
+            stations: Vec::new(),
             station_check: None,
         }
     }
@@ -407,34 +337,6 @@ mod tests {
             {"base_serial_number":3,"target_pose":{"variance":0.0,"pose":[0,0,0,1,0,0,0]}},
             {"base_serial_number":2,"target_pose":{"variance":0.1,"pose":[0,0,0,1,2,0,1]}}
         ]}]})
-    }
-    #[test]
-    fn details_merge_both_sources_for_each_station_without_losing_poses() {
-        let key = Key {
-            headset: [1; 16],
-            anchor: [2; 16],
-        };
-        let mut p = LegacyProfile {
-            key,
-            name: String::new(),
-            space: identify(&fixture(), 55, [1; 32]).unwrap(),
-            anchor_from_lighthouse: ID,
-        };
-        p.space.reported.insert(serial(2), ID);
-        p.space.reported.insert(serial(4), ID);
-        let details = Details::new(key, Some(&p), 1, Some("calibration_v1"));
-        assert_eq!(details.universe.as_deref(), Some("55"));
-        assert_eq!(details.origin, Some(serial(3)));
-        assert_eq!(details.stations.len(), 3);
-        let [both, db, live] = details.stations.as_slice() else {
-            panic!()
-        };
-        assert_eq!(both.database, Some(p.space.database[&serial(2)]));
-        assert_eq!(both.reported, Some(ID));
-        assert!(db.database.is_some() && db.reported.is_none());
-        assert!(live.database.is_none() && live.reported.is_some());
-        assert_eq!(details.anchor_from_lighthouse, Some(ID));
-        assert!(Details::new(key, None, 0, None).stations.is_empty());
     }
     #[test]
     fn guard_origin_map_and_backend() {
@@ -457,7 +359,7 @@ mod tests {
     #[test]
     fn level_and_inverse_are_applied_to_each_station() {
         let m = identify(&fixture(), 55, [1; 32]).unwrap();
-        assert_eq!(m.count(), 2);
+        assert_eq!(m.database.len(), 2);
         let x = m.database["LHB-00000002"];
         assert!(x.valid());
         assert!((x.0[3] + 2.).abs() < 1e-8);
@@ -485,7 +387,6 @@ mod tests {
             details.stations[0].anchor_from_station,
             Some(transform.compose(station))
         );
-        assert!(details.anchor_from_lighthouse.is_none());
         assert_eq!(details.center_m, Some(p.center_m));
         let mut now = space.clone();
         now.database.get_mut(&serial(2)).unwrap().0[3] += 4.;

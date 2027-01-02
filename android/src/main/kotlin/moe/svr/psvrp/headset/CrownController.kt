@@ -69,7 +69,7 @@ internal class CrownController(
     fun prepare(): CrownHandshake {
         val directory = try { activity.getExternalFilesDir(null) } catch (_: RuntimeException) { null }
         val trusted = HeadsetSetup.trustedInput(activity)
-        val snapshot = HeadsetSetup.read(activity, true, trusted)
+        val snapshot = HeadsetSetup.read(activity, trusted)
         return CrownHandshake(newState(), SessionMarker.create(directory, trusted), snapshot)
     }
 
@@ -120,12 +120,12 @@ internal class CrownController(
             if (saving?.result?.isDone == false) return
             saving = null
             link = video
-            state = video.handshake?.state ?: newState()
+            state = checkNotNull(video.handshake).state
             nextReport = 0
         }
         val now = SystemClock.elapsedRealtime()
         if (now >= nextCheck) {
-            val latest = HeadsetSetup.read(activity, video.handshake != null).copy(bound = setup.bound)
+            val latest = HeadsetSetup.read(activity).copy(bound = setup.bound)
             if (setup != latest) nextReport = 0
             setup = latest
             nextCheck = now + 1_000
@@ -134,10 +134,10 @@ internal class CrownController(
         processCommand(video)
         val eligible = !state.paused && (lease == 0L || now < lease) && canCapture(video)
         // The dial and physical keys are independent of the PICO Home window flag.
-        val allowHome = video.handshake != null && navigation.available &&
+        val allowHome = navigation.available &&
             CrownState.canGuardHome(video.xrPresentation, !blur && activity.hasWindowFocus())
-        val selected = state.requested(eligible && setup.authorized, modern = allowHome)
-        val watch = eligible && setup.authorized && video.handshake != null
+        val selected = state.requested(eligible && setup.authorized, allowHome)
+        val watch = eligible && setup.authorized
         if (setup.authorized) input.update(selected or (if (watch) InputProtocol.OBSERVE else 0), now)
         else input.close()
         val bound = input.bound(now)
@@ -155,8 +155,7 @@ internal class CrownController(
     private fun publish(reset: Boolean = false) {
         val video = link ?: return
         val presentation = video.xrPresentation
-        val packet = video.handshake?.packet(setup, navigation.active, video.passthroughShown, presentation)
-            ?: state.packet(setup.authorized, setup.bound == true, false)
+        val packet = checkNotNull(video.handshake).packet(setup, navigation.active, video.passthroughShown, presentation)
         video.reportCrown(packet, reset)
         reportedPresentation = presentation
         nextReport = SystemClock.elapsedRealtime() + if (state.active) 50 else 250

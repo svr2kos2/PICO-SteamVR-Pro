@@ -133,16 +133,13 @@ impl Optics {
         let b = packet::<92>(input, b"XRF2")?;
         Self::decode(&b)
     }
-    /// VID4 request only. Returns optics, peripheral VRS support, live layout
-    /// support and hand tracker readiness. The reply is always ordinary XRF2.
-    pub fn read_legend_request(input: &mut impl Read) -> io::Result<(Self, bool, bool, bool)> {
+    /// VID4 requests carry peripheral VRS support and hand tracker readiness.
+    pub fn read_vid4_request(input: &mut impl Read) -> io::Result<(Self, bool, bool)> {
         let mut b = [0; 92];
         input.read_exact(&mut b)?;
-        let (vrs, dynamic) = match &b[..4] {
-            b"XRF2" => (false, false),
-            b"XRV1" => (true, false),
-            b"XRD0" | b"XRH0" => (false, true),
-            b"XRD1" | b"XRH1" => (true, true),
+        let vrs = match &b[..4] {
+            b"XRD0" | b"XRH0" => false,
+            b"XRD1" | b"XRH1" => true,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -150,7 +147,7 @@ impl Optics {
                 ));
             }
         };
-        Ok((Self::decode(&b)?, vrs, dynamic, b[2] == b'H'))
+        Ok((Self::decode(&b)?, vrs, b[2] == b'H'))
     }
     fn decode(b: &[u8; 92]) -> io::Result<Self> {
         let result = Self([floats(b, 4), floats(b, 48)]);
@@ -213,5 +210,45 @@ impl Pose {
             slot.copy_from_slice(&v.to_be_bytes());
         }
         out.write_all(&b)
+    }
+}
+
+/// PSV1 is always preceded by NEW1 or RSM1. Feature bits express what this
+/// connection can use, including per-launch consent, not release history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features(u32);
+
+impl Features {
+    pub const HEVC: u32 = 1;
+    pub const AV1: u32 = 2;
+    pub const TEN_BIT: u32 = 4;
+    pub const PLANAR: u32 = 8;
+    pub const HANDS: u32 = 16;
+    pub const CONTROLS: u32 = 32;
+    pub const ANCHORS: u32 = 64;
+    pub const HEADSET: u32 = 128;
+    pub const FACE: u32 = 256;
+    pub const FLOOR: u32 = 512;
+    pub const TELEMETRY: u32 = 1024;
+
+    pub fn new(bits: u32) -> io::Result<Self> {
+        ensure(
+            bits & !0x7ff == 0
+                && (bits & (Self::TEN_BIT | Self::PLANAR) == 0
+                    || bits & (Self::HEVC | Self::AV1) != 0),
+            "invalid PSV1 features",
+        )?;
+        Ok(Self(bits))
+    }
+    pub fn has(self, feature: u32) -> bool {
+        self.0 & feature != 0
+    }
+    pub fn read(input: &mut impl Read) -> io::Result<Self> {
+        let bytes = packet::<8>(input, b"PSV1")?;
+        Self::new(u32::from_be_bytes(bytes[4..].try_into().unwrap()))
+    }
+    pub fn write(self, output: &mut impl std::io::Write) -> io::Result<()> {
+        output.write_all(b"PSV1")?;
+        output.write_all(&self.0.to_be_bytes())
     }
 }

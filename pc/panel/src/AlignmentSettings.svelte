@@ -61,7 +61,7 @@
     const storage = msg("adding_linking_or_updating_saves_the_transform");
     if (cached) return { text: "", help: msg("last_sync_on_this_pc_connect_and") };
     if (!live) return { text: alignment.enabled && !privateMode ? msg("syncs_on_connection") : msg("enable_spatial_alignment_first"), help: storage };
-    if (!ready) return { text: catalogNote || (syncing ? "" : msg("waiting_for_anchor_sync")), help: msg("update_the_headset_app_and_reconnect") };
+    if (!ready) return { text: catalogNote || (syncing ? "" : msg("waiting_for_anchor_sync")), help: msg("anchor_sync_help") };
     if (manual) return { text: msg("save_when_finished"), help: storage };
     if (manageable && !canAdd && !alignment.valid_stations) {
       return { text: msg("a_valid_station_pose_is_required"), help: msg("turn_on_a_controller_or_tracker_in") };
@@ -220,7 +220,7 @@
       </p>
     {/if}
     {#if noHeadsetDelete}
-      <p class="hint" data-tooltip={msg("update_the_headset_app_and_reconnect")}>{msg("cannot_delete_from_headset_now")}</p>
+      <p class="hint" data-tooltip={msg("anchor_sync_help")}>{msg("cannot_delete_from_headset_now")}</p>
     {/if}
     {#if anchors.some(canPreview)}
       <p class="hint" id="anchor-preview-note" data-tooltip={previewNote}>{msg("preview_pauses_streaming_until_you_exit")}</p>

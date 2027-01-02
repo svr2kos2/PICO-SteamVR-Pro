@@ -36,7 +36,6 @@
           {#if headset.report?.arm_active}{msg("arm_passthrough_active")}
           {:else if headset.active === true}{msg("showing_surroundings")}
           {:else if headset.active === false}{msg("currently_vr_only")}
-          {:else if headset.legacy}{msg("display_status_unsupported")}
           {:else}{msg("waiting_for_display_status")}{/if}
         {:else}{msg("adjust_with_dial_or_gestures")}{/if}
       </p>

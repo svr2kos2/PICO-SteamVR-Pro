@@ -18,7 +18,7 @@ namespace {
 struct Bridge final : Receiver {
     JNIEnv* env;
     jobject activity;
-    jmethodID open,openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
+    jmethodID openStereo,resize,mix,stop,fetch,input,optics,closed,decoding,future,queued,first,eyePermission,handPermission,xrFocus;
     jmethodID xrTiming,passthroughShown,supportArms,faceEpoch,faceStatus,floorUpdate,floorPlanesAllowed,streamForeground;
     jfloatArray meta,sample,joints,expressions;
     static constexpr int metaCount=sizeof(Meta)/sizeof(float);
@@ -30,7 +30,6 @@ struct Bridge final : Receiver {
             require(id!=nullptr,name);
             return id;
         };
-        open=method("openDecoder","(Landroid/view/Surface;)V");
         openStereo=method("onStereoSurfaces","(Landroid/view/Surface;Landroid/view/Surface;)V");
         resize=method("nextVideo","()[I");
         mix=method("nextMix","()[F");
@@ -104,18 +103,16 @@ struct Bridge final : Receiver {
         check();
         const auto profile=aadt_profile::profile(n[2]);
         require(profile.validCanvas(n[0],n[1]) || profile.planarCanvas(n[0],n[1]),"Unknown VID4 resize profile");
-        video={n[0],n[1],n[2],n[2],1.f,profile.outer*.001f,false,true,n[3]!=0};
+        video={n[0],n[1],n[2],n[2],1.f,profile.outer*.001f,n[3]!=0};
         return true;
     }
     void start(ANativeWindow* window,ANativeWindow* right) override {
         jobject surface=ANativeWindow_toSurface(env,window);
         require(surface!=nullptr,"Cannot create decoder Surface");
-        if (right) {
-            jobject second=ANativeWindow_toSurface(env,right);
-            require(second!=nullptr,"Cannot create right decoder Surface");
-            env->CallVoidMethod(activity,openStereo,surface,second);
-            env->DeleteLocalRef(second);
-        } else env->CallVoidMethod(activity,open,surface);
+        jobject second=ANativeWindow_toSurface(env,right);
+        require(second!=nullptr,"Cannot create right decoder Surface");
+        env->CallVoidMethod(activity,openStereo,surface,second);
+        env->DeleteLocalRef(second);
         env->DeleteLocalRef(surface);
         check();
     }
@@ -317,7 +314,7 @@ struct Client {
         } else if (gaze.actionSet()) gaze.createSpace(session);
     }
     void init(bool probe,bool allowGaze,bool allowHands,const VideoLayout& video,bool allowControls,bool allowFace) {
-        controls=allowControls && video.legend;
+        controls=allowControls;
         faceNegotiated=allowFace && !probe;
         JavaVM* vm=nullptr;
         bridge.env->GetJavaVM(&vm);
@@ -474,7 +471,7 @@ struct Client {
         for (auto m:modes) if (m==XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) passthroughBlend=m;
         passthrough.allow(passExtension);
         if (controls) INFO("XR CTL1 passthrough=%d blend=%d explicitAlpha=%d",passExtension,passthroughBlend,alphaBlend);
-        auto binding=renderer.init(xr,system,video.legend);
+        auto binding=renderer.init(xr,system);
         XrSessionCreateInfo si{XR_TYPE_SESSION_CREATE_INFO,&binding};
         si.systemId=system;
         CHECK(xrCreateSession(xr,&si,&session));
@@ -681,16 +678,16 @@ struct Client {
         CHECK(monotonic(xr,t,&ts));
         return ts.tv_sec*1000000000LL+ts.tv_nsec;
     }
-    void loop(int predictionMs,FILE* trace,pacing::Trial trial,pacing::Mode normal,bool legend,bool probe) {
+    void loop(int predictionMs,FILE* trace,pacing::Trial trial,pacing::Mode normal,bool probe) {
         int64_t last=0;
         int64_t firstVideo=0;
         int previousBlock=-1;
         unsigned rows=0;
         const bool layersTest=pacing::layerTrial(trial);
 #ifdef PSVRP_DEBUG_READBACK
-        if (layersTest) renderer.enableLayerTrial(session);
+        if (layersTest) renderer.enableLayerTrial();
 #endif
-        INFO("XR pacing default=%s windowUs=%d",legend?"stereo":normal==pacing::Mode::Balanced?"balanced":"latest",
+        INFO("XR pacing default=stereo windowUs=%d",
              normal==pacing::Mode::Balanced?int(pacing::standardWindowNs/1000):0);
         if (trace) {
             std::fputs("block,begin,display,start,deadline,initialEmpty,retried,carried,queued,next,acquired,fence,pts,picked,drawn,submitted,layers,fresh,focused",trace);
@@ -707,24 +704,24 @@ struct Client {
             const bool presenting=focused || (visible && bridge.foreground());
             if (controls && opticsSent) updatePassthrough(presenting);
             VideoLayout replacement{};
-            if (legend && bridge.nextVideo(replacement)) {
+            if (bridge.nextVideo(replacement)) {
                 renderer.setup(xr,system,session,bridge,replacement,3000,probe);
                 pending=displayed=false;
 #ifdef PSVRP_DEBUG_READBACK
-                if (layersTest && trace) renderer.enableLayerTrial(session);
+                if (layersTest && trace) renderer.enableLayerTrial();
 #endif
             }
             XrFrameState fs{XR_TYPE_FRAME_STATE};
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
             const int64_t waitStart=layersTest && trace?nowNs():0;
             CHECK(xrWaitFrame(session,&wi,&fs));
-            const int64_t waitEnd=legend || (layersTest && trace)?nowNs():0;
+            const int64_t waitEnd=nowNs();
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
             CHECK(xrBeginFrame(session,&bi));
             const int64_t begin=trace?nowNs():0;
             const int64_t elapsed=trace && firstVideo?begin-firstVideo:0;
             const int block=pacing::trialBlock(trial,elapsed);
-            const int profile=legend?3:pacing::layerProfile(trial,block);
+            const int profile=3;
             pacing::Pick sample{};
             sample.mode=pacing::trialMode(trial,block,normal);
             sample.pairWindowNs=pacing::windowNs(trial,block);
@@ -742,7 +739,7 @@ struct Client {
             alpha.dstFactorColor=alpha.dstFactorAlpha=XR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA_FB;
             XrCompositionLayerProjection layers[2]{
                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION,nullptr,
-                 legend?XrCompositionLayerFlags(XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT):0,
+                 XrCompositionLayerFlags(XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT),
                  XR_NULL_HANDLE,2,projections[0]},
                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION,nullptr,XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                  XR_NULL_HANDLE,2,projections[1]}
@@ -760,7 +757,7 @@ struct Client {
                         if (floor.initial(session,world,fs.predictedDisplayTime)) reportFloor();
                         else WARN("XR floor unavailable, retaining LOCAL origin and retrying");
                         handsReady=hands.active() && bridge.handsAllowed();
-                        bridge.publishOptics(eyes,legend && renderer.peripheralVrsSupported(),handsReady);
+                        bridge.publishOptics(eyes,renderer.peripheralVrsSupported(),handsReady);
                         opticsSent=true;
                     }
                 }
@@ -773,18 +770,18 @@ struct Client {
                 }
                 const bool hasSource=displayed || pending;
                 const bool drawEnabled=fs.shouldRender && profile!=0;
-                if (drawEnabled && hasSource) renderer.acquire(profile);
+                if (drawEnabled && hasSource) renderer.acquire();
                 const bool eligible=fs.shouldRender && focused && !pending;
-                if (legend || trace || eligible) display=displayNs(fs.predictedDisplayTime);
+                display=displayNs(fs.predictedDisplayTime);
                 const auto cutoff=eligible ? display-fs.predictedDisplayPeriod*3/2 : 0;
                 const auto pick=renderer.pick(bridge,sample,cutoff);
-                if (legend || trace) picked=nowNs();
+                picked=nowNs();
                 if (pick==Renderer::Pick::Ready || pick==Renderer::Pick::RetryReady) pending=true;
                 // Empty frames still drain the same decoder and run the same pick
                 // policy. Never count a discarded image as a fresh submission.
                 if (profile==0) pending=false;
                 if (drawEnabled && (hasSource || pending)) {
-                    if (!hasSource) renderer.acquire(profile);
+                    if (!hasSource) renderer.acquire();
                     XrView views[2]{{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
                     if (locate(world,fs.predictedDisplayTime,views)) {
                         auto drawMix=mix;
@@ -841,19 +838,12 @@ struct Client {
                 passthrough.disable();
                 continue;
             }
-            if (legend && !displayed && end.layerCount) {
+            if (!displayed && end.layerCount) {
                 const auto& l=projections[0][0].subImage;
                 const auto& r=projections[0][1].subImage;
                 INFO("XR VID4 end=%d layers=%u left=%dx%d[%u] right=%dx%d[%u] same=%d",
                      int(result),end.layerCount,l.imageRect.extent.width,l.imageRect.extent.height,l.imageArrayIndex,
                      r.imageRect.extent.width,r.imageRect.extent.height,r.imageArrayIndex,int(l.swapchain==r.swapchain));
-            }
-            if (end.layerCount==2 && (result==XR_ERROR_LAYER_LIMIT_EXCEEDED ||
-                result==XR_ERROR_LAYER_INVALID || result==XR_ERROR_VALIDATION_FAILURE)) {
-                if (layersTest && trace) checkResult(result,"xrEndFrame rejected dual projection during layer trial");
-                WARN("XR rejected dual projection result=%d, switching to wide only",int(result));
-                renderer.disableDetail();
-                continue;
             }
             checkResult(result,"xrEndFrame");
             const int64_t submitted=nowNs();
@@ -884,7 +874,7 @@ struct Client {
                     bridge.env->CallVoidMethod(bridge.activity,bridge.first);
                     bridge.check();
                 }
-                if (legend) {
+                {
                     // Arrival measures when both AImages were acquired. Fence readiness
                     // is probed later, so flag observed waits and never infer a GPU timestamp.
                     const jint flags=(pending?1:0)|(focused?2:0)|(sample.unsignalled?4:0)|(renderer.opaqueDrawn()?8:0);
@@ -921,16 +911,17 @@ static_assert(armFlagStatus("1",'1')==2 && armFlagStatus("0",'1')==1);
 
 extern "C" JNIEXPORT void JNICALL
 Java_moe_svr_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,jint predictionMs,jboolean probe,
-        jboolean gaze,jboolean hands,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,jboolean narrowAtlas,
-        jboolean legend,jboolean tenBit,jint fps,jstring timingPath,jboolean comparePairs,jboolean compareThreshold,jint compareLayers,
+        jboolean gaze,jboolean hands,jint width,jint height,jint renderWidth,jint renderHeight,jint inner,jint outer,
+        jboolean tenBit,jint fps,jstring timingPath,jint compareLayers,
         jboolean controls,jboolean face) {
     try {
+        (void)compareLayers;
         Client client(env,activity);
         const VideoLayout video{width,height,renderWidth,renderHeight,inner*.001f,outer*.001f,
-                                narrowAtlas==JNI_TRUE,legend==JNI_TRUE,tenBit==JNI_TRUE};
+                                tenBit==JNI_TRUE};
         client.init(probe,gaze,hands,video,controls,face);
         std::unique_ptr<FILE,decltype(&std::fclose)> trace(nullptr,&std::fclose);
-        const auto normal=pacing::defaultMode(video.narrowAtlas || video.legend,fps);
+        const auto normal=pacing::defaultMode(fps);
         auto trial=pacing::Trial::None;
 #ifdef PSVRP_DEBUG_READBACK
         if (timingPath && normal==pacing::Mode::Balanced) {
@@ -939,18 +930,12 @@ Java_moe_svr_psvrp_headset_StreamActivity_render(JNIEnv* env,jobject activity,ji
             trace.reset(std::fopen(path,"w"));
             env->ReleaseStringUTFChars(timingPath,path);
             if (!trace) WARN("Cannot open timing file, using default policy");
-            else trial=video.legend || compareLayers==1?pacing::Trial::Layers:
-                       compareLayers==2?pacing::Trial::LayersReverse:
-                       compareThreshold?pacing::Trial::Threshold:
-                       comparePairs?pacing::Trial::Pairs:pacing::Trial::Timing;
+            else trial=pacing::Trial::Layers;
         }
 #else
         (void)timingPath;
-        (void)comparePairs;
-        (void)compareThreshold;
-        (void)compareLayers;
 #endif
-        client.loop(predictionMs,trace.get(),trial,normal,video.legend,probe);
+        client.loop(predictionMs,trace.get(),trial,normal,probe);
     } catch (const std::exception& e) {
         WARN("XR failed: %s",e.what());
         if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());

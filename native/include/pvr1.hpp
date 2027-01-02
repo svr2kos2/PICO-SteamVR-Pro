@@ -39,10 +39,6 @@ struct Pose {
 struct Crop {
     u32 x, y;
 
-    bool valid() const noexcept {
-        return x <= 2880 && y <= 2664 && x % 36 == 0 && y % 36 == 0;
-    }
-
     // VID4 carries a snapped centre in this session's reference space.
     constexpr bool validAadt(const aadt_profile::Profile& tier) const noexcept {
         return tier.validFocus(x) && tier.validFocus(y);
@@ -75,57 +71,33 @@ struct Projection {
 inline constexpr u32 max_render_width = 7680, max_render_height = 7104;
 inline constexpr u32 max_coded_eye_width = 3840, max_coded_eye_height = 3552;
 
-// Written before the PVR1 magic, immutable for this session. A legacy
-// producer sees a zero-filled extension. Keep it on the original profile.
+// Written before the PVR1 magic, immutable for this session.
 struct VideoConfig {
     u32 render_width, render_height; // single eye
-    u32 video_width, video_height;   // stereo HEVC, or one coded eye for VID4
+    u32 video_width, video_height;   // one coded VID4 eye
     u32 inner_permille, outer_permille, preset, input_flags;
 
-    constexpr bool dynamic() const noexcept { return inner_permille != outer_permille; }
     constexpr bool eyeTracking() const noexcept { return (input_flags & 1u) != 0; }
     constexpr bool openVrGaze() const noexcept { return (input_flags & 2u) != 0; }
-    constexpr bool narrow() const noexcept { return (input_flags & 4u) != 0; }
-    constexpr bool aadt() const noexcept { return (input_flags & 8u) != 0; }
-    constexpr u32 codec() const noexcept { return aadt() ? input_flags>>4 : 1; }
+    constexpr u32 codec() const noexcept { return input_flags>>4; }
     constexpr bool avc() const noexcept { return codec()==0; }
     constexpr bool av1() const noexcept { return codec()==2 || codec()==4 || codec()==7 || codec()==8; }
     constexpr bool tenBit() const noexcept { return (codec()>=3 && codec()<=5) || codec()==8; }
     constexpr bool planar() const noexcept { return codec()>=5; }
     constexpr aadt_profile::Profile tier() const noexcept {
-        return aadt() ? aadt_profile::profile(render_width) : aadt_profile::Profile{};
+        return aadt_profile::profile(render_width);
     }
 
     constexpr bool valid() const noexcept {
         if (preset != 1 && preset != 3 && preset != 5) return false;
-        if (aadt()) {
-            const auto p=tier();
-            return (input_flags & 15u)==11 && codec()<=8 && render_height == render_width
-                && (planar()?p.planarCanvas(video_width,video_height):p.validCanvas(video_width,video_height))
-                && inner_permille == 1000 && outer_permille == p.outer;
-        }
-        // Explicitly negotiated layout. The density fields identify the base
-        // preset only. Its actual peripheral sampling step is six centre texels.
-        if (narrow()) return input_flags == 7 && render_width == 7680 && render_height == 7104
-            && video_width == 4448 && video_height == 2056
-            && inner_permille == 1000 && outer_permille == 250;
-        const bool density = (inner_permille == 1000 && outer_permille == 1000)
-            || (inner_permille >= 750 && inner_permille <= 1000
-                && outer_permille >= 250 && outer_permille <= 670);
-        // Match VID1 exactly: quantize and cap each eye axis before forming SBS.
-        const auto coded = [&](u32 axis, u32 limit) {
-            const u32 weight = inner_permille + 3 * outer_permille;
-            return std::min(limit, (axis * weight + 16000) / 32000 * 8);
-        };
-        return density && !(input_flags & ~3u) && (!openVrGaze() || eyeTracking())
-            && render_width >= 960 && render_width <= max_render_width && render_width % 8 == 0
-            && render_height >= 888 && render_height <= max_render_height && render_height % 8 == 0
-            && video_width == 2 * coded(render_width, max_coded_eye_width)
-            && video_height == coded(render_height, max_coded_eye_height);
+        const auto p=tier();
+        return (input_flags & 15u)==11 && codec()<=8 && render_height == render_width
+            && (planar()?p.planarCanvas(video_width,video_height):p.validCanvas(video_width,video_height))
+            && inner_permille == 1000 && outer_permille == p.outer;
     }
 };
 
-inline constexpr VideoConfig default_video{1920,1776,3840,1776,1000,1000,1,0};
+inline constexpr VideoConfig default_video{5184,5184,2176,3136,1000,400,1,11};
 
 // VID4 single-flight request, separate from the immutable startup layout.
 // Publish the request/reply IDs last. frame_config_id belongs to frame_seq.
@@ -134,17 +106,16 @@ struct VideoControl {
     u32 request_id, render_size, mbps;
     u32 reply_id, error;
     u32 frame_config_id;
-    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1/AV1=2/HEVC10=3/AV110=4/planar HEVC10=5/HEVC8=6/AV1-8=7/AV1-10=8. Both zero retain current settings.
+    u32 preset, codec; // P1/P3/P5 and AVC=0/HEVC=1/AV1=2/HEVC10=3/AV110=4/planar HEVC10=5/HEVC8=6/AV1-8=7/AV1-10=8.
 
     constexpr std::optional<VideoConfig> requested(const VideoConfig& current) const noexcept {
         const auto tier=aadt_profile::profile(render_size);
-        if (!current.aadt() || !tier.valid() || mbps<20 || mbps>1000 || codec>8) return {};
-        const bool legacy=!preset && !codec;
+        if (!current.valid() || !tier.valid() || mbps<20 || mbps>1000 || codec>8) return {};
         const bool square=current.video_height==current.video_width;
-        const bool planar=legacy?current.planar():codec>=5;
+        const bool planar=codec>=5;
         const VideoConfig next{render_size,render_size,planar?3*tier.width:tier.width,square?tier.width:tier.height,
-                               1000,tier.outer,legacy?current.preset:preset,
-                               legacy?current.input_flags:(11u | (codec<<4))};
+                               1000,tier.outer,preset,
+                               (11u | (codec<<4))};
         if (!next.valid()) return {};
         return next;
     }
@@ -181,7 +152,7 @@ struct Layout {
     u32 encoder_active;  // selected backend after successful initialization
     u32 encoder_error;   // activation HRESULT, published on failure
     u32 headset_input; // XHI button bits 0..3, signed crown axis in bits 8..15.
-    u32 aux_cap;  // Immutable host capability, zero for legacy readers.
+    u32 aux_cap;  // Immutable host capability, zero when disabled.
     u32 opaque_seq; // Odd sequence for this constant RG8 frame, otherwise zero.
     u32 lab_control; // +660, atomic, low 8 bits flags, bits 8..15 gaze margin in quarter steps
     u32 reserved_664; // Keep the published frame event offsets stable.
@@ -245,15 +216,14 @@ static_assert(offsetof(Layout, aux_cap) == trailer + 652 &&
 inline constexpr u32 aux1 = 0x31585541; // AUX1, implicit RG8 {255, 0}
 
 inline const VideoConfig& video_config(const Layout& slot) noexcept {
-    return slot.video.render_width || slot.video.narrow() || slot.video.aadt() ? slot.video : default_video;
+    return slot.video;
 }
 
 inline bool configured(Layout& slot) noexcept {
     auto& h = slot.header;
     return Atomic(h.magic).load(std::memory_order_acquire) == magic
         && h.mode == 1 && h.foveation == 2 && h.binding == 11 && slot.profile == profile
-        && h.mbps > 0 && h.mbps <= 1000 && (h.fps == 45 || h.fps == 90)
-        && (!video_config(slot).aadt() || (h.mbps >= 20 && h.fps == 90))
+        && h.mbps >= 20 && h.mbps <= 1000 && h.fps == 90
         && h.tan_half >= 1.0f && h.tan_half <= 2.5f && video_config(slot).valid();
 }
 
@@ -336,7 +306,7 @@ struct Picture {
     Pose pose;
     std::span<const byte> hevc;
     std::span<const byte> aux;
-    Crop left{1440, 1332}, right{1440, 1332};
+    Crop left{}, right{};
     u64 focus_ns{};
     u32 focus_flags{};
     bool live_depth{};
@@ -372,20 +342,17 @@ inline bool writable(Layout& slot) noexcept {
 inline Result try_publish(Layout& slot, const Picture& frame, u64 tick_ms,
                           const VideoConfig& video,u32 config_id) noexcept {
     if (!writable(slot)) return Result::busy;
-    if (video.aadt()) {
-        const auto tier=video.tier();
-        if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !video_pair(frame.hevc,video.av1())
-            || frame.focus_flags || frame.live_depth) return Result::invalid;
-    } else if (!frame.left.valid() || !frame.right.valid()) return Result::invalid;
-    if (frame.opaque_aux ? (!frame.aux.empty() || frame.live_depth || slot.aux_cap != aux1)
+    if (!video.valid()) return Result::invalid;
+    const auto tier=video.tier();
+    if (!frame.left.validAadt(tier) || !frame.right.validAadt(tier) || !video_pair(frame.hevc,video.av1())
+        || frame.focus_flags || frame.live_depth) return Result::invalid;
+    if (frame.opaque_aux ? (!frame.aux.empty() || slot.aux_cap != aux1)
                          : frame.aux.size() != aux_bytes) return Result::invalid;
     if (frame.hevc.empty() || frame.hevc.size() > max_hevc
         || !valid_pose(frame.pose.values)
         || frame.pose.id == 0 || frame.pose.id > INT64_MAX || frame.encode_us > INT32_MAX
-        || (frame.focus_flags & 1u && frame.focus_ns) || frame.focus_ns > INT64_MAX
-        || (video.narrow() && (frame.quad_mode || (frame.focus_flags & 1u)))
-        || (frame.quad_mode && ((frame.focus_flags & 1u) || frame.quad_mode != (frame.focus_ns ? 2u : 1u)))
-        || frame.focus_flags > 3 || !tick_ms) return Result::invalid;
+        || frame.focus_ns > INT64_MAX || !tick_ms
+        || (frame.quad_mode && frame.quad_mode != (frame.focus_ns ? 2u : 1u))) return Result::invalid;
     auto& h = slot.header;
     const auto seq = Atomic(h.frame_seq).load(std::memory_order_relaxed);
     Atomic(h.frame_seq).exchange(seq + 1u, std::memory_order_acq_rel);

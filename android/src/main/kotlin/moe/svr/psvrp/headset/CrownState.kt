@@ -64,9 +64,9 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
         ack = word ushr 6
     }
 
-    fun requested(ready: Boolean, modern: Boolean = false) = when {
+    fun requested(ready: Boolean, allowHome: Boolean = false) = when {
         !ready || paused -> 0
-        modern -> selection
+        allowHome -> selection
         else -> settings
     }
 
@@ -74,7 +74,7 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
     fun configure(eligible: Boolean, armed: Boolean, navigating: Boolean = false, observe: Boolean = false): Boolean {
         val selected = requested(eligible && armed)
         val keys = selected and 15
-        // XHI1 bit 2 enables physical input. Eye sampling has its own XHI2 bit.
+        // Status bit 2 enables physical input. Eye sampling has its own XHI2 bit.
         val next = (if (eligible) 4 else 0) or (if (keys != 0) 2 else 0) or
             (if (selected and ROTATE != 0) 1 else 0) or (keys shl 8)
         val guard = navigating && eligible && armed && home && !paused
@@ -109,15 +109,15 @@ internal class CrownState(saved: Int = 0, @Volatile var paused: Boolean = false)
         return true
     }
 
-    fun packet(authorized: Boolean, bound: Boolean, navigation: Boolean): ByteArray {
+    fun writeReport(bytes: ByteBuffer, authorized: Boolean, bound: Boolean, navigation: Boolean) {
         check(status >= 0)
         val report = (ack shl 16) or 0x8000 or (if (navigation) 0x4000 else 0) or
             (if (paused) 0x2000 else 0) or (settings shl 8) or
             (if (authorized) 1 else 0) or (if (authorized && bound) 2 else 0)
-        val bytes = ByteBuffer.allocate(52).putInt(0x58484931).putInt(status or (buttons.down shl 4))
+        bytes.putInt(0x58484932).putInt(status or (buttons.down shl 4))
             .putInt(++sequence).putInt(epoch).putLong(total).putLong(events)
         buttons.presses.forEach { bytes.putInt(it) }
-        return bytes.putInt(report).array()
+        bytes.putInt(report)
     }
 }
 

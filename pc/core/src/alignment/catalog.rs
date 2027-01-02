@@ -9,19 +9,8 @@ const MAX_PAYLOAD: usize = 32768;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Metadata {
-    CalibrationV1 {
-        profile: Box<rooms::LegacyProfile>,
-        // Derive station poses once on the PC, without rewriting the headset
-        // payload or changing its revision on read or rename.
-        #[serde(skip)]
-        derived: std::sync::OnceLock<Profile>,
-    },
-    CalibrationV2 {
-        profile: Box<Profile>,
-    },
-    NoteV1 {
-        name: String,
-    },
+    CalibrationV2 { profile: Box<Profile> },
+    NoteV1 { name: String },
 }
 impl Metadata {
     pub fn calibration(profile: Profile) -> Self {
@@ -36,18 +25,6 @@ impl Metadata {
     }
     fn profile(&self) -> Option<&Profile> {
         match self {
-            Self::CalibrationV1 {
-                profile: p,
-                derived,
-            } => Some(derived.get_or_init(|| {
-                Profile::capture(
-                    p.key,
-                    p.name.clone(),
-                    rooms::CREATION_CENTER,
-                    &p.space,
-                    p.anchor_from_lighthouse,
-                )
-            })),
             Self::CalibrationV2 { profile } => Some(profile),
             Self::NoteV1 { .. } => None,
         }
@@ -56,12 +33,6 @@ impl Metadata {
         let name = match self {
             Self::CalibrationV2 { profile: p } => {
                 if p.key != key || !p.valid() {
-                    return false;
-                }
-                &p.name
-            }
-            Self::CalibrationV1 { profile: p, .. } => {
-                if p.key != key || !p.space.valid() || !p.anchor_from_lighthouse.valid() {
                     return false;
                 }
                 &p.name
@@ -77,10 +48,6 @@ impl Metadata {
         }
         let mut next = self.clone();
         match &mut next {
-            Self::CalibrationV1 { profile, derived } => {
-                profile.name = clean.into();
-                derived.take();
-            }
             Self::CalibrationV2 { profile } => profile.name = clean.into(),
             Self::NoteV1 { name } => *name = clean.into(),
         }
@@ -103,18 +70,11 @@ pub(super) struct Entry {
 impl Entry {
     pub fn details(&self) -> rooms::Details {
         match &self.data {
-            Metadata::CalibrationV1 { profile, .. } => rooms::Details::new(
-                self.key,
-                Some(profile),
-                self.revision,
-                Some("calibration_v1"),
-            ),
             Metadata::CalibrationV2 { profile } => {
                 rooms::Details::from_profile(profile, self.revision)
             }
             Metadata::NoteV1 { name } => rooms::Details::new(
                 self.key,
-                None,
                 self.revision,
                 (!name.is_empty()).then_some("note_v1"),
             ),
@@ -122,14 +82,12 @@ impl Entry {
     }
     pub fn station_count(&self) -> usize {
         match &self.data {
-            Metadata::CalibrationV1 { profile, .. } => profile.space.count(),
             Metadata::CalibrationV2 { profile } => profile.stations.len(),
             Metadata::NoteV1 { .. } => 0,
         }
     }
     pub fn name(&self) -> &str {
         match &self.data {
-            Metadata::CalibrationV1 { profile, .. } => &profile.name,
             Metadata::CalibrationV2 { profile } => &profile.name,
             Metadata::NoteV1 { name } => name,
         }
@@ -463,7 +421,7 @@ mod tests {
         p.name = "客厅".into();
         p.stations.values_mut().next().unwrap().0[3] = -1.9036402645913624;
         let c = Arc::new(Control::default());
-        let session = c.start(None, Policy::Fixed, false, true);
+        let session = c.start(None, Policy::Live(true), false, true);
         assert!(c.status(true).anchors.is_empty());
         c.inventory(inventory(key, 0, &[]));
         assert!(c.status(true).catalog_ready && c.take_request().is_none());
@@ -505,40 +463,6 @@ mod tests {
         );
         assert!(pc.snapshot(false, Some(&key.target())).is_err());
     }
-    #[test]
-    fn old_payload_derives_only_reported_stations_without_automatic_writeback() {
-        let key = snapshot(1).visible[0].0;
-        let mut space = Space::from_driver(37, [4; 32], &[]).unwrap();
-        let transform = Rigid::pose([1.8, 0.1, 0., 0.2, -0.4, 0.8, 0.4]).unwrap();
-        space.reported.insert(rooms::serial(1), rooms::ID);
-        space.database.insert(rooms::serial(2), rooms::ID);
-        let payload = serde_json::to_vec(&serde_json::json!({"kind":"calibration_v1","profile": {
-            "key":key,"name":"旧房间","space":space,"anchor_from_lighthouse":transform
-        }}))
-        .unwrap();
-        let mut catalog = Catalog::default();
-        catalog.start();
-        catalog.install(inventory(key, 1, &payload));
-        assert!(catalog.ready() && catalog.take_packet().is_none());
-        let p = catalog.find(key).unwrap();
-        assert_eq!(p.stations.len(), 1);
-        assert_eq!(p.stations[&rooms::serial(1)], transform);
-        assert_eq!(p.center_m, rooms::CREATION_CENTER);
-        let restored = fit::solve(rooms::ID, p.center_m, &p.stations, &space.reported).unwrap();
-        assert!(restored.delta.close(transform));
-        assert!(restored.warning.is_some());
-        let raw = &catalog.entry(key).unwrap().data;
-        let renamed = raw.renamed("新备注").unwrap();
-        assert_eq!(renamed.profile().unwrap().name, "新备注");
-        let rewritten: serde_json::Value =
-            serde_json::from_slice(&renamed.encode().unwrap()).unwrap();
-        assert_eq!(rewritten["kind"], "calibration_v1");
-        assert_eq!(
-            rewritten["profile"]["space"],
-            serde_json::to_value(&space).unwrap()
-        );
-    }
-
     #[test]
     fn unbinding_preserves_revision_and_supports_notes() {
         let key = snapshot(1).visible[0].0;

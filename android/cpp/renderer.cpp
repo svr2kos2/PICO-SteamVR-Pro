@@ -72,23 +72,13 @@ struct ImageSignal {
     std::condition_variable ready;
     uint64_t generation=0;
     static ImageSignal& shared() { static ImageSignal s; return s; }
-    struct Pending {
-        AImage* image{};
-        int fd=-1;
-        int64_t arrived{};
-        void discard() {
-            if (image) AImage_deleteAsync(std::exchange(image,nullptr),std::exchange(fd,-1));
-        }
-    };
-    AImageReader* active{};
-    Pending older{},latest{};
     AImageReader* stereoReaders[2]{};
     StereoPairs<PendingImage>* stereoQueue{};
     media_status_t stereoError=AMEDIA_OK;
 
     void setStereo(AImageReader* left,AImageReader* right,StereoPairs<PendingImage>& queue) {
         std::lock_guard guard(lock);
-        require(!stereoQueue && !active,"Concurrent decoder readers");
+        require(!stereoQueue,"Concurrent decoder readers");
         stereoReaders[0]=left;
         stereoReaders[1]=right;
         stereoError=AMEDIA_OK;
@@ -117,49 +107,10 @@ struct ImageSignal {
         stereoQueue->push(eye,pts,std::move(pending),nowNs());
         return true;
     }
-    // Lock held. The producer can replace an unacquired picture even when
-    // acquireNext is used. Take actual buffers on arrival, including fences.
-    media_status_t collect() {
-        Pending incoming{};
-        auto result=AImageReader_acquireNextImageAsync(active,&incoming.image,&incoming.fd);
-        if (result!=AMEDIA_OK) return result;
-        incoming.arrived=nowNs();
-        older.discard();
-        older=latest;
-        latest=incoming;
-        return AMEDIA_OK;
-    }
-    void enable(AImageReader* reader,bool enabled) {
-        std::lock_guard guard(lock);
-        if (enabled) {
-            require(!active || active==reader,"Concurrent decoder readers");
-            active=reader;
-        } else if (active==reader) {
-            active=nullptr;
-            older.discard();
-            latest.discard();
-        }
-    }
-    media_status_t take(AImage*& image,int& fd,pacing::Pick& timing) {
-        std::lock_guard guard(lock);
-        // Cover the race with notification delivery without blocking on a fence.
-        const auto result=collect();
-        if (result!=AMEDIA_OK && result!=AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE &&
-            !(result==AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED && latest.image)) return result;
-        timing.queued=older.image?2:latest.image?1:0;
-        if (!latest.image) return AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
-        timing.next=older.image && pacing::keepPair(older.arrived,latest.arrived,nowNs(),timing.pairWindowNs);
-        if (!timing.next) older.discard();
-        auto& selected=timing.next?older:latest;
-        image=std::exchange(selected.image,nullptr);
-        fd=std::exchange(selected.fd,-1);
-        return AMEDIA_OK;
-    }
     static void notify(void*,AImageReader* reader) {
         auto& s=shared();
         {
             std::lock_guard guard(s.lock);
-            if (s.active==reader && reader) s.collect();
             if (s.stereoQueue && reader) {
                 if (reader==s.stereoReaders[0]) s.collectStereo(0);
                 if (reader==s.stereoReaders[1]) s.collectStereo(1);
@@ -290,38 +241,21 @@ struct Renderer::State {
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID properties{};
     VideoLayout video{};
     int retryUs=0;
-    Surface wide,detail;
-    bool dual=false;
-    int lastRotationMode=-1;
+    Surface wide;
     PFN_vkCmdSetFragmentShadingRateKHR setRate{};
     int lastVrs=-1;
     VkFormat format{};
     Flight flights[2]{};
 #ifdef PSVRP_DEBUG_READBACK
-    Surface halfWide,mediumWide;
-    int profile=2;
     GpuTiming gpu;
     int64_t gpuStamp{};
     bool layerTrial=false;
-    XrVector2f previousFocus{};
-    unsigned focusChanges=0,offAxis=0,centered=0;
 #endif
-    Surface& activeWide() {
-#ifdef PSVRP_DEBUG_READBACK
-        if (video.legend) return wide;
-        if (profile==3 || profile==4) return halfWide;
-        if (profile==5) return mediumWide;
-#endif
-        return wide;
-    }
     size_t next=0;
     AImageReader* reader{};
     AImageReader* rightReader{};
     StereoPairs<PendingImage> pairs;
     unsigned pairAttempts{};
-    bool prefetch=false;
-    AImage* waiting{};
-    int fd=-1;
     std::vector<std::shared_ptr<Texture>> textures;
     std::array<std::shared_ptr<Frame>,3> slots;
     std::shared_ptr<Frame> current;
@@ -338,19 +272,13 @@ struct Renderer::State {
     std::shared_ptr<Texture> import(AHardwareBuffer* buffer);
     std::shared_ptr<Frame>& available();
     Pick latch(Receiver& callback,pacing::Pick& timing,const std::shared_ptr<Frame>& frame);
-    Pick pickLegend(Receiver& callback,pacing::Pick& timing,int64_t cutoffNs);
-    void resetWaiting() {
-        if (waiting) AImage_deleteAsync(std::exchange(waiting,nullptr),std::exchange(fd,-1));
-    }
+    Pick pickPair(Receiver& callback,pacing::Pick& timing,int64_t cutoffNs);
     ~State() {
         if (rightReader) ImageSignal::shared().detachStereo(pairs);
-        if (prefetch) ImageSignal::shared().enable(reader,false);
         if (device) {
             vkDeviceWaitIdle(device);
 #ifdef PSVRP_DEBUG_READBACK
             gpu.clear();
-            halfWide.clear(device);
-            mediumWide.clear(device);
 #endif
             for (auto& f:flights) {
                 f.reading.reset();
@@ -361,7 +289,7 @@ struct Renderer::State {
             current.reset();
             slots.fill(nullptr);
             textures.clear();
-            resetWaiting();
+
             pairs.clear();
             if (rightReader) AImageReader_delete(rightReader);
             if (reader) AImageReader_delete(reader);
@@ -371,7 +299,6 @@ struct Renderer::State {
             vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
             vkDestroySampler(device,sampler,nullptr);
             vkDestroySamplerYcbcrConversion(device,conversion,nullptr);
-            detail.clear(device);
             wide.clear(device);
             vkDestroyRenderPass(device,pass,nullptr);
         }
@@ -396,7 +323,7 @@ bool Renderer::peripheralVrsSupported() const {
     return state && state->setRate;
 }
 
-XrGraphicsBindingVulkan2KHR Renderer::init(XrInstance xr,XrSystemId system,bool legend) {
+XrGraphicsBindingVulkan2KHR Renderer::init(XrInstance xr,XrSystemId system) {
     auto& s=*state;
     XrGraphicsRequirementsVulkan2KHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
     CHECK(XR_PROC(xr,xrGetVulkanGraphicsRequirements2KHR)(xr,system,&req));
@@ -448,7 +375,7 @@ XrGraphicsBindingVulkan2KHR Renderer::init(XrInstance xr,XrSystemId system,bool 
     di.vulkanPhysicalDevice=s.physical;
     di.vulkanCreateInfo=&dc;
     auto create=XR_PROC(xr,xrCreateVulkanDeviceKHR);
-    if (legend && supportsPeripheralVrs(s.instance,s.physical)) {
+    if (supportsPeripheralVrs(s.instance,s.physical)) {
         yuv.pNext=&vrs;
         dc.enabledExtensionCount=4;
         VkDevice candidate{};
@@ -467,7 +394,7 @@ XrGraphicsBindingVulkan2KHR Renderer::init(XrInstance xr,XrSystemId system,bool 
         CHECK(create(xr,&di,&s.device,&result));
         CHECK(result);
     }
-    if (legend) INFO("VID4 VRS supported=%d",int(peripheralVrsSupported()));
+    INFO("VID4 VRS supported=%d",int(peripheralVrsSupported()));
     vkGetDeviceQueue(s.device,s.family,0,&s.queue);
     s.properties=reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(s.device,"vkGetAndroidHardwareBufferPropertiesANDROID"));
@@ -503,11 +430,10 @@ void Renderer::State::pipeline(VkPipelineLayout& layout,VkPipeline& pipe,bool fa
     catch (...) { vkDestroyShaderModule(device,stages[0].module,nullptr); throw; }
     // One negotiated mapping per session, shared by both projection layers.
     const auto profile=aadt_profile::profile(video.renderWidth);
-    const uint32_t mapping[]{VkBool32(video.narrowAtlas),VkBool32(video.legend),
-                             profile.render,profile.color,profile.outer};
-    const VkSpecializationMapEntry keys[]={{0,0,4},{1,4,4},{2,8,4},{3,12,4},{4,16,4}};
-    const VkSpecializationInfo sampling{video.legend?5u:1u,keys,sizeof(mapping),mapping};
-    if (video.legend) stages[0].pSpecializationInfo=&sampling;
+    const uint32_t mapping[]{profile.render,profile.color,profile.outer};
+    const VkSpecializationMapEntry keys[]={{2,0,4},{3,4,4},{4,8,4}};
+    const VkSpecializationInfo sampling{3,keys,sizeof(mapping),mapping};
+    stages[0].pSpecializationInfo=&sampling;
     stages[1].pSpecializationInfo=&sampling;
     VkPipelineVertexInputStateCreateInfo inputs{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -597,7 +523,6 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
         // Between XR frames, with the old MediaCodecs stopped. Keep the device
         // bound to this XR session. State teardown retires in-flight pictures,
         // old reader callbacks and swapchains before allocating the new ones.
-        require(state->video.legend && video.legend,"Only VID4 supports live resizing");
         auto next=std::make_unique<State>();
         next->instance=state->instance;
         next->physical=state->physical;
@@ -641,26 +566,19 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
     const auto standard=eyeFormat(formats);
     // Linear RGB10A2 loses shadow precision and quantizes passthrough to four
     // alpha levels. Prefer float for Main10, keep byte readback probes on sRGB.
-    const bool fp16=video.tenBit && video.legend && !probe &&
+    const bool fp16=video.tenBit && !probe &&
         std::find(formats.begin(),formats.end(),VK_FORMAT_R16G16B16A16_SFLOAT)!=formats.end();
     s.format=fp16?VK_FORMAT_R16G16B16A16_SFLOAT:standard;
     require(s.format!=VK_FORMAT_UNDEFINED,"No compatible RGBA swapchain");
     if (s.format==VK_FORMAT_R8G8B8A8_UNORM || s.format==VK_FORMAT_B8G8R8A8_UNORM)
         WARN("XR sRGB swapchain unavailable, using linear UNORM8");
     const auto profile=aadt_profile::profile(video.renderWidth);
-    auto plan=video.legend?projection::legendPlan(graphics,vkLimit,profile):
-        projection::layers(sizes,{uint32_t(w/2),uint32_t(h)},video.inner,video.outer,
-                           graphics.maxLayerCount,video.narrowAtlas);
-    if (video.legend) {
-        require(video.renderWidth==video.renderHeight && (profile.validCanvas(w,h) || profile.planarCanvas(w,h)) && !video.narrowAtlas,
-                "Unexpected VID4 stereo layout");
-        require(plan.wide.width!=0,"VID4 stereo array exceeds OpenXR or Vulkan limits");
-        INFO("XR VID4 single projection %ux%u array=2 readers=2 codedEye=%dx%d",
-             plan.wide.width,plan.wide.height,w,h);
-    } else if (video.narrowAtlas) {
-        INFO("XR VID3 narrow atlas %dx%d",w,h);
-        if (!plan.detail.width) WARN("XR limits prevent VID3 dual projection, using a single layer");
-    }
+    auto plan=projection::legendPlan(graphics,vkLimit,profile);
+    require(video.renderWidth==video.renderHeight && (profile.validCanvas(w,h) || profile.planarCanvas(w,h)),
+            "Unexpected VID4 stereo layout");
+    require(plan.wide.width!=0,"VID4 stereo array exceeds OpenXR or Vulkan limits");
+    INFO("XR VID4 single projection %ux%u array=2 readers=2 codedEye=%dx%d",
+         plan.wide.width,plan.wide.height,w,h);
     VkAttachmentDescription attachment{};
     attachment.samples=VK_SAMPLE_COUNT_1_BIT;
     attachment.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -686,14 +604,6 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
                r==XR_ERROR_RUNTIME_FAILURE || r==XR_ERROR_FEATURE_UNSUPPORTED ||
                r==XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED || r==XR_ERROR_VALIDATION_FAILURE;
     };
-    if (plan.detail.width && plan.detail.height) {
-        auto result=s.createSurface(s.detail,session,plan.detail,probe,"detail");
-        if (XR_FAILED(result)) {
-            if (!recoverable(result)) checkResult(result,"xrCreateSwapchain(detail)");
-            WARN("XR detail swapchain rejected result=%d, using a single layer",int(result));
-            plan.wide=sizes.selected;
-        } else s.dual=true;
-    }
     auto result=s.createSurface(s.wide,session,plan.wide,probe,"wide");
     if (XR_FAILED(result) && recoverable(result) && fp16 && standard!=VK_FORMAT_UNDEFINED) {
         WARN("XR float swapchain rejected result=%d, retrying 8-bit",int(result));
@@ -702,18 +612,6 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
         s.format=standard;
         createPass();
         result=s.createSurface(s.wide,session,plan.wide,probe,"wide");
-    }
-    if (XR_FAILED(result) && recoverable(result) && s.dual) {
-        s.detail.clear(s.device);
-        s.dual=false;
-        WARN("XR wide swapchain rejected result=%d, retrying without detail",int(result));
-        plan.wide=sizes.selected;
-        result=s.createSurface(s.wide,session,plan.wide,probe,"wide");
-    }
-    if (XR_FAILED(result) && !video.legend && recoverable(result) && plan.wide!=sizes.recommended) {
-        WARN("XR swapchain rejected result=%d, retrying recommended %ux%u",int(result),
-             sizes.recommended.width,sizes.recommended.height);
-        result=s.createSurface(s.wide,session,sizes.recommended,probe,"wide");
     }
     checkResult(result,"xrCreateSwapchain(wide)");
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -739,8 +637,8 @@ void Renderer::setup(XrInstance xr,XrSystemId system,XrSession session,Receiver&
         return window;
     };
     auto* left=makeReader(s.reader);
-    auto* right=video.legend?makeReader(s.rightReader):nullptr;
-    if (right) ImageSignal::shared().setStereo(s.reader,s.rightReader,s.pairs);
+    auto* right=makeReader(s.rightReader);
+    ImageSignal::shared().setStereo(s.reader,s.rightReader,s.pairs);
     INFO("XR decoder retryUs=%d",s.retryUs);
     callback.start(left,right);
 }
@@ -773,7 +671,7 @@ void Renderer::State::setupStream(VkAndroidHardwareBufferFormatPropertiesANDROID
     li.bindingCount=2; li.pBindings=bindings;
     CHECK(vkCreateDescriptorSetLayout(device,&li,nullptr,&setLayout));
     // One immutable YCbCr sampler can consume multiple pool descriptors.
-    const uint32_t sourceCount=video.legend?2:1;
+    const uint32_t sourceCount=2;
     VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,8*sourceCount},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2*sourceCount}};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -799,7 +697,7 @@ void Renderer::State::setupStream(VkAndroidHardwareBufferFormatPropertiesANDROID
     }
     // Build once on import, not at an A/B transition. A failure disables only
     // the optional pipeline. Both variants bind the same layout and VRS state.
-    if (video.legend) {
+    {
         try { pipeline(streamLayout,opaque,true); }
         catch (const std::runtime_error& e) {
             vkDestroyPipeline(device,std::exchange(opaque,VK_NULL_HANDLE),nullptr);
@@ -812,7 +710,7 @@ std::shared_ptr<Texture> Renderer::State::import(AHardwareBuffer* buffer) {
     uint64_t id=0;
     require(AHardwareBuffer_getId(buffer,&id)==0,"Missing hardware buffer ID");
     for (auto& t:textures) if (t->id==id) return t;
-    if (textures.size()>=(video.legend?32u:16u)) {
+    if (textures.size()>=(32u)) {
         auto it=std::find_if(textures.begin(),textures.end(),[](auto& t){return t.use_count()==1;});
         require(it!=textures.end(),"Too many decoder textures");
         textures.erase(it);
@@ -861,7 +759,7 @@ std::shared_ptr<Frame>& Renderer::State::available() {
         auto& frame=**it;
         frame.device=device;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size=video.legend?Receiver::maskBytes:sizeof(uint32_t);
+        bi.size=Receiver::maskBytes;
         bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         CHECK(vkCreateBuffer(device,&bi,nullptr,&frame.mask));
         VkMemoryRequirements req{};
@@ -872,14 +770,14 @@ std::shared_ptr<Frame>& Renderer::State::available() {
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         CHECK(vkAllocateMemory(device,&mi,nullptr,&frame.memory));
         CHECK(vkBindBufferMemory(device,frame.mask,frame.memory,0));
-        if (video.legend) CHECK(vkMapMemory(device,frame.memory,0,bi.size,0,&frame.mapped));
+        CHECK(vkMapMemory(device,frame.memory,0,bi.size,0,&frame.mapped));
     }
     return *it;
 }
 
 Renderer::Pick Renderer::State::latch(Receiver& callback,pacing::Pick& timing,const std::shared_ptr<Frame>& frame) {
     int64_t stamp=0;
-    for (int i=0;i<(video.legend?2:1);i++) {
+    for (int i=0;i<(2);i++) {
         auto& picture=frame->pictures[i];
         AHardwareBuffer* ahb=nullptr;
         int64_t pts=0;
@@ -897,16 +795,15 @@ Renderer::Pick Renderer::State::latch(Receiver& callback,pacing::Pick& timing,co
                       float(video.width)/desc.width,float(video.height)/desc.height};
         picture.texture=import(ahb);
     }
-    if (video.legend)
         require(frame->pictures[0].texture!=frame->pictures[1].texture,"Aliased stereo buffers");
     frame->hasMask=callback.latch(stamp/1000,frame->meta,
-        {static_cast<uint8_t*>(frame->mapped),video.legend?Receiver::maskBytes:0});
+        {static_cast<uint8_t*>(frame->mapped),Receiver::maskBytes});
     timing.ptsUs=stamp/1000;
     current=frame;
     return timing.retried?Pick::RetryReady:Pick::Ready;
 }
 
-Renderer::Pick Renderer::State::pickLegend(Receiver& callback,pacing::Pick& timing,int64_t cutoffNs) {
+Renderer::Pick Renderer::State::pickPair(Receiver& callback,pacing::Pick& timing,int64_t cutoffNs) {
     auto& signal=ImageSignal::shared();
     timing.deadline=current && retryUs?pacing::balancedDeadline(timing.start,cutoffNs):0;
     const bool balanced=timing.mode==pacing::Mode::Balanced && current && cutoffNs>0;
@@ -986,7 +883,6 @@ Renderer::Pick Renderer::pick(Receiver& callback,pacing::Pick& timing,int64_t cu
     CHECK(vkWaitForFences(s.device,1,&flight.fence,VK_TRUE,UINT64_MAX));
 #ifdef PSVRP_DEBUG_READBACK
     if (s.wide.probe) s.wide.probe->collect(s.next%2);
-    if (s.detail.probe) s.detail.probe->collect(s.next%2);
     if (s.layerTrial) timing.gpuNs=s.gpu.collect(s.next%2,timing.gpuTag);
 #endif
     flight.reading.reset();
@@ -997,82 +893,12 @@ Renderer::Pick Renderer::pick(Receiver& callback,pacing::Pick& timing,int64_t cu
 #ifdef PSVRP_DEBUG_READBACK
     if (s.layerTrial) s.gpuStamp=timing.start;
 #endif
-    if (s.video.legend) return s.pickLegend(callback,timing,cutoffNs);
-    const bool original=timing.mode==pacing::Mode::Original;
-    const bool balanced=timing.mode==pacing::Mode::Balanced && cutoffNs>0 && s.retryUs && s.current;
-    if (balanced!=s.prefetch) {
-        ImageSignal::shared().enable(s.reader,balanced);
-        s.prefetch=balanced;
-    }
-    timing.deadline=s.current && s.retryUs ? pacing::deadline(timing.start,cutoffNs,s.retryUs) : 0;
-    if (balanced) timing.deadline=pacing::balancedDeadline(timing.start,cutoffNs);
-    timing.carried=s.waiting!=nullptr;
-    if (!s.waiting) {
-        auto& signal=ImageSignal::shared();
-        const bool allow=timing.deadline>timing.start;
-        uint64_t generation=0;
-        if (allow) { std::lock_guard guard(signal.lock); generation=signal.generation; }
-        auto take=[&] {
-            if (balanced) return signal.take(s.waiting,s.fd,timing);
-            if (s.current && cutoffNs && timing.mode==pacing::Mode::Carry) {
-                timing.queued=callback.pendingImages();
-                timing.next=pacing::next(timing.mode,timing.queued);
-                if (timing.next) return AImageReader_acquireNextImageAsync(s.reader,&s.waiting,&s.fd);
-            }
-            return AImageReader_acquireLatestImageAsync(s.reader,&s.waiting,&s.fd);
-        };
-        auto result=take();
-        timing.empty=result==AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
-        // Never wait for TCP. A released picture can still be in transit to the
-        // reader after received==decoded. An old listener wakeup can be empty.
-        if (timing.empty && allow && (original ? callback.decoding90Hz() : callback.futureFrame())) {
-            do {
-                std::unique_lock guard(signal.lock);
-                const auto left=timing.deadline-nowNs();
-                if (left<=0) break;
-                signal.ready.wait_for(guard,std::chrono::nanoseconds(left),[&]{return generation!=signal.generation;});
-                generation=signal.generation;
-                guard.unlock();
-                timing.retried=true;
-                result=take();
-            } while (!original && result==AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE && nowNs()<timing.deadline);
-        }
-        if (result==AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return timing.retried?Pick::RetryEmpty:Pick::Empty;
-        require(result==AMEDIA_OK && s.waiting,"Decoder image acquisition failed");
-    }
-    if (timing.mode!=pacing::Mode::Original || cutoffNs) timing.acquired=nowNs();
-    if (s.fd>=0) {
-        pollfd p{s.fd,POLLIN,0};
-        int rc=poll(&p,1,0);
-        timing.unsignalled=!rc;
-        // The acquire fence and reader share ONE deadline. Never touch the
-        // buffer before its producer has finished. On timeout it stays owned.
-        while (!original && (!rc || (rc<0 && errno==EINTR))) {
-            const int64_t left=timing.deadline-nowNs();
-            if (left<=0) break;
-            const timespec remaining{left/1000000000,long(left%1000000000)};
-            rc=ppoll(&p,1,&remaining,nullptr);
-            if (!rc) break;
-        }
-        if (!rc || (rc<0 && errno==EINTR)) return Pick::Waiting;
-        require(rc>0 && (p.revents&POLLIN),"Decoder fence failed");
-        ::close(std::exchange(s.fd,-1));
-    }
-    auto& frame=s.available();
-    frame->pictures[0].image=std::exchange(s.waiting,nullptr);
-    return s.latch(callback,timing,frame);
+    return s.pickPair(callback,timing,cutoffNs);
 }
 
 #ifdef PSVRP_DEBUG_READBACK
-void Renderer::enableLayerTrial(XrSession session) {
+void Renderer::enableLayerTrial() {
     auto& s=*state;
-    if (!s.video.legend) {
-        require(s.dual && s.video.narrowAtlas && !s.wide.probe && !s.detail.probe,
-                "Layer trial requires a dual VID3 stream without readback");
-        const auto [w,h]=s.wide.extent;
-        CHECK(s.createSurface(s.halfWide,session,{w/2,h/2},false,"wide50"));
-        CHECK(s.createSurface(s.mediumWide,session,{w*3/4,h*3/4},false,"wide75"));
-    }
     s.gpu.init(s.physical,s.device,s.family);
     s.layerTrial=true;
 }
@@ -1080,27 +906,16 @@ void Renderer::enableLayerTrial(XrSession session) {
 void Renderer::stopLayerTrial() {
     // Retire the query pool and spare swapchains only after device idle at teardown.
     state->layerTrial=false;
-    state->profile=2;
 }
 #endif
 
-void Renderer::acquire([[maybe_unused]] int profile) {
-#ifdef PSVRP_DEBUG_READBACK
-    if (state->layerTrial) state->profile=profile;
-#endif
-    CHECK(state->activeWide().acquire());
+void Renderer::acquire() {
+    CHECK(state->wide.acquire());
 }
 
 void Renderer::release() {
-    auto detail=state->detail.release();
-    auto wide=state->activeWide().release();
-    checkResult(detail,"xrReleaseSwapchainImage(detail)");
+    auto wide=state->wide.release();
     checkResult(wide,"xrReleaseSwapchainImage(wide)");
-}
-
-void Renderer::disableDetail() {
-    // Already submitted images may still be in use. Retire at session teardown.
-    state->dual=false;
 }
 
 uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&projection)[2][2],VideoMix mix) {
@@ -1109,10 +924,10 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
     f.reading=s.current;
     auto* frame=f.reading.get();
     require(frame,"Missing decoder image");
-    const bool vrs=s.video.legend && s.setRate && frame->meta.peripheralVrs>.5f;
+    const bool vrs=s.setRate && frame->meta.peripheralVrs>.5f;
     s.usedOpaque=s.opaque && mix.canUseOpaque(frame->meta,s.video,frame->hasMask);
     const auto layout=s.streamLayout;
-    const uint32_t sourceCount=s.video.legend?2:1;
+    constexpr uint32_t sourceCount=2;
     VkImageMemoryBarrier access[2]{};
     VkDescriptorImageInfo images[2]{};
     VkDescriptorBufferInfo mask{frame->mask,0,VK_WHOLE_SIZE};
@@ -1133,28 +948,9 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
     }
     vkUpdateDescriptorSets(s.device,s.usedOpaque?sourceCount:sourceCount*2,writes,0,nullptr);
     ProjectedEye eyes[2]{};
-    XrFovf detail[2]{};
-    bool dual=s.dual;
-#ifdef PSVRP_DEBUG_READBACK
-    if (s.profile==1 || s.profile==3) dual=false;
-#endif
     for (unsigned i=0;i<2;++i) {
-        eyes[i]=project(frame->meta,views[i],i,s.video,frame->pictures[s.video.legend?i:0].crop);
-        if (s.video.legend) eyes[i].sampling.settings.w=frame->hasMask?1.f:0.f;
-        if (dual && !detailFov(eyes[i].sampling,detail[i],s.video.narrowAtlas)) dual=false;
-    }
-    if (dual) {
-        const auto result=s.detail.acquire();
-        if (XR_FAILED(result)) {
-#ifdef PSVRP_DEBUG_READBACK
-            if (s.layerTrial) checkResult(result,"acquire detail during layer trial");
-#endif
-            if (result==XR_ERROR_INSTANCE_LOST || result==XR_ERROR_SESSION_LOST)
-                checkResult(result,"acquire detail");
-            WARN("XR detail image unavailable result=%d, continuing with wide only",int(result));
-            disableDetail();
-            dual=false;
-        }
+        eyes[i]=project(frame->meta,views[i],i,s.video,frame->pictures[i].crop);
+        eyes[i].sampling.settings.w=frame->hasMask?1.f:0.f;
     }
     CHECK(vkResetCommandBuffer(f.cmd,0));
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1165,8 +961,6 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
 #endif
     vkCmdPipelineBarrier(f.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0,0,nullptr,0,nullptr,sourceCount,access);
-    // Packed streams share one binding across all eyes and layers. VID4
-    // switches bindings between eyes, keeping a single submission and fence.
     vkCmdBindDescriptorSets(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&f.sets[0],0,nullptr);
     auto drawLayer=[&](Surface& surface,unsigned layer) {
         const auto size=surface.extent;
@@ -1175,19 +969,15 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
         vkCmdSetViewport(f.cmd,0,1,&viewport);
         vkCmdSetScissor(f.cmd,0,1,&rect);
         for (uint32_t i=0;i<2;i++) {
-            if (s.video.legend && i==1)
+            if (i==1)
                 vkCmdBindDescriptorSets(f.cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&f.sets[i],0,nullptr);
             auto& p=projection[layer][i];
             p.type=XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
             p.pose=eyes[i].pose;
-            p.fov=layer?detail[i]:eyes[i].fov;
+            p.fov=eyes[i].fov;
             p.subImage={surface.swap,{{0,0},{int(size.width),int(size.height)}},i};
             auto data=eyes[i].sampling;
-            if (s.video.legend) mix.apply(data);
-            if (layer) {
-                data.fov={tanf(p.fov.angleLeft),tanf(p.fov.angleRight),tanf(p.fov.angleUp),tanf(p.fov.angleDown)};
-                data.settings.x=-1.f;
-            }
+            mix.apply(data);
             VkRenderPassBeginInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
             ri.renderPass=s.pass; ri.framebuffer=surface.targets.at(surface.acquired*2+i).fb;
             ri.renderArea=rect;
@@ -1203,12 +993,11 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
                     VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
                 s.setRate(f.cmd,&full,ops);
             }
-            vkCmdDraw(f.cmd,s.video.legend?30*30*6:3,1,0,0);
+            vkCmdDraw(f.cmd,30*30*6,1,0,0);
             vkCmdEndRenderPass(f.cmd);
         }
     };
-    drawLayer(s.activeWide(),0);
-    if (dual) drawLayer(s.detail,1);
+    drawLayer(s.wide,0);
     for (uint32_t i=0;i<sourceCount;i++) {
         auto& barrier=access[i];
         std::swap(barrier.srcQueueFamilyIndex,barrier.dstQueueFamilyIndex);
@@ -1219,18 +1008,6 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
                          0,0,nullptr,0,nullptr,sourceCount,access);
 #ifdef PSVRP_DEBUG_READBACK
     if (s.wide.probe) s.wide.probe->copy(f.cmd,s.wide.acquired,s.next);
-    if (dual && s.detail.probe) {
-        s.detail.probe->copy(f.cmd,s.detail.acquired,s.next);
-        const auto focus=frame->meta.focus[0];
-        if (s.next>1 && (focus.x!=s.previousFocus.x || focus.y!=s.previousFocus.y)) ++s.focusChanges;
-        s.previousFocus=focus;
-        if (focus.x==1440 && focus.y==1332) ++s.centered;
-        if (detail[0].angleLeft>0 || detail[0].angleRight<0 ||
-            detail[0].angleUp<0 || detail[0].angleDown>0) ++s.offAxis;
-        if (s.next==1 || s.next%180==0)
-            INFO("XR detail frame=%zu focusChanges=%u offAxis=%u centered=%u",
-                 s.next,s.focusChanges,s.offAxis,s.centered);
-    }
 #endif
 #ifdef PSVRP_DEBUG_READBACK
     if (s.layerTrial) s.gpu.end(f.cmd,(s.next-1)%2);
@@ -1240,14 +1017,9 @@ uint32_t Renderer::draw(const XrView* views,XrCompositionLayerProjectionView (&p
     submit.commandBufferCount=1; submit.pCommandBuffers=&f.cmd;
     CHECK(vkResetFences(s.device,1,&f.fence));
     CHECK(vkQueueSubmit(s.queue,1,&submit,f.fence));
-    if (s.video.legend && s.lastVrs!=int(vrs)) {
+    if (s.lastVrs!=int(vrs)) {
         s.lastVrs=int(vrs);
         INFO("VID4 VRS enabled=%d frame=%zu",s.lastVrs,s.next);
     }
-    const int mode=s.video.legend || frame->meta.openxrRotation!=0.f;
-    if (s.lastRotationMode!=mode) {
-        s.lastRotationMode=mode;
-        INFO("XR draw rotation=%s frame=%zu layers=%d translation=off",mode?"openxr":"client",s.next,dual?2:1);
-    }
-    return dual?2:1;
+    return 1;
 }

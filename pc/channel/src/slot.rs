@@ -259,17 +259,14 @@ impl<'a> Shared<'a> {
         start_ms: u64,
         now_ms: u64,
         coded: [u32; 2],
-        aadt: Option<AadtProfile>,
+        aadt: AadtProfile,
     ) -> Result<Option<Frame>, Error> {
         let tick_ms = self.wide(88);
         if tick_ms < start_ms || tick_ms > now_ms || now_ms - tick_ms > 250 {
             return Ok(None);
         }
         let len = self.get(76) as usize;
-        let check_focus = |eye| match aadt {
-            Some(profile) => profile.valid_focus(eye),
-            None => valid_crop(eye),
-        };
+        let check_focus = |eye| aadt.valid_focus(eye);
         let left = [self.get(184), self.get(188)];
         let right = [self.get(RIGHT), self.get(RIGHT + 4)];
         let focus_flags = self.get(FLAGS);
@@ -277,23 +274,18 @@ impl<'a> Shared<'a> {
         let quad_mode = self.get(200);
         let depth = self.get(TRAILER + 224) & 0xff;
         // Only the exact marker for this publication can bypass the slot.
-        // Older producers never write the marker. Their RG8 is always copied.
         let opaque = self.get(OPAQUE_SEQ) == seq.wrapping_sub(1);
-        if (opaque && (depth != 0 || self.get(AUX_CAP) != AUX1))
+        if (opaque && self.get(AUX_CAP) != AUX1)
             || [self.get(68), self.get(72)] != coded
             || !(1..=MAX_HEVC).contains(&len)
             || !check_focus(left)
             || !check_focus(right)
-            || (aadt.is_some() && (focus_flags != 0 || depth != 0))
+            || focus_flags != 0 || depth != 0
             // A matched inset is fixed (1) or gaze-driven (2). Stereo (0)
             // can still use eye-tracked AADT without a Quad Views source.
-            || (quad_mode != 0
-                && (focus_flags & 1 != 0 || quad_mode != 1 + u32::from(focus_ns != 0)))
-            || focus_flags & !3 != 0
+            || (quad_mode != 0 && quad_mode != 1 + u32::from(focus_ns != 0))
             || focus_ns > i64::MAX as u64
-            || (focus_flags & 1 != 0 && focus_ns != 0)
             || self.get(132) > i32::MAX as u32
-            || depth > 1
         {
             return Err(Error::InvalidFrame);
         }
@@ -326,10 +318,6 @@ impl<'a> Shared<'a> {
     }
 }
 
-fn valid_crop([x, y]: [u32; 2]) -> bool {
-    x <= 2880 && y <= 2664 && x.is_multiple_of(36) && y.is_multiple_of(36)
-}
-
 fn valid_eyes(eyes: &[[f32; 11]; 2]) -> bool {
     let span = f64::from(eyes[1][4]) - f64::from(eyes[0][4]);
     (0.04 - 1e-8..=0.09 + 1e-8).contains(&span)
@@ -358,12 +346,9 @@ fn check_pose(id: u64, pose: &[f32; 8]) -> Result<(), Error> {
 
 /// Classify the first VCL NAL. This is a recovery gate, not an HEVC decoder.
 /// Only read the headers up to that slice, never scan the compressed picture.
-fn random_access(bytes: &[u8]) -> Result<bool, Error> {
-    legend::is_idr(bytes, Codec::Hevc).map_err(|_| Error::InvalidAccessUnit)
-}
 
 pub(super) struct Reader {
-    aadt: Option<AadtProfile>,
+    aadt: AadtProfile,
     coded: [u32; 2],
     config_id: u32,
     preset: u32,
@@ -378,54 +363,22 @@ impl Reader {
     pub(super) fn new(mem: Shared<'_>, config: Config, start_ms: u64) -> Result<Self, Error> {
         let [w, h] = config.render;
         let [inner, outer] = config.density;
-        if !(1..=1000).contains(&config.mbps)
-            || !matches!(config.fps, 45 | 90)
+        let aadt = u16::try_from(w)
+            .ok()
+            .and_then(|w| AadtProfile::new(w).ok())
+            .ok_or(Error::InvalidConfig)?
+            .with_codec(config.aadt_codec);
+        let square = config.coded[0] == config.coded[1];
+        let layout = aadt.layout(square);
+        if !(20..=1000).contains(&config.mbps)
+            || config.fps != 90
             || !(1.0..=2.5).contains(&config.tan_half)
             || !matches!(config.preset, 1 | 3 | 5)
-            || (config.openvr_gaze && !config.eye_tracking)
-            || !(960..=7680).contains(&w)
-            || !(888..=7104).contains(&h)
-            || !w.is_multiple_of(8)
-            || !h.is_multiple_of(8)
-            || !(config.density == [1000, 1000]
-                || ((750..=1000).contains(&inner) && (250..=670).contains(&outer)))
+            || w != h
+            || (aadt.codec.planar() && (square || w > 3120))
+            || config.density != [layout.inner.into(), layout.outer.into()]
+            || config.coded != aadt.coded(square).map(u32::from)
         {
-            return Err(Error::InvalidConfig);
-        }
-        let encode = |n: u32| (n * (inner + 3 * outer) + 16_000) / 32_000 * 8;
-        let aadt = config
-            .legend_plus
-            .then(|| AadtProfile::new(w as u16).map(|p| p.with_codec(config.aadt_codec)))
-            .transpose()
-            .map_err(|_| Error::InvalidConfig)?;
-        let expected = if let Some(profile) = aadt {
-            let square = config.coded[0] == config.coded[1];
-            let layout = profile.layout(square);
-            if w != h
-                || (profile.codec.planar() && (square || w > 3120))
-                || config.density != [layout.inner.into(), layout.outer.into()]
-                || config.narrow_focus
-                || !config.eye_tracking
-                || !config.openvr_gaze
-                || config.fps != 90
-                || config.mbps < 20
-            {
-                return Err(Error::InvalidConfig);
-            }
-            profile.coded(square).map(u32::from)
-        } else if config.narrow_focus {
-            if config.render != [7680, 7104]
-                || config.density != [1000, 250]
-                || !config.eye_tracking
-                || !config.openvr_gaze
-            {
-                return Err(Error::InvalidConfig);
-            }
-            [4448, 2056]
-        } else {
-            [2 * encode(w).min(3840), encode(h).min(3552)]
-        };
-        if config.coded != expected {
             return Err(Error::InvalidConfig);
         }
         for (i, v) in [
@@ -436,11 +389,7 @@ impl Reader {
             inner,
             outer,
             config.preset,
-            u32::from(config.eye_tracking)
-                | (u32::from(config.openvr_gaze) << 1)
-                | (u32::from(config.narrow_focus) << 2)
-                | (u32::from(config.legend_plus) << 3)
-                | ((u32::from(config.legend_plus) * config.aadt_codec as u32) << 4),
+            11 | ((config.aadt_codec as u32) << 4),
         ]
         .into_iter()
         .enumerate()
@@ -486,17 +435,15 @@ impl Reader {
             .map_err(|_| Error::InvalidConfig)?
             .with_codec(codec);
         let cap = mem.word(VIDEO_CAP).load(Acquire);
-        if self.aadt.is_none()
-            || !(20..=1000).contains(&mbps)
+        if !(20..=1000).contains(&mbps)
             || !matches!(preset, 1 | 3 | 5)
             || self.pending.is_some()
-            || cap & 1 == 0
+            || cap & 3 != 3
             || (codec.without_packing() == Codec::Av1 && cap & 4 == 0)
             || (codec.without_packing() == Codec::Hevc10 && cap & 8 == 0)
             || (codec.planar() && codec != Codec::Hevc444 && cap & 32 == 0)
             || (codec.without_packing() == Codec::Av1Ten && cap & 16 == 0)
             || (codec.planar() && (render > 3120 || self.coded[0] == self.coded[1]))
-            || (cap & 2 == 0 && (preset != 1 || codec != Codec::Avc))
         {
             return Err(Error::InvalidConfig);
         }
@@ -521,10 +468,10 @@ impl Reader {
             return Some(Err(error));
         }
         self.config_id = id;
-        if self.aadt != Some(profile) || self.preset != preset {
+        if self.aadt != profile || self.preset != preset {
             let square = self.coded[0] == self.coded[1];
             self.coded = profile.coded(square).map(u32::from);
-            self.aadt = Some(profile);
+            self.aadt = profile;
             self.preset = preset;
             self.need_key = true;
         }
@@ -582,11 +529,8 @@ impl Reader {
             mem.request_idr();
             return Ok(None);
         };
-        frame.keyframe = if let Some(profile) = self.aadt {
-            legend::pair_is_idr(&frame.hevc, profile.codec).map_err(|_| Error::InvalidAccessUnit)?
-        } else {
-            random_access(&frame.hevc)?
-        };
+        frame.keyframe = legend::pair_is_idr(&frame.hevc, self.aadt.codec)
+            .map_err(|_| Error::InvalidAccessUnit)?;
         if require_idr && !frame.keyframe {
             mem.request_idr();
             return Ok(None);

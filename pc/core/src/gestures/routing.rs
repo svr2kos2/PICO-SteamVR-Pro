@@ -375,9 +375,6 @@ impl Controls {
     }
 
     pub fn dial(&mut self, mapping: Dial, turns: i64, pressed: bool) {
-        if !mapping.enabled {
-            return;
-        }
         if turns != 0 {
             let delta = turns as f32 / SPAN as f32;
             match mapping.rotation {

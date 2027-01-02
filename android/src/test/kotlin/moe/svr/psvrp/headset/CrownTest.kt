@@ -72,7 +72,7 @@ class CrownTest {
 
     private fun command(serial: Int, action: Int) = (serial shl 6) or action
     private fun CrownState.report(grant: Boolean = true, bound: Boolean = true) =
-        ByteBuffer.wrap(packet(grant, bound, false))
+        ByteBuffer.wrap(SetupSnapshot(grant, bound, 0).packet(this, false, null, ByteArray(16)))
 
     @Test fun authorizationAndServiceBindingAreReportedSeparatelyWithNothingCapturedByDefault() {
         val state = CrownState()
@@ -118,7 +118,7 @@ class CrownTest {
             val state = CrownState(mask)
             val enabled = if (focused && bound) mask else 0
             assertTrue(state.configure(focused, bound))
-            assertFalse(CrownState.navigation(state.requested(focused && bound, modern = true)))
+            assertFalse(CrownState.navigation(state.requested(focused && bound, allowHome = true)))
             assertEquals(enabled and 16 != 0, state.turn(-1))
             for ((idx, scan) in listOf(212, 172, 115, 114).withIndex()) {
                 val selected = enabled and (1 shl idx) != 0
@@ -179,15 +179,15 @@ class CrownTest {
         assertEquals(0, state.requested(true, false))
     }
 
-    @Test fun theMenuPreferenceIsIndependentAndLegacySessionsDoNotActivateIt() {
+    @Test fun theMenuPreferenceRequiresActiveHomeGuard() {
         for (initial in 0..31) {
             val state = CrownState(initial)
             state.accept(command(1, CrownState.HOME_ON))
             assertTrue(state.home)
             assertEquals(initial, state.settings)
             assertFalse(CrownState.navigation(state.requested(true)))
-            assertTrue(CrownState.navigation(state.requested(true, modern = true)))
-            assertFalse(CrownState.navigation(state.requested(false, modern = true)))
+            assertTrue(CrownState.navigation(state.requested(true, allowHome = true)))
+            assertFalse(CrownState.navigation(state.requested(false, allowHome = true)))
             val edited = initial xor 19
             state.accept(command(2, edited))
             assertTrue(state.home)
@@ -221,7 +221,7 @@ class CrownTest {
         state.configure(true, true, navigating = true)
         assertTrue(state.key(172, true, false, 8000))
         assertTrue(state.escape(11000))
-        assertEquals(0, state.requested(true, modern = true))
+        assertEquals(0, state.requested(true, allowHome = true))
         assertTrue(state.home)
     }
 
@@ -354,7 +354,7 @@ class CrownTest {
     @Test fun coalescingKeepsTheZeroBaselineAndShortTapsButDropsAnExpiredEpoch() {
         val state = CrownState(19)
         val outbox = CrownOutbox()
-        fun send(reset: Boolean) = outbox.offer(state.packet(true, true, true), reset)
+        fun send(reset: Boolean) = outbox.offer(SetupSnapshot(true, true, 0).packet(state, true, null, ByteArray(16)), reset)
         send(state.configure(true, true))
         state.key(172, true, false, 1)
         send(false)

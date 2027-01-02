@@ -209,12 +209,12 @@ public:
         }
         if (enableQuad) {
             quad.start(dev,config,optics,props);
-            if (auto* q=quad.queue(); q && config.aadt()) video.shareRenderSide(q->activeRender);
+            if (auto* q=quad.queue(); q) video.shareRenderSide(q->activeRender);
         }
         poseOrder={};
         regressed=0;
         channel=&c;
-        sampleOnPresent.store(config.aadt() && bool(onPulse));
+        sampleOnPresent.store(bool(onPulse));
         vr::VRDriverLog()->Log("psvrp_pro: Direct Mode activated");
         return S_OK;
     }
@@ -350,7 +350,7 @@ public:
             sprintf_s(line,"psvrp_pro: Direct Mode frames=%u matched=%u matrix=%u invalid=%u dropped=%u multilayer=%u regressed=%u system=%u protected=%u",
                       count,matches,raw,invalid,dropped,stacked,regressed,systemFrames,protectedFrames);
             vr::VRDriverLog()->Log(line);
-            if (pvr1::video_config(*channel).aadt()) {
+            {
                 sprintf_s(line,"psvrp_pro: Source poses frames=%u same=%u jump=%u pulseSame=%u pulseJump=%u",
                           count,repeats,jumps,pulseRepeats,pulseJumps);
                 vr::VRDriverLog()->Log(line);

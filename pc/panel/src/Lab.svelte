@@ -74,7 +74,7 @@
       </dl>
       <p>{msg("last")} {t.samples} {msg("submissions_valid_phases")} {t.phase_samples} {msg("samples_positive_means_both_eyes_arrived_after")}</p>
     {:else}
-      <p>{msg("waiting_for_stats_older_clients_use_compatibility")}</p>
+      <p>{msg("waiting_for_stats")}</p>
     {/if}
     <fieldset disabled={busy}>
       <div class="options">

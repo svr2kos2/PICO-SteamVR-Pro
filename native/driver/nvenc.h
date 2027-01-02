@@ -22,11 +22,11 @@ class NvEncoder {
     uint32_t codedW=0, codedH=0;
     NV_ENC_INITIALIZE_PARAMS initial{};
     NV_ENC_CONFIG settings{};
-    static void setRate(NV_ENC_RC_PARAMS& rc,uint32_t fps,uint32_t mbps,bool paired) {
-        rc.averageBitRate = rc.maxBitRate = mbps * (paired ? 500000u : 1000000u);
+    static void setRate(NV_ENC_RC_PARAMS& rc,uint32_t fps,uint32_t mbps) {
+        rc.averageBitRate = rc.maxBitRate = mbps * 500000u;
         // Capacity in bits. Two AVC budgets sustained the paired decoder on
         // B3110, while three saturated it with dense full-field motion.
-        rc.vbvBufferSize = rc.vbvInitialDelay = (paired ? 2u : 1u) * (rc.averageBitRate / fps);
+        rc.vbvBufferSize = rc.vbvInitialDelay = 2u * (rc.averageBitRate / fps);
     }
     static void check(NVENCSTATUS status) {
         if (status != NV_ENC_SUCCESS) throw HRESULT(MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x200 + status));
@@ -80,11 +80,11 @@ public:
         auto &cfg = preset.presetCfg;
         cfg.profileGUID = video.av1() ? NV_ENC_AV1_PROFILE_MAIN_GUID : avc ? NV_ENC_H264_PROFILE_HIGH_GUID :
                           video.tenBit()?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID;
-        cfg.gopLength = video.aadt() ? aadtGop : fps;
+        cfg.gopLength = aadtGop;
         cfg.frameIntervalP = 1;
         auto &rc = cfg.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        setRate(rc,fps,mbps,video.aadt());
+        setRate(rc,fps,mbps);
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         rc.enableLookahead = 0;
         rc.zeroReorderDelay = 1;
@@ -201,7 +201,7 @@ public:
         params.version=NV_ENC_RECONFIGURE_PARAMS_VER;
         params.reInitEncodeParams=initial;
         auto next=settings;
-        setRate(next.rcParams,initial.frameRateNum,mbps,true);
+        setRate(next.rcParams,initial.frameRateNum,mbps);
         params.reInitEncodeParams.encodeConfig=&next;
         check(nv.nvEncReconfigureEncoder(session,&params));
         settings=next;

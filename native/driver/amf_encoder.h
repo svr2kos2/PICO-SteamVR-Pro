@@ -18,7 +18,7 @@ class AmfEncoder {
     amf::AMFSurfacePtr input;
     amf::AMFBufferPtr output;
     ID3D11Texture2D* slots[2]{};
-    bool avc=false, paired=false, retry=false, blockingQuery=false;
+    bool avc=false, retry=false, blockingQuery=false;
     uint32_t fps{};
     amf_int64 maxRate{};
 
@@ -35,7 +35,7 @@ class AmfEncoder {
         check(encoder->SetProperty(key,value),key);
     }
     amf_int64 bitrate(uint32_t mbps) const {
-        const amf_int64 bits=amf_int64(mbps)*(paired ? 500000 : 1000000);
+        const amf_int64 bits=amf_int64(mbps)*500000;
         if (!bits || (maxRate>0 && bits>maxRate)) throw HRESULT(DXGI_ERROR_UNSUPPORTED);
         return bits;
     }
@@ -58,8 +58,8 @@ class AmfEncoder {
             throw HRESULT(DXGI_ERROR_UNSUPPORTED);
         caps->GetProperty(avc?AMF_VIDEO_ENCODER_CAP_MAX_BITRATE:AMF_VIDEO_ENCODER_HEVC_CAP_MAX_BITRATE,&maxRate);
         const auto rate=bitrate(mbps);
-        const auto vbv=(paired?2:1)*(rate/fps);
-        const auto gop=paired?500u:fps;
+        const auto vbv=2*(rate/fps);
+        const auto gop=500u;
         const auto frameRate=AMFConstructRate(fps,1);
         if (avc) {
             set(AMF_VIDEO_ENCODER_FRAMESIZE,size);
@@ -165,7 +165,6 @@ public:
         slots[0]=first;
         slots[1]=second;
         fps=hz;
-        paired=video.aadt();
         if (video.av1() || video.tenBit() || video.planar()) throw HRESULT(DXGI_ERROR_UNSUPPORTED);
         avc=video.avc();
         module=LoadLibraryExW(AMF_DLL_NAME,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -181,7 +180,7 @@ public:
         configure(desc,mbps,video.preset);
     }
     void changePairedRate(uint32_t mbps) {
-        if (!paired || input) throw E_UNEXPECTED;
+        if (input) throw E_UNEXPECTED;
         // AMF's HEVC VBV size is static. Only update the dynamic CBR target
         // here, so a failed second eye can roll back the first in one call.
         set(avc?AMF_VIDEO_ENCODER_TARGET_BITRATE:AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,bitrate(mbps));
