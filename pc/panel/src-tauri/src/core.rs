@@ -728,6 +728,20 @@ pub async fn status(core: tauri::State<'_, crate::lifecycle::Core>) -> Result<St
     send(core.pid(false)?, Request::Status).await
 }
 
+#[cfg(windows)]
+pub async fn safe_to_update(pid: u32) -> Result<(), String> {
+    let status: Status = send(pid, Request::Status).await?;
+    if matches!(status.phase.as_str(), "idle" | "listening")
+        && !status
+            .stream
+            .is_some_and(|s| s.steamvr_running == Some(true))
+    {
+        Ok(())
+    } else {
+        Err("busy".into())
+    }
+}
+
 #[tauri::command]
 pub async fn start_stream(
     core: tauri::State<'_, crate::lifecycle::Core>,

@@ -131,6 +131,76 @@
     };
   });
 
+  let available = $state("");
+  let updating = $state(false);
+  let checking = $state(false);
+  let updateMessage = $state<"update_latest" | "update_failed" | "check_failed" | null>(null);
+  const updateAllowed = $derived(!!core && ["idle", "listening"].includes(core.phase) &&
+    !core.stream?.steamvr_running && !steamVrRunning && !dirty && !switching && !saving);
+
+  async function checkUpdate(manual = false) {
+    if (checking || updating || dashboard || !isTauri()) return;
+    checking = true;
+    updateMessage = null;
+    try {
+      available = await invoke<string | null>("check_update") ?? "";
+      localStorage.setItem("psvrp.update", JSON.stringify({ version, at: Date.now(), available }));
+      if (manual && !available) updateMessage = "update_latest";
+    } catch {
+      if (manual) updateMessage = "check_failed";
+    } finally {
+      checking = false;
+    }
+  }
+
+  onMount(() => {
+    if (dashboard) return;
+    try {
+      const last = JSON.parse(localStorage.getItem("psvrp.update") ?? "null");
+      const age = Date.now() - last?.at;
+      if (last?.version === version && age >= 0 && age < 86400000 && typeof last.available === "string") {
+        available = last.available;
+        return;
+      }
+    } catch { /* Discard invalid cache. */ }
+    void checkUpdate();
+  });
+
+  async function installUpdate() {
+    if (!available || !updateAllowed || updating || checking) return;
+    updating = true;
+    updateMessage = null;
+    try {
+      await invoke("install_update", { version: available });
+    } catch {
+      updateMessage = "update_failed";
+      updating = false;
+    }
+  }
+  let notice: HTMLDialogElement;
+  let topic = $state<"stream" | "passthrough" | null>(null);
+  const requested = new Set<string>();
+
+  async function showOnce(key: NonNullable<typeof topic>) {
+    if (requested.has(key)) return;
+    requested.add(key);
+    try {
+      if (!await invoke<boolean>("first_notice", { topic: key })) return;
+    } catch {
+      if (localStorage.getItem("psvrp.seen." + key)) return;
+      localStorage.setItem("psvrp.seen." + key, "1");
+    }
+    topic = key;
+    await tick();
+    notice?.showModal();
+  }
+
+  $effect(() => {
+    if (!dashboard && visible && core && ["listening", "connected", "streaming", "reconnecting"].includes(core.phase)) {
+      void showOnce("stream");
+    }
+  });
+
   function applySnapshot(value: Snapshot, reset = false) {
     // A poll must not overwrite the user's draft while editing.
     const sync = reset || !dirty;
@@ -359,7 +429,9 @@
     loading = false;
     passthroughError = "";
     try {
+      const enabling = command === "set_passthrough" && args.enabled && !core.passthrough.enabled;
       applySnapshot(await invoke<Snapshot>(command, args));
+      if (enabling && core?.passthrough?.enabled) void showOnce("passthrough");
     } catch (error) {
       passthroughError = typeof error === "string" ? error : msg("retry_headset");
     } finally {
@@ -598,6 +670,7 @@
   </button>
   <button aria-current={page === "settings" ? "page" : undefined} onclick={() => selectPage("settings")}>
     <Settings size={17} />{msg("settings")}
+    {#if available}<span class="pending" aria-label={msg("update_available", available)}></span>{/if}
   </button>
 </nav>
 
@@ -840,6 +913,29 @@
           {/if}
         </details>
       {/if}
+      {#if !dashboard}
+        <section class="settings-card" aria-labelledby="updates-title">
+          <div class="option">
+            <div>
+              <h2 id="updates-title">{available ? msg("update_available", available) : msg("software_update")}</h2>
+              {#if updateMessage}<p role="status">{msg(updateMessage)}</p>{/if}
+              {#if available}
+                <p>{updateAllowed ? msg("update_effect") : msg("update_wait")}</p>
+              {/if}
+              <button class="link" onclick={() => invoke("open_release").catch(() => updateMessage = "check_failed")}>{msg("release_page")}</button>
+            </div>
+            {#if available}
+              <button class="primary" disabled={checking || updating || !updateAllowed} onclick={installUpdate}>
+                {updating ? msg("updating_now") : msg("update_restart")}
+              </button>
+            {:else}
+              <button class="secondary" disabled={checking} onclick={() => checkUpdate(true)}>
+                {checking ? msg("checking_update") : msg("check_update")}
+              </button>
+            {/if}
+          </div>
+        </section>
+      {/if}
       <p class="panel-version">PICO SteamVR Pro · v{version}</p>
     </section>
   {:else}
@@ -875,3 +971,16 @@
     </section>
   {/if}
 </main>
+{#if topic}
+<dialog onclose={() => topic = null} class="first-notice" bind:this={notice} aria-labelledby="notice-title" aria-describedby="notice-body">
+  <h2 id="notice-title">{topic === "stream" ? msg("stream_notice_title") : msg("passthrough")}</h2>
+  <p id="notice-body">{topic === "stream" ? msg("stream_notice") : msg("passthrough_notice")}</p>
+  <form method="dialog"><button class="primary">{msg("understood")}</button></form>
+</dialog>
+{/if}
+<style>
+  .first-notice { margin: auto; width: min(410px,90vw); color: inherit; padding: 24px; border: 0; border-radius: 16px; box-shadow: 0 16px 50px #10265030 }
+  .first-notice h2 { font-size: 19px }
+  .first-notice p { margin: 12px 0 22px; line-height: 1.65 }
+  .first-notice form { display: flex; justify-content: end }
+</style>

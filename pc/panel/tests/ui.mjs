@@ -45,6 +45,14 @@ try {
       },
       unregisterCallback(id) { callbacks.delete(id); },
       invoke: async (command, args) => {
+        if (command === "first_notice") {
+          const key = "seen-" + args.topic;
+          if (localStorage.getItem(key)) return false;
+          localStorage.setItem(key, "1");
+          return true;
+        }
+        if (command === "check_update") return window.latestVersion ?? null;
+        if (command === "install_update") { window.installRequested = args.version; throw Error("locked"); }
         if (command === "tray_language") { window.tray = args; return; }
         if (command === "open_steamvr_bindings") {
           if (!window.bindingsRequested) {
@@ -426,6 +434,10 @@ try {
   });
   await text("重新连接").click();
   await text("重新连接").waitFor({ state: "hidden" });
+  const firstStream = page.getByRole("dialog", { name: "串流服务已启动" });
+  await firstStream.waitFor();
+  assert.match(await firstStream.innerText(), /无需配对.*明文/);
+  await firstStream.getByText("知道了").click();
   assert(await playback.isEnabled());
   await checkHelp(page, "音频输出", /全部声音.*默认设备保持不变/);
   await checkHelp(page, "音频输入", /VRChat.*VB-CABLE/);
@@ -1190,6 +1202,19 @@ try {
   await text("停止串流").click();
   await confirmation.getByText("确认停止").click();
   await text("串流服务已关闭").waitFor();
+  await text("设置").click();
+  await text("检查更新").click();
+  await text("已是最新版本").waitFor();
+  await page.evaluate(() => { window.latestVersion = "0.2.0"; });
+  await text("检查更新").click();
+  await text("发现新版本 v0.2.0").waitFor();
+  await text("更新并重启").click();
+  await page.getByText(/更新失败，请检查/).waitFor();
+  assert.equal(await page.evaluate(() => window.installRequested), "0.2.0");
+  await page.evaluate(() => { window.testState.phase = "streaming"; });
+  await pollStatus(page);
+  assert(await text("更新并重启").isDisabled());
+  await text("概览").click();
   await page.evaluate(() => { window.testState = null; });
   // Let the regular poll detect the outage. Clicking here can race the poll
   // and hit the same button after it has already changed to "重新连接".
@@ -2426,6 +2451,10 @@ async function checkHeadsetSetup(page, text) {
   });
   await refresh();
   await passthrough.click();
+  const notice = page.getByRole("dialog", { name: "透视", exact: true });
+  await notice.waitFor();
+  assert.match(await notice.innerText(), /着色器.*异常退出/);
+  await notice.getByText("知道了").click();
   assert(await passthrough.isChecked());
   assert.equal(await text("环境").getAttribute("aria-current"), "page");
   await arms.click();

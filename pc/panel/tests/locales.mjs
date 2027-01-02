@@ -17,6 +17,8 @@ try {
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {},
       invoke: async (command, args) => {
+      if (command === "first_notice") return false;
+      if (command === "check_update") return null;
       if (command === "watch_stream" || command === "unwatch_stream") {
         window.watching = command === "watch_stream";
         return;

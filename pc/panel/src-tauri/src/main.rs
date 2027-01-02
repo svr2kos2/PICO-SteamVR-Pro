@@ -5,6 +5,23 @@ mod core;
 mod dashboard;
 mod language;
 mod lifecycle;
+#[cfg(windows)]
+mod update;
+
+// The desktop and Dashboard may use different WebView storage partitions.
+#[tauri::command]
+fn first_notice(app: tauri::AppHandle, topic: String) -> Result<bool, String> {
+    if !matches!(topic.as_str(), "stream" | "passthrough") {
+        return Err("unknown notice".into());
+    }
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    match std::fs::File::create_new(dir.join(format!("seen-{topic}"))) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 use language::{system_language, tray_labels};
 
@@ -91,6 +108,8 @@ fn detach(app: &AppHandle) {
 }
 
 fn main() -> tauri::Result<()> {
+    #[cfg(windows)]
+    update::wait_for_previous();
     let app = tauri::Builder::default()
         // Register before setup so secondary invocations never spawn a child.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
@@ -104,6 +123,13 @@ fn main() -> tauri::Result<()> {
         }))
         .invoke_handler(tauri::generate_handler![
             tray_language,
+            first_notice,
+            #[cfg(windows)]
+            update::check_update,
+            #[cfg(windows)]
+            update::install_update,
+            #[cfg(windows)]
+            update::open_release,
             #[cfg(windows)]
             dashboard::dashboard_keyboard,
             #[cfg(windows)]
