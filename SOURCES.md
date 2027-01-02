@@ -9,8 +9,8 @@
 | OpenVR | [v2.18.4](https://github.com/ValveSoftware/openvr/tree/v2.18.4) | 驱动头文件、对齐助手和主菜单面板使用的客户端 DLL，`native/build-driver.ps1` 锁定哈希并复制许可。 |
 | nv-codec-headers | `n13.0.19.0` | NVENC 头文件（`nvEncodeAPI.h`），`native/build-driver.ps1` 锁定哈希并复制许可。 |
 | AMD AMF | [v1.4.36](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/tree/16f7d73e0b45c473e903e46981ed0b91efc4c091) | 头文件与许可哈希见 `native/amf-sdk.sha256`，产物附 `AMF-header-LICENSE.txt`。 |
-| Khronos OpenXR | `1.1.53` | C 头文件，来源与 SHA-256 见 `android/CMakeLists.txt`。 |
-| PICO OpenXR SDK | `3.0.0` | 仅提取 arm64 `libopenxr_loader.so`，来源与 SHA-256 见 `android/CMakeLists.txt`。 |
+| Khronos OpenXR | `1.1.53` | C 头文件与 Android arm64 加载器，来源与 SHA-256 见 `android/CMakeLists.txt`。 |
+| PICO Spatial SDK | BOM `6.3.4` | 头显端空间界面，版本见 `android/build.gradle.kts`。 |
 | NVIDIA NVAPI | [51e5aae](https://github.com/NVIDIA/nvapi/tree/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e) | 仅 `native/build-scene.ps1 -Vrs` 使用，按文件校验 SHA-256。 |
 | Rust 依赖 | 根目录与 `pc/panel/src-tauri` 的 `Cargo.lock` | 含 `wasmi`、`ring`、`flate2`、`tauri-plugin-single-instance`、`windows-rs`/`windows-sys`、`adb_client`（4.0.1）、`rusb`/`libusb`。可用 `cargo metadata --locked --format-version 1` 导出许可清单。 |
 | 前端依赖 | `pc/panel/package-lock.json` | 运行时声明见 [FRONTEND-NOTICES.txt](pc/panel/FRONTEND-NOTICES.txt)。 |
@@ -33,9 +33,9 @@
 | USB 直连 ADB | 无现成 ADB 服务时使用 `adb_client` 直连 USB，授权密钥在用户本机生成。 |
 | 协议向量与界面资源 | `protocol/generate.ps1` 用本机 FFmpeg/libx265 生成合成色块；图标与界面素材由本项目生成。 |
 
-## 发布前核对清单
+## 分发说明
 
-- 核对 PICO OpenXR 加载器（`libopenxr_loader.so`）的再分发授权条款。
-- 核对 `adb_client`、`rusb`、`libusb` 的许可证、静态链接方式及源码提供要求。
-- 审核 Rust、原生、Android 的传递依赖，随包补齐第三方许可声明（含 `pc/panel/FRONTEND-NOTICES.txt`）。
-- 确认代码签名方案（Windows 可执行文件与两个需同签名的 Android APK）。
+- Windows ZIP 附带项目 LICENSE 和 THIRD-PARTY.txt。后者由 packaging/notices.py 汇总前端许可、两个 Cargo 工作区的锁定依赖及随 crate 提供的许可文本。
+- 核心通过 adb_client、rusb、libusb1-sys 静态链接 libusb。上游 C 库使用 LGPL-2.1-or-later。对应源码包、修改和重新链接方式见 THIRD-PARTY.txt。
+- 两个 APK 均包含 assets/NOTICE.txt。主 APK 使用 Khronos 官方 Android OpenXR 加载器。
+- SteamVR 透视增强使用本地 SteamVR 文件及仓库中的版本限定差异，详见 [生成与验证](tools/steamvr-passthrough/README.md)。手势预览在本地插入脚本，见 [绑定说明](docs/streaming.md#手柄自动融合)。

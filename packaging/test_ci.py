@@ -21,6 +21,12 @@ def pair(variant):
 
 
 class DistributionTests(unittest.TestCase):
+    def test_release_increment(self):
+        ci.check_increment("12", "0.10.0", "11", "0.9.0")
+        for code, version in [("11", "0.10.0"), ("10", "1.0.0"), ("12", "0.8.9"), ("12", "0.9.0")]:
+            with self.assertRaisesRegex(ValueError, "must both increase"):
+                ci.check_increment(code, version, "11", "0.9.0")
+
     def test_signing_rehearsal(self):
         # Exercise the real JDK and Android tools on branches without using release secrets.
         with tempfile.TemporaryDirectory() as temp, patch.object(ci, "OUT", Path(temp)):

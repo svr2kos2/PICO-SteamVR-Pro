@@ -4,9 +4,11 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root 'target\native'
 Push-Location -LiteralPath $root
 try {
-    cmake -S $PSScriptRoot -B $build -G 'Visual Studio 17 2022' -A x64
+    . "$PSScriptRoot/cmake-windows.ps1"
+    Initialize-NativeCmake $build
+    & $nativeCmake -S $PSScriptRoot -B $build -G $nativeGenerator @nativeFresh -A x64
     if ($LASTEXITCODE) { throw "Native configuration failed ($LASTEXITCODE)" }
-    cmake --build $build --config Release
+    & $nativeCmake --build $build --config Release
     if ($LASTEXITCODE) { throw "Native compilation failed ($LASTEXITCODE)" }
     & (Join-Path $build 'Release\reference-scene.exe')
     if ($LASTEXITCODE) { throw "Synthetic scene test failed ($LASTEXITCODE)" }

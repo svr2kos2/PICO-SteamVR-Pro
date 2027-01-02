@@ -42,9 +42,11 @@ foreach ($name in $files.Keys) {
 }
 
 & "$PSScriptRoot\amf-sdk.ps1" -Directory (Join-Path $sdk 'AMF') -Offline:$Offline
-cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DPSVRP_DRIVER_SDK=$sdk" "-DPSVRP_OPENVR_SDK=$clientSdk"
+. "$PSScriptRoot/cmake-windows.ps1"
+Initialize-NativeCmake $build
+& $nativeCmake -S $source -B $build -G $nativeGenerator @nativeFresh -A x64 "-DPSVRP_DRIVER_SDK=$sdk" "-DPSVRP_OPENVR_SDK=$clientSdk"
 if ($LASTEXITCODE) { throw 'Driver configuration failed.' }
-cmake --build $build --config Release --parallel 4
+& $nativeCmake --build $build --config Release --parallel 4
 if ($LASTEXITCODE) { throw 'Driver compilation failed.' }
 $release=Join-Path $build 'Release'
 foreach ($test in 'test_direct_pose','direct_composite_test','lighthouse_proxy','lighthouse_alignment','alignment_session',

@@ -25,8 +25,10 @@ $source="$root/tools/quad-views"
 $null=New-Item -ItemType Directory -Force -Path $build,$dest
 $headers='prefab/modules/headers/include'
 tar.exe -xf $archive -C $build $headers
-cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DXR_HEADERS=$build/$headers"
-cmake --build $build --config Release --parallel 4 --target psvrp_auto_quad test_geometry test_vk_extensions
+. "$PSScriptRoot/cmake-windows.ps1"
+Initialize-NativeCmake $build
+& $nativeCmake -S $source -B $build -G $nativeGenerator @nativeFresh -A x64 "-DXR_HEADERS=$build/$headers"
+& $nativeCmake --build $build --config Release --parallel 4 --target psvrp_auto_quad test_geometry test_vk_extensions
 & "$build/Release/test_geometry.exe"
 & "$build/Release/test_vk_extensions.exe"
 Copy-Item -LiteralPath "$build/Release/psvrp_auto_quad.dll" -Destination "$dest/psvrp_quad.dll" -Force

@@ -12,6 +12,8 @@ import tempfile
 import tomllib
 import zipfile
 
+import notices
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target" / "packages"
 COMPONENTS = {"headset": "Headset", "input": "Input-Optional"}
@@ -90,6 +92,24 @@ def check_tag(tag):
     return version
 
 
+def check_increment(code, version, previous_code, previous_version):
+    if int(code) <= int(previous_code) or tuple(map(int, version.split("."))) <= tuple(map(int, previous_version.split("."))):
+        raise ValueError("Release version and Android versionCode must both increase")
+
+
+def check_previous_release(version, code):
+    # The tag build checks out full history. Only stable release tags count.
+    tags = subprocess.check_output(["git", "tag", "--list", "v*"], cwd=ROOT, text=True).splitlines()
+    for tag in tags:
+        if tag == f"v{version}" or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+            continue
+        script = subprocess.check_output(["git", "show", f"{tag}:android/build.gradle.kts"], cwd=ROOT, encoding="utf-8")
+        match = re.search(r"^\s*versionCode\s*=\s*([0-9]+)\s*$", script, re.M)
+        if not match:
+            raise ValueError(f"Unknown Android versionCode in {tag}")
+        check_increment(code, version, match[1], tag[1:])
+
+
 def checksums(directory):
     with (directory / "SHA256SUMS.txt").open("x", encoding="ascii", newline="\n") as output:
         for path in sorted(directory.iterdir()):
@@ -108,7 +128,9 @@ def checked_build(variant, version=None, *, android_only=False):
     if android_only:
         cmd.append("-AndroidOnly")
     subprocess.run(cmd, check=True)
-    check_pair(paths, debug=variant == "debug", version=version)
+    code, _ = check_pair(paths, debug=variant == "debug", version=version)
+    if version:
+        check_previous_release(version, code)
     return paths
 
 
@@ -132,6 +154,8 @@ def prepare(tag):
         shutil.copyfile(debug["headset"], dest / "PSVRP-Headset.apk")
 
     with zipfile.ZipFile(dest / "PSVRP-Windows-x64.zip", "x", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(ROOT / "LICENSE", "LICENSE")
+        archive.writestr("THIRD-PARTY.txt", notices.render())
         for file in sorted((ROOT / "dist").rglob("*")):
             if file.is_file():
                 archive.write(file, file.relative_to(ROOT / "dist"))

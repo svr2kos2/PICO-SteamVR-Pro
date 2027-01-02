@@ -6,7 +6,7 @@
 
 - PowerShell 7.4+
 - Rust stable MSVC，并添加 wasm 目标：`rustup target add wasm32-unknown-unknown`
-- Visual Studio 2022（C++ x64 桌面开发工作负载）与 Windows SDK
+- Visual Studio 2022 或 2026（C++ x64 桌面开发工作负载）与 Windows SDK
 - Vulkan 头文件（Vulkan SDK 或 Android NDK）
 - CMake 3.21+
 - Node.js 24 与 npm
