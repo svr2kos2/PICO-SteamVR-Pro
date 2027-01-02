@@ -9,7 +9,7 @@
         android:layout_width="62dp"
         android:layout_height="62dp"
         android:importantForAccessibility="no"
-        android:src="@drawable/ic_brand"/>
+        android:src="@drawable/ic_launcher"/>
     <TextView
         android:id="@+id/progress_text"
         style="@style/Copy.Title"

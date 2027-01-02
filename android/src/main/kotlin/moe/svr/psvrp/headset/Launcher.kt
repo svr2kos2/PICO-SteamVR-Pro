@@ -122,8 +122,9 @@ internal fun Launcher(window: MainActivity) {
         Column(Modifier.widthIn(max = 668.dp).fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp)) {
             Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (home || pending != null) Glyph(R.drawable.ic_brand)
-                else Action(description = stringResource(R.string.back), onClick = window::goBack) {
+                if (home || pending != null) {
+                    Image(painterResource(R.drawable.ic_launcher), contentDescription = null, modifier = Modifier.size(38.dp))
+                } else Action(description = stringResource(R.string.back), onClick = window::goBack) {
                     Glyph(R.drawable.ic_back)
                 }
                 Label(stringResource(if (pending == null) page.title else R.string.app_name),

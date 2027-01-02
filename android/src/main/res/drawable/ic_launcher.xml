@@ -1,13 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- VectorDrawable equivalent of pc/panel/app-icon.svg. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#102344"
-        android:pathData="M0,0H108V108H0z" />
-    <path android:fillColor="#D6E9FF"
-        android:pathData="M31,39Q54,33 77,39Q85,41 85,50L83,63Q82,72 72,72H65Q61,72 58,67Q54,61 50,67Q47,72 43,72H36Q26,72 25,63L23,50Q23,41 31,39" />
-    <path android:fillColor="#265499"
-        android:pathData="M34,44Q54,39 74,44Q80,45 79,51L78,58Q77,63 71,63H65Q62,63 59,59Q54,54 49,59Q46,63 43,63H37Q31,63 30,58L29,51Q28,45 34,44" />
-    <path android:fillColor="#77F0EF"
-        android:pathData="M60,48H73V51H60z" />
+    android:viewportWidth="512" android:viewportHeight="512">
+    <path android:pathData="M144,8H368A136,136 0,0 1,504 144V368A136,136 0,0 1,368 504H144A136,136 0,0 1,8 368V144A136,136 0,0 1,144 8Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="8" android:startY="8"
+                android:endX="504" android:endY="504"
+                android:startColor="#257BFA" android:endColor="#354BD6" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M88 208c0-30 21-54 52-57q116-13 232 0c31 3 52 27 52 57v94c0 40-29 66-65 66h-32c-37 0-45-33-71-33s-34 33-71 33h-32c-36 0-65-26-65-66z" />
+    <path android:strokeColor="#2F64E8" android:strokeWidth="22"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M150 254h39l25-38 34 77 33-105 29 66h52" />
 </vector>
