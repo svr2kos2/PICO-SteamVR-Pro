@@ -1,0 +1,416 @@
+[
+  {
+    "name": "distort_geom_aurora_floor_ps.fxo",
+    "stock": "f3ab06fe3a2805d917996d11ca25ed99ad8bbb2aa32daa6b2a53c329e8e9b690",
+    "patched": "1e5326b1653d730a100e7d09bf972dab82dabfb24cec797bdb62c972abeae754",
+    "edits": [
+      [
+        4,
+        "3CMSfGU/NaB8AksnvPLafg==",
+        "ZMUv74lB0vBu1LYxenGlrg=="
+      ],
+      [
+        4160,
+        "NgAABg==",
+        "OgAAATYAAAU="
+      ],
+      [
+        8,
+        "OoAgAA==",
+        "AUAAAA=="
+      ],
+      [
+        4,
+        "GAAAAA==",
+        ""
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_aurora_horizon_floor_dark_ps.fxo",
+    "stock": "c3005b4ee3ee062005546848ee5a584b6b6172dd5ae5d4433a010dc9379cf3be",
+    "patched": "3fb4474b4a2c25b6599c7b4adb691b5b3efe85603937129f60ba5402f4127a05",
+    "edits": [
+      [
+        4,
+        "aeF9UYezUAG+OajsWeoGBQ==",
+        "mv++pyXVx3uOHYELnpf5iQ=="
+      ],
+      [
+        4556,
+        "NgAABg==",
+        "OgAAATYAAAU="
+      ],
+      [
+        8,
+        "OoAgAA==",
+        "AUAAAA=="
+      ],
+      [
+        4,
+        "GAAAAA==",
+        ""
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_aurora_horizon_floor_ps.fxo",
+    "stock": "7b48688c3906395f12da628e5c54f8382603aa4a20a8e69f1e55d4b442935237",
+    "patched": "4c7ec876f79ff6502b2d70b3591c2febfe6b62422bfe16daa0adb92d2315afb5",
+    "edits": [
+      [
+        4,
+        "1Rwmov+G/1AC/2H72ru3Vg==",
+        "Z0HHIwrAy1coqtVNXpxIbQ=="
+      ],
+      [
+        5608,
+        "NgAABg==",
+        "OgAAATYAAAU="
+      ],
+      [
+        8,
+        "OoAgAA==",
+        "AUAAAA=="
+      ],
+      [
+        4,
+        "GAAAAA==",
+        ""
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_aurora_horizon_sky_ps.fxo",
+    "stock": "2b7a76510537e8509a18bdce868ce0cde354b46554d693ab837c9ccd3de44463",
+    "patched": "38edec87b77461dd30fb3f14cb11973052529ef12ad679b813f2c80baeefc458",
+    "edits": [
+      [
+        4,
+        "OnPiSZPj75JErgznMxr7tg==",
+        "1TevyfjqeRccpR75MYoz6Q=="
+      ],
+      [
+        4168,
+        "NgAABg==",
+        "OgAAATYAAAU="
+      ],
+      [
+        8,
+        "OoAgAA==",
+        "AUAAAA=="
+      ],
+      [
+        4,
+        "GAAAAA==",
+        ""
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_aurora_sky_ps.fxo",
+    "stock": "320962f4a02a09c1f275d6e07012d9144abb8c6bf344e45c67324e72cf20effa",
+    "patched": "234711b58d11fedb6f1fc78a646d97aa3bbcf977e016c780be0d68edb0f5c24f",
+    "edits": [
+      [
+        4,
+        "QnpVuLEqGfJJGuEj2a4+2w==",
+        "u2Pdzv85iI84g7VOPXF87g=="
+      ],
+      [
+        3664,
+        "NgAABg==",
+        "OgAAATYAAAU="
+      ],
+      [
+        8,
+        "OoAgAA==",
+        "AUAAAA=="
+      ],
+      [
+        4,
+        "GAAAAA==",
+        ""
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_floor_auroralit_aa_ps.fxo",
+    "stock": "ac03a0ec2a8fd16da15abccbaa0768f31aa28bd5832959336402413d43fae7bf",
+    "patched": "a63acc9f3ead7ddf0c0ab5270fdf15b8c89a107907641f49d89c205e82021100",
+    "edits": [
+      [
+        4,
+        "K9UKv+oYzb5dajNGMnMBfw==",
+        "HyiMTA7gj5Yl9MvntaPDEA=="
+      ],
+      [
+        4624,
+        "OgAQAA==",
+        "AUAAAA=="
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_floor_auroralit_ps.fxo",
+    "stock": "15c95aae66336132797d514ad0655f7881d9094cfd383d8f7795df2ac4c3d153",
+    "patched": "4e9ef21b3b13fa6f52692d662d7de3a6da005134c122b312c8046ec36954ccc4",
+    "edits": [
+      [
+        4,
+        "NSTjCfkq7hwyRI5quaMUgQ==",
+        "Cxv6joKWt2ARneCQ+oAu5w=="
+      ],
+      [
+        3968,
+        "NgAABg==",
+        "OgAAATYAAAU="
+      ],
+      [
+        8,
+        "OoAgAA==",
+        "AUAAAA=="
+      ],
+      [
+        4,
+        "GAAAAA==",
+        ""
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_fresnel_ps.fxo",
+    "stock": "8a6aeb0abd3d355eecb2dcf246250a482079bb1f7d0c1a89cfd8b4332ce54740",
+    "patched": "1b3d4931d3d9c9ad35b472286eed1a52d0df850b9fb402efdf1856f8a85cdf2e",
+    "edits": [
+      [
+        4,
+        "rcQxxtbod0OyqERYSROs2g==",
+        "V5aYP9wMAH8Nm0cLpYk50Q=="
+      ],
+      [
+        4,
+        "pBAAAA==",
+        "3BEAAA=="
+      ],
+      [
+        20,
+        "CBAAAA==",
+        "QBEAAA=="
+      ],
+      [
+        2452,
+        "PAYAAA==",
+        "dAcAAA=="
+      ],
+      [
+        4,
+        "jwEAAA==",
+        "3QEAAA=="
+      ],
+      [
+        924,
+        "",
+        "GAAAC/IAEAABAAAAAkAAAAAAYUQAAAAAAAAAAAAAAABGjiAAAAAAAAAAAAAYAAAL8gAQAAIAAAACQAAAAAAAAAAAYUQAAAAAAAAAAEaOIAAAAAAAAQAAAAEAAAfyABAAAQAAAEYOEAABAAAARg4QAAIAAAAYAAAL8gAQAAIAAAACQAAAAAAAAAAAAAAAAGFEAAAAAEaOIAAAAAAAAgAAAAEAAAfyABAAAQAAAEYOEAABAAAARg4QAAIAAAABAAAHMgAQAAEAAADmChAAAQAAAEYAEAABAAAAAQAABxIAEAABAAAAGgAQAAEAAAAKABAAAQAAAAEAAAgSABAAAQAAAAoAEAABAAAAKoAgAAAAAAAeAAAANwAACYIAEAAAAAAACgAQAAEAAAABQAAAAAAAADoAEAAAAAAA"
+      ],
+      [
+        672,
+        "MAAAAA==",
+        "OQAAAA=="
+      ],
+      [
+        12,
+        "GwAAAA==",
+        "HgAAAA=="
+      ],
+      [
+        4,
+        "AQAAAA==",
+        "BgAAAA=="
+      ],
+      [
+        52,
+        "BwAAAA==",
+        "CAAAAA=="
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_grid_ps.fxo",
+    "stock": "6d98df168706a8b894511c6d814e54735276eef08b73087cef01bc26af296081",
+    "patched": "97e1190594f30d323d0e97d9cd790b90f34bbe69accf73655971e61533fdaf7f",
+    "edits": [
+      [
+        4,
+        "9u6eh3CRfeEAHrqJL2+urA==",
+        "nPndkY9vbI1K+KaIxBTyVQ=="
+      ],
+      [
+        4,
+        "bBQAAA==",
+        "bBUAAA=="
+      ],
+      [
+        20,
+        "0BMAAA==",
+        "0BQAAA=="
+      ],
+      [
+        2196,
+        "DwAAAA==",
+        "DwMAAA=="
+      ],
+      [
+        128,
+        "gAoAAA==",
+        "gAsAAA=="
+      ],
+      [
+        4,
+        "oAIAAA==",
+        "4AIAAA=="
+      ],
+      [
+        20,
+        "",
+        "ZCAABDIQEAAAAAAAAQAAAA=="
+      ],
+      [
+        2604,
+        "",
+        "OCAABxIAEAABAAAACgAQAAAAAAABQAAAq6qqPxwAAAUyABAAAAAAABYVEAAAAAAAAQAACsIAEAAAAAAAVgEQAAAAAAACQAAAAAAAAAAAAAABAAAAAQAAAIoAAA8yABAAAAAAAAJAAAABAAAAAQAAAAAAAAAAAAAAAkAAAAEAAAABAAAAAAAAAAAAAABGABAAAAAAACAAAAcyABAAAAAAAEYAEAAAAAAA5goQAAAAAAABAAAHEgAQAAAAAAAaABAAAAAAAAoAEAAAAAAANwAACRIAEAAAAAAACgAQAAAAAAABQAAAAAAAAAoAEAABAAAA"
+      ],
+      [
+        64,
+        "VQAAAA==",
+        "XAAAAA=="
+      ],
+      [
+        8,
+        "AwAAAD4AAAAAAAAA",
+        ""
+      ],
+      [
+        4,
+        "",
+        "PwAAAAEAAAAGAAAA"
+      ],
+      [
+        52,
+        "AgAAAAIAAAA=",
+        "AwAAAAMAAAA="
+      ]
+    ]
+  },
+  {
+    "name": "distort_geom_ps.fxo",
+    "stock": "56d8787e316cf3c3bc07ad7da657b13cad0e12006cfdd919a92f04829ce43238",
+    "patched": "a9ec505a4acf7020aced77e4680cebf94c65fa846e552e661655f888c35f5bb2",
+    "edits": [
+      [
+        4,
+        "Dphi3xSOCopi2Iwbczu27g==",
+        "Q7mI/LGHwfFnOTDCnKpNLw=="
+      ],
+      [
+        4,
+        "NBAAAA==",
+        "3BsAAA=="
+      ],
+      [
+        20,
+        "mA8AAA==",
+        "QBsAAA=="
+      ],
+      [
+        2320,
+        "DwAAAA==",
+        "DwMAAA=="
+      ],
+      [
+        104,
+        "5AUAAA==",
+        "jBEAAA=="
+      ],
+      [
+        4,
+        "eQEAAA==",
+        "YwQAAA=="
+      ],
+      [
+        48,
+        "",
+        "ZCAABDIQEAAAAAAAAQAAAA=="
+      ],
+      [
+        28,
+        "BAAAAA==",
+        "BQAAAA=="
+      ],
+      [
+        756,
+        "",
+        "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"
+      ],
+      [
+        672,
+        "LgAAAAQAAAA=",
+        "jwAAAAUAAAA="
+      ],
+      [
+        4,
+        "",
+        "AwAAAEAAAAA="
+      ],
+      [
+        4,
+        "GgAAAA==",
+        "JgAAAAMAAAA="
+      ],
+      [
+        4,
+        "AQAAAAIAAAABAAAA",
+        ""
+      ],
+      [
+        40,
+        "AgAAAAcAAAACAAAA",
+        "DwAAAAkAAAAGAAAA"
+      ]
+    ]
+  },
+  {
+    "name": "distort_ps_achromatic_nd.fxo",
+    "stock": "793ff183944f9d9708a2cecce108e751674a8f292700a505acabfb0acca40597",
+    "patched": "c10b06cbe75507c099a12d399f9e56b1c06ee3eba78998c76520b1e16737ecdf",
+    "edits": [
+      [
+        4,
+        "eS9w6UaQ5FXetaRr4nDKQw==",
+        "WjJbPpe6+yVhTlRg5w8ZHQ=="
+      ],
+      [
+        2668,
+        "AACAPw==",
+        "AAAAAA=="
+      ]
+    ]
+  },
+  {
+    "name": "distort_ps_achromatic_nd_gamma.fxo",
+    "stock": "ed091288e62c611bcd40bc1355d8e7199cb7ecfbbbe68f5f5738c532cbc75fd5",
+    "patched": "50436db9144dcb2c995f48abeba6c0ca7b93f1349541d2f50e355925261da055",
+    "edits": [
+      [
+        4,
+        "TB+ZxS72MzTcn/o3Zrpcjw==",
+        "bHbFZ8WWf2C2qGQPu3kPfw=="
+      ],
+      [
+        2924,
+        "AACAPw==",
+        "AAAAAA=="
+      ]
+    ]
+  }
+]

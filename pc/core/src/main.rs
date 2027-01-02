@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if args.next().is_some() {
                 return Err("unexpected argument".into());
             }
+            steamvr::shaders::recover();
             Ok(ipc::serve(state_dir, managed)?)
         }
         Some("probe") => {

@@ -11,6 +11,7 @@ mod learning;
 mod lighthouse;
 mod process;
 mod quad;
+pub(crate) mod shaders;
 
 pub use fusion::FusionState;
 
@@ -509,6 +510,8 @@ pub struct Runtime {
     job: Job,
     // Job closes before the settings fallback waits for our exact process.
     server: laser::Server,
+    // Restore only after the job has closed and the server has exited.
+    _shaders: Option<shaders::Session>,
     launch: Launch,
     started: Instant,
     startup_sent: bool,
@@ -562,6 +565,8 @@ impl Runtime {
         )?;
         let job = Job::new()?;
         require_stopped()?;
+        let shaders = shaders::Session::start(&root, &runtime)?;
+        require_stopped()?;
         // Own vrserver itself, not a guessed PID discovered by image name.
         let server = job.spawn(
             &launch.bin.join("vrserver.exe"),
@@ -578,6 +583,7 @@ impl Runtime {
             driver,
             job,
             server: laser::Server(server, launch.beam.take()),
+            _shaders: shaders,
             launch,
             started: Instant::now(),
             startup_sent: false,
