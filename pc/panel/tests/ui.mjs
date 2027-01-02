@@ -2537,7 +2537,7 @@ async function checkHeadsetSetup(page, text) {
   await page.evaluate(() => { window.testState.headset_setup.message = null; });
   await text("环境").click();
   await checkHelp(page, "手臂透视", /debug\.pxr\.seg\.mask\.canopenbyapp=0\s+debug\.pxr\.seg\.mask\.enable=1\s+单独关闭时只将 enable 设为 0/);
-  await checkHelp(page, "排除浮窗", /SteamVR 单独合成的浮窗和菜单.*游戏画面/);
+  await checkHelp(page, "排除浮窗", /SteamVR 单独合成的浮窗和菜单.*游戏画面.*100% 后再拧约 1\/10 圈.*反向拧先恢复浮窗/);
   await passthrough.click();
   await overlay.click();
   assert(await arms.isChecked());
@@ -3234,6 +3234,12 @@ async function checkGestures(page, text) {
   assert.equal(await page.evaluate(() => window.testState.stream.headset_input.intercept), 0);
   assert.equal(await leftHand.locator(".released").count(), 0);
   assert(await tracking.getByText("全景透视", { exact: true }).isVisible());
+  for (const room_only of [false, true, false]) {
+    await page.evaluate(room_only => window.pushInputs({ ...window.exampleInput,
+      passthrough_pct: 100, room_only, passthrough_shown: true }), room_only);
+    await tracking.getByText(room_only ? "纯透视" : "全景透视", { exact: true }).waitFor();
+    assert.equal(await ring.innerText(), "100%");
+  }
   await page.evaluate(() => window.pushInputs({ ...window.exampleInput,
     arm_only: true, arm_active: true, passthrough_pct: 0, gaze_sampling: true, gaze_active: false }));
   await tracking.getByText("手臂透视", { exact: true }).waitFor();

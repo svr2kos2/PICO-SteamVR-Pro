@@ -1,5 +1,5 @@
 //! Resolve names once when configuration changes, never in the frame loop.
-use super::passthrough::{Environment, SPAN, Stage};
+use super::passthrough::{Environment, OverlayDetent, SPAN, Stage};
 use super::{Entry, Kind, Loaded, MAX_OUTPUTS, Signal};
 use crate::settings::{Dial, Press, Rotation};
 use psvrp_channel::input::{Component, MAX_ROUTES};
@@ -343,6 +343,7 @@ impl Default for Frame {
 pub struct Controls {
     environment: Environment,
     stage: Stage,
+    overlay: OverlayDetent,
     extension: u32,
     mask: u32,
     sent: u32,
@@ -364,6 +365,7 @@ impl Default for Controls {
                 ..Default::default()
             },
             stage: Stage::Off,
+            overlay: OverlayDetent::default(),
             extension: 0,
             mask: 0,
             sent: 0,
@@ -381,6 +383,14 @@ impl Controls {
     pub fn environment(&mut self, policy: Environment) {
         if self.environment == policy {
             return;
+        }
+        if !policy.protect_overlay {
+            // The overlay bit is already clear. Republish the level so the
+            // overview also leaves the extra detent when the option changes.
+            if self.room_only() {
+                self.mask |= 2;
+            }
+            self.overlay = OverlayDetent::default();
         }
         if !policy.enabled || !self.environment.enabled {
             // Discard uncommitted edges and travel. Turning a feature on
@@ -425,6 +435,9 @@ impl Controls {
     }
 
     fn toggle(&mut self, channel: usize) {
+        if channel == 0 {
+            self.overlay = OverlayDetent::default();
+        }
         if channel == 0 && self.environment.arms {
             // A turn in the closed detent is still fully virtual. A short
             // press here should open the view, not toggle an invisible axis.
@@ -448,21 +461,34 @@ impl Controls {
         }
     }
 
+    fn at_overlay_detent(&self) -> bool {
+        self.environment.protect_overlay && self.visible_opacity() == 1.
+    }
+
     pub fn dial(&mut self, mapping: Dial, turns: i64, pressed: bool) {
         if turns != 0 {
-            let delta = turns as f32 / SPAN as f32;
             match mapping.rotation {
                 Rotation::Passthrough if !self.environment.enabled => (),
                 Rotation::Passthrough => {
                     let old = self.visible_opacity();
-                    let next = (old - delta).clamp(0., 1.);
-                    if next != old {
+                    let previous = self.overlay;
+                    let remaining = if self.at_overlay_detent() {
+                        self.overlay.turn(turns)
+                    } else {
+                        turns
+                    };
+                    let next = (old - remaining as f32 / SPAN as f32).clamp(0., 1.);
+                    if next != old || previous.pure != self.overlay.pure {
                         self.values[0] = if next > 0. { 1. } else { 0. };
                         self.values[1] = next;
                         self.mask |= 3;
+                    } else if previous != self.overlay {
+                        // Refresh the headset label while moving within 100%.
+                        self.mask |= 2;
                     }
                 }
                 Rotation::Volume => {
+                    let delta = turns as f32 / SPAN as f32;
                     self.values[2] = (self.values[2] + delta).clamp(0., 1.);
                     self.mask |= 1 << 2;
                 }
@@ -492,14 +518,28 @@ impl Controls {
                 let channel = n + 1;
                 let up = pair[0] && !self.steps[2 * n];
                 let down = pair[1] && !self.steps[2 * n + 1];
-                if up != down
-                    && frame[channel].is_none()
-                    && (channel != 1 || self.environment.enabled)
-                {
-                    let delta = if up { 0.1 } else { -0.1 };
-                    self.values[channel] = (self.values[channel] + delta).clamp(0., 1.);
-                    self.mask |= 1 << channel;
+                if up == down || frame[channel].is_some() {
+                    continue;
                 }
+                if channel == 1 {
+                    if !self.environment.enabled {
+                        continue;
+                    }
+                    if self.at_overlay_detent() {
+                        let was_pure = self.overlay.pure;
+                        self.overlay.step(up);
+                        if was_pure != up {
+                            self.values[0] = 1.;
+                            self.mask |= 3;
+                        }
+                        if up || was_pure {
+                            continue;
+                        }
+                    }
+                }
+                let delta = if up { 0.1 } else { -0.1 };
+                self.values[channel] = (self.values[channel] + delta).clamp(0., 1.);
+                self.mask |= 1 << channel;
             }
         }
         self.steps = steps;
@@ -524,6 +564,9 @@ impl Controls {
                 {
                     // Compare against the last gesture, not a dial-adjusted
                     // output. An unmoving slider must not undo a turn.
+                    if i == 1 {
+                        self.overlay = OverlayDetent::default();
+                    }
                     self.absolute[i - 1] = value;
                     self.values[i] = value;
                     self.mask |= 1 << i;
@@ -537,6 +580,10 @@ impl Controls {
         self.environment.arms && self.stage == Stage::Arms
     }
 
+    pub fn room_only(&self) -> bool {
+        self.overlay.pure
+    }
+
     // Mirror VideoMix after the arm-only detent and partial CTL1 updates.
     pub fn room_amount(&self) -> f32 {
         match self.room_visible {
@@ -548,8 +595,10 @@ impl Controls {
 
     pub fn passthrough_pct(&self) -> u8 {
         let amount = self.room_amount();
-        if amount > 0. {
-            (amount.min(1.) * 100.).round().max(1.) as u8
+        if amount >= 1. {
+            100
+        } else if amount > 0. {
+            (amount * 100.).round().clamp(1., 99.) as u8
         } else {
             0
         }
@@ -572,7 +621,7 @@ impl Controls {
             if self.environment.segment && self.stage != Stage::Off {
                 extension |= 0x40;
             }
-            if self.environment.protect_overlay {
+            if self.environment.protect_overlay && !self.room_only() {
                 extension |= 0x80;
             }
         }

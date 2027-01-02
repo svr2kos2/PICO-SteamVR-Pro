@@ -1009,6 +1009,98 @@ fn read_change(c: &mut Controls, mask: u8) -> [f32; 5] {
 }
 
 #[test]
+fn room_only_requires_an_extra_turn_and_reverses_before_opacity_changes() {
+    for arms in [false, true] {
+        let pass = Passthrough {
+            enabled: true,
+            arms,
+            protect_overlay: true,
+            ..Default::default()
+        };
+        let mut c = Controls::default();
+        c.environment(Environment::new(pass, true, true));
+        let segment = if arms { 0x40 } else { 0 };
+        // Reach 100%, cross into pure, reverse through the full plateau.
+        // The 50-tick hysteresis also prevents flicker near the upper edge.
+        for (turns, room_only, changed) in [
+            (-6000, false, true),
+            (-527, false, false),
+            (-1, true, true),
+            (-5028, true, false),
+            (49, true, false),
+            (1, false, true),
+            (-49, false, false),
+            (300, false, false),
+            (227, false, false),
+        ] {
+            c.dial(MAPPING, turns, false);
+            if changed {
+                let mask = 0x23 | segment | if room_only { 0 } else { 0x80 };
+                assert_eq!(&read_change(&mut c, mask)[..2], &[1., 1.]);
+            } else if turns == -5028 {
+                assert!(c.take().is_none());
+            } else {
+                assert_eq!(read_change(&mut c, if arms { 3 } else { 2 })[1], 1.);
+            }
+            assert_eq!(c.room_only(), room_only);
+            assert_eq!(c.room_amount(), 1.);
+            assert!(!c.arm_only());
+        }
+        c.dial(MAPPING, -250, false);
+        assert_eq!(read_change(&mut c, if arms { 3 } else { 2 })[1], 1.);
+        c.dial(MAPPING, 1257, false);
+        let amount = read_change(&mut c, 3)[1];
+        assert!(amount < 1.);
+        if !arms {
+            assert_eq!(amount, 1. - 1007. / 5028.);
+        }
+        c.dial(MAPPING, -1257, false);
+        read_change(&mut c, 3);
+        c.dial(MAPPING, -1, false);
+        assert_eq!(read_change(&mut c, if arms { 3 } else { 2 })[1], 1.);
+        assert!(!c.room_only());
+    }
+}
+
+#[test]
+fn room_only_clears_on_toggle_or_preference_change_and_requires_support() {
+    let mut pass = Passthrough {
+        enabled: true,
+        protect_overlay: true,
+        ..Default::default()
+    };
+    let mut c = Controls::default();
+    c.environment(Environment::new(pass, true, false));
+    c.dial(MAPPING, 0, true);
+    read_change(&mut c, 0xa1);
+    c.dial(MAPPING, -528, false);
+    read_change(&mut c, 0x23);
+    c.dial(MAPPING, 0, true);
+    assert_eq!(read_change(&mut c, 0xa1)[0], 0.);
+    assert!(!c.room_only());
+    c.dial(MAPPING, -5028, false);
+    read_change(&mut c, 3);
+    c.dial(MAPPING, -528, false);
+    read_change(&mut c, 0x23);
+    pass.protect_overlay = false;
+    c.environment(Environment::new(pass, true, false));
+    assert_eq!(read_change(&mut c, 2)[1], 1.);
+    assert!(!c.room_only());
+    c.dial(MAPPING, -5028, false);
+    assert!(c.take().is_none());
+    pass.protect_overlay = true;
+    c.environment(Environment::new(pass, true, false));
+    read_change(&mut c, 0xa0);
+    c.suspend();
+    c.environment(Environment::new(pass, false, false));
+    c.dial(MAPPING, -5028, false);
+    read_change(&mut c, 3);
+    c.dial(MAPPING, -5028, false);
+    assert!(c.take().is_none());
+    assert!(!c.room_only());
+}
+
+#[test]
 fn controls_start_in_vr_and_reverse_immediately_at_full_passthrough() {
     let mut c = Controls::default();
     c.dial(

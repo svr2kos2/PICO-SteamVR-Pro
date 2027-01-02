@@ -98,7 +98,8 @@
       if (arms) return msg("arm_passthrough");
       return armFailed ? msg("arms_failed") : msg("arms_pending");
     }
-    if (opacity) return shown === false ? msg("full_failed") : msg("full_passthrough");
+    if (opacity && shown === false) return msg("full_failed");
+    if (opacity) return input?.room_only ? msg("room_only") : msg("full_passthrough");
     if (shown) return msg("pass_enabled");
     return opacity === 0 ? msg("pass_disabled") : msg("pass_unknown");
   });

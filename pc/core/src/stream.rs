@@ -91,6 +91,8 @@ pub struct Status {
     passthrough_pct: u8,
     #[serde(skip)]
     arm_only: bool,
+    #[serde(skip)]
+    room_only: bool,
     active_video: Option<Video>,
     steamvr_scale: Option<f32>,
     dynamic_supported: bool,
@@ -475,6 +477,7 @@ pub struct InputUpdate {
     dial_turn: Option<i8>,
     passthrough_pct: Option<u8>,
     arm_only: bool,
+    room_only: bool,
     arm_active: Option<bool>,
     arm_unavailable: Option<bool>,
     passthrough_shown: Option<bool>,
@@ -820,6 +823,7 @@ impl Controller {
                 next.controller_buttons = s.controller_buttons;
                 next.passthrough_pct = s.passthrough_supported.then_some(s.passthrough_pct);
                 next.arm_only = s.arm_only;
+                next.room_only = s.room_only;
                 next.gaze_active = s.gaze_active;
                 next.hands_active = s.hands_active;
                 true
@@ -2083,13 +2087,14 @@ fn pump(
                             packet,
                             controls.passthrough_pct(),
                             controls.arm_only(),
+                            controls.room_only(),
                             controls.room_amount(),
                         )
                     })
                 } else {
                     None
                 };
-                if let Some((change, pct, arm_only, amount)) = change {
+                if let Some((change, pct, arm_only, room_only, amount)) = change {
                     if let Err(e) = writer.write_all(&change) {
                         eprintln!("Headset control send failed: {e}");
                         return;
@@ -2099,6 +2104,7 @@ fn pump(
                         shared.update(|s| {
                             s.passthrough_pct = pct;
                             s.arm_only = arm_only;
+                            s.room_only = room_only;
                         });
                     }
                 }

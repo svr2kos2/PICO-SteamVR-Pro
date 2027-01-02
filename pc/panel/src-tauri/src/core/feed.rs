@@ -27,6 +27,8 @@ pub struct InputUpdate {
     passthrough_pct: Option<u8>,
     #[serde(default)]
     arm_only: bool,
+    #[serde(default)]
+    room_only: bool,
     arm_active: Option<bool>,
     arm_unavailable: Option<bool>,
     passthrough_shown: Option<bool>,

@@ -1,4 +1,4 @@
-//! Convert a continuous input into the Lab dial's three detents. Position is
+//! Convert continuous input into passthrough detents. Position is
 //! kept separately from displayed background opacity, including the plateaus.
 use crate::settings::Passthrough;
 
@@ -35,6 +35,37 @@ pub(super) enum Stage {
 }
 
 pub(super) const SPAN: i32 = 5028;
+const MARGIN: i32 = 25; // 0.5% hysteresis either side
+
+// Above full room opacity, give protected overlays the same 10% interval
+// as arms. Keep the actual position on reversal, including inside the band.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct OverlayDetent {
+    travel: i32,
+    pub pure: bool,
+}
+
+impl OverlayDetent {
+    const WIDTH: i32 = 503;
+    const END: i32 = Self::WIDTH + MARGIN;
+
+    // Positive turns decrease passthrough. Return only travel below 100%.
+    pub fn turn(&mut self, turns: i64) -> i64 {
+        let next = i64::from(self.travel).saturating_sub(turns);
+        self.travel = next.clamp(0, Self::END.into()) as i32;
+        if self.travel >= Self::END {
+            self.pure = true;
+        } else if self.travel <= Self::WIDTH - MARGIN {
+            self.pure = false;
+        }
+        -next.min(0)
+    }
+
+    pub fn step(&mut self, up: bool) {
+        self.travel = if up { Self::END } else { 0 };
+        self.pure = up;
+    }
+}
 
 impl Stage {
     // Rebase a continuous control when changing profiles mid-turn. Turning
@@ -47,7 +78,6 @@ impl Stage {
     pub(super) fn update(&mut self, position: f32) -> f32 {
         const ARM: i32 = 251; // 5%
         const FADE: i32 = 754; // 15%
-        const MARGIN: i32 = 25; // 0.5% hysteresis either side
         let x = (position.clamp(0., 1.) * SPAN as f32).round() as i32;
         if x <= ARM - MARGIN || (*self == Self::Off && x < ARM + MARGIN) {
             *self = Self::Off;

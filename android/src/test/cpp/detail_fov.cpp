@@ -1,5 +1,7 @@
 // Run with test.ps1 on Windows, or compile as C++20 with OpenXR headers.
 #include "../../../cpp/geometry.hpp"
+#include "../../../cpp/passthrough_notice.hpp"
+#include "../../../cpp/passthrough_follow.hpp"
 #include "../../../cpp/eye_size.hpp"
 #include "../../../cpp/pacing.hpp"
 #include "../../../cpp/stereo_pairs.hpp"
@@ -294,7 +296,76 @@ void stereoRetention() {
 }
 }
 
+void passthroughNotice() {
+    PassthroughNotice hud;
+    VideoMix mix;
+    mix.protectOverlay=true;
+    hud.update(mix,false,false,true,1);
+    assert(!hud.visible(1)); // No startup notification.
+    mix.arms=true;
+    hud.update(mix,true,true,true,2);
+    assert(hud.label==hud.arms && hud.visible(2));
+    mix.passthrough=.999f;
+    hud.update(mix,true,true,true,3);
+    assert(hud.label==99);
+    mix.passthrough=1;
+    hud.update(mix,true,true,true,4);
+    assert(hud.label==hud.overlays);
+    mix.protectOverlay=false;
+    hud.update(mix,true,true,true,5);
+    assert(hud.label==hud.pure);
+    hud.update(mix,true,true,true,1'000'000'005);
+    assert(hud.visible(1'000'000'005) && !hud.visible(1'100'000'005));
+    hud.update(mix,true,true,true,1'200'000'005,true);
+    assert(hud.visible(1'200'000'005));
+    hud.update(mix,false,false,true,2'000'000'000);
+    assert(hud.label==hud.unavailable);
+    hud.update({},false,false,true,2'000'000'001);
+    assert(hud.label==hud.off && hud.visible(2'000'000'001));
+    hud.update({},false,false,false,2'000'000'002);
+    assert(!hud.visible(2'000'000'002));
+}
+
+void passthroughFollow() {
+    constexpr XrTime start=1'000'000'000;
+    constexpr float halfPi=1.57079633f;
+    const auto near=[](float a,float b){return std::abs(a-b)<.0001f;};
+    const auto yaw=[](float angle) {
+        return XrQuaternionf{0,std::sin(angle*.5f),0,std::cos(angle*.5f)};
+    };
+    const XrPosef forward{yaw(0),{0,1,0}};
+    const XrPosef turned{yaw(halfPi),{.4f,1,0}};
+    for (int hz:{30,72,90,120}) {
+        PassthroughFollow follow;
+        auto p=follow.update(forward,start);
+        assert(near(p.position.y,1.516f) && near(p.position.z,-1.35f));
+        // Identical angular and positional response, independent of frame cadence.
+        for (int i=1;i*1000<210*hz;++i)
+            follow.update(turned,start+i*1'000'000'000LL/hz);
+        p=follow.update(turned,start+210'000'000);
+        const auto dir=rotate(p.orientation,{0,0,-1});
+        assert(near(dir.x,-.70710678f) && near(dir.z,-.70710678f));
+        assert(near(p.position.x,.2f+1.35f*dir.x) && near(p.position.z,1.35f*dir.z));
+        // Stale samples and a new appearance must not sweep from the old pose.
+        p=follow.update(turned,start+500'000'000);
+        assert(near(p.position.x,-.95f) && near(p.position.z,0));
+        follow.reset();
+        p=follow.update(forward,start+510'000'000);
+        assert(near(p.position.x,0) && near(p.position.z,-1.35f));
+    }
+    PassthroughFollow follow;
+    follow.update({yaw(halfPi*1.98f),{}},start);
+    auto p=follow.update({yaw(-halfPi*1.98f),{}},start+10'000'000);
+    assert(p.position.z>1.34f); // Shortest path across the yaw wrap.
+    follow.reset();
+    follow.update(forward,start);
+    p=follow.update({{0,0,0,-1},forward.position},start+10'000'000);
+    assert(near(p.position.z,-1.35f)); // q and -q denote the same orientation.
+}
+
 int main() {
+    passthroughFollow();
+    passthroughNotice();
     opaqueCoverage();
     handSamples();
     for (auto side:aadt_profile::sizes) legendProjection(aadt_profile::profile(side));

@@ -599,6 +599,47 @@ fn wake_preserves_audio_choices_without_replaying_gestures() {
 }
 
 #[test]
+fn opacity_steps_share_the_room_only_detent_with_the_dial() {
+    use crate::settings::{Dial, Passthrough};
+    let mut c = routing::Controls::default();
+    c.environment(Environment::new(
+        Passthrough {
+            enabled: true,
+            protect_overlay: true,
+            ..Default::default()
+        },
+        true,
+        false,
+    ));
+    c.update([None; 4], [false; 4]);
+    for (up, only, pct) in [
+        (true, false, 100),
+        (true, true, 100),
+        (false, false, 100),
+        (false, false, 90),
+    ] {
+        let step = [up, !up, false, false];
+        c.update([None; 4], step);
+        c.take().unwrap();
+        assert_eq!((c.room_only(), c.passthrough_pct()), (only, pct));
+        c.update([None; 4], step);
+        assert!(c.take().is_none());
+        c.update([None; 4], [false; 4]);
+    }
+    let full = [None, Some(1.), None, None];
+    c.update(full, [false; 4]);
+    c.take().unwrap();
+    c.dial(Dial::default(), -528, false);
+    assert_eq!(c.take().unwrap()[4], 0x23);
+    c.update(full, [false; 4]);
+    assert!(c.take().is_none() && c.room_only());
+    c.update([None, Some(0.5), None, None], [false; 4]);
+    assert_eq!(c.take().unwrap()[4], 0xa2);
+    assert!(!c.room_only());
+    assert_eq!(c.room_amount(), 0.5);
+}
+
+#[test]
 fn button_adjustments_require_release_and_cancel_opposites() {
     let mut c = routing::Controls::default();
     c.update([None; 4], [false; 4]);

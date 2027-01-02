@@ -41,6 +41,7 @@ class StreamActivity : Activity() {
     private external fun renderAnchor(id: ByteArray, stations: FloatArray, serials: Array<String>)
     @Volatile private var previewSession: PreviewSessions.Session? = null
     @Volatile private var previewHud: PreviewHud? = null
+    private val passHud = PassthroughHud()
     @Volatile private var hidden = false
     private var anchorMode = 0
     private var lastAnchorStatus: String? = null
@@ -501,6 +502,8 @@ class StreamActivity : Activity() {
         }
     }
     private fun nextMix(): FloatArray? = client?.mix?.take()
+
+    private fun paintPassthrough(surface: Surface, level: Int) = passHud.draw(surface, level)
 
     private fun supportArmPassthrough() = client?.handshake != null
 

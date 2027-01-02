@@ -9,6 +9,7 @@ export type InputUpdate = {
   dial_turn?: -1 | 0 | 1 | null;
   passthrough_pct?: number | null;
   arm_only?: boolean;
+  room_only?: boolean;
   arm_active?: boolean | null;
   arm_unavailable?: boolean | null;
   passthrough_shown?: boolean | null;

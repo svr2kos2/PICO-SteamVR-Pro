@@ -3,6 +3,7 @@
 #include "face.hpp"
 #include "hands.hpp"
 #include "passthrough.hpp"
+#include "passthrough_hud.hpp"
 #include "arm_layer.hpp"
 #include "arm_runtime.hpp"
 #include "spatial_anchor.hpp"
@@ -81,16 +82,17 @@ struct Bridge final : Receiver {
         check();
         return value;
     }
-    void nextMix(VideoMix& current) {
+    bool nextMix(VideoMix& current) {
         auto pair=static_cast<jfloatArray>(env->CallObjectMethod(activity,mix));
         check();
-        if (!pair) return;
+        if (!pair) return false;
         require(env->GetArrayLength(pair)==4,"Invalid presentation controls");
         float n[4];
         env->GetFloatArrayRegion(pair,0,4,n);
         env->DeleteLocalRef(pair);
         check();
         current={n[0],n[1],n[2]!=0,n[3]!=0,current.extended};
+        return true;
     }
     bool nextVideo(VideoLayout& video) {
         auto dims=static_cast<jintArray>(env->CallObjectMethod(activity,resize));
@@ -216,6 +218,7 @@ struct Client {
     bool planeSupport=false,planeAccess=false,checkingPlanes=false;
     XrTime nextPlanePermission{};
     Passthrough passthrough;
+    PassthroughHud hud;
     ArmLayer arms;
     size_t armGate=0;
     bool armFailed=false, allowClearMask=true;
@@ -238,6 +241,7 @@ struct Client {
         floorPlanes.close();
         anchors.close();
         floor.close();
+        hud.close();
         passthrough.close();
         bridge.close();
         hands.close();
@@ -249,7 +253,7 @@ struct Client {
     }
     void updatePassthrough(bool presenting) {
         const auto previous=mix;
-        bridge.nextMix(mix);
+        const bool adjusted=bridge.nextMix(mix) && previous.brightness==mix.brightness;
         if (previous.arms!=mix.arms || previous.protectOverlay!=mix.protectOverlay ||
             (previous.passthrough>0)!=(mix.passthrough>0))
             INFO("XR mix arms=%d protectOverlay=%d room=%.3f",mix.arms,mix.protectOverlay,mix.passthrough);
@@ -290,6 +294,7 @@ struct Client {
             }
         }
         if (passthrough.active()!=prior) INFO("XR passthrough active=%d",passthrough.active());
+        hud.notice.update(mix,passthrough.active(),arms.active(),focused,nowNs(),adjusted);
     }
     void attachInputs() {
         // OpenXR permits one successful attachment per session. A rejected
@@ -388,6 +393,8 @@ struct Client {
         if (faceExtension) extensions.push_back(XR_BD_FACIAL_SIMULATION_EXTENSION_NAME);
         const auto withoutPlanes=extensions.size();
         planeSupport=floorPlanes.configure(list,extensions);
+        bool hudSupport=passExtension && !probe && listed(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
+        if (hudSupport) extensions.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR,nullptr,vm,bridge.activity};
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO,&android};
         strcpy(ci.applicationInfo.applicationName,"PICO SteamVR Pro");
@@ -406,6 +413,12 @@ struct Client {
         // PICO's first pass can return EXTENSION_NOT_PRESENT even for
         // enumerated extensions. Retry the complete list before dropping BD.
         XrResult result=create();
+        if (hudSupport && XR_FAILED(result)) {
+            WARN("XR rejected HUD extension result=%d, retrying without it",int(result));
+            hudSupport=false;
+            --ci.enabledExtensionCount;
+            result=create();
+        }
         if (planeSupport && XR_FAILED(result)) {
             WARN("XR rejected floor planes result=%d, keeping other extensions",result);
             planeSupport=false;
@@ -482,6 +495,14 @@ struct Client {
         floor.init(session,localFloor);
         space.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_VIEW;
         CHECK(xrCreateReferenceSpace(session,&space,&head));
+        if (hudSupport) {
+            try { hud.init(xr,session,head,bridge.env,bridge.activity); }
+            catch (const std::exception& error) {
+                WARN("XR passthrough HUD unavailable: %s",error.what());
+                if (bridge.env->ExceptionCheck()) bridge.env->ExceptionClear();
+                hud.close();
+            }
+        }
         floor.observe(head,[](const Floor::Diagnostic& d) {
             INFO("XR floor diagnostic time=%lld generation=%d source=%d initialY=%.4f shiftY=%.4f "
                  "base=LOCAL localFloorValid=%d localFloorY=%.4f localFloorFlags=0x%llx "
@@ -553,7 +574,10 @@ struct Client {
             if (event.type==XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) return false;
             if (event.type==XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
                 const auto& change=*reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
-                if (change.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) stopFloorCheck();
+                if (change.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) {
+                    hud.rebaseAt=change.changeTime;
+                    stopFloorCheck();
+                }
                 if (floor.changed(change)) reportFloor();
                 anchors.invalidate(&change);
                 continue;
@@ -562,6 +586,7 @@ struct Client {
             auto state=reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state;
             INFO("XR state=%d",state);
             if (focused && state!=XR_SESSION_STATE_FOCUSED) {
+                hud.follow.reset();
                 anchors.invalidate();
                 stopFloorCheck();
             }
@@ -744,7 +769,8 @@ struct Client {
                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION,nullptr,XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                  XR_NULL_HANDLE,2,projections[1]}
             };
-            const XrCompositionLayerBaseHeader* headers[4]{
+            bool hudSubmitted=false;
+            const XrCompositionLayerBaseHeader* headers[5]{
                 passthrough.header(),
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layers[0]),
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layers[1])
@@ -793,9 +819,16 @@ struct Client {
                             end.environmentBlendMode=passthroughBlend;
                             end.layers=headers;
                             ++end.layerCount;
-                            if (arms.active() || (armGate && allowClearMask && !armFailed))
-                                headers[end.layerCount++]=arms.header(nowNs());
                         }
+                        if (end.layerCount && focused) {
+                            if (auto* label=hud.frame(bridge.env,bridge.activity,world,fs.predictedDisplayTime)) {
+                                const auto offset=end.layers==headers ? 0u : 1u;
+                                headers[offset+end.layerCount++]=label;
+                                hudSubmitted=true;
+                            }
+                        }
+                        if (end.layers==headers && (arms.active() || (armGate && allowClearMask && !armFailed)))
+                            headers[end.layerCount++]=arms.header(nowNs());
                     }
                     renderer.release();
                 }
@@ -807,6 +840,12 @@ struct Client {
             }
             const int64_t drawn=trace?nowNs():0;
             auto result=xrEndFrame(session,&end);
+            if (hudSubmitted && XR_FAILED(result) &&
+                result!=XR_ERROR_SESSION_LOST && result!=XR_ERROR_INSTANCE_LOST) {
+                WARN("XR rejected passthrough HUD result=%d, disabling HUD",int(result));
+                hud.disabled=true;
+                continue;
+            }
             // Report accepted submissions, not the requested mix or merely a created layer.
             const bool shown=presenting && result==XR_SUCCESS && end.layerCount && end.layers==headers;
             const bool armShown=shown && arms.active();
@@ -868,7 +907,7 @@ struct Client {
             }
             if (end.layerCount) {
                 displayed=true;
-                if (end.layerCount==2 && !passthrough.active()) ++dualCount;
+                if (end.layerCount==2+uint32_t(hudSubmitted) && !passthrough.active()) ++dualCount;
                 if (++videoCount==1) {
                     firstVideo=submitted;
                     bridge.env->CallVoidMethod(bridge.activity,bridge.first);
