@@ -1463,7 +1463,7 @@ impl Live {
     fn launch(
         driver: &Path,
         negotiated: &Negotiated,
-        pipeline: Option<Arc<Mutex<Pipeline>>>,
+        pipeline: Arc<Mutex<Pipeline>>,
         prefs: Preferences,
     ) -> io::Result<Self> {
         let Negotiated {
@@ -1477,11 +1477,11 @@ impl Live {
         host.set_projection_correction(prefs.passthrough.projection_correction);
         host.set_optics(optics.0).map_err(io::Error::other)?;
         first.publish(&mut host, first.pose.id)?;
-        let hands = pipeline.and_then(|pipeline| {
-            HandWorker::start(pipeline)
-                .inspect_err(|err| eprintln!("Hand tracking unavailable: {err}"))
-                .ok()
-        });
+        // SteamVR registers devices and bindings once. Even an XRD connection
+        // needs the routes ready for a later XRH reconnect in the same session.
+        let hands = HandWorker::start(pipeline)
+            .inspect_err(|err| eprintln!("Hand tracking unavailable: {err}"))
+            .ok();
         let runtime = Runtime::launch(
             driver,
             video.quad_views,
@@ -1680,8 +1680,7 @@ fn serve(shared: &Shared, driver: &Path, mut sockets: network::Listeners) -> io:
             client.cancel();
             break;
         }
-        // Never tear down the user's running game to add or remove a
-        // driver on wake. Use only capabilities available on both sides.
+        // Reuse the driver layout on wake, but negotiate tracking on every connection.
         let Negotiated {
             peer,
             video,
@@ -1708,21 +1707,14 @@ fn serve(shared: &Shared, driver: &Path, mut sockets: network::Listeners) -> io:
                     .set_projection_correction(prefs.passthrough.projection_correction);
                 run
             }
-            None => {
-                match Live::launch(
-                    driver,
-                    &negotiated,
-                    client.caps.hands.then(|| Arc::clone(&shared.pipeline)),
-                    prefs,
-                ) {
-                    Ok(run) => live.insert(run),
-                    Err(e) => {
-                        shared.connect_headset(false, None);
-                        shared.listening(Some(&e));
-                        continue;
-                    }
+            None => match Live::launch(driver, &negotiated, Arc::clone(&shared.pipeline), prefs) {
+                Ok(run) => live.insert(run),
+                Err(e) => {
+                    shared.connect_headset(false, None);
+                    shared.listening(Some(&e));
+                    continue;
                 }
-            }
+            },
         };
         shared.update(|s| {
             s.hands_enabled = run.hands.is_some() && client.caps.hands;

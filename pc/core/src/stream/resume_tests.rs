@@ -94,9 +94,10 @@ fn complete(
     client: &mut TcpStream,
     pending: &mut Pending,
     previous: Option<Peer>,
+    hands: bool,
 ) -> io::Result<Peer> {
     psvrp_protocol::Features::new(0x71)?.write(client)?;
-    send_projection(client)?;
+    send_projection(client, hands)?;
     Pose {
         id: 1,
         sample_ns: 900,
@@ -181,11 +182,23 @@ fn switchable_anchors_preserve_preview_and_capabilities_across_wake() -> io::Res
     Ok(())
 }
 
-fn send_projection(client: &mut TcpStream) -> io::Result<()> {
+fn send_projection(client: &mut TcpStream, hands: bool) -> io::Result<()> {
     let mut request = Vec::new();
     optics().write(&mut request)?;
-    request[..4].copy_from_slice(b"XRD0");
+    request[..4].copy_from_slice(if hands { b"XRH0" } else { b"XRD0" });
     client.write_all(&request)
+}
+
+#[test]
+fn hand_tracking_can_start_and_stop_on_the_same_runtime() -> io::Result<()> {
+    let mut previous = None;
+    for ready in [false, true, false] {
+        let (mut client, mut pending) = pair(OLD)?;
+        manual(&mut client, &mut pending, previous)?;
+        previous = Some(complete(&mut client, &mut pending, previous, ready)?);
+        assert_eq!(pending.caps.hands, ready);
+    }
+    Ok(())
 }
 
 fn initial_headset_report() -> [u8; 72] {
@@ -303,7 +316,7 @@ fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::
     let (mut client, mut pending) = pair(OLD)?;
     manual(&mut client, &mut pending, None)?;
     psvrp_protocol::Features::new(0xf0)?.write(&mut client)?;
-    send_projection(&mut client)?;
+    send_projection(&mut client, false)?;
     Pose {
         id: 1,
         sample_ns: 900,
@@ -339,7 +352,7 @@ fn extended_admission_needs_tracking_and_the_entire_initial_apk_report() -> io::
 fn automatic_resume_tracks_a_new_address_only_after_complete_tracking() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     let id = manual(&mut client, &mut pending, None)?;
-    let retained = complete(&mut client, &mut pending, None)?;
+    let retained = complete(&mut client, &mut pending, None, false)?;
     assert_eq!(retained.ip, OLD);
     assert!(retained.resume == id);
 
@@ -366,7 +379,7 @@ fn automatic_resume_tracks_a_new_address_only_after_complete_tracking() -> io::R
     client.read_exact(&mut tag)?;
     assert_eq!(&tag, b"OKR1");
     assert_eq!(pending.deadline, deadline);
-    let resumed = complete(&mut client, &mut pending, Some(retained))?;
+    let resumed = complete(&mut client, &mut pending, Some(retained), false)?;
     assert_eq!(resumed.ip, NEW);
     assert!(resumed.resume == id);
     Ok(())
@@ -377,7 +390,7 @@ fn manual_rejoin_rotates_id() -> io::Result<()> {
     let (mut client, mut pending) = pair(OLD)?;
     let id = manual(&mut client, &mut pending, Some(RETAINED))?;
     assert!(id != ID);
-    let next = complete(&mut client, &mut pending, Some(RETAINED))?;
+    let next = complete(&mut client, &mut pending, Some(RETAINED), false)?;
     assert!(next.resume == id);
     Ok(())
 }

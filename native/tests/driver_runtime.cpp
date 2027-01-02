@@ -351,6 +351,14 @@ void checkHands(bool missingProxy=false) {
     }
     require(host.hands[0] && host.hands[1],"hand registration");
     mapping.pose(1,0);
+    // The first connection can lack hand permission. Keep both roles ready
+    // without publishing tracked palms or clicks until a later connection.
+    for (int i=0;i<2;++i)
+        require(host.hands[i]->Activate(i+1)==VRInitError_None && host.roles[i],"hand role");
+    provider.RunFrame();
+    for (const auto& palm:host.palms)
+        require(palm.deviceIsConnected && !palm.poseIsValid,"idle hand before first sample");
+    for (bool pressed:host.buttons) require(!pressed,"input before first hand sample");
     auto& frame=*hands.data;
     frame.signature=psvrp::hands::magic;
     frame.flags=psvrp::hands::head_valid|psvrp::hands::gaze_valid;
@@ -371,7 +379,6 @@ void checkHands(bool missingProxy=false) {
         hand.valid=0x03ffffff;
         // A quarter turn about Z leaves the mock finger chain along -Z.
         for (int j=0;j<26;++j) hand.joints[j]={i?.3f:-.3f,1.2f,-.01f*j,0,0,i?half:0.f,i?half:1.f};
-        require(host.hands[i]->Activate(i+1)==VRInitError_None && host.roles[i],"hand role");
     }
     frame.tick_ms=GetTickCount64();
     provider.RunFrame();
