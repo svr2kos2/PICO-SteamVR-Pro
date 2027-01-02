@@ -293,7 +293,7 @@ impl Launch {
         };
         fusion.require_proxy(proxy_enabled);
         let pair = (hands && driver.join("resources/input/left_profile.json").is_file())
-            .then(|| paired::prepare(driver, &config))
+            .then(|| paired::prepare(driver))
             .transpose()?;
         let routes = fusion.profile.is_some_and(|profile| {
             fusion_profile::stage(

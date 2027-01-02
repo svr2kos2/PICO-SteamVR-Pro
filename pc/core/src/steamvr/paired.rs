@@ -1,10 +1,10 @@
 //! A paired binding type for both tracked hands and the offline fusion editor.
 use super::read_json;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{fs, io, path::Path};
 
 pub(super) const TYPE: &str = "psvrp_gestures";
-pub(super) const OLD: [&str; 2] = ["psvrp_pro_left", "psvrp_pro_right"];
+pub(super) const HANDS: [&str; 2] = ["psvrp_pro_left", "psvrp_pro_right"];
 pub(super) const DASH: &str = "openvr.component.vrcompositor";
 const VRCHAT: &str = "steam.app.438100";
 
@@ -41,17 +41,6 @@ pub(super) fn profile(input: &Path) -> io::Result<Value> {
     pair["resource_root"] = json!("psvrp_pro");
     pair["default_bindings"] = json!([]);
     Ok(pair)
-}
-
-// Read only the selected old personal items from the local Workshop cache.
-// Never change old selections or use an autosave to seed a new binding.
-fn legacy(config: &Path, app: &str, section: &Value, kind: &str) -> Option<Value> {
-    let prefix = format!("{kind}_250820");
-    let uri = section[format!("{prefix}_CurrentURL_steamvrinput")].as_str()?;
-    if section[format!("{prefix}_AutosaveURL_steamvrinput")] == uri {
-        return None;
-    }
-    cached(config, app, kind, uri)
 }
 
 pub(super) fn cached(config: &Path, app: &str, kind: &str, uri: &str) -> Option<Value> {
@@ -178,10 +167,10 @@ fn offline_resources(
     Ok(true)
 }
 
-pub(super) fn prepare(driver: &Path, config: &Path) -> io::Result<Value> {
+pub(super) fn prepare(driver: &Path) -> io::Result<Value> {
     let input = driver.join("resources/input");
     let mut pair = profile(&input)?;
-    let mut bindings = BTreeMap::from([
+    let bindings = [
         (
             DASH.to_owned(),
             [
@@ -196,22 +185,8 @@ pub(super) fn prepare(driver: &Path, config: &Path) -> io::Result<Value> {
                 read_json(&input.join("right_vrchat.json"))?,
             ],
         ),
-    ]);
-    let settings = read_json(&config.join("steamvr.vrsettings")).unwrap_or_default();
-    let mut migrated = json!({});
-    for (app, section) in settings.as_object().into_iter().flatten() {
-        if !super::fusion_bindings::supported(app) {
-            continue;
-        }
-        for (i, kind) in OLD.iter().enumerate() {
-            if let Some(saved) = legacy(config, app, section, kind) {
-                bindings.entry(app.clone()).or_default()[i] = saved;
-                migrated[app] = json!(true);
-            }
-        }
-    }
+    ];
     for (app, parts) in bindings {
-        // A different app's migration must not repoint a previous default URL.
         let id = ring::digest::digest(&ring::digest::SHA256, app.as_bytes());
         let file = format!(
             "gestures_{:016x}.json",
@@ -223,12 +198,8 @@ pub(super) fn prepare(driver: &Path, config: &Path) -> io::Result<Value> {
             .as_array_mut()
             .unwrap()
             .push(json!({"app_key":app,"binding_url":file}));
-        if migrated[&app] == true {
-            migrated[&app] = json!(file);
-        }
     }
     write(&input.join("gestures_profile.json"), &pair)?;
-    write(&input.join("gestures_imports.json"), &migrated)?;
     Ok(pair)
 }
 
@@ -253,7 +224,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn paired_resources_and_selected_old_bindings() -> io::Result<()> {
+    fn paired_defaults_ignore_separate_hand_bindings() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!(
             "psvrp-pair-{}-{}",
             std::process::id(),
@@ -296,14 +267,10 @@ mod tests {
             "inputs":{"click":{"output":"/actions/global/in/jump"}}
         }]);
         write(&cache.join("saved.bin"), &old)?;
-        let mut draft = selected.clone();
-        draft["psvrp_pro_left_250820_AutosaveURL_steamvrinput"] = json!(url);
-        assert!(legacy(&config, VRCHAT, &draft, OLD[0]).is_none());
-        assert!(legacy(&config, VRCHAT, &selected, OLD[1]).is_none());
         let mut paths = json!({"external_drivers":[driver]});
         assert!(register(
             &driver,
-            &prepare(&driver, &config)?,
+            &prepare(&driver)?,
             &runtime,
             &mut paths,
             false
@@ -319,15 +286,20 @@ mod tests {
         assert_eq!(map["/input/psvrp_move"]["side"], "right");
         assert_eq!(map["/input/psvrp_index_pinch"]["click"], true);
         assert!(map["/input/psvrp_index_pinch"].get("side").is_none());
-        let imports = read_json(&input.join("gestures_imports.json"))?;
-        let game = read_json(&input.join(imports[VRCHAT].as_str().unwrap()))?;
+        let entry = pair["default_bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["app_key"] == VRCHAT)
+            .unwrap();
+        let game = read_json(&input.join(entry["binding_url"].as_str().unwrap()))?;
         assert_eq!(game["options"]["simulated_controller_type"], "knuckles");
         let global = &game["bindings"]["/actions/global"];
         assert_eq!(global["poses"].as_array().unwrap().len(), 2);
         assert_eq!(global["skeleton"].as_array().unwrap().len(), 2);
         assert_eq!(
-            global["sources"][0]["inputs"]["click"]["output"],
-            "/actions/global/in/jump"
+            global["sources"][0]["inputs"]["position"]["output"],
+            "/actions/global/in/move"
         );
         assert_eq!(
             global["sources"][1]["inputs"]["position"]["output"],
@@ -335,7 +307,7 @@ mod tests {
         );
         assert!(register(
             &driver,
-            &prepare(&driver, &config)?,
+            &prepare(&driver)?,
             &runtime,
             &mut paths,
             true
@@ -353,7 +325,7 @@ mod tests {
         let mut occupied = json!({"external_drivers":[driver,root.join("Holographic")]});
         assert!(!register(
             &driver,
-            &prepare(&driver, &config)?,
+            &prepare(&driver)?,
             &runtime,
             &mut occupied,
             true
@@ -379,10 +351,9 @@ mod tests {
         let mut paths = read_json(&lab.join("openvrpaths.vrpath"))?;
         paths["external_drivers"] = json!([driver]);
         let runtime = std::path::PathBuf::from(paths["runtime"][0].as_str().unwrap());
-        let config = lab.join("config");
         assert!(register(
             &driver,
-            &prepare(&driver, &config)?,
+            &prepare(&driver)?,
             &runtime,
             &mut paths,
             true

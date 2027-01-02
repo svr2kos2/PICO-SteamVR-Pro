@@ -5,7 +5,7 @@ pub(super) mod bridge;
 use super::{
     FusionState,
     fusion_profile::binding_uri,
-    paired::{DASH, OLD as HANDS, TYPE},
+    paired::{DASH, HANDS, TYPE},
 };
 use crate::settings::persist;
 use activity::Saves;
@@ -307,20 +307,16 @@ enum Selection {
     Reconcile,
     Live(Value),
     Draft(String, Option<SystemTime>),
-    Imported,
     Saved(String, Option<SystemTime>),
 }
 
 type Choices = BTreeMap<String, Selection>;
 
-fn choices(settings: &Value, imports: &Value) -> Choices {
+fn choices(settings: &Value) -> Choices {
     let mut result = Choices::new();
     for (app, section) in settings.as_object().into_iter().flatten() {
         if !supported(app) {
             continue;
-        }
-        if imports[app].is_string() {
-            result.insert(app.clone(), Selection::Imported);
         }
         for (key, value) in section.as_object().into_iter().flatten() {
             let Some(prefix) = key.strip_suffix("_CurrentURL_steamvrinput") else {
@@ -417,7 +413,7 @@ pub(super) fn stage_dashboard(
             Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
             Err(_) => return Ok(base.clone()),
         };
-        let selected = choices(&settings, &Value::Null).remove(DASH);
+        let selected = choices(&settings).remove(DASH);
         let pair = match selected {
             Some(Selection::Saved(ref uri, _))
                 if uri.starts_with("file:")
@@ -657,20 +653,6 @@ impl Mirror {
                 };
                 split_edit(app, &binding, self.fused)?
             }
-            Selection::Imported => {
-                let imports = read(&self.input.join("gestures_imports.json"))?;
-                let file = imports[app].as_str().ok_or_else(invalid)?;
-                if !file.starts_with("gestures_")
-                    || file.contains(['/', '\\', ':'])
-                    || current[TYPE]
-                        .as_str()
-                        .and_then(|uri| uri.rsplit('/').next())
-                        != Some(file)
-                {
-                    return Err(invalid());
-                }
-                split_edit(app, &read(&self.input.join(file))?, self.fused)?
-            }
         };
         ensure_stable()?;
         let ours = previous["uri"] == selected;
@@ -867,7 +849,6 @@ impl Worker {
                 };
                 let mut pending = Pending::default();
                 // Also reconcile a binding cleared while PSVRP was stopped.
-                let imports = read(&mirror.input.join("gestures_imports.json")).unwrap_or_default();
                 for app in saved
                     .as_object()
                     .unwrap()
@@ -931,7 +912,7 @@ impl Worker {
                         if !data.is_object() || modified() != Some(stamp) {
                             continue;
                         }
-                        current = choices(&data, &imports);
+                        current = choices(&data);
                         let index =
                             &data[DASH][super::controllers::INDEX.dashboard.current_binding];
                         if *index != dashboard_index {
@@ -1113,7 +1094,7 @@ mod tests {
             "steam.app.3":{"psvrp_gestures_250820_CurrentURL_legacy":"legacy"}
         });
         assert_eq!(
-            choices(&settings, &Value::Null),
+            choices(&settings),
             BTreeMap::from([
                 (APP.into(), Selection::Saved("saved".into(), None)),
                 (DASH.into(), Selection::Saved("menu".into(), None))
@@ -1176,7 +1157,7 @@ mod tests {
         fs::create_dir_all(&config)?;
         fs::create_dir_all(&workshop)?;
         fusion_profile::fixture(&runtime, &driver)?;
-        paired::prepare(&driver, &config)?;
+        paired::prepare(&driver)?;
         let default = dashboard_default(&input)?;
         let mut personal = default.clone();
         let system = "/actions/system";
@@ -1262,7 +1243,7 @@ mod tests {
         let driver = lab.join("driver");
         let input = driver.join("resources/input");
         let runtime = PathBuf::from(std::env::var_os("PSVRP_DASHBOARD_RUNTIME").unwrap());
-        super::super::paired::prepare(&driver, &lab.join("config"))?;
+        super::super::paired::prepare(&driver)?;
         super::super::fusion_profile::stage(
             &runtime,
             &driver,
@@ -1310,14 +1291,11 @@ mod tests {
         let start = Instant::now();
         let t = |seconds| start + Duration::from_secs(seconds);
         let selection = |url: &str| {
-            choices(
-                &json!({APP:{
-                    "psvrp_gestures_250820_CurrentURL_steamvrinput":url,
-                    "psvrp_gestures_250820_AutosaveURL_steamvrinput":"draft",
-                    "psvrp_gestures_250820_NeedToUpdateAutosave_steamvrinput":false
-                }}),
-                &Value::Null,
-            )
+            choices(&json!({APP:{
+                "psvrp_gestures_250820_CurrentURL_steamvrinput":url,
+                "psvrp_gestures_250820_AutosaveURL_steamvrinput":"draft",
+                "psvrp_gestures_250820_NeedToUpdateAutosave_steamvrinput":false
+            }}))
         };
         let mut queue = Pending::default();
         let saves = Saves::default();
